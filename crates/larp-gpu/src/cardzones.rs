@@ -222,6 +222,12 @@ pub(crate) struct OnList {
 }
 
 impl OnList {
+    /// Both halves of the timestamp readback stay allocated across resets.
+    pub(crate) fn readback_bytes(&mut self) -> u64 {
+        let marks = self.marks.get_mut().unwrap_or_else(|e| e.into_inner());
+        marks.stamps.as_ref().map_or(0, |s| u64::from(s.count) * 8 * 2)
+    }
+
     fn marks(&self) -> std::sync::MutexGuard<'_, Marks> {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }

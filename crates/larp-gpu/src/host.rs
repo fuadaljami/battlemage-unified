@@ -4281,6 +4281,8 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Consecutive landed recordings that used less than a quarter of the buffer.
+    indirect_low_uses: u8,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
@@ -4360,6 +4362,10 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
 const LEASE_BEHIND: usize = 2;
+
+const CARD_CONSTANT_BYTES: u64 = 1 << 20;
+const BUDGET_BYTES: u64 = 256;
+const INDIRECT_GRANULARITY: u64 = 64 << 10;
 
 /// Returns true only when all three allocator lease slots (`LEASE_LIST`,
 /// `LEASE_PRELUDE`, `LEASE_BEHIND`) have been cleared, matching
@@ -8912,6 +8918,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                indirect_low_uses: 0,
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
@@ -14403,7 +14410,6 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
@@ -14412,13 +14418,13 @@ impl HostList {
         let room = len.next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
+            let buffer = host.uav_buffer(Pool::Bind, CARD_CONSTANT_BYTES)?;
             name(&buffer, || "list constants on the card".into());
             *c = Some((buffer, 0, false));
         }
         let (buffer, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
-        if *used + room > SIZE {
+        if *used + room > CARD_CONSTANT_BYTES {
             return None;
         }
         let at = *used;
@@ -14776,13 +14782,52 @@ impl HostList {
             .map_or(0, |&(_, cap)| cap)
     }
 
+    /// Only for a closed list whose submission has landed. Slots advance
+    /// monotonically, so the final cursor is the peak. clear() zeros it.
+    pub(crate) fn release_for_idle(&mut self) {
+        let peak = self.deferred.get_mut().unwrap_or_else(|e| e.into_inner()).indirect_used;
+        self.release();
+        self.shrink_indirect_args(peak);
+    }
+
+    fn shrink_indirect_args(&mut self, peak: u64) {
+        const LOW_RUN: u8 = 4;
+        let slot = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner());
+        let limit = peak.max(INDIRECT_GRANULARITY).saturating_mul(4);
+        if slot.as_ref().is_some_and(|(_, cap)| *cap > limit) {
+            self.indirect_low_uses += 1;
+            if self.indirect_low_uses < LOW_RUN {
+                return;
+            }
+            *slot = None;
+        }
+        self.indirect_low_uses = 0;
+    }
+
+    /// List-owned buffer widths after release and any shrink. Scratch has
+    /// gone to SPARE and deferred uploads are gone. Shared shadow references
+    /// are not allocations of this list. No locks needed with sole ownership.
+    pub(crate) fn idle_bytes(&mut self) -> u64 {
+        let indirect = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner());
+        let constants = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner());
+        let bytes = indirect.as_ref().map_or(0, |(_, cap)| *cap)
+            + u64::from(constants.is_some()) * CARD_CONSTANT_BYTES
+            + u64::from(self.budget.get().is_some_and(Option::is_some)) * BUDGET_BYTES
+            + u64::from(self.card_budget.get().is_some_and(Option::is_some)) * BUDGET_BYTES
+            + self.queries.readback_bytes()
+            + self.zones.readback_bytes();
+        #[cfg(feature = "diagnostics")]
+        let bytes = bytes + u64::from(self.stamps.get().is_some_and(Option::is_some)) * u64::from(STAMPS) * 8;
+        bytes
+    }
+
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
+                let (b, d) = host()?.shared_buffer(Pool::Bind, BUDGET_BYTES)?;
                 Some((b, d as usize))
             })
             .as_ref()?;
@@ -14840,7 +14885,7 @@ impl HostList {
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         // `HostList` already caches `cmd7: ID3D12GraphicsCommandList7`, which
         // inherits `ID3D12GraphicsCommandList2::WriteBufferImmediate`.
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        let buffer = host()?.uav_buffer(Pool::Bind, BUDGET_BYTES)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -14908,7 +14953,7 @@ impl HostList {
     /// list. Smaller buffers replaced mid-list stay alive until
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
-        let needed = size.max(64 << 10);
+        let needed = size.max(INDIRECT_GRANULARITY);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((buffer, cap)) = &*slot
             && *cap >= needed
@@ -14919,7 +14964,7 @@ impl HostList {
         let alloc = prev
             .saturating_mul(2)
             .max(needed)
-            .next_multiple_of(64 << 10);
+            .next_multiple_of(INDIRECT_GRANULARITY);
         // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
         // of it before the execution it is for fetches there.
         let host = host()?;
@@ -21931,6 +21976,29 @@ pub(crate) mod pix_test_support {
 
     static MOCK_VTBL: SyncVtbl = SyncVtbl(build_mock_vtbl());
 
+    /// Only the mock's IUnknown AddRef/Release slots are used by these buffers.
+    pub(crate) fn seed_idle_buffers(list: &mut HostList, cap: u64, extras: bool) {
+        // SAFETY: transfer one owned mock reference per inert resource.
+        let buffer = || unsafe { ID3D12Resource::from_raw(list.cmd.clone().into_raw()) };
+        *list.indirect_args.get_mut().unwrap() = Some((buffer(), cap));
+        if extras {
+            *list.card_constants.get_mut().unwrap() = Some((buffer(), 256, true));
+            list.budget.set(Some((buffer(), 0))).unwrap();
+            list.card_budget.set(Some(buffer())).unwrap();
+            list.deferred.get_mut().unwrap().hold_upload(buffer(), 1 << 20);
+            // Too large for SPARE, so no other test can take the mock chunk.
+            let size = SPARE_MOST + SCRATCH_CHUNK;
+            let chunk = Chunk { buffer: buffer(), data: 0, gpu: 0, card: false };
+            ALIVE[1].fetch_add(1, Ordering::Relaxed);
+            ALIVE[2].fetch_add(size, Ordering::Relaxed);
+            list.scratch.get_mut().unwrap().chunks.push((chunk, size));
+        }
+    }
+
+    pub(crate) fn upload_bytes(list: &HostList) -> u64 {
+        list.deferred().upload_bytes
+    }
+
     /// Builds a standalone [`HostList`] backed by an in-memory COM vtable so
     /// list PIX marker/depth/close unit tests never create a hardware D3D12 device.
     pub(crate) fn mock_host_list() -> (HostList, MockListLog) {
@@ -21976,6 +22044,7 @@ pub(crate) mod pix_test_support {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
+            indirect_low_uses: 0,
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
             rt_read: std::sync::atomic::AtomicBool::new(false),
@@ -22797,6 +22866,7 @@ mod list7_tests {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
+            indirect_low_uses: 0,
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
             rt_read: std::sync::atomic::AtomicBool::new(false),

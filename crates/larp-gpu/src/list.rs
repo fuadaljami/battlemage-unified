@@ -174,7 +174,7 @@ pub(crate) struct PoolStats {
     pub(crate) kept_dropped_len: usize,
     pub(crate) kept_dropped_bytes: u64,
     pub(crate) idle_len: usize,
-    pub(crate) idle_indirect_bytes: u64,
+    pub(crate) idle_retained_bytes: u64,
 }
 
 fn sum_kept_bytes(items: impl IntoIterator<Item = (u64, u64)>) -> (usize, u64) {
@@ -183,14 +183,13 @@ fn sum_kept_bytes(items: impl IntoIterator<Item = (u64, u64)>) -> (usize, u64) {
     })
 }
 
-fn sum_idle_bytes(items: impl IntoIterator<Item = u64>) -> (usize, u64) {
-    items.into_iter().fold((0usize, 0u64), |(len, bytes), indirect| {
-        (len + 1, bytes.saturating_add(indirect))
-    })
+fn idle_stats(pool: &IdlePool) -> (usize, u64) {
+    let idle = pool.lock().unwrap_or_else(|e| e.into_inner());
+    (idle.0.len(), idle.1)
 }
 
 /// Lightweight read-only snapshot of [`KEPT_DROPPED`] `(len, retained_bytes)`
-/// and [`IDLE`] `(len, indirect_bytes)` without mutating either pool.
+/// and the exact byte total used for [`IDLE`] admission.
 pub(crate) fn pool_stats() -> PoolStats {
     let (kept_dropped_len, kept_dropped_bytes) = {
         let kept = KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner());
@@ -199,15 +198,12 @@ pub(crate) fn pool_stats() -> PoolStats {
                 .map(|item| (item.0.scratch_kept(), item.0.indirect_capacity())),
         )
     };
-    let (idle_len, idle_indirect_bytes) = {
-        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        sum_idle_bytes(idle.0.iter().map(|item| item.0.indirect_capacity()))
-    };
+    let (idle_len, idle_retained_bytes) = idle_stats(&IDLE);
     PoolStats {
         kept_dropped_len,
         kept_dropped_bytes,
         idle_len,
-        idle_indirect_bytes,
+        idle_retained_bytes,
     }
 }
 
@@ -234,6 +230,20 @@ fn dropped_sink(released: bool) -> DroppedSink {
     }
 }
 
+impl DroppedSink {
+    fn park(self, host: crate::host::HostList, idle: &mut Vec<Idle>, kept: &mut Vec<Idle>) {
+        match self {
+            Self::Idle => idle.push(Idle::released(host)),
+            Self::Kept => {
+                // Async submissions detach their hosts. Borrowed submissions
+                // wait, so this recording can no longer consume descriptors.
+                crate::xess::discard_sanitize_slots(host.id());
+                kept.push(Idle(host, 0));
+            }
+        }
+    }
+}
+
 impl Drop for List {
     fn drop(&mut self) {
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
@@ -246,18 +256,7 @@ impl Drop for List {
             let mut idle = Vec::new();
             let mut kept = Vec::new();
             for host in hosts {
-                match dropped_sink(host.released()) {
-                    DroppedSink::Idle => {
-                        let bytes = host.scratch_kept();
-                        idle.push(Idle(host, bytes));
-                    }
-                    DroppedSink::Kept => {
-                        // Async submissions detach their hosts. Borrowed submissions
-                        // wait, so this recording can no longer consume descriptors.
-                        crate::xess::discard_sanitize_slots(host.id());
-                        kept.push(Idle(host, 0));
-                    }
-                }
+                dropped_sink(host.released()).park(host, &mut idle, &mut kept);
             }
             if !idle.is_empty() {
                 let mut pool = IDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -477,13 +476,31 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A closed host and its charge to IDLE (zero for KEPT_DROPPED).
 struct Idle(crate::host::HostList, u64);
+
+impl Idle {
+    fn released(mut host: crate::host::HostList) -> Self {
+        let bytes = host.idle_bytes();
+        Self(host, bytes)
+    }
+
+    fn admit(self, idle: &mut (Vec<Idle>, u64), keep_all: bool) {
+        if keep_all || (idle.0.len() < IDLE_MOST.0 && self.1 <= IDLE_MOST.1.saturating_sub(idle.1)) {
+            idle.1 += self.1;
+            idle.0.push(self);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        }
+    }
+}
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
 unsafe impl Send for Idle {}
+
+type IdlePool = std::sync::Mutex<(Vec<Idle>, u64)>;
 
 /// Host lists that have run, given back (`crate::host::HostList::release`:
 /// closed, holding no allocator): the host side of a list a queue held, or
@@ -493,9 +510,9 @@ unsafe impl Send for Idle {}
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: IdlePool = std::sync::Mutex::new((Vec::new(), 0));
 
-/// The most host lists kept idle, and the most upload memory they may keep
+/// The most host lists kept idle, and the most buffer bytes they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
 /// above what a frame's flights hold at once, not a budget: a list dropped
 /// here is made again at the next need, with its prelude's list and its
@@ -1037,7 +1054,11 @@ fn spare_state() -> crate::draw::State {
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list() -> Option<crate::host::HostList> {
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    take_idle(&IDLE)
+}
+
+fn take_idle(pool: &IdlePool) -> Option<crate::host::HostList> {
+    let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
     let Idle(list, bytes) = idle.0.pop()?;
     idle.1 -= bytes;
     Some(list)
@@ -1079,11 +1100,29 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    let keep_all = keep_command_memory();
-    if crate::perf_flags::opt_list_reuse() {
+    recycle_into(&IDLE, lists, ran, keep_command_memory(), crate::perf_flags::opt_list_reuse());
+}
+
+fn recycle_into(pool: &IdlePool, lists: Vec<Detached>, ran: &[usize], keep_all: bool, reuse: bool) {
+    // detach normally supplies every index in order. Even in keep mode,
+    // never release or shrink a recording absent from the submission.
+    let landed = |i: usize, mut host: crate::host::HostList| {
+        if ran.get(i) != Some(&i) && !ran.contains(&i) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+            if keep_all {
+                crate::xess::discard_sanitize_slots(host.id());
+                KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).push(Idle(host, 0));
+            }
+            return None;
+        }
+        host.release_for_idle();
+        Some(Idle::released(host))
+    };
+    if reuse {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
-        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        let idle_len = pool.lock().unwrap_or_else(|e| e.into_inner()).0.len();
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
@@ -1091,20 +1130,15 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 states.push(state);
             }
             drop(_uploads);
-            if !keep_all && !ran.contains(&i) {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-                continue;
-            }
             if !keep_all && projected >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
             }
-            host.release();
-            let bytes = host.scratch_kept();
-            to_idle.push((host, bytes));
-            projected += 1;
+            if let Some(item) = landed(i, host) {
+                to_idle.push(item);
+                projected += 1;
+            }
         }
         if !states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1117,15 +1151,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         if !to_idle.is_empty() {
-            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (host, bytes) in to_idle {
-                if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
-                    idle.0.push(Idle(host, bytes));
-                    idle.1 += bytes;
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                }
+            let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
+            for item in to_idle {
+                item.admit(&mut idle, keep_all);
             }
         }
         return;
@@ -1141,27 +1169,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !keep_all && !ran.contains(&i) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-            continue;
-        }
-        if !keep_all && IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !keep_all && pool.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
         }
-        // As the title's reset does: what the list kept for its commands
-        // goes; and its allocators' leases.
-        host.release();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        if let Some(item) = landed(i, host) {
+            let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
+            item.admit(&mut idle, keep_all);
         }
     }
 }
@@ -5100,6 +5115,7 @@ mod pix_table_tests {
 #[cfg(test)]
 mod list_cut_tests {
     use super::*;
+    use crate::host::pix_test_support::{mock_host_list, seed_idle_buffers, upload_bytes};
 
     #[test]
     fn list_cut_defaults_and_overrides() {
@@ -5618,7 +5634,6 @@ mod list_cut_tests {
     #[test]
     fn title_work_flags_and_cut_parts_guard_folding() {
         use std::sync::atomic::Ordering::Relaxed;
-        use crate::host::pix_test_support::mock_host_list;
 
         let make_title_list = |earlier_count: usize| -> Box<List> {
             let mut earlier = Vec::with_capacity(earlier_count);
@@ -5708,16 +5723,101 @@ mod list_cut_tests {
         assert!(!l_cut.host.as_ref().unwrap().foldable(), "trailing part of cut list must never fold");
     }
 
+    fn detached_mock(host: crate::host::HostList) -> Detached {
+        Detached { host, _uploads: Vec::new(), _state: None }
+    }
+
     #[test]
-    fn dropped_sink_recycles_only_released_hosts() {
-        // A host already given back (the closed spare a submission left in
-        // the title list) holds no recording: it rejoins IDLE for reuse
-        // instead of leaking for the run.
-        assert_eq!(dropped_sink(true), DroppedSink::Idle);
-        // A host a title recorded into (its allocator lease still held) is
-        // never released or reused on drop: its command memory stays kept
-        // for the run (#2246, `keep_command_memory`).
-        assert_eq!(dropped_sink(false), DroppedSink::Kept);
+    fn idle_byte_accounting_measures_post_shrink_retained_bytes_and_enforces_idle_cap() {
+        const FIXED: u64 = (1 << 20) + 2 * 256; // constants and both budgets
+        for reuse in [false, true] {
+            let pool = IdlePool::default();
+            let (mut host, _) = mock_host_list();
+            seed_idle_buffers(&mut host, 4 << 20, true);
+            assert!(host.scratch_kept() > 0);
+            assert_eq!(upload_bytes(&host), 1 << 20);
+            for _ in 0..3 {
+                recycle_into(&pool, vec![detached_mock(host)], &[0], false, reuse);
+                assert_eq!(idle_stats(&pool), (1, FIXED + (4 << 20)));
+                host = take_idle(&pool).unwrap();
+                assert_eq!(idle_stats(&pool), (0, 0));
+                assert_eq!((host.scratch_kept(), upload_bytes(&host)), (0, 0));
+            }
+
+            // The fourth recycle fits only if the old 4 MiB is no longer
+            // charged. The two budgets put the next 64 KiB just over the cap.
+            let (mut big, _) = mock_host_list();
+            let (mut extra, _) = mock_host_list();
+            let fill = IDLE_MOST.1 - (1 << 20) - (64 << 10);
+            seed_idle_buffers(&mut big, fill, false);
+            seed_idle_buffers(&mut extra, 64 << 10, false);
+            let batch = vec![detached_mock(big), detached_mock(host), detached_mock(extra)];
+            recycle_into(&pool, batch, &[0, 1, 2], false, reuse);
+            assert_eq!(idle_stats(&pool), (2, fill + FIXED));
+            let shrunk = take_idle(&pool).unwrap();
+            assert_eq!(shrunk.indirect_capacity(), 0);
+            assert_eq!(idle_stats(&pool), (1, fill));
+            let _ = take_idle(&pool).unwrap();
+
+            let (mut exact, _) = mock_host_list();
+            seed_idle_buffers(&mut exact, 256 << 20, false);
+            recycle_into(&pool, vec![detached_mock(exact)], &[0], false, reuse);
+            assert_eq!(idle_stats(&pool), (1, 256 << 20));
+        }
+    }
+
+    #[test]
+    fn indirect_args_shrink_hysteresis_prevents_thrash_and_reclaims_sustained_oversize() {
+        const HEAVY: u64 = 4 << 20;
+        const LIGHT: u64 = 64 << 10;
+        let pool = IdlePool::default();
+        let (mut host, _) = mock_host_list();
+        seed_idle_buffers(&mut host, HEAVY, false);
+        let record = |host: crate::host::HostList, peak: u64, expected: u64| {
+            // Exercise the real per-recording cursor, including a second clamp.
+            assert_eq!(host.indirect_slot(peak / 2).unwrap().1, 0);
+            assert_eq!(host.indirect_slot(peak / 2).unwrap().1, peak / 2);
+            recycle_into(&pool, vec![detached_mock(host)], &[0], true, true);
+            assert_eq!(idle_stats(&pool), (1, expected));
+            let host = take_idle(&pool).unwrap();
+            assert_eq!(host.indirect_capacity(), expected);
+            host
+        };
+        for _ in 0..8 {
+            host = record(host, LIGHT, HEAVY);
+            host = record(host, HEAVY, HEAVY);
+        }
+        for _ in 0..3 {
+            host = record(host, LIGHT, HEAVY);
+        }
+        let _ = record(host, LIGHT, 0);
+    }
+
+    #[test]
+    fn dropped_sink_parks_unsubmitted_recordings_without_release() {
+        let (mut idle, mut kept) = (Vec::new(), Vec::new());
+        let (mut host, log) = mock_host_list();
+        seed_idle_buffers(&mut host, 4 << 20, true);
+        let id = host.id();
+        let scratch = host.scratch_kept();
+        // Simulate the occupied allocator slot without opening a D3D12 device.
+        let released = crate::host::all_leases_released(&[Some(1u8), None, None]);
+        dropped_sink(released).park(host, &mut idle, &mut kept);
+        assert!(idle.is_empty());
+        assert_eq!(kept.len(), 1);
+        let Idle(parked, charge) = kept.pop().unwrap();
+        assert_eq!(charge, 0);
+        assert_eq!(parked.id(), id); // release() always changes the recording id
+        assert_eq!(parked.scratch_kept(), scratch);
+        assert_eq!(upload_bytes(&parked), 1 << 20);
+        assert_eq!(parked.indirect_capacity(), 4 << 20);
+        log.assert_no_failures();
+
+        let (mut spare, _) = mock_host_list();
+        seed_idle_buffers(&mut spare, 2 << 20, false);
+        dropped_sink(spare.released()).park(spare, &mut idle, &mut kept);
+        assert!(kept.is_empty());
+        assert_eq!(idle.pop().unwrap().1, 2 << 20);
     }
 
     #[test]
@@ -5757,33 +5857,17 @@ mod list_cut_tests {
             "id=99 title=false dirty=true work=0x1 pix_open=0 steps=[leave_mesh -> query::close -> own_back]"
         );
 
-        // 2. Synthetic KEPT_DROPPED / IDLE byte snapshot accounting.
+        // 2. Synthetic KEPT_DROPPED byte snapshot accounting.
         assert_eq!(sum_kept_bytes(std::iter::empty()), (0, 0));
-        assert_eq!(sum_idle_bytes(std::iter::empty()), (0, 0));
 
         let (kept_len, kept_bytes) = sum_kept_bytes([
             (64 << 10, 128 << 10),
             (0, 64 << 10),
             (256 << 10, 0),
         ]);
-        let (idle_len, idle_bytes) = sum_idle_bytes([0, 64 << 10, 192 << 10]);
-        assert_eq!(
-            PoolStats {
-                kept_dropped_len: kept_len,
-                kept_dropped_bytes: kept_bytes,
-                idle_len,
-                idle_indirect_bytes: idle_bytes,
-            },
-            PoolStats {
-                kept_dropped_len: 3,
-                kept_dropped_bytes: 512 << 10,
-                idle_len: 3,
-                idle_indirect_bytes: 256 << 10,
-            }
-        );
+        assert_eq!((kept_len, kept_bytes), (3, 512 << 10));
         // Saturating byte accumulation never panics on extreme values.
         assert_eq!(sum_kept_bytes([(u64::MAX, 16)]), (1, u64::MAX));
-        assert_eq!(sum_idle_bytes([u64::MAX, 64]), (2, u64::MAX));
 
         // 3. 3-lease `all_leases_released` parity (list, prelude, behind).
         assert!(crate::host::all_leases_released::<u8>(&[None, None, None]));

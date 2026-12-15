@@ -200,6 +200,12 @@ pub(crate) struct OnList {
 }
 
 impl OnList {
+    /// Reset frees the slots, but keeps each chunk's mapped readback.
+    pub(crate) fn readback_bytes(&mut self) -> u64 {
+        let queries = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        queries.chunks.len() as u64 * u64::from(CHUNK) * 8
+    }
+
     pub(crate) fn open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
     }
