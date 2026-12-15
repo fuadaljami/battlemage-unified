@@ -251,7 +251,12 @@ impl Drop for List {
                         let bytes = host.scratch_kept();
                         idle.push(Idle(host, bytes));
                     }
-                    DroppedSink::Kept => kept.push(Idle(host, 0)),
+                    DroppedSink::Kept => {
+                        // Async submissions detach their hosts. Borrowed submissions
+                        // wait, so this recording can no longer consume descriptors.
+                        crate::xess::discard_sanitize_slots(host.id());
+                        kept.push(Idle(host, 0));
+                    }
                 }
             }
             if !idle.is_empty() {

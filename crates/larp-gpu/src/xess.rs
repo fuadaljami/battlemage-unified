@@ -15,9 +15,10 @@ use std::ffi::{CStr, OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC,
@@ -216,6 +217,7 @@ static DESTROYED: AtomicU64 = AtomicU64::new(0);
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
+static SANITIZE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// Candidate folders holding Intel's XeSS DLLs (`LARP_XESS_PATH`,
 /// `<exe_dir>\xess`, `<exe_dir>`). Shared with [`crate::xefg`].
@@ -608,7 +610,7 @@ fn legacy_state(state: u32) -> u32 {
     MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
 }
 
-/// Pre-XeSS HDR color sanitizer (always active on HDR float inputs):
+/// Pre-XeSS HDR color sanitizer (default on for HDR float inputs):
 /// - Zeroes stale/uninitialized sub-rect border texels (`id.x >= width || id.y >= height`)
 ///   so non-native scale boundaries never bleed into XMX blocks.
 /// - Replaces NaN/±Inf and isolated HDR firefly spikes (`mx > 1024` or
@@ -619,6 +621,7 @@ const SANITIZE_THREADS: u32 = 8;
 const SANITIZE_CONSTANTS: u32 = 5;
 /// Ring buffer of shader-visible descriptor pairs `[SRV(t0), UAV(u0)]` (32 in-flight dispatches).
 const SANITIZE_VIEWS: u32 = 64;
+const SANITIZE_PAIRS: usize = (SANITIZE_VIEWS / 2) as usize;
 
 const SANITIZE_HLSL: &str = r#"
 Texture2D<float4> src : register(t0);
@@ -744,12 +747,95 @@ fn compute_reset_history(title_reset: bool, jitter: [f32; 2], had_nonzero_jitter
     title_reset || !*had_nonzero_jitter || jitter_started
 }
 
+/// Temporary runtime A/B switch. Remove LARP_XESS_SANITIZE and its gate
+/// once v0.4 HDR visuals pass on B580.
+fn sanitize_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = sanitize_on_value(std::env::var_os("LARP_XESS_SANITIZE").as_deref());
+        tracing::info!(on, "XeSS: pre-XeSS HDR sanitizer (LARP_XESS_SANITIZE)");
+        on
+    })
+}
+
+fn sanitize_on_value(value: Option<&OsStr>) -> bool {
+    value.and_then(OsStr::to_str).map(str::trim).is_none_or(|v| {
+        !["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+#[derive(Default)]
+struct SanitizeRing {
+    next: AtomicU32,
+    busy: [AtomicBool; SANITIZE_PAIRS],
+    // HostList::id is unique per recording. Only used to cancel CPU
+    // ownership when #2246 keeps a discarded recording indefinitely.
+    owners: [AtomicU64; SANITIZE_PAIRS],
+}
+
+struct SanitizeSlotGuard<'a> {
+    ring: &'a SanitizeRing,
+    index: usize,
+    recording: u64,
+}
+
+impl Drop for SanitizeSlotGuard<'_> {
+    fn drop(&mut self) {
+        // A discarded guard must never clear a subsequent recording's claim.
+        if self.ring.owners[self.index]
+            .compare_exchange(self.recording, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.ring.busy[self.index].store(false, Ordering::Release);
+        }
+    }
+}
+
+fn claim_sanitize_slot(ring: &SanitizeRing, recording: u64) -> Option<(usize, SanitizeSlotGuard<'_>)> {
+    let start = ring.next.fetch_add(1, Relaxed) as usize;
+    for offset in 0..SANITIZE_PAIRS {
+        let index = start.wrapping_add(offset) % SANITIZE_PAIRS;
+        if ring.busy[index]
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            ring.owners[index].store(recording, Ordering::Release);
+            return Some((index, SanitizeSlotGuard { ring, index, recording }));
+        }
+    }
+    SANITIZE_FALLBACKS.fetch_add(1, Relaxed);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Relaxed) {
+        tracing::warn!("XeSS: all sanitizer descriptor pairs busy, using raw color (said once)");
+    }
+    None
+}
+
+impl SanitizeRing {
+    fn discard(&self, recording: u64) {
+        for (index, owner) in self.owners.iter().enumerate() {
+            if owner.load(Ordering::Acquire) == recording {
+                drop(SanitizeSlotGuard { ring: self, index, recording });
+            }
+        }
+    }
+}
+
+static SANITIZE_PIPELINE: OnceLock<Option<SanitizePipeline>> = OnceLock::new();
+
+pub(crate) fn discard_sanitize_slots(recording: u64) {
+    if let Some(Some(pipe)) = SANITIZE_PIPELINE.get() {
+        pipe.ring.discard(recording);
+    }
+}
+
 struct SanitizePipeline {
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    ring: SanitizeRing,
+    luid: LUID,
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
 }
@@ -814,7 +900,8 @@ impl SanitizePipeline {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                ring: SanitizeRing::default(),
+                luid: device.GetAdapterLuid(),
                 root,
                 pipeline,
             })
@@ -822,9 +909,19 @@ impl SanitizePipeline {
     }
 }
 
+fn check_sanitize_adapter(bound: LUID, current: LUID) -> Option<()> {
+    if bound.LowPart != current.LowPart || bound.HighPart != current.HighPart {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Relaxed) {
+            tracing::warn!("XeSS: sanitizer belongs to another adapter, using raw color (said once)");
+        }
+        return None;
+    }
+    Some(())
+}
+
 fn sanitize_pipeline(device: &ID3D12Device) -> Option<&'static SanitizePipeline> {
-    static PIPELINE: OnceLock<Option<SanitizePipeline>> = OnceLock::new();
-    PIPELINE
+    let pipe = SANITIZE_PIPELINE
         .get_or_init(|| match SanitizePipeline::new(device) {
             Ok(p) => Some(p),
             Err(error) => {
@@ -832,7 +929,10 @@ fn sanitize_pipeline(device: &ID3D12Device) -> Option<&'static SanitizePipeline>
                 None
             }
         })
-        .as_ref()
+        .as_ref()?;
+    // SAFETY: plain adapter identity query on the live host device.
+    check_sanitize_adapter(pipe.luid, unsafe { device.GetAdapterLuid() })?;
+    Some(pipe)
 }
 
 fn uav_store_supported(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
@@ -897,7 +997,7 @@ impl SanitizeScratch {
         }
         let tex = tex.ok_or_else(windows::core::Error::empty)?;
         crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &tex);
-        crate::residency::set_resource(device, &tex, crate::residency::Priority::Critical);
+        crate::residency::set_resource(device, &tex, crate::residency::Priority::Elevated);
         Ok(Self { tex, width, height, format })
     }
 }
@@ -911,6 +1011,9 @@ fn record_sanitize(
     color_tex: &ID3D12Resource,
     render: Size2,
 ) -> Option<ID3D12Resource> {
+    if !sanitize_enabled() {
+        return None;
+    }
     let host = crate::host::host()?;
     let pipe = sanitize_pipeline(&host.device)?;
     // SAFETY: live D3D12 color texture resource.
@@ -959,7 +1062,8 @@ fn record_sanitize(
     }
 
     let scratch = slot.as_ref()?;
-    let pair = pipe.next.fetch_add(1, Relaxed) % (SANITIZE_VIEWS / 2) * 2;
+    let (index, guard) = claim_sanitize_slot(&pipe.ring, list.id())?;
+    let pair = index as u32 * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pipe.cpu + ((pair + at) * pipe.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pipe.gpu + u64::from(pair * pipe.step) };
     let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1006,6 +1110,8 @@ fn record_sanitize(
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         )]);
     }
+    // Keep the pair on the part that recorded the dispatch and transition.
+    list.hold(Box::new(guard));
     Some(scratch.tex.clone())
 }
 
@@ -1393,12 +1499,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
 pub(crate) fn report(frames: f64) -> String {
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
     format!(
-        "XeSS {:.2} dispatched, {:.2} failed, {:.2} skipped; since the start {} contexts made, {} destroyed",
+        "XeSS {:.2} dispatched, {:.2} failed, {:.2} skipped; since the start {} contexts made, {} destroyed; {} sanitize fallbacks to raw color",
         per(&EVALUATED),
         per(&FAILED),
         per(&SKIPPED),
         CREATED.load(Relaxed),
         DESTROYED.load(Relaxed),
+        SANITIZE_FALLBACKS.swap(0, Relaxed),
     )
 }
 
@@ -1560,6 +1667,54 @@ mod tests {
         // Explicit title reset always resets even after nonzero jitter has been seen.
         assert!(compute_reset_history(true, [0.1, -0.1], &mut had_nonzero));
         assert!(had_nonzero);
+    }
+
+    #[test]
+    fn sanitize_ring_refuses_in_flight_slot_overwrite_and_honors_disable_switch() {
+        let ring = SanitizeRing::default();
+        let mut held: Vec<_> = (1..=32).map(|id| claim_sanitize_slot(&ring, id).unwrap()).collect();
+        held.sort_by_key(|&(index, _)| index);
+        assert_eq!(held.iter().map(|p| p.0).collect::<Vec<_>>(), (0..32).collect::<Vec<_>>());
+        let before = SANITIZE_FALLBACKS.load(Relaxed);
+        assert!(claim_sanitize_slot(&ring, 33).is_none());
+        assert_eq!(SANITIZE_FALLBACKS.load(Relaxed), before + 1);
+        let (freed, guard) = held.remove(17);
+        drop(guard);
+        let (reused, replacement) = claim_sanitize_slot(&ring, 34).unwrap();
+        assert_eq!(reused, freed);
+
+        // A kept recording can relinquish its slot without dropping its holds.
+        ring.discard(34);
+        let (again, _live) = claim_sanitize_slot(&ring, 35).unwrap();
+        assert_eq!(again, freed);
+        drop(replacement);
+        assert!(claim_sanitize_slot(&ring, 36).is_none());
+
+        let concurrent = SanitizeRing::default();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..=8)
+                .map(|id| {
+                    let ring = &concurrent;
+                    scope.spawn(move || (0..32).filter_map(|_| claim_sanitize_slot(ring, id)).collect::<Vec<_>>())
+                })
+                .collect();
+            let mut claims: Vec<_> = workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+            claims.sort_by_key(|p| p.0);
+            assert_eq!(claims.len(), 32);
+            assert!(claims.iter().enumerate().all(|(i, p)| i == p.0));
+        });
+
+        let bound = LUID { LowPart: 1, HighPart: 2 };
+        assert_eq!(check_sanitize_adapter(bound, bound), Some(()));
+        assert_eq!(check_sanitize_adapter(bound, LUID { LowPart: 3, ..bound }), None);
+        assert_eq!(check_sanitize_adapter(bound, LUID { HighPart: 3, ..bound }), None);
+        assert!(sanitize_on_value(None));
+        for value in ["1", "garbage"] {
+            assert!(sanitize_on_value(Some(OsStr::new(value))));
+        }
+        for value in ["0", "off", "false", "no", " OFF "] {
+            assert!(!sanitize_on_value(Some(OsStr::new(value))));
+        }
     }
 
     #[test]
