@@ -933,8 +933,10 @@ struct MarkerCycle {
     id: u32,
     next_sim_id: u32,
     sim_in_flight: Option<SimInFlight>,
+    sim_started_ids: [Option<u32>; 4],
     completed_sims: [Option<(u32, Duration)>; 4],
     submit: SubmitPhase,
+    submit_marked: bool,
     active: Duration,
 }
 
@@ -944,21 +946,27 @@ impl MarkerCycle {
             id,
             next_sim_id: id,
             sim_in_flight: None,
+            sim_started_ids: [None; 4],
             completed_sims: [None; 4],
             submit: SubmitPhase::Idle,
+            submit_marked: false,
             active: Duration::ZERO,
         }
     }
 
     fn simulation_start(&mut self, now: Instant) -> Option<u32> {
-        if self.sim_in_flight.is_some() {
-            return None;
-        }
         let min_id = if self.submit == SubmitPhase::Idle {
             self.id
         } else {
             self.id.wrapping_add(1)
         };
+        if let Some(old) = self.sim_in_flight {
+            if (min_id.wrapping_sub(old.id) as i32) > 0 {
+                self.sim_in_flight = None;
+            } else {
+                return None;
+            }
+        }
         let cand = if (self.next_sim_id.wrapping_sub(min_id) as i32) < 0 {
             min_id
         } else {
@@ -969,6 +977,7 @@ impl MarkerCycle {
             return None;
         }
         self.sim_in_flight = Some(SimInFlight { id: cand, started: now });
+        self.sim_started_ids[(cand as usize) & 3] = Some(cand);
         self.next_sim_id = cand.wrapping_add(1);
         Some(cand)
     }
@@ -989,6 +998,11 @@ impl MarkerCycle {
             return None;
         }
         self.submit = SubmitPhase::Submitting(now);
+        let slot = &mut self.sim_started_ids[(self.id as usize) & 3];
+        self.submit_marked = *slot == Some(self.id);
+        if self.submit_marked {
+            *slot = None;
+        }
         Some(self.id)
     }
 
@@ -1032,6 +1046,7 @@ impl MarkerCycle {
     fn advance(&mut self) {
         self.id = self.id.wrapping_add(1);
         self.submit = SubmitPhase::Idle;
+        self.submit_marked = false;
         self.active = Duration::ZERO;
     }
 
@@ -1104,7 +1119,11 @@ pub fn simulation_start() -> Option<u32> {
         &SIM_START_SKIPS,
         false,
         |c| c.simulation_start(Instant::now()),
-        |c| c.sim_in_flight = None,
+        |c| {
+            if let Some(f) = c.sim_in_flight.take() {
+                c.sim_started_ids[(f.id as usize) & 3] = None;
+            }
+        },
     )
 }
 
@@ -1121,13 +1140,24 @@ pub fn simulation_end(frame: Option<u32>) {
 }
 
 pub(crate) fn render_submit_start() {
-    try_marker_id(
-        XELL_RENDERSUBMIT_START,
-        &SUBMIT_SKIPS,
-        true,
-        |c| c.render_submit_start(Instant::now()),
-        |_| {},
-    );
+    if !presents() {
+        return;
+    }
+    // Ownership is published after API initialization. Never load libraries or wait here.
+    let Some(Ok(api)) = API.get() else { return };
+    if let Ok(mut running) = RUNNING.try_lock() {
+        if let Some(r) = running.as_mut() {
+            if let Some(id) = r.cycle.render_submit_start(Instant::now()) {
+                if r.cycle.submit_marked && !r.mark_id(api, id, XELL_RENDERSUBMIT_START, false) {
+                    r.cycle.submit_marked = false;
+                }
+                return;
+            }
+        }
+    } else {
+        MARKER_BUSY.fetch_add(1, Relaxed);
+    }
+    SUBMIT_SKIPS.fetch_add(1, Relaxed);
 }
 
 /// Tags the frame about to be presented on `copy` (the present copy list, never split by
@@ -1321,10 +1351,13 @@ pub(crate) fn before_present() {
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     let id = r.cycle.id;
-    let submitted = r.cycle.before_present(Instant::now()) && r.mark_id(api, id, XELL_RENDERSUBMIT_END, true);
+    let submitted = r.cycle.before_present(Instant::now());
+    let marked = submitted
+        && r.cycle.submit_marked
+        && r.mark_id(api, id, XELL_RENDERSUBMIT_END, true);
     // SAFETY: the live FG context needs its id even when XeLL markers were skipped.
     unsafe { (api.set_present_id)(r.fg, id) };
-    if submitted {
+    if marked {
         r.mark_id(api, id, XELL_PRESENT_START, true);
     }
 }
@@ -1337,7 +1370,7 @@ pub(crate) fn after_present() {
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
-    if r.cycle.submit == SubmitPhase::Presenting {
+    if r.cycle.submit == SubmitPhase::Presenting && r.cycle.submit_marked {
         let id = r.cycle.id;
         r.mark_id(api, id, XELL_PRESENT_END, true);
     }
@@ -1503,9 +1536,7 @@ mod tests {
         assert_eq!(stale, 41);
         assert!(!c.before_present(t));
         c.advance();
-        // Next tick cannot start while stale simulation 41 is still in flight; finishing 41
-        // must credit slot 41, never slot 42.
-        assert_eq!(c.simulation_start(t), None);
+        // Finishing stale simulation 41 before 42 starts must credit slot 41, never slot 42.
         assert!(c.simulation_end(stale, t + Duration::from_millis(9)));
         assert_eq!(c.simulation_start(t), Some(42));
         assert!(!c.simulation_end(stale, t));
@@ -1593,5 +1624,40 @@ mod tests {
         assert_eq!(wrap.simulation_start(t0), Some(0));
         assert!(!wrap.simulation_end(pre_resize, t0));
         assert!(wrap.simulation_end(0, t0));
+    }
+
+    #[test]
+    fn xefg_missed_sim_end_expires_after_advance_and_loading_frame_gates_xell_markers() {
+        // 1. Missed simulation_end (e.g. RUNNING.try_lock contention) must not deadlock future ticks.
+        let mut c = MarkerCycle::new(10);
+        let t0 = Instant::now();
+        assert_eq!(c.simulation_start(t0), Some(10));
+        // Same frame still in flight blocks a duplicate simulation_start before advance.
+        assert_eq!(c.simulation_start(t0 + Duration::from_millis(1)), None);
+        // Simulate missed simulation_end(10), followed by submit/present/advance.
+        assert_eq!(c.render_submit_start(t0 + Duration::from_millis(2)), Some(10));
+        assert!(c.submit_marked);
+        assert_eq!(c.seal(t0 + Duration::from_millis(4)), 2.0);
+        assert!(c.before_present(t0 + Duration::from_millis(4)));
+        c.advance();
+        assert!(!c.submit_marked);
+        assert_eq!(c.id, 11);
+
+        // After advance, min_id (11) > old.id (10): stale sim_in_flight expires immediately.
+        assert_eq!(c.simulation_start(t0 + Duration::from_millis(5)), Some(11));
+        assert!(!c.simulation_end(10, t0 + Duration::from_millis(6)));
+        assert!(c.simulation_end(11, t0 + Duration::from_millis(7)));
+
+        // 2. Non-ticked loading/menu frame still records submit_dur > 0 in seal() with submit_marked == false.
+        let mut loading = MarkerCycle::new(50);
+        assert_eq!(loading.render_submit_start(t0 + Duration::from_millis(10)), Some(50));
+        assert!(!loading.submit_marked);
+        let frame_ms = loading.seal(t0 + Duration::from_millis(13));
+        assert!(frame_ms > 0.0);
+        assert_eq!(frame_ms, 3.0);
+        assert!(loading.before_present(t0 + Duration::from_millis(13)));
+        assert!(!loading.submit_marked);
+        loading.advance();
+        assert!(!loading.submit_marked);
     }
 }
