@@ -31,6 +31,7 @@
 //! EXPRESS OR IMPLIED.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -979,7 +980,8 @@ impl Layout {
         let tile_rows = (m.height as usize).div_ceil(bh);
         let tile_cols = (m.width as usize).div_ceil(bw);
 
-        for z in 0..depth {
+        // A band may start or finish partway through a depth slice.
+        let copy_rows = |dst: &mut [u8], at: usize, z: u32, rows: std::ops::Range<usize>| {
             let (s, inner) = self.split(first + z);
             let base = if self.thick {
                 m.offset + u64::from(s) * slab
@@ -989,7 +991,7 @@ impl Layout {
             let z_off = table.axes[2][inner as usize] as usize;
             let linear_z = z as usize * depth_pitch;
 
-            for by in 0..tile_rows {
+            for by in rows {
                 let y0 = by * bh;
                 let tile_h = (m.height as usize - y0).min(bh);
                 let tile_row_base = base + ((by * blocks_per_row) << block_log2);
@@ -998,7 +1000,7 @@ impl Layout {
                     let x0 = bx * bw;
                     let tile_w = (m.width as usize - x0).min(bw);
                     let block_start = tile_row_base + (bx << block_log2);
-                    let lin_base = linear_z + y0 * row_pitch + x0 * n;
+                    let lin_base = linear_z + y0 * row_pitch - at + x0 * n;
 
                     let block = BlockCopy {
                         block_start,
@@ -1012,8 +1014,83 @@ impl Layout {
                     copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
                 }
             }
+        };
+
+        // Count active bytes only. Tiling writes interleaved blocks and must stay serial.
+        let units = depth as usize * tile_rows;
+        if DETILE && units >= 8 && depth as usize * m.height as usize * bytes >= 16 << 20 {
+            let wanted = std::thread::available_parallelism().map_or(0, |n| n.get() - 1);
+            let helpers = DetileHelpers::take(wanted);
+            if helpers.0 != 0 {
+                // The pitch checks above guarantee increasing offsets, even when
+                // the next slice immediately follows the last active pixel.
+                let run = |band: &mut [u8], at, mut start: usize, end: usize| {
+                    while start < end {
+                        let z = start / tile_rows;
+                        let row = start % tile_rows;
+                        let count = (tile_rows - row).min(end - start);
+                        copy_rows(band, at, z as u32, row..row + count);
+                        start += count;
+                    }
+                };
+                std::thread::scope(|scope| {
+                    // Split from the end so the caller keeps band zero.
+                    let mut rest = &mut dst[..need];
+                    let mut end = units;
+                    for i in (1..=helpers.0).rev() {
+                        let start = units * i / (helpers.0 + 1);
+                        let at = (start / tile_rows) * depth_pitch
+                            + (start % tile_rows) * bh * row_pitch;
+                        let (head, band) = rest.split_at_mut(at);
+                        scope.spawn(move || run(band, at, start, end));
+                        #[cfg(test)]
+                        tests::SPAWNED_HELPERS.set(tests::SPAWNED_HELPERS.get() + 1);
+                        rest = head;
+                        end = start;
+                    }
+                    run(rest, 0, 0, end);
+                });
+                return Ok(());
+            }
+        }
+        for z in 0..depth {
+            copy_rows(dst, 0, z, 0..tile_rows);
         }
         Ok(())
+    }
+}
+
+// All concurrent detiles share three extra threads. The counter only tracks
+// capacity; scoped joins synchronize the writes before tokens are returned.
+const MAX_DETILE_HELPERS: usize = 3;
+static FREE_DETILE_HELPERS: AtomicUsize = AtomicUsize::new(MAX_DETILE_HELPERS);
+
+struct DetileHelpers(usize);
+
+impl DetileHelpers {
+    fn take(wanted: usize) -> Self {
+        let mut free = FREE_DETILE_HELPERS.load(Ordering::Relaxed);
+        while free != 0 && wanted != 0 {
+            let count = free.min(wanted);
+            match FREE_DETILE_HELPERS.compare_exchange_weak(
+                free,
+                free - count,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Self(count),
+                Err(current) => free = current,
+            }
+        }
+        Self(0)
+    }
+}
+
+impl Drop for DetileHelpers {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            FREE_DETILE_HELPERS.fetch_add(self.0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1542,6 +1619,45 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static SPAWNED_HELPERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn banded_detile_16mib_multi_slice_matches_single_thread_and_falls_back_when_tokens_exhausted() {
+        // Exactly 16 MiB across four thick slabs, with no trailing row padding.
+        let layout = Layout::new(&desc(Dimension::Tex3d, [256, 256, 64], 2, 4, 1, Swizzle(9)))
+            .unwrap();
+        let row = 256 * 4 + 3;
+        let pitch = 256 * row - 3;
+        let mut tiled = vec![0; layout.size as usize];
+        fill_pattern(&mut tiled, 3635);
+        let mut expected = vec![0xaa; pitch * 64];
+        reference_walk::<true>(&layout, &tiled, &mut expected, 0, 0, row, pitch).unwrap();
+        let available = std::thread::available_parallelism().map_or(0, |n| n.get() - 1);
+        let check = |free| {
+            let mut got = vec![0xaa; expected.len()];
+            SPAWNED_HELPERS.set(0);
+            layout.detile(&tiled, 0, 0, &mut got, row, pitch).unwrap();
+            assert_eq!(SPAWNED_HELPERS.get(), available.min(free));
+            assert_eq!(FREE_DETILE_HELPERS.load(Ordering::Relaxed), free);
+            assert_same_bytes(&got, &expected, "multi-slice detile");
+        };
+        for _ in 0..2 {
+            check(3);
+        }
+        // Three bands split inside slices as well as between them.
+        let held = DetileHelpers::take(1);
+        assert_eq!(held.0, 1);
+        check(2);
+        let last = DetileHelpers::take(3);
+        assert_eq!(last.0, 2);
+        assert_eq!(DetileHelpers::take(3).0, 0);
+        check(0);
+        drop((held, last));
+        assert_eq!(FREE_DETILE_HELPERS.load(Ordering::Relaxed), 3);
+    }
 
     #[test]
     fn volume_depth_pitch_must_cover_the_last_active_row() {
