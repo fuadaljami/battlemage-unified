@@ -10,7 +10,7 @@ pub(super) mod paint;
 mod small;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
 use super::PaintedStrip;
@@ -21,8 +21,10 @@ pub(super) use paint::HudFrame;
 /// The output's size the panel was last asked for, as `width << 32 | height` (0: not yet).
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
 
+const WORKER_QUEUE_CAP: usize = 2;
+
 /// Active background paint worker sender, guarded so hiding/switching mode synchronizes cleanly.
-static WORKER: Mutex<Option<Sender<HudFrame>>> = Mutex::new(None);
+static WORKER: Mutex<Option<SyncSender<HudFrame>>> = Mutex::new(None);
 
 /// Last observed output size `(width, height)`, defaulting to 1080p before the first present.
 pub(super) fn output() -> (u32, u32) {
@@ -32,14 +34,25 @@ pub(super) fn output() -> (u32, u32) {
     }
 }
 
+fn try_submit_to(sender: &SyncSender<HudFrame>, frame: HudFrame) -> bool {
+    match sender.try_send(frame) {
+        Ok(()) | Err(TrySendError::Full(_)) => true,
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
+
 /// Submits a fresh HUD snapshot to the background painting thread (non-blocking).
 pub(super) fn submit(frame: HudFrame) {
     if frame.mode == Size::Off {
         return;
     }
     let mut held = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    let sender = held.get_or_insert_with(spawn_worker);
-    if sender.send(frame).is_err() {
+    if held.is_none() {
+        *held = spawn_worker();
+    }
+    if let Some(sender) = held.as_ref()
+        && !try_submit_to(sender, frame)
+    {
         // Worker exited unexpectedly; respawn cleanly on the next frame.
         *held = None;
     }
@@ -54,15 +67,27 @@ pub(super) fn sized(size: Size) {
     }
 }
 
-fn spawn_worker() -> Sender<HudFrame> {
-    let (to, from) = std::sync::mpsc::channel::<HudFrame>();
-    let _ = std::thread::Builder::new()
+fn spawn_worker() -> Option<SyncSender<HudFrame>> {
+    let (to, from) = std::sync::mpsc::sync_channel::<HudFrame>(WORKER_QUEUE_CAP);
+    std::thread::Builder::new()
         .name("larp-perf-panel".into())
-        .spawn(move || paint_loop(from));
-    to
+        .spawn(move || paint_loop(from))
+        .ok()
+        .map(|_| to)
 }
 
 fn paint_loop(from: Receiver<HudFrame>) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: setting our own worker thread priority below normal so HUD rasterization
+        // does not preempt render/recording threads.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
     while let Ok(mut frame) = from.recv() {
         // Always collapse any backlog to the newest snapshot.
         while let Ok(newer) = from.try_recv() {
@@ -96,7 +121,7 @@ pub(super) fn render_strip(frame: &HudFrame) -> Option<Arc<PaintedStrip>> {
         return None;
     }
     let strip = PaintedStrip::new(canvas.w, canvas.h, straight(&canvas.px))
-        .centered_x(frame.mode == Size::Bar);
+        .centered_x(matches!(frame.mode, Size::Bar | Size::Dev));
     Some(Arc::new(strip))
 }
 
@@ -200,7 +225,7 @@ mod tests {
                         strip.height
                     );
                     assert_eq!(strip.pixels.len(), (strip.width * strip.height) as usize);
-                    assert_eq!(strip.centered_x, mode == Size::Bar);
+                    assert_eq!(strip.centered_x, matches!(mode, Size::Bar | Size::Dev));
                     assert!(
                         strip.pixels.iter().any(|p| p[3] > 150),
                         "{mode:?} must paint visible foreground pixels"
@@ -229,5 +254,71 @@ mod tests {
         assert_eq!(super::super::perf::generation_from(true, 2, false, 1, None), (2, "XeSS", false, true));
         // `frames_presented == 3`: XeFG actually presented 3x.
         assert_eq!(super::super::perf::generation_from(true, 3, false, 1, None), (3, "XeSS", false, true));
+    }
+
+    #[test]
+    fn paint_dev_renders_horizontal_wide_aspect_within_viewport_bounds() {
+        let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+        let all_off = PanelOpts { small_detail: false, graph: false, vram: false, fg: false };
+
+        for output in [(1920, 1080), (2560, 1440)] {
+            for (opts, fg, over) in [(all_on, 2, true), (all_off, 0, false)] {
+                let frame = HudFrame {
+                    mode: Size::Dev,
+                    opts,
+                    input: sample_input(fg, over),
+                    output,
+                };
+                let strip = render_strip(&frame)
+                    .unwrap_or_else(|| panic!("Dev strip failed at {output:?}"));
+                assert!(strip.centered_x, "Dev strip must be centered_x");
+                assert!(
+                    strip.width <= output.0 && strip.height <= output.1,
+                    "Dev strip overflowed {output:?}: {}x{}",
+                    strip.width,
+                    strip.height
+                );
+                assert!(
+                    strip.width > strip.height * 2,
+                    "Dev strip must be wide horizontal at {output:?}: {}x{}",
+                    strip.width,
+                    strip.height
+                );
+                assert!(
+                    strip.height <= (output.1 as f32 * 0.31).ceil() as u32,
+                    "Dev strip height {} exceeded 31% of {} at {output:?}",
+                    strip.height,
+                    output.1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_worker_queue_collapses_burst_without_blocking_or_respawn() {
+        let (to, from) = std::sync::mpsc::sync_channel::<HudFrame>(WORKER_QUEUE_CAP);
+        let opts = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+        for _ in 0..16 {
+            let frame = HudFrame {
+                mode: Size::Dev,
+                opts,
+                input: sample_input(2, false),
+                output: (1920, 1080),
+            };
+            assert!(try_submit_to(&to, frame), "full queue must collapse without respawn");
+        }
+        let mut received = 0usize;
+        while from.try_recv().is_ok() {
+            received += 1;
+        }
+        assert!(received <= WORKER_QUEUE_CAP);
+        drop(from);
+        let frame = HudFrame {
+            mode: Size::Dev,
+            opts,
+            input: sample_input(0, false),
+            output: (1920, 1080),
+        };
+        assert!(!try_submit_to(&to, frame), "disconnected receiver must request respawn");
     }
 }

@@ -664,24 +664,40 @@ struct Gdi {
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
     bits: *mut u8,
     bitmap: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    orig_bitmap: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
+    orig_font: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
     bw: u32,
     bh: u32,
     fonts: Vec<((Face, u32, i32), windows_sys::Win32::Graphics::Gdi::HFONT)>,
     face: Face,
-    /// Bounded cache of rendered string coverage masks (capped at [`MAX_CACHE_ENTRIES`]).
-    cache: HashMap<(Face, u32, i32, String), Rc<CachedMask>>,
+    cache_clock: u64,
+    /// Bounded cache of `(last_used_tick, mask)` (capped at [`MAX_CACHE_ENTRIES`]).
+    cache: HashMap<(Face, u32, i32, String), (u64, Rc<CachedMask>)>,
 }
 
 impl Drop for Gdi {
     fn drop(&mut self) {
-        use windows_sys::Win32::Graphics::Gdi::{DeleteDC, DeleteObject};
-        // SAFETY: our DC, deleted first so nothing of ours is selected into a live one,
-        // then the bitmap and the fonts we made; none is used after.
+        use windows_sys::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
+        // SAFETY: deselect our bitmap/font before deleting those GDI objects, then delete the memory DC last.
         unsafe {
-            DeleteDC(self.dc);
-            DeleteObject(self.bitmap);
+            if !self.dc.is_null() {
+                if !self.orig_bitmap.is_null() {
+                    SelectObject(self.dc, self.orig_bitmap);
+                }
+                if !self.orig_font.is_null() {
+                    SelectObject(self.dc, self.orig_font);
+                }
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
             for &(_, font) in &self.fonts {
-                DeleteObject(font);
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
+            }
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
             }
         }
     }
@@ -704,17 +720,20 @@ impl Gdi {
             bi.bmiHeader.biCompression = BI_RGB;
             let mut bits = std::ptr::null_mut();
             let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            SelectObject(dc, bmp);
+            let orig_bitmap = SelectObject(dc, bmp);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, 0x00FF_FFFF);
             Gdi {
                 dc,
                 bits: bits.cast(),
                 bitmap: bmp,
+                orig_bitmap,
+                orig_font: std::ptr::null_mut(),
                 bw,
                 bh,
                 fonts: Vec::new(),
                 face: Face::Ui,
+                cache_clock: 0,
                 cache: HashMap::new(),
             }
         }
@@ -759,12 +778,42 @@ impl Gdi {
                 f
             }
         };
-        // SAFETY: our DC and a font of ours.
-        unsafe { SelectObject(self.dc, font) };
+        // SAFETY: our DC and a font of ours; preserve the initial stock font for Drop.
+        let prev = unsafe { SelectObject(self.dc, font) };
+        if self.orig_font.is_null() {
+            self.orig_font = prev;
+        }
     }
 
     fn times(&self, size: f32) -> u32 {
         (self.bh / (size.round().max(1.0) as u32 * 2)).clamp(1, 4)
+    }
+
+    fn evict_oldest_half(&mut self) {
+        let keep = MAX_CACHE_ENTRIES / 2;
+        if self.cache.len() <= keep {
+            return;
+        }
+        let mut stamps: Vec<u64> = self.cache.values().map(|(tick, _)| *tick).collect();
+        let drop_count = stamps.len() - keep;
+        let (_, &mut cutoff, _) = stamps.select_nth_unstable(drop_count);
+        self.cache.retain(|_, (tick, _)| *tick >= cutoff);
+        if self.cache.len() > keep {
+            let mut extra = self.cache.len() - keep;
+            let tied: Vec<_> = self
+                .cache
+                .iter()
+                .filter_map(|(k, (tick, _))| (*tick == cutoff).then(|| k.clone()))
+                .take(extra)
+                .collect();
+            for k in tied {
+                self.cache.remove(&k);
+                extra -= 1;
+                if extra == 0 {
+                    break;
+                }
+            }
+        }
     }
 
     /// Looks up or rasterizes a string mask, enforcing the [`MAX_CACHE_ENTRIES`] upper bound.
@@ -775,14 +824,17 @@ impl Gdi {
             weight,
             text.to_owned(),
         );
-        if let Some(found) = self.cache.get(&key) {
+        self.cache_clock = self.cache_clock.wrapping_add(1);
+        let tick = self.cache_clock;
+        if let Some((used_at, found)) = self.cache.get_mut(&key) {
+            *used_at = tick;
             return Some(Rc::clone(found));
         }
         if self.cache.len() >= MAX_CACHE_ENTRIES {
-            self.cache.clear();
+            self.evict_oldest_half();
         }
         let made = Rc::new(self.draw(size, weight, text)?);
-        self.cache.insert(key, Rc::clone(&made));
+        self.cache.insert(key, (tick, Rc::clone(&made)));
         Some(made)
     }
 
@@ -856,6 +908,29 @@ mod tests {
             );
         }
         assert!(gdi.cache.len() <= MAX_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn glyph_cache_half_aging_evicts_oldest_half_and_retains_recent() {
+        let mut gdi = Gdi::new();
+        gdi.choose(Face::Mono);
+        for i in 0..MAX_CACHE_ENTRIES {
+            let s = format!("{i:04}.5 ms");
+            assert!(gdi.cached(14.0, 600, &s).is_some());
+        }
+        assert_eq!(gdi.cache.len(), MAX_CACHE_ENTRIES);
+
+        // Refresh the oldest entry so half-aging keeps it over untouched early keys.
+        assert!(gdi.cached(14.0, 600, "0000.5 ms").is_some());
+        // Trigger one eviction + insert.
+        assert!(gdi.cached(14.0, 600, "9999.5 ms").is_some());
+
+        assert_eq!(gdi.cache.len(), MAX_CACHE_ENTRIES / 2 + 1);
+        let has = |label: &str| gdi.cache.contains_key(&(Face::Mono, 56, 600, label.to_owned()));
+        assert!(has("0000.5 ms"), "refreshed entry must survive half-aging");
+        assert!(has("9999.5 ms"), "newly inserted entry must be cached");
+        assert!(!has("0001.5 ms"), "oldest untouched entry must be evicted");
+        assert!(has(&format!("{:04}.5 ms", MAX_CACHE_ENTRIES - 1)), "recent entries must survive");
     }
 
     #[test]
