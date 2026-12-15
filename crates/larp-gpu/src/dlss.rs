@@ -395,9 +395,12 @@ fn render_size_for(width: i32, height: i32, scale: f64, is_xess: bool) -> (i32, 
         };
         return (side(width), side(height));
     }
+    // Native scale (DLAA / XeSS Native AA) preserves exact output dimensions;
+    // sub-native upscaler scales keep GRID=16 alignment.
+    let grid = if (scale - 1.0).abs() < 1e-6 { 1 } else { GRID };
     let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
+        let lines = (f64::from(output) * scale / f64::from(grid) + 0.5).floor() as i32;
+        lines.min(output / grid).max(1) * grid
     };
     (side(width), side(height))
 }
@@ -2118,6 +2121,20 @@ mod tests {
         assert_eq!(super::render_size_for(1920, 1080, 1.0 / 3.0, true), (640, 368));
         assert_eq!(super::render_size_for(3840, 2160, 1.0 / 3.0, true), (1280, 720));
         assert_eq!(super::render_size_for(1280, 720, 1.0 / 3.0, true), (432, 240));
+    }
+
+    #[test]
+    fn dlaa_native_scale_preserves_exact_output_while_scaled_modes_align_to_16() {
+        // Native scale (1.0) preserves exact output dimensions for DLAA and XeSS Native AA.
+        assert_eq!(super::render_size_for(1920, 1080, 1.0, false), (1920, 1080));
+        assert_eq!(super::render_size_for(1920, 1080, 1.0, true), (1920, 1080));
+        assert_eq!(super::render_size_for(1366, 768, 1.0, false), (1366, 768));
+        assert_eq!(super::render_size_for(1366, 768, 1.0, true), (1366, 768));
+
+        // Sub-native scales keep 16-pixel grid alignment.
+        assert_eq!(super::render_size_for(3440, 1440, 0.58, false), (2000, 832));
+        assert_eq!(super::render_size_for(1920, 1080, 2.0 / 3.0, false), (1280, 720));
+        assert_eq!(super::render_size_for(1920, 1080, 0.5, false), (960, 544));
     }
 }
 
