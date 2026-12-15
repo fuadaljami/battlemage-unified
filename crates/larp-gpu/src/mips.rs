@@ -227,7 +227,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -697,6 +697,9 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
+    if let Some(r) = &slot.record {
+        notify_unstored_release(r);
+    }
     slot.record = None;
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
@@ -1460,9 +1463,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             return;
         }
         exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
-        if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
-            store.release(old_name, old);
-        }
+        release_shown(store, r);
         r.shown = Some((c.first, shape, hosted));
         (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
         return;
@@ -1536,11 +1537,26 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
         _ => None,
     };
-    if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
-        store.release(old_name, old);
-    }
+    release_shown(store, r);
     r.shown = Some((c.first, shape, hosted));
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+}
+
+fn release_shown(store: &mut Store, r: &Record) {
+    if let (Some(name), Some((_, _, hosted))) = (r.shown_name, &r.shown) {
+        store.release(name, hosted);
+    } else {
+        notify_unstored_release(r);
+    }
+}
+
+/// Named textures can stay kept until the store actually discards them.
+fn notify_unstored_release(r: &Record) {
+    if r.shown_name.is_none()
+        && let Some((_, _, hosted)) = &r.shown
+    {
+        notify_pooled_release(hosted);
+    }
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
@@ -1672,6 +1688,7 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            notify_pooled_release(&s.hosted);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1782,6 +1799,7 @@ impl Store {
     /// (LarpCity PR #5691: heap compaction.)
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
+        notify_pooled_release(&s.hosted);
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
@@ -1861,8 +1879,7 @@ pub(crate) fn kept_bytes() -> u64 {
 
 /// The store's look at the card's memory once per frame (`Host::mips_send`):
 /// avoids acquiring the global `MIPS` mutex on every split submission within
-/// the same frame. Checks the pools at most once a frame, and only walks their
-/// heaps under memory pressure (LarpCity PR #5691).
+/// the same frame. Trimming continues even while compaction waits for copies.
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
@@ -1873,7 +1890,7 @@ pub(crate) fn submission() {
         let _zone = larp_tracy::zone!("mips: trim before copies");
         with_mips(|m| m.store.trim());
     }
-    check_compaction();
+    check_compaction(frame);
 }
 
 // ---------------------------------------------------------------------------
@@ -1905,7 +1922,7 @@ pub(crate) fn submission() {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes or MSAA are left where they are.
 
-/// The most bytes and textures moved at one look.
+/// Normal limits per look, quadrupled only past the card's target.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
 const COMPACT_MOST_TEXTURES: usize = 48;
 /// The most sparse heaps looked at, and what a heap holds at most to be one
@@ -1914,6 +1931,57 @@ const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
+
+fn compact_limits(card_over: bool) -> (u64, usize, u32) {
+    if card_over {
+        (128 << 20, 192, 16)
+    } else {
+        (COMPACT_MOST_BYTES, COMPACT_MOST_TEXTURES, COMPACT_MOST_REFUSED)
+    }
+}
+
+// Workers already hold MIPS. Coalesce their notifications without taking
+// the gate lock, including drops made by the scan itself.
+static POOLED_FREED: AtomicBool = AtomicBool::new(false);
+
+fn notify_pooled_release(hosted: &Hosted) {
+    if hosted.heap() != 0 {
+        POOLED_FREED.store(true, Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct CompactionGate {
+    last_compact_flight: u64,
+    was_over: bool,
+    skip_frames: u64,
+    retry_at: u64,
+}
+
+impl CompactionGate {
+    fn notify_freed(&mut self) {
+        self.skip_frames = 0;
+        self.retry_at = 0;
+    }
+
+    fn ready(&mut self, frame: u64, finished: u64, card_over: bool) -> bool {
+        if card_over && !self.was_over {
+            self.notify_freed();
+        }
+        self.was_over = card_over;
+        finished >= self.last_compact_flight && frame >= self.retry_at
+    }
+
+    fn scanned(&mut self, frame: u64, flight: u64, moved: usize) {
+        if moved > 0 {
+            self.last_compact_flight = flight;
+            self.notify_freed();
+        } else {
+            self.skip_frames = (self.skip_frames * 2).clamp(1, 64);
+            self.retry_at = frame.saturating_add(1 + self.skip_frames);
+        }
+    }
+}
 
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
@@ -1952,27 +2020,37 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
     (count > 0).then_some(count)
 }
 
-/// Whether the card is within 256 MiB of its target: `Some(card_over)` when a
-/// fragmentation scan is warranted, `None` when memory has headroom or no
-/// budget figures are reported.
+/// Fragmentation alone can warrant a look whenever figures are available.
 fn compaction_pressure(figures: Option<(u64, u64)>) -> Option<bool> {
     let (used, target) = figures?;
-    (used > target.saturating_sub(256 << 20)).then_some(used > target)
+    Some(used > target)
 }
 
 /// Heap statistics take allocator locks. Check pressure first and sample
 /// fragmentation without holding up streaming workers on the handles lock.
 /// The move itself always rechecks the live handles and the allocator.
-fn check_compaction() {
+fn check_compaction(frame: u64) {
+    static GATE: std::sync::LazyLock<Mutex<CompactionGate>> = std::sync::LazyLock::new(Default::default);
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures) else { return };
+    let Ok(mut gate) = GATE.try_lock() else { return };
+    if POOLED_FREED.swap(false, Relaxed) {
+        gate.notify_freed();
+    }
+    if !gate.ready(frame, crate::host::finished(), card_over) {
+        return;
+    }
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::BLOCK, card_over) {
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+    // submit_locked already advanced STARTED and holds the submission lock
+    // through mips_send's take(), so this is the flight carrying Op::Copy.
+    let flight = crate::host::started();
     if sparse.is_empty() || free == 0 {
+        gate.scanned(frame, flight, 0);
         return;
     }
     // Under pressure we can retry on the next frame if a worker is
@@ -1981,12 +2059,13 @@ fn check_compaction() {
         && let Some(m) = guard.as_mut()
     {
         let _zone = larp_tracy::zone!("mips: compact sparse heaps");
-        compact(m, &sparse);
+        let moved = compact(m, &sparse, card_over);
+        gate.scanned(frame, flight, moved);
     }
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
-    let Some(host) = crate::host::host() else { return };
+fn compact(m: &mut Mips, sparse: &[u64], card_over: bool) -> usize {
+    let Some(host) = crate::host::host() else { return 0 };
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
@@ -2037,9 +2116,10 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
+    let (most_bytes, most_textures, most_refused) = compact_limits(card_over);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+        if moved >= most_textures || bytes >= most_bytes || refused >= most_refused {
             break;
         }
         let Some(old) = g.hosted.made() else { continue };
@@ -2071,6 +2151,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    moved
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
@@ -3087,7 +3168,7 @@ mod compaction_tests {
         DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
     };
 
-    use super::{compaction_pressure, single_plane_subresources};
+    use super::{CompactionGate, compact_limits, compaction_pressure, single_plane_subresources};
 
     fn desc_2d(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, mips: u16, array: u16, samples: u32) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
@@ -3154,15 +3235,68 @@ mod compaction_tests {
     }
 
     #[test]
-    fn compaction_pressure_triggers_within_256_mib_of_target() {
+    fn compaction_pressure_reports_over_target_whenever_figures_exist() {
         let target = 7000 << 20;
         assert_eq!(compaction_pressure(None), None);
-        assert_eq!(compaction_pressure(Some((0, target))), None);
-        assert_eq!(compaction_pressure(Some((target - (256 << 20), target))), None);
+        assert_eq!(compaction_pressure(Some((0, target))), Some(false));
+        assert_eq!(compaction_pressure(Some((target - (256 << 20), target))), Some(false));
         assert_eq!(compaction_pressure(Some((target - (256 << 20) + 1, target))), Some(false));
         assert_eq!(compaction_pressure(Some((target, target))), Some(false));
         assert_eq!(compaction_pressure(Some((target + 1, target))), Some(true));
-        assert_eq!(compaction_pressure(Some((0, 0))), None);
+        assert_eq!(compaction_pressure(Some((0, 0))), Some(false));
         assert_eq!(compaction_pressure(Some((1, 0))), Some(true));
+    }
+
+    #[test]
+    fn proactive_compaction_engages_on_sparse_fragmentation_and_scales_budget_only_when_over_target() {
+        use crate::texheap::{BLOCK as B, compaction_wanted};
+        let target = 7000 << 20;
+        let budget = |used, heaps: u64, taken: u64| {
+            let over = compaction_pressure(Some((used, target)))?;
+            compaction_wanted(heaps * B, taken * B, B, over).then(|| compact_limits(over))
+        };
+        assert_eq!(budget(target - (512 << 20), 37, 16), Some((32 << 20, 48, 4)));
+        assert_eq!(budget(target, 12, 9), Some((32 << 20, 48, 4)));
+        assert_eq!(budget(target, 40, 37), None);
+        assert_eq!(budget(target + 1, 40, 37), Some((128 << 20, 192, 16)));
+        assert_eq!(budget(target + 1, 40, 38), None);
+    }
+
+    #[test]
+    fn compaction_waits_for_copy_flight_even_after_free_and_pressure_change() {
+        let mut gate = CompactionGate::default();
+        assert!(gate.ready(10, 40, false));
+        gate.scanned(10, 44, 1);
+        gate.notify_freed();
+        assert!(!gate.ready(11, 43, true));
+        assert!(!gate.ready(100, 43, true));
+        assert!(gate.ready(101, 44, true));
+    }
+
+    #[test]
+    fn compaction_skips_whole_frames_after_empty_scans_and_wakes_on_free_or_rising_pressure() {
+        let mut gate = CompactionGate::default();
+        let mut frame = 1;
+        for skip in [1, 2, 4, 8, 16, 32, 64, 64] {
+            assert!(gate.ready(frame, 0, false));
+            gate.scanned(frame, 7, 0);
+            for offset in 1..=skip {
+                assert!(!gate.ready(frame + offset, 0, false));
+            }
+            frame += skip + 1;
+        }
+        assert!(gate.ready(frame, 0, false));
+        gate.scanned(frame, 8, 0);
+        gate.notify_freed();
+        frame += 1;
+        assert!(gate.ready(frame, 0, false));
+        gate.scanned(frame, 8, 0);
+        assert!(!gate.ready(frame + 1, 0, false));
+        assert!(gate.ready(frame + 2, 0, false));
+        gate.scanned(frame + 2, 9, 0);
+        assert!(gate.ready(frame + 3, 0, true));
+        gate.scanned(frame + 3, 10, 0);
+        assert!(!gate.ready(frame + 4, 0, true));
+        assert!(gate.ready(frame + 5, 0, true));
     }
 }
