@@ -90,6 +90,7 @@ impl AtClose {
         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
         for &(dst, src, len) in &self.fills {
             // Its source in place where views the runtime mapped show it
             // (`crate::safecopy::read`), as the step at submission reads it.
@@ -105,8 +106,6 @@ impl AtClose {
                 unsafe { std::ptr::copy_nonoverlapping(self.kept[offset..].as_ptr(), dst as *mut u8, len) };
                 self.copied.push((src, len, offset));
             }
-            #[cfg(not(feature = "diagnostics"))]
-            crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
             #[cfg(feature = "diagnostics")]
             crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
             drop(read);
@@ -126,7 +125,14 @@ impl AtClose {
             }
         }
         #[cfg(not(feature = "diagnostics"))]
-        let _ = closed;
+        {
+            let _ = closed;
+            // The span's read guard must be gone before copy_mapped can acquire its own.
+            for &(dst, src, len) in copy_batch(&self.fills) {
+                let _read = crate::safecopy::step();
+                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+        }
         self.fills.clear();
     }
 
@@ -211,4 +217,99 @@ pub(crate) fn line(frames: f64) {
         f(at::LEFT_ELSEWHERE),
         f(at::UNCLOSED),
     );
+}
+
+/// Bound the nonempty sources, including gaps. An overflowing end invalidates
+/// the whole span since a truncated bound cannot cover the original copy.
+#[cfg(any(test, not(feature = "diagnostics")))]
+fn source_bounds(fills: &[(usize, usize, usize)]) -> Option<(usize, usize)> {
+    let mut start = usize::MAX;
+    let mut end = 0;
+    for &(_, src, len) in fills {
+        if len != 0 {
+            start = start.min(src);
+            end = end.max(src.checked_add(len)?);
+        }
+    }
+    (start < end).then(|| (start, end - start))
+}
+
+/// Return the fills still needing individual checks. Stop at the first
+/// fault so the retry and all later writes stay in their original order.
+#[cfg(not(feature = "diagnostics"))]
+fn copy_batch(fills: &[(usize, usize, usize)]) -> &[(usize, usize, usize)] {
+    let Some((start, len)) = source_bounds(fills) else {
+        return fills;
+    };
+    if crate::regions::touches_taken(start, len) {
+        return fills;
+    }
+    let _held;
+    if !crate::regions::in_committed_heap(start, len) {
+        let Some(guard) = crate::watch::title_memory_reading_now(start, len) else {
+            return fills;
+        };
+        _held = guard;
+        if !crate::titleviews::shown(start, len) {
+            return fills;
+        }
+    }
+    for (i, &(dst, src, len)) in fills.iter().enumerate() {
+        if len != 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+            return &fills[i..];
+        }
+    }
+    &[]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_bounds_handles_empty_disjoint_and_u64_max_overflow_safely() {
+        let max = u64::MAX as usize;
+        assert_eq!(source_bounds(&[]), None);
+        assert_eq!(source_bounds(&[(0, max, 0)]), None);
+        assert_eq!(source_bounds(&[(0, 10, 4)]), Some((10, 4)));
+        assert_eq!(source_bounds(&[(0, 10, 4), (0, 12, 6)]), Some((10, 8)));
+        assert_eq!(source_bounds(&[(0, 30, 4), (0, 10, 2), (0, max, 0)]), Some((10, 24)));
+        assert_eq!(source_bounds(&[(0, max - 4, 4)]), Some((max - 4, 4)));
+        assert_eq!(source_bounds(&[(0, max, 1)]), None);
+        assert_eq!(source_bounds(&[(0, 10, 4), (0, max - 4, 5)]), None);
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    #[test]
+    fn uncommitted_gap_falls_back_to_every_individual_fill() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: reserve three pages, write only the committed outer pages,
+        // and keep the reservation alive until both copy paths have finished.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            let mut close = AtClose::default();
+            let mut expected = [0u8; 8];
+            let mut actual = [0u8; 8];
+            for (i, src) in [base, base + 2 * PAGE].into_iter().enumerate() {
+                let page = VirtualAlloc(src as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE);
+                assert_eq!(page as usize, src);
+                page.cast::<u8>().write_bytes(1 + i as u8, 4);
+                crate::titleviews::title_memory_view(src, PAGE, src, 0);
+                crate::host::copy_mapped(expected.as_mut_ptr().add(i * 4), page.cast(), 4, false);
+                close.fills.push((actual.as_mut_ptr().add(i * 4) as usize, src, 4));
+            }
+            let remaining = copy_batch(&close.fills).len();
+            close.run(true);
+            crate::titleviews::views_gone(base, 3 * PAGE);
+            assert_ne!(VirtualFree(base as *mut _, 0, MEM_RELEASE), 0);
+            assert_eq!(remaining, 2);
+            assert_eq!(expected, [1, 1, 1, 1, 2, 2, 2, 2]);
+            assert_eq!(actual, expected);
+            assert!(close.is_empty());
+        }
+    }
 }
