@@ -764,13 +764,47 @@ fn parse_slash_pair(token: &str) -> Option<(usize, usize)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
+/// Strips ANSI CSI escape sequences (`\x1b\[[0-9;?]*[ -/]*[@-~]`) from terminal output
+/// so color codes from `larp.exe` never leak as `mERROR` / `mhost` fragments in UI cards
+/// or the runner log tail.
+pub fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&0x1B) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && (0x30..=0x3F).contains(&bytes[j]) {
+                j += 1;
+            }
+            while j < bytes.len() && (0x20..=0x2F).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && (0x40..=0x7E).contains(&bytes[j]) {
+                out.push_str(&input[start..i]);
+                i = j + 1;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[start..]);
+    out
+}
+
 /// Parses machine-readable stdout lines emitted by `apps/larp/src/warm.rs`:
 /// - `WARM_STAGE shaders {done}/{total} (cached={cached} translated={translated} failed={failed})`
 /// - `WARM_STAGE pipelines {done}/{total} (cached={cached} compiled={compiled} failed={failed})`
 /// - `WARM_DONE shaders={sd}/{st} pipelines={pd}/{pt} elapsed_ms={ms}`
 /// - `No shader catalog found yet — run the game once to record shaders.`
 pub fn parse_warm_line(line: &str) -> Option<WarmLineEvent> {
-    let trimmed = line.trim();
+    let cleaned = strip_ansi(line);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -864,7 +898,7 @@ fn pump_warm_stdout<R: std::io::Read>(
         if n == 0 {
             break;
         }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+        let trimmed = strip_ansi(line.trim_end_matches(&['\r', '\n'][..]));
         let _ = app.emit(
             EVENT_LOG,
             LogLinePayload {
@@ -939,9 +973,10 @@ fn pump_warm_stderr<R: std::io::Read>(reader: R, app: AppHandle) -> Option<Strin
         if n == 0 {
             break;
         }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
-        if !trimmed.trim().is_empty() {
-            last_non_empty = Some(trimmed.clone());
+        let trimmed = strip_ansi(line.trim_end_matches(&['\r', '\n'][..]));
+        let trimmed_msg = trimmed.trim();
+        if !trimmed_msg.is_empty() {
+            last_non_empty = Some(trimmed_msg.to_owned());
         }
         let _ = app.emit(
             EVENT_LOG,
@@ -1153,7 +1188,7 @@ fn spawn_log_pump<R: std::io::Read + Send + 'static>(
             if n == 0 {
                 break;
             }
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+            let trimmed = strip_ansi(line.trim_end_matches(&['\r', '\n'][..]));
             if let Ok(mut f) = log_file.lock() {
                 let _ = writeln!(f, "{trimmed}");
             }
@@ -1695,5 +1730,37 @@ mod tests {
         assert_eq!(recommended_warm_jobs(32_768, 4), 4);
         assert_eq!(recommended_warm_jobs(16_384, 2), 2);
         assert_eq!(recommended_warm_jobs(65_536, 0), 1);
+    }
+
+    #[test]
+    fn strip_ansi_removes_color_csi_sequences_cleanly() {
+        let tracing_err = "\x1b[2m2026-12-15T19:00:00.123Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mlarp_gpu::host\x1b[0m: shader compile failed";
+        assert_eq!(
+            strip_ansi(tracing_err),
+            "2026-12-15T19:00:00.123Z ERROR larp_gpu::host: shader compile failed"
+        );
+        // Ensure private-mode CSI, intermediate bytes, and truecolor SGR are stripped cleanly
+        assert_eq!(
+            strip_ansi("\x1b[?25l\x1b[1;38;2;255;0;0mFAIL\x1b[0m \x1b[1 qok\x1b[?25h"),
+            "FAIL ok"
+        );
+        // Plain text and UTF-8 em-dash remain intact
+        assert_eq!(strip_ansi("plain text line"), "plain text line");
+        assert_eq!(
+            strip_ansi("\x1b[33mNo shader catalog found yet — run the game once to record shaders.\x1b[0m"),
+            "No shader catalog found yet — run the game once to record shaders."
+        );
+        // parse_warm_line handles ANSI-colored stdout lines cleanly too
+        assert_eq!(
+            parse_warm_line("\x1b[32mWARM_STAGE shaders 10/20 (cached=5 translated=5 failed=0)\x1b[0m"),
+            Some(WarmLineEvent::Stage {
+                stage: WarmStageKind::Shaders,
+                done: 10,
+                total: 20,
+                cached: 5,
+                built: 5,
+                failed: 0,
+            })
+        );
     }
 }

@@ -798,7 +798,11 @@ async fn fix_nv_profile(app: State<'_, AppState>, mb: u32) -> Reply<NvProfileRes
             .larp_exe
             .as_deref()
             .ok_or_else(|| "larp.exe path is not configured.".to_owned())?;
-        Ok(doctor::fix_nv_profile(Path::new(exe), mb))
+        Ok(doctor::fix_nv_profile(
+            Path::new(exe),
+            mb,
+            resolved.game_exe.as_deref().map(Path::new),
+        ))
     })
     .await
 }

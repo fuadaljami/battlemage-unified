@@ -8,6 +8,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::paths::{ResolvedPaths, is_reparse_point};
+use crate::runner::strip_ansi;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -601,8 +602,72 @@ pub fn enable_dev_mode() -> DevModeResult {
     }
 }
 
-/// Runs `larp.exe nv-profile --mb <1024|2048>` (exact hyphenated subcommand), elevating via UAC if needed.
-pub fn fix_nv_profile(larp_exe: &Path, mb: u32) -> NvProfileResult {
+/// Extracts the `.exe` basename from a resolved game executable path (if any).
+fn game_exe_basename(game_exe: Option<&Path>) -> Option<String> {
+    let raw = game_exe?.to_string_lossy();
+    let name = raw
+        .rsplit(['\\', '/'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if name.to_ascii_lowercase().ends_with(".exe") {
+        Some(name.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Builds argv for `larp.exe nv-profile --mb <mb> [--exe <basename>]`.
+pub fn build_nv_profile_args(mb: u32, game_exe: Option<&Path>) -> Vec<String> {
+    let mut args = vec!["nv-profile".to_owned(), "--mb".to_owned(), mb.to_string()];
+    if let Some(basename) = game_exe_basename(game_exe) {
+        args.push("--exe".to_owned());
+        args.push(basename);
+    }
+    args
+}
+
+/// Formats `lpParameters` for elevated `ShellExecuteExW("runas")` invocation,
+/// quoting `--exe "<basename>"` safely to match `crates/larp-hle/src/settings/extra.rs`.
+pub fn build_nv_profile_elevated_params(mb: u32, game_exe: Option<&Path>) -> String {
+    let mut params = format!("nv-profile --mb {mb}");
+    if let Some(basename) = game_exe_basename(game_exe) {
+        let escaped = basename.replace('"', "\\\"");
+        params.push_str(&format!(" --exe \"{escaped}\""));
+    }
+    params
+}
+
+/// Returns `true` when `larp nv-profile` failed due to insufficient privileges and should
+/// be retried elevated via UAC (`runas`).
+pub fn nv_profile_needs_elevation(exit_code: Option<i32>, stderr: &str) -> bool {
+    if exit_code == Some(0) {
+        return false;
+    }
+    if exit_code == Some(2) {
+        return true;
+    }
+    let lower = strip_ansi(stderr).to_ascii_lowercase();
+    lower.contains("-137")
+        || lower.contains("invalid_user_privilege")
+        || lower.contains("administrator")
+        || lower.contains("privilege")
+}
+
+/// Extracts the last non-empty, ANSI-stripped stderr line for concise error reporting.
+fn relevant_stderr_line(stderr: &str) -> Option<String> {
+    let cleaned = strip_ansi(stderr);
+    cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .next_back()
+        .map(str::to_owned)
+}
+
+/// Runs `larp.exe nv-profile --mb <1024|2048> [--exe <basename>]` (exact hyphenated subcommand),
+/// elevating via UAC if needed.
+pub fn fix_nv_profile(larp_exe: &Path, mb: u32, game_exe: Option<&Path>) -> NvProfileResult {
     if mb != 1024 && mb != 2048 {
         return NvProfileResult {
             applied: false,
@@ -620,71 +685,79 @@ pub fn fix_nv_profile(larp_exe: &Path, mb: u32) -> NvProfileResult {
         };
     }
 
-    let mb_str = mb.to_string();
-    let status = hidden_command(larp_exe)
-        .args(["nv-profile", "--mb", &mb_str])
-        .status();
+    let args = build_nv_profile_args(mb, game_exe);
+    let output = hidden_command(larp_exe).args(&args).output();
 
-    match status {
-        Ok(st) if st.success() => NvProfileResult {
+    match output {
+        Ok(out) if out.status.success() => NvProfileResult {
             applied: true,
             cancelled: false,
-            exit_code: st.code(),
+            exit_code: out.status.code(),
             message: format!("NVIDIA shader heap set to {mb} MiB."),
         },
-        Ok(st) if st.code() == Some(2) => {
-            #[cfg(windows)]
-            {
-                let args = format!("nv-profile --mb {mb}");
-                let exe_str = larp_exe.to_string_lossy().into_owned();
-                let cwd = larp_exe.parent().map(|p| p.to_string_lossy().into_owned());
-                match run_elevated_exe(&exe_str, &args, cwd.as_deref()) {
-                    ElevatedOutcome::Completed(0) => NvProfileResult {
-                        applied: true,
-                        cancelled: false,
-                        exit_code: Some(0),
-                        message: format!("NVIDIA shader heap set to {mb} MiB (elevated)."),
-                    },
-                    ElevatedOutcome::Completed(code) => NvProfileResult {
-                        applied: false,
-                        cancelled: false,
-                        exit_code: Some(code as i32),
-                        message: format!("larp nv-profile exited with code {code}."),
-                    },
-                    ElevatedOutcome::Cancelled => NvProfileResult {
-                        applied: false,
-                        cancelled: true,
-                        exit_code: Some(1223),
-                        message: "Administrator prompt was declined (ERROR_CANCELLED 1223)."
-                            .to_owned(),
-                    },
-                    ElevatedOutcome::Failed(err) => NvProfileResult {
-                        applied: false,
-                        cancelled: false,
-                        exit_code: None,
-                        message: format!("Failed to elevate larp nv-profile: {err}"),
-                    },
+        Ok(out) => {
+            let code = out.status.code();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if nv_profile_needs_elevation(code, &stderr) {
+                #[cfg(windows)]
+                {
+                    let params = build_nv_profile_elevated_params(mb, game_exe);
+                    let exe_str = larp_exe.to_string_lossy().into_owned();
+                    let cwd = larp_exe.parent().map(|p| p.to_string_lossy().into_owned());
+                    match run_elevated_exe(&exe_str, &params, cwd.as_deref()) {
+                        ElevatedOutcome::Completed(0) => NvProfileResult {
+                            applied: true,
+                            cancelled: false,
+                            exit_code: Some(0),
+                            message: format!("NVIDIA shader heap set to {mb} MiB (elevated)."),
+                        },
+                        ElevatedOutcome::Completed(elev_code) => NvProfileResult {
+                            applied: false,
+                            cancelled: false,
+                            exit_code: Some(elev_code as i32),
+                            message: format!("larp nv-profile exited with code {elev_code}."),
+                        },
+                        ElevatedOutcome::Cancelled => NvProfileResult {
+                            applied: false,
+                            cancelled: true,
+                            exit_code: Some(1223),
+                            message: "Administrator prompt was declined (ERROR_CANCELLED 1223)."
+                                .to_owned(),
+                        },
+                        ElevatedOutcome::Failed(err) => NvProfileResult {
+                            applied: false,
+                            cancelled: false,
+                            exit_code: None,
+                            message: format!("Failed to elevate larp nv-profile: {err}"),
+                        },
+                    }
                 }
-            }
-            #[cfg(not(windows))]
-            {
+                #[cfg(not(windows))]
+                {
+                    NvProfileResult {
+                        applied: false,
+                        cancelled: false,
+                        exit_code: code,
+                        message: "Administrator rights required to update NVIDIA profile."
+                            .to_owned(),
+                    }
+                }
+            } else {
+                let message = match relevant_stderr_line(&stderr) {
+                    Some(detail) => format!(
+                        "larp nv-profile failed (exit {}): {detail}",
+                        code.map_or_else(|| "?".to_owned(), |c| c.to_string())
+                    ),
+                    None => format!("larp nv-profile failed with exit code {code:?}."),
+                };
                 NvProfileResult {
                     applied: false,
                     cancelled: false,
-                    exit_code: st.code(),
-                    message: "Administrator rights required to update NVIDIA profile.".to_owned(),
+                    exit_code: code,
+                    message,
                 }
             }
         }
-        Ok(st) => NvProfileResult {
-            applied: false,
-            cancelled: false,
-            exit_code: st.code(),
-            message: format!(
-                "larp nv-profile failed with exit code {:?}.",
-                st.code()
-            ),
-        },
         Err(e) => NvProfileResult {
             applied: false,
             cancelled: false,
@@ -2206,5 +2279,97 @@ mod tests {
         assert!(pass_both.detail.contains("d3d12SDKLayers.dll"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nv_profile_needs_elevation_detects_exit_1_nvapi_privilege_refusal() {
+        // Exact NvAPI -137 administrator prompt refusal (exits with code 1 from anyhow)
+        assert!(nv_profile_needs_elevation(
+            Some(1),
+            "Error: NvAPI_DRS_SetSetting: the driver refused the change (-137): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)\n"
+        ));
+        // Case-insensitive privilege keywords and ANSI-colored stderr
+        assert!(nv_profile_needs_elevation(
+            Some(1),
+            "\x1b[31mERROR\x1b[0m: NvAPI returned INVALID_USER_PRIVILEGE"
+        ));
+        assert!(nv_profile_needs_elevation(
+            Some(1),
+            "Run this from an Administrator prompt"
+        ));
+        assert!(nv_profile_needs_elevation(
+            Some(1),
+            "Insufficient user privilege for DRS session"
+        ));
+        // Legacy exit code 2 still triggers elevation even with empty stderr
+        assert!(nv_profile_needs_elevation(Some(2), ""));
+        // Non-privilege exit 1 failures must NOT trigger UAC elevation
+        assert!(!nv_profile_needs_elevation(
+            Some(1),
+            "Error: nvapi64.dll is not on this PC: no NVIDIA driver, nothing to do\n"
+        ));
+        assert!(!nv_profile_needs_elevation(
+            Some(1),
+            "Error: NvAPI_Initialize failed (-2): no NVIDIA card in use?\n"
+        ));
+        assert!(!nv_profile_needs_elevation(Some(1), ""));
+        assert!(!nv_profile_needs_elevation(Some(0), "administrator"));
+    }
+
+    #[test]
+    fn nv_profile_args_include_game_exe_when_present() {
+        assert_eq!(
+            build_nv_profile_args(2048, None),
+            vec!["nv-profile", "--mb", "2048"]
+        );
+        assert_eq!(
+            build_nv_profile_elevated_params(2048, None),
+            "nv-profile --mb 2048"
+        );
+
+        let game_path = Path::new(r"D:\Games\Title\Game\game_scarlett_master.exe");
+        assert_eq!(
+            build_nv_profile_args(2048, Some(game_path)),
+            vec![
+                "nv-profile",
+                "--mb",
+                "2048",
+                "--exe",
+                "game_scarlett_master.exe"
+            ]
+        );
+        assert_eq!(
+            build_nv_profile_elevated_params(2048, Some(game_path)),
+            "nv-profile --mb 2048 --exe \"game_scarlett_master.exe\""
+        );
+
+        let spaced_path = Path::new(r"D:\Games\My Game\My Title.exe");
+        assert_eq!(
+            build_nv_profile_args(1024, Some(spaced_path)),
+            vec!["nv-profile", "--mb", "1024", "--exe", "My Title.exe"]
+        );
+        assert_eq!(
+            build_nv_profile_elevated_params(1024, Some(spaced_path)),
+            "nv-profile --mb 1024 --exe \"My Title.exe\""
+        );
+
+        // Non-.exe path is ignored
+        let non_exe = Path::new(r"D:\Games\Title\Game\MicrosoftGame.config");
+        assert_eq!(
+            build_nv_profile_args(1024, Some(non_exe)),
+            vec!["nv-profile", "--mb", "1024"]
+        );
+        assert_eq!(
+            build_nv_profile_elevated_params(1024, Some(non_exe)),
+            "nv-profile --mb 1024"
+        );
+
+        // Non-privilege stderr detail extraction strips ANSI and returns trimmed final line
+        assert_eq!(
+            relevant_stderr_line(
+                "\x1b[2m2026-12-15T00:00:00Z\x1b[0m \x1b[31mERROR\x1b[0m: nvapi64.dll missing\n\n"
+            ),
+            Some("2026-12-15T00:00:00Z ERROR: nvapi64.dll missing".to_owned())
+        );
     }
 }

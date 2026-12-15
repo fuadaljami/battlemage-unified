@@ -1,6 +1,12 @@
 import { CheckCircle2, Flame, Info, Loader2, Square, X, XCircle } from "lucide-react";
 import { useLauncher } from "../context";
 
+const ANSI_CSI_RE = new RegExp("\\u001b\\[[0-9;?]*[ -/]*[@-~]", "g");
+
+function stripAnsi(text: string): string {
+  return text.replace(ANSI_CSI_RE, "");
+}
+
 interface WarmProgressCardProps {
   compact?: boolean;
 }
@@ -13,8 +19,9 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
     return null;
   }
 
+  const cleanMessage = stripAnsi(wp.message);
   const isNoCatalog =
-    wp.stage === "done" && wp.total === 0 && wp.message.toLowerCase().includes("no shader catalog");
+    wp.stage === "done" && wp.total === 0 && cleanMessage.toLowerCase().includes("no shader catalog");
 
   const stageTitle = (() => {
     switch (wp.stage) {
@@ -143,7 +150,7 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
 
       <div className="flex items-center justify-between gap-3 flex-wrap text-xs">
         <span style={{ color: wp.stage === "error" ? "var(--danger)" : "var(--text-muted)" }}>
-          {wp.message}
+          {cleanMessage}
         </span>
         {(wp.total > 0 || wp.cached > 0 || wp.built > 0 || wp.failed > 0) && (
           <div className="flex items-center gap-3 tnum flex-wrap" style={{ color: "var(--text-muted)" }}>
