@@ -456,28 +456,15 @@ impl GameRunner {
             );
         }
 
-        // 7. Auto-stop timer for 30 s D3D12 Debug + DRED diagnostic mode
+        // 7. Diagnostic banner for D3D12 Debug + DRED mode (close manually once captured)
         if mode == LaunchMode::DebugDred30s {
-            let runner_clone = self.clone();
-            let app_clone = app.clone();
-            thread::spawn(move || {
-                for remaining in (1..=30).rev() {
-                    if !runner_clone.is_tracked_running() {
-                        return;
-                    }
-                    if remaining % 10 == 0 || remaining <= 5 {
-                        let _ = app_clone.emit(
-                            EVENT_LOG,
-                            LogLinePayload {
-                                stream: "launcher".to_owned(),
-                                text: format!("Debug+DRED capture auto-stop in {remaining}s..."),
-                            },
-                        );
-                    }
-                    thread::sleep(Duration::from_secs(1));
-                }
-                let _ = runner_clone.stop_game();
-            });
+            let _ = app.emit(
+                EVENT_LOG,
+                LogLinePayload {
+                    stream: "launcher".to_owned(),
+                    text: "D3D12 Debug + DRED active (LARP_D3D12_DEBUG=1, LARP_D3D12_DRED=1) — close the game manually once captured.".to_owned(),
+                },
+            );
         }
 
         // 8. Monitor child exit
@@ -1762,5 +1749,13 @@ mod tests {
                 failed: 0,
             })
         );
+    }
+
+    #[test]
+    fn launch_mode_debug_dred_wire_round_trip() {
+        let json = serde_json::to_string(&LaunchMode::DebugDred30s).unwrap();
+        assert_eq!(json, "\"debugDred30s\"");
+        let back: LaunchMode = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, LaunchMode::DebugDred30s);
     }
 }
