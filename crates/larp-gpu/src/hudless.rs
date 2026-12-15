@@ -55,7 +55,12 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && (crate::dlssfg::generated_each() != 0 || crate::xefg::on())
+    wanted_with(OFF.load(Ordering::Relaxed), crate::dlssfg::generated_each(), crate::xefg::wants_hudless())
+}
+
+#[inline]
+fn wanted_with(off: bool, generated: u32, xefg_wants: bool) -> bool {
+    !off && (generated != 0 || xefg_wants)
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -71,6 +76,9 @@ struct Copied<T = ID3D12Resource> {
     id: u64,
     /// The host texture copied (its address).
     target: usize,
+    /// A resize can reuse the address. Match the normalized ring format too.
+    size: [u32; 2],
+    format: i32,
     texture: T,
     /// GPU lease keeping the ring slot reserved until both the recording host
     /// list and any frame-generation command list reading it have retired.
@@ -176,7 +184,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         }
         return;
     };
-    let Some((copy, lease)) = hudless_texture(texture, id) else { return };
+    let Some((copy, lease, size, format)) = hudless_texture(texture, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
@@ -202,7 +210,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     list.hold(Box::new(lease.clone()));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy, lease });
+    pending.push(Copied { id, target: shown, size, format, texture: copy, lease });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -240,7 +248,7 @@ fn acquire_lease_slot(leases: &mut [Weak<()>; RING_SLOTS], start: usize) -> Opti
 /// (the first of them, from `id` on, whose GPU lease has no strong owners),
 /// made like `target` in the swap chain's format; `None` if `target` is no
 /// plain 2D texture of a format that is shown, or all six slots are leased.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<(ID3D12Resource, Arc<()>)> {
+fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<(ID3D12Resource, Arc<()>, [u32; 2], i32)> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -277,7 +285,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<(ID3D12Resource, 
     }
     let ring = slot.as_mut()?;
     if let Some((pick, lease)) = acquire_lease_slot(&mut ring.leases, id as usize) {
-        return Some((ring.textures[pick].clone(), lease));
+        return Some((ring.textures[pick].clone(), lease, size, format.0));
     }
     drop(slot);
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
@@ -319,11 +327,42 @@ pub(crate) fn submitted(id: u64) {
     };
     if let Some(copied) = copied {
         let mut submitted = lock(&HUD_SUBMITTED);
+        // A list can finish submission after the switch to auto drained both queues.
+        if crate::xefg::ui_auto() {
+            return;
+        }
         if submitted.len() >= 8 {
             submitted.remove(0);
         }
         submitted.push(copied);
     }
+}
+
+/// Auto mode has no consumer, even for addresses that won't present again.
+/// Recording lists still own their independent leases until GPU retirement.
+pub(crate) fn discard_captures() {
+    drain_captures(&HUD_PENDING, &HUD_SUBMITTED);
+    report_counts();
+}
+
+fn drain_captures<T>(pending: &Mutex<Vec<Copied<T>>>, submitted: &Mutex<Vec<Copied<T>>>) {
+    lock(pending).clear();
+    lock(submitted).clear();
+}
+
+fn take_copied<T>(
+    submitted: &mut Vec<Copied<T>>,
+    addr: usize,
+    size: [u32; 2],
+    format: Option<i32>,
+) -> Option<Copied<T>> {
+    let first = submitted
+        .iter()
+        .position(|c| c.target == addr && c.size == size && Some(c.format) == format)
+        .map(|i| submitted.remove(i));
+    // All earlier-frame copies for this address expire, including mismatches.
+    submitted.retain(|c| c.target != addr);
+    first
 }
 
 /// At a present of host texture `shown`: it is one the title presents
@@ -336,15 +375,21 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<(ID3D12Resource, Arc<(
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
+    // SAFETY: the presenter holds a live texture.
+    let desc = unsafe { shown.GetDesc() };
+    let size = [desc.Width as u32, desc.Height];
+    let format = crate::host::swap_format(desc.Format).map(|f| f.0);
+    let first = take_copied(&mut lock(&HUD_SUBMITTED), shown_addr, size, format);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
     }
-    // Every ten seconds: where the copies stand.
+    report_counts();
+    first.map(|c| (c.texture, c.lease))
+}
+
+fn report_counts() {
     static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut report = lock(&REPORT);
     let now = std::time::Instant::now();
@@ -363,12 +408,69 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<(ID3D12Resource, Arc<(
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| (c.texture, c.lease))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hudless_wanted_matrix_and_resize_mismatch_rejection() {
+        // Columns: XeFG off/manual, off/auto, on/manual, on/auto.
+        let cases = [
+            (false, 0, [false, false, true, false]),
+            (false, 2, [true, true, true, true]),
+            (true, 0, [false; 4]),
+            (true, 2, [false; 4]),
+        ];
+        crate::xefg::check_hudless_modes(|owns, auto, wants| {
+            for (off, generated, expected) in cases {
+                for enabled in [false, true] {
+                    let column = 2 * usize::from(owns && enabled) + usize::from(auto);
+                    assert_eq!(wanted_with(off, generated, enabled && wants), expected[column]);
+                }
+            }
+            let (bare, layered) = match (owns, auto) {
+                (true, false) => ((true, false), (true, true)),
+                _ => ((false, false), (false, false)),
+            };
+            assert_eq!(crate::host::xefg_hudless_plan(owns, auto, false), bare);
+            assert_eq!(crate::host::xefg_hudless_plan(owns, auto, true), layered);
+        });
+
+        let hd = [1920, 1080];
+        let qhd = [2560, 1440];
+        let captured = |id, target, size, lease| Copied { id, target, size, format: 28, texture: target, lease };
+        for (old, new) in [(hd, qhd), (qhd, hd)] {
+            for (format, expected) in [(Some(28), Some(2)), (Some(29), None), (None, None)] {
+                let mut queue = vec![
+                    captured(1, 10, old, Arc::new(())),
+                    captured(2, 10, new, Arc::new(())),
+                    captured(3, 20, new, Arc::new(())),
+                    captured(4, 10, new, Arc::new(())),
+                ];
+                assert_eq!(take_copied(&mut queue, 10, new, format).map(|c| c.id), expected);
+                assert_eq!(queue.len(), 1);
+                assert_eq!(queue[0].id, 3);
+            }
+        }
+
+        let mut leases = std::array::from_fn(|_| Weak::new());
+        let pending = Mutex::new(Vec::new());
+        let submitted = Mutex::new(Vec::new());
+        for i in 0..RING_SLOTS {
+            let (_, lease) = acquire_lease_slot(&mut leases, i).unwrap();
+            let queue = if i == 0 { &pending } else { &submitted };
+            lock(queue).push(captured(i as u64 + 1, i, hd, lease));
+        }
+        let list_hold = lock(&pending)[0].lease.clone();
+        assert!(acquire_lease_slot(&mut leases, 0).is_none());
+        drain_captures(&pending, &submitted);
+        assert!(lock(&pending).is_empty() && lock(&submitted).is_empty());
+        assert_eq!(leases[0].strong_count(), 1);
+        drop(list_hold);
+        assert!(leases.iter().all(|lease| lease.upgrade().is_none()));
+    }
 
     #[test]
     fn six_slot_lease_blocks_gpu_war_and_reuses_after_all_leases_drop() {
@@ -419,7 +521,7 @@ mod tests {
             let (slot, lease) = acquire_lease_slot(&mut leases, i).expect("free slot");
             assert_eq!(slot, i);
             list_holds.push(Some(lease.clone()));
-            pending.push(Copied { id, target: 0x1000, texture: slot, lease });
+            pending.push(Copied { id, target: 0x1000, size: [1920, 1080], format: 28, texture: slot, lease });
         }
         assert!(acquire_lease_slot(&mut leases, 0).is_none());
 

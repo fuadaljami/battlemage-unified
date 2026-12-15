@@ -24,7 +24,8 @@ use std::ffi::{CStr, c_char, c_void};
 use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
@@ -321,12 +322,56 @@ pub(crate) fn on() -> bool {
     presents() && asked() > 0
 }
 
-/// Intel's swap chain was created and owns presentation right now.
-static MADE: AtomicBool = AtomicBool::new(false);
+/// Publish ownership and the UI mode together, including across recreation.
+const NOT_MADE: u32 = u32::MAX;
+static ACTIVE_UI_MODE: UiMode = UiMode(AtomicU32::new(NOT_MADE));
+
+struct UiMode(AtomicU32);
+
+impl UiMode {
+    fn presents(&self) -> bool {
+        self.0.load(Acquire) != NOT_MADE
+    }
+
+    fn ui_auto(&self) -> bool {
+        self.0.load(Acquire) == UI_MODE_AUTO
+    }
+
+    fn wants_hudless(&self, requested: impl FnOnce() -> u32) -> bool {
+        !matches!(self.0.load(Acquire), NOT_MADE | UI_MODE_AUTO) && requested() > 0
+    }
+}
 
 /// Intel's swap chain presents in this run. Lock-free.
 pub(crate) fn presents() -> bool {
-    MADE.load(Relaxed)
+    ACTIVE_UI_MODE.presents()
+}
+
+pub(crate) fn ui_auto() -> bool {
+    ACTIVE_UI_MODE.ui_auto()
+}
+
+pub(crate) fn wants_hudless() -> bool {
+    ACTIVE_UI_MODE.wants_hudless(asked)
+}
+
+#[cfg(test)]
+pub(crate) fn check_hudless_modes(mut check: impl FnMut(bool, bool, bool)) {
+    // Exercise the real atomic reads without changing the presenter for parallel tests.
+    let mode = UiMode(AtomicU32::new(NOT_MADE));
+    for (value, made, auto) in [
+        (NOT_MADE, false, false),
+        (UI_MODE_AUTO, true, true),
+        (1, true, false),
+        (UI_MODE_AUTO, true, true),
+        (NOT_MADE, false, false),
+    ] {
+        mode.0.store(value, Release);
+        assert_eq!((mode.presents(), mode.ui_auto()), (made, auto));
+        assert!(!mode.wants_hudless(|| 0));
+        assert_eq!(mode.wants_hudless(|| 2), value == 1);
+        check(made, auto, mode.wants_hudless(|| 2));
+    }
 }
 
 /// Actual `framesPresented` returned by the last `xefgSwapChainGetLastPresentStatus` call
@@ -733,7 +778,10 @@ pub(crate) fn swap_chain(
         last_present: None,
         meter: Meter::new(),
     });
-    MADE.store(true, Relaxed);
+    ACTIVE_UI_MODE.0.store(params.ui_mode, Release);
+    if params.ui_mode == UI_MODE_AUTO {
+        crate::hudless::discard_captures();
+    }
     LAST_SHOWN_PER_FRAME.store(1, Relaxed);
     Some(swap_chain)
 }
@@ -754,7 +802,7 @@ pub(crate) fn before_resize() {
 /// before calling this so `xefgSwapChainDestroy` sees zero live swap-chain references.
 pub(crate) fn destroy() {
     let taken = held().take();
-    MADE.store(false, Relaxed);
+    ACTIVE_UI_MODE.0.store(NOT_MADE, Release);
     LAST_SHOWN_PER_FRAME.store(1, Relaxed);
     let Some(mut r) = taken else { return };
     let Some(api) = api() else { return };

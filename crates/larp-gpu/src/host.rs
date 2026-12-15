@@ -17788,6 +17788,13 @@ mod meter_tests {
     }
 }
 
+/// Only a non-auto XeFG presenter consumes hudless color. Separate UI planes
+/// need a legacy-state scratch instead of tagging the enhanced-barrier source.
+pub(crate) fn xefg_hudless_plan(owns: bool, auto: bool, planes: bool) -> (bool, bool) {
+    let consume = owns && !auto;
+    (consume, consume && planes)
+}
+
 /// Computes the swap-chain back buffer's end-of-present transitions around
 /// `overlay::record`: `(to_overlay, to_present)`, where `to_overlay` moves
 /// `back` into `COPY_DEST` only when `overlay_shown` is true, and
@@ -19258,14 +19265,17 @@ impl Host {
         if let Some(proxy) = p.fsr_proxy.as_mut() {
             proxy.disable(p.swap_chain.as_raw());
         }
-        // Consume any submitted hudless capture on XeFG presents (and register `shown`
-        // in `hudless::SHOWN` so `before_target_draw` captures subsequent world frames).
-        let xefg_hudless_captured = if xess_fg {
+        let (consume, scratch) = xefg_hudless_plan(xess_fg, crate::xefg::ui_auto(), !over.is_empty());
+        let xefg_hudless_captured = if consume {
             crate::hudless::presented(&shown.texture)
         } else {
+            if xess_fg {
+                // Late submissions and overlapping generators can still fill the ring.
+                crate::hudless::discard_captures();
+            }
             None
         };
-        let xefg_scratch = if xess_fg && !over.is_empty() {
+        let xefg_scratch = if scratch {
             p.xefg_hudless_for([width, height], format)
         } else {
             None
