@@ -136,7 +136,12 @@ pub(crate) fn classify_adapter_description(description: &str) -> Arch {
         .any(|w| w == "ADA");
     if has_ada || upper.contains("L40") || (upper.contains("RTX 40") && !upper.contains("QUADRO")) {
         Arch::Ada
-    } else if (upper.contains("RTX 50") && !upper.contains("QUADRO")) || upper.contains("BLACKWELL") {
+    } else if upper.contains("BLACKWELL")
+        || (upper.contains("RTX 50")
+            && !upper.contains("QUADRO")
+            && !upper.contains("RTX 5000")
+            && !has_ada)
+    {
         Arch::Blackwell
     } else if upper.contains("RTX 30")
         || upper.contains("RTX 20")
@@ -1134,6 +1139,21 @@ mod tests {
         assert_eq!(classify_adapter_description("NVIDIA TITAN RTX"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("AMD Radeon RX 7900 XTX"), Arch::Other);
         assert_eq!(classify_adapter_description("Microsoft Basic Display Adapter"), Arch::Other);
+    }
+
+    #[test]
+    fn mfg_excludes_rtx_5000_ada_and_workstation_from_blackwell() {
+        assert_eq!(classify_adapter_description("NVIDIA RTX 5000 Ada Generation"), Arch::Ada);
+        assert_eq!(classify_adapter_description("NVIDIA RTX 5000"), Arch::Other);
+        assert_eq!(classify_adapter_description("Quadro RTX 5000"), Arch::AmpereTuring);
+        assert_ne!(classify_adapter_description("NVIDIA RTX 5000 Ada Generation"), Arch::Blackwell);
+        assert_ne!(classify_adapter_description("NVIDIA RTX 5000"), Arch::Blackwell);
+        assert_ne!(classify_adapter_description("Quadro RTX 5000"), Arch::Blackwell);
+
+        assert_eq!(classify_adapter_description("NVIDIA GeForce RTX 5060"), Arch::Blackwell);
+        assert_eq!(classify_adapter_description("NVIDIA GeForce RTX 5060 Laptop GPU"), Arch::Blackwell);
+        assert_eq!(classify_adapter_description("NVIDIA GeForce RTX 5090"), Arch::Blackwell);
+        assert_eq!(classify_adapter_description("NVIDIA RTX PRO 5000 Blackwell"), Arch::Blackwell);
     }
 
     #[test]

@@ -18,9 +18,44 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Non-system `winmm.dll` proxy loaded beside `larp.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Whether `DLSS Unlocked` loaded successfully into this process.
+static DLSS_UNLOCKED_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `DLSS Unlocked` is active in this process.
+#[allow(dead_code)]
+pub fn dlss_unlocked_loaded() -> bool {
+    DLSS_UNLOCKED_LOADED.load(Ordering::Acquire)
+}
+
+fn set_dlss_unlocked_loaded(loaded: bool) {
+    DLSS_UNLOCKED_LOADED.store(loaded, Ordering::Release);
+}
+
+/// Identifies a `DLSS Unlocked` mod file by its filename stem
+/// (e.g. `DLSSUnlocked.dll`, `dlss_unlocked.dll`, `dlss-unlocked.asi`, `DLSS Unlocked.dll`).
+fn is_dlss_unlocked_path(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let norm: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    norm.contains("dlssunlocked")
+}
+
+/// External `MFGUnlocker` (`mfg\winmm.dll`) must be refused whenever
+/// `DLSS Unlocked` is already active: both hook `nvngx_dlss.dll` and
+/// crash with `0xC0000005` on the first DLSS call when loaded together.
+fn should_refuse_external_mfg(dlss_unlocked_active: bool) -> bool {
+    dlss_unlocked_active
+}
 
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
@@ -229,6 +264,22 @@ pub fn load_mfg() {
         );
         return;
     }
+    if should_refuse_external_mfg(dlss_unlocked_loaded()) {
+        if let Some(target) = dll.as_ref().or(beside_proxy.as_ref()) {
+            tracing::warn!(
+                path = %target.display(),
+                "MFG Unlocker (external) not loaded because DLSS Unlocked is already active (avoids 0xC0000005 crash in nvngx_dlss.dll)"
+            );
+        } else {
+            tracing::warn!(
+                "MFG Unlocker (external) not loaded because DLSS Unlocked is already active (avoids 0xC0000005 crash in nvngx_dlss.dll)"
+            );
+        }
+        eprintln!(
+            "MFG Unlocker (external) skipped: DLSS Unlocked is already active (loading both crashes nvngx_dlss.dll)."
+        );
+        return;
+    }
     let backend_named = std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let streamline = larp_hle::slfg::find_runtime();
     let has_proxy = dll.is_some() || beside_proxy.is_some();
@@ -434,11 +485,9 @@ fn load_folders(
     }
 }
 
-/// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
-/// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]).
-pub fn load_mods() {
+fn mod_folders() -> Vec<Vec<PathBuf>> {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
-        return;
+        return Vec::new();
     }
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -453,8 +502,7 @@ pub fn load_mods() {
         dirs.push(local.join("larp").join("mods"));
     }
 
-    let folders: Vec<Vec<PathBuf>> = dirs
-        .iter()
+    dirs.iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .map(|entries| {
             entries
@@ -463,10 +511,67 @@ pub fn load_mods() {
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
                 .collect()
         })
-        .collect();
+        .collect()
+}
 
-    load_folders(folders, load_library, |event| match event {
+/// Pre-loads any `DLSS Unlocked` mod from `folders` before [`load_mfg`] runs,
+/// setting `flag` only when `load` succeeds (a present-but-failed DLL leaves
+/// external MFG Unlocker eligible to load). Returns lowercase filenames already
+/// attempted so [`load_mods_from_skipping`] does not load or log them twice.
+/// `.asi` files beside a plugin host ([`ASI_HOSTS`]) are left to [`load_folders`].
+fn load_dlss_unlocked_from(
+    folders: &[Vec<PathBuf>],
+    flag: &AtomicBool,
+    mut load: impl FnMut(&Path) -> Result<(), u32>,
+    mut event: impl FnMut(ModEvent),
+) -> HashSet<String> {
+    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
+    let mut attempted = HashSet::new();
+    let mut seen_hosts = HashSet::new();
+    for folder in folders {
+        let mut files = folder.clone();
+        files.sort();
+        let has_host = files.iter().any(|p| {
+            lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen_hosts.contains(&n))
+        });
+        for path in &files {
+            if let Some(name) = lower(path)
+                && ASI_HOSTS.contains(&name.as_str())
+            {
+                seen_hosts.insert(name);
+            }
+        }
+        for path in files {
+            if !is_dlss_unlocked_path(&path) {
+                continue;
+            }
+            if has_host && has_ext(&path, "asi") {
+                continue;
+            }
+            let Some(name) = lower(&path) else { continue };
+            if !attempted.insert(name) {
+                continue;
+            }
+            match load(&path) {
+                Ok(()) => {
+                    flag.store(true, Ordering::Release);
+                    event(ModEvent::Loaded(path));
+                }
+                Err(code) => {
+                    event(ModEvent::Failed(path, code));
+                }
+            }
+        }
+    }
+    attempted
+}
+
+fn log_mod_event(event: ModEvent) {
+    match event {
         ModEvent::Loaded(dll) => {
+            if is_dlss_unlocked_path(&dll) {
+                set_dlss_unlocked_loaded(true);
+            }
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", dll.display());
@@ -487,18 +592,49 @@ pub fn load_mods() {
             );
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
         }
-    });
+    }
 }
 
-/// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
-/// own), and `mods\`, in that order. `host` (from `host_name::apply`,
-/// called before anything else that can load a mod) is dropped, and the main
-/// module's real name back, when they are loaded.
+fn load_mods_from_skipping(folders: Vec<Vec<PathBuf>>, skip: &HashSet<String>) {
+    let folders = if skip.is_empty() {
+        folders
+    } else {
+        folders
+            .into_iter()
+            .map(|files| {
+                files
+                    .into_iter()
+                    .filter(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                            .is_none_or(|n| !skip.contains(&n))
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    load_folders(folders, load_library, log_mod_event);
+}
+
+/// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
+/// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]).
+#[allow(dead_code)]
+pub fn load_mods() {
+    load_mods_from_skipping(mod_folders(), &HashSet::new());
+}
+
+/// Loads any `DLSS Unlocked` mod (so [`load_mfg`] can refuse external
+/// `MFGUnlocker` when active), then MFG Unlocker, `winmm.dll` (a proxy beside
+/// `larp.exe`, else Windows' own), and the remaining `mods\`, in that order.
+/// `host` (from `host_name::apply`, called before anything else that can load a
+/// mod) is dropped, and the main module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
+    let folders = mod_folders();
+    let preloaded = load_dlss_unlocked_from(&folders, &DLSS_UNLOCKED_LOADED, load_library, log_mod_event);
     load_mfg();
     note_fg_tools();
     load_winmm(host.shown_as());
-    load_mods();
+    load_mods_from_skipping(folders, &preloaded);
     drop(host);
 }
 
@@ -909,6 +1045,75 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+
+    #[test]
+    fn mfg_refuses_when_dlss_unlocked_active() {
+        assert!(!should_refuse_external_mfg(false));
+        assert!(should_refuse_external_mfg(true));
+
+        for matching in [
+            r"C:\Larp\mods\DLSSUnlocked.dll",
+            r"C:\Larp\mods\dlss_unlocked.dll",
+            r"C:\Larp\mods\dlss-unlocked.asi",
+            r"C:\Larp\mods\DLSS Unlocked.dll",
+        ] {
+            assert!(is_dlss_unlocked_path(Path::new(matching)), "{matching}");
+        }
+        for other in [
+            r"C:\Larp\bin\dlss\nvngx_dlss.dll",
+            r"C:\Larp\mfg\MFGUnlocker.dll",
+            r"C:\Larp\mfg\winmm.dll",
+            r"C:\Larp\mods\ViceHook.dll",
+        ] {
+            assert!(!is_dlss_unlocked_path(Path::new(other)), "{other}");
+        }
+
+        // Present-but-failed DLSS Unlocked leaves the atomic false so external MFG can still load.
+        let failed_flag = AtomicBool::new(false);
+        let folders = vec![vec![
+            PathBuf::from(r"C:\Larp\mods\DLSSUnlocked.dll"),
+            PathBuf::from(r"C:\Larp\mods\other.dll"),
+        ]];
+        let mut failed_events = Vec::new();
+        let attempted = load_dlss_unlocked_from(
+            &folders,
+            &failed_flag,
+            |_| Err(126),
+            |ev| failed_events.push(ev),
+        );
+        assert!(!failed_flag.load(Ordering::Acquire));
+        assert!(!should_refuse_external_mfg(failed_flag.load(Ordering::Acquire)));
+        assert!(attempted.contains("dlssunlocked.dll"));
+        assert_eq!(
+            failed_events,
+            [ModEvent::Failed(PathBuf::from(r"C:\Larp\mods\DLSSUnlocked.dll"), 126)]
+        );
+
+        // Once DLSS Unlocked loads cleanly, the atomic flips true and external MFG is refused.
+        let active_flag = AtomicBool::new(false);
+        let folders = vec![vec![
+            PathBuf::from(r"C:\Larp\mods\ViceHook.dll"),
+            PathBuf::from(r"C:\Larp\mods\DLSSUnlocked.asi"),
+            PathBuf::from(r"C:\Larp\mods\dlss_unlocked.dll"),
+            PathBuf::from(r"C:\Larp\mods\helper.dll"),
+        ]];
+        let mut loaded_paths = Vec::new();
+        let attempted = load_dlss_unlocked_from(
+            &folders,
+            &active_flag,
+            |p| {
+                loaded_paths.push(p.to_path_buf());
+                Ok(())
+            },
+            |_| {},
+        );
+        assert!(active_flag.load(Ordering::Acquire));
+        assert!(should_refuse_external_mfg(active_flag.load(Ordering::Acquire)));
+        assert_eq!(loaded_paths, [PathBuf::from(r"C:\Larp\mods\dlss_unlocked.dll")]);
+        assert!(attempted.contains("dlss_unlocked.dll"));
+        // `.asi` beside ViceHook.dll stays deferred to `load_folders` / ViceHook.
+        assert!(!attempted.contains("dlssunlocked.asi"));
     }
 }
 
