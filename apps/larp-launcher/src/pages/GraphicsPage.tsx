@@ -12,7 +12,7 @@ const PRESET_FALLBACKS: { id: PresetId; title: string; desc: string }[] = [
   {
     id: "recommended",
     title: "Recommended (This PC)",
-    desc: "Hardware-tuned profile: shared quality tier, safe VRAM/RAM texture cap, B580 3400 MiB stream budget, and installed upscaler/FG.",
+    desc: "Hardware-tuned profile: shared quality tier, safe VRAM/RAM texture cap, Auto stream budget, and installed upscaler/FG.",
   },
   { id: "low", title: "Low", desc: "Maximum headroom and lowest VRAM pressure. Matches F10 Low preset." },
   { id: "medium", title: "Medium", desc: "Balanced visual fidelity and frame pacing. Matches F10 Medium preset." },
@@ -590,7 +590,7 @@ function StreamBudgetRow({ start }: { start: StartDto }) {
       id="start-stream_budget"
       label="Stream Budget"
       labelTitle="menu_style.ini: stream_budget · CLI flag: --stream-budget (MiB)"
-      about="Texture/asset streaming pool cap in MiB. Auto leaves stream_budget unset (engine default); 3400 MiB is recommended on Intel Arc B580 12 GB to prevent shared PCIe RAM spill."
+      about="Texture/asset streaming pool cap in MiB (only lowers the title's pool). Leave on Auto (unset) for ≥10 GB GPUs including Intel Arc B580 12 GB so the native streaming pool stays intact; only lower manually if debugging VRAM pressure."
       modified={current.length > 0}
       highlight={ctx.highlightKey === "stream_budget"}
     >

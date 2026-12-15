@@ -92,10 +92,9 @@ export default function PlayPage() {
   const telemetry = ctx.state?.telemetry;
   const manifest = ctx.resolved?.manifest;
   const title = manifest?.displayName ?? "Battlemage Unified";
-  const consoleLabel =
-    ctx.state?.launch.consoleOverride ??
-    ctx.snap?.menu["console"] ??
-    "series-x";
+  const consoleOverride = ctx.state?.launch.consoleOverride ?? null;
+  const menuConsole = (ctx.snap?.menu["console"] ?? "").trim();
+  const consoleLabel = consoleOverride ?? (menuConsole || "series-x");
   const consoleIsSeriesS = consoleLabel.toLowerCase().includes("series-s");
 
   const recommendedDiffers = ctx.recommendedRows.some((r) => r.current !== r.target);
@@ -414,17 +413,27 @@ export default function PlayPage() {
         <div className="flex flex-col gap-4">
           <Card title="Launch Options" subtitle="Per-launch overrides applied when starting larp.exe.">
             <div className="flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-3 text-sm">
-                <span className="font-medium">Console</span>
+              <div className="flex items-start justify-between gap-3 text-sm">
+                <div className="min-w-0">
+                  <span className="font-medium block">Console</span>
+                  <span className="text-xs block" style={{ color: "var(--text-faint)" }}>
+                    {consoleOverride
+                      ? `Per-launch CLI override: --console ${consoleOverride}`
+                      : menuConsole
+                        ? `Auto (clears CLI override; menu_style.ini: ${menuConsole})`
+                        : "Auto (clears CLI override; engine default: series-x)"}
+                  </span>
+                </div>
                 <SegmentedControl
                   options={[
+                    { value: "", label: "Auto" },
                     { value: "series-x", label: "Series X" },
                     { value: "series-s", label: "Series S" },
                   ]}
-                  value={consoleIsSeriesS ? "series-s" : "series-x"}
+                  value={consoleOverride ?? ""}
                   disabled={ctx.disabled}
-                  ariaLabel="Console profile"
-                  onChange={(c) => void setLaunch({ consoleOverride: c })}
+                  ariaLabel="Console profile override"
+                  onChange={(c) => void setLaunch({ consoleOverride: c === "" ? null : c })}
                 />
               </div>
               <div className="flex items-start justify-between gap-3 text-sm">
@@ -432,10 +441,10 @@ export default function PlayPage() {
                   <span className="font-medium block">Stream Budget (MiB)</span>
                   <span className="text-xs block" style={{ color: "var(--text-faint)" }}>
                     {ctx.state?.launch.streamBudgetOverride != null
-                      ? `Per-launch override: ${ctx.state.launch.streamBudgetOverride} MiB`
+                      ? `Per-launch CLI override: --stream-budget ${ctx.state.launch.streamBudgetOverride} MiB`
                       : ctx.snap?.menu["stream_budget"]
-                        ? `Auto (using menu_style.ini: ${ctx.snap.menu["stream_budget"]} MiB)`
-                        : "Auto (no per-launch override)"}
+                        ? `Auto (clears CLI override; menu_style.ini: ${ctx.snap.menu["stream_budget"]} MiB)`
+                        : "Auto (clears CLI override; engine native budget)"}
                   </span>
                 </div>
                 <StreamBudgetControl

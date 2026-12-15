@@ -318,7 +318,6 @@ export default function App() {
     const pct = scaleFractionToPct(b.state.ui.uiScale);
     setUiScaleState(pct);
     void applyZoom(pct);
-    setLocaleState(b.state.ui.locale || "auto");
   }, []);
 
   const resolvedTheme = useMemo(
@@ -336,12 +335,16 @@ export default function App() {
   }, [font]);
 
   useEffect(() => {
-    const lang = snap?.settings?.language;
-    if (!lang || lang === "default") return;
+    if (!snap) return;
+    const lang = (snap.settings?.language ?? "").trim();
+    if (!lang || lang === "default" || lang === "auto") {
+      setLocaleState("auto");
+      return;
+    }
     const matched =
       schema?.locales.find((l) => l.tag === lang || l.aliases.includes(lang))?.tag ?? lang;
     setLocaleState(matched);
-  }, [snap?.settings?.language, schema]);
+  }, [snap, schema]);
 
   const refreshBootstrap = useCallback(async () => {
     const b = await ipc.bootstrap();
@@ -558,16 +561,21 @@ export default function App() {
 
   const setLocale = useCallback(
     (loc: string) => {
-      setLocaleState(loc);
-      void persistUi({ locale: loc });
-      if (!disabled && resolved?.settingsIni) {
-        const wire = loc === "auto" ? "default" : loc;
-        void patch({ settings: { language: wire } }).catch((e) => {
-          if (errText(e) !== "locked") notify(`Save language failed: ${errText(e)}`);
-        });
+      if (disabled) {
+        notify("Settings are locked while the game or shader pre-compilation is running.");
+        return;
       }
+      const wire = loc === "auto" ? "default" : loc;
+      void patch({ settings: { language: wire } })
+        .then(() => {
+          setLocaleState(loc);
+        })
+        .catch((e) => {
+          const msg = errText(e);
+          if (msg !== "locked") notify(`Save language failed: ${msg}`);
+        });
     },
-    [disabled, notify, patch, persistUi, resolved?.settingsIni]
+    [disabled, notify, patch]
   );
 
   const setSettingValue = useCallback(

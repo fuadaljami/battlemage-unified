@@ -373,25 +373,67 @@ pub(super) fn active_quality_preset(s: &State) -> Option<usize> {
 }
 
 /// Applies one of the shared `larp_game::settings::QUALITY_PRESETS` (`Low`/`Medium`/`High`/`Ultra`)
-/// live through the exact `menu::change` apply + save path, skipping env-locked options.
+/// in one transactional batch: stage all non-env-locked options -> apply live -> single file save.
 pub(super) fn apply_quality_preset(s: &mut State, preset_idx: usize) {
     let Some(preset) = larp_game::settings::QUALITY_PRESETS.get(preset_idx) else {
         return;
     };
-    let targets: Vec<(usize, super::Pick)> = preset
-        .entries
-        .iter()
-        .filter_map(|&(key, value)| {
-            let index = s.opts.iter().position(|o| o.def.key == key)?;
-            let opt = &s.opts[index];
-            if opt.env.is_some() {
-                return None;
+    // 1. Stage all non-env-locked target changes into State + in-memory INI document.
+    let mut staged: Vec<(usize, super::Pick)> = Vec::new();
+    for &(key, value) in preset.entries {
+        let Some(index) = s.opts.iter().position(|o| o.def.key == key) else {
+            continue;
+        };
+        let opt = &s.opts[index];
+        if opt.env.is_some() {
+            continue;
+        }
+        let Some(pick) = super::parse(opt.def, value) else {
+            continue;
+        };
+        if opt.wanted == pick {
+            continue;
+        }
+        staged.push((index, pick));
+    }
+    for &(index, pick) in &staged {
+        let opt = &mut s.opts[index];
+        let def = opt.def;
+        opt.wanted = pick;
+        let text = pick.map_or("default", |i| def.choices[i].text);
+        s.file.set(def.key, text, def.page);
+    }
+    // 2. Apply live (layer-owned options immediately, block options queued for frame tick).
+    let mut queued_any = false;
+    for &(index, pick) in &staged {
+        let opt = &mut s.opts[index];
+        let def = opt.def;
+        match opt.when(s.live) {
+            super::When::Now | super::When::Reset if !def.target.in_block() => {
+                opt.running = pick;
+                super::ours(def.target, pick.map(|i| def.choices[i].value));
             }
-            Some((index, super::parse(opt.def, value)?))
-        })
-        .collect();
-    for (index, pick) in targets {
-        menu::change(s, index, pick);
+            super::When::Now | super::When::Reset => {
+                opt.queued = Some(pick);
+                queued_any = true;
+            }
+            super::When::Start(_) => {}
+        }
+    }
+    if queued_any {
+        super::QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    // 3. Single file save for the entire preset batch.
+    if !staged.is_empty() {
+        let saved = match super::save(&s.path, &s.file.text()) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        };
+        println!(
+            "settings       menu: preset {} ({} options); {saved}",
+            preset.id,
+            staged.len()
+        );
     }
     let label = larp_core::i18n::text(preset.label_key);
     s.menu.note = Some(larp_core::i18n::format("look.preset.applied", &[&label]));
@@ -772,6 +814,91 @@ mod tests {
             let got = STARTS[idx].values[current(&s, idx)].0;
             assert_eq!(got, expected, "raw={raw}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_quality_preset_batches_stage_apply_and_single_file_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-extra-preset-batch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("settings.ini");
+        let mut s = State {
+            path: path.clone(),
+            file: super::super::file::File::parse(""),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: true,
+            applied: true,
+        };
+
+        // Env-lock texture_detail so batch apply skips it cleanly.
+        let tex_idx = s.opts.iter().position(|o| o.def.key == "texture_detail").unwrap();
+        s.opts[tex_idx].env = Some(("2 levels down".to_owned(), 2.0));
+
+        // Apply Low preset (index 0): must stage, apply/queue, and persist all entries in one write.
+        apply_quality_preset(&mut s, 0);
+        assert!(path.is_file(), "preset apply must write settings.ini");
+        assert!(!path.with_extension("ini.new").exists(), "temp file must be renamed cleanly");
+
+        let saved_text = std::fs::read_to_string(&path).expect("read saved settings.ini");
+        let low = &larp_game::settings::QUALITY_PRESETS[0];
+        for &(key, expected) in low.entries {
+            if key == "texture_detail" {
+                assert_eq!(s.opts[tex_idx].wanted, None);
+                assert!(!saved_text.contains("texture_detail = 1 level down"));
+                continue;
+            }
+            let opt = s.opts.iter().find(|o| o.def.key == key).unwrap();
+            assert_eq!(opt.wanted.map(|i| opt.def.choices[i].text), Some(expected));
+            assert!(
+                saved_text.contains(&format!("{key} = {expected}")),
+                "missing {key} = {expected} in saved settings.ini"
+            );
+            match opt.when(s.live) {
+                super::super::When::Now | super::super::When::Reset if opt.def.target.in_block() => {
+                    assert_eq!(
+                        opt.queued,
+                        Some(opt.wanted),
+                        "live block option {key} should be queued"
+                    );
+                }
+                super::super::When::Start(_) => {
+                    assert_eq!(
+                        opt.queued, None,
+                        "start-only option {key} must not be queued"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saved_text.contains("global_illumination_quality = medium"),
+            "Low preset must preserve GI >= medium floor"
+        );
+
+        // Re-applying the already-active preset is a no-op and must not rewrite settings.ini.
+        std::fs::remove_file(&path).unwrap();
+        apply_quality_preset(&mut s, 0);
+        assert!(
+            !path.exists(),
+            "re-applying an unchanged preset must perform 0 disk writes"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

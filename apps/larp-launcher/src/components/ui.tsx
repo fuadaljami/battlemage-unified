@@ -245,7 +245,7 @@ export function DiscreteSlider({
   );
 }
 
-export const STREAM_BUDGET_PRESETS = [2048, 3072, 3400, 4096, 6144, 8192] as const;
+export const STREAM_BUDGET_PRESETS = [2048, 3072, 4096, 6144, 8192] as const;
 
 export function StreamBudgetControl({
   value,

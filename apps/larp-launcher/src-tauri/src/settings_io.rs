@@ -574,6 +574,7 @@ pub fn scrub_invalid_settings_doc(doc: &mut IniDocument) -> Vec<String> {
 }
 
 /// Scrubs any legacy corrupt display-label values in `settings.ini` on disk to `"default"`.
+#[cfg(test)]
 pub fn scrub_settings_ini(settings_path: &Path, larp_running: bool) -> Result<Vec<String>, String> {
     if !settings_path.is_file() {
         return Ok(Vec::new());
@@ -674,6 +675,10 @@ pub fn save_settings_patch(
 ) -> Result<AllSettingsSnapshot, String> {
     ensure_write_unlocked(larp_running)?;
 
+    // Phase 1: Read, validate, and stage ALL 3 INI files in memory before touching disk.
+    // Any validation or path error on any file aborts before any atomic_write occurs.
+    let mut staged: Vec<(&Path, String)> = Vec::with_capacity(3);
+
     // 1. settings.ini (settings + [layer])
     if !patch.settings.is_empty() || !patch.layer.is_empty() {
         let path = settings_path
@@ -685,7 +690,7 @@ pub fn save_settings_patch(
         } else {
             IniDocument::parse_settings("")
         };
-        // Auto-scrub any legacy corrupt display-label values already on disk (M1).
+        // Auto-scrub any legacy corrupt display-label values on explicit write (M1).
         let _ = scrub_invalid_settings_doc(&mut doc);
 
         for (k, v) in &patch.settings {
@@ -715,7 +720,7 @@ pub fn save_settings_patch(
                 doc.set(k, trimmed, Some("layer"));
             }
         }
-        atomic_write(path, doc.to_text().as_bytes())?;
+        staged.push((path, doc.to_text()));
     }
 
     // 2. menu_style.ini
@@ -748,7 +753,7 @@ pub fn save_settings_patch(
                 map.insert(k.clone(), trimmed.to_owned());
             }
         }
-        atomic_write(path, format_menu_style(&map).as_bytes())?;
+        staged.push((path, format_menu_style(&map)));
     }
 
     // 3. controls.ini
@@ -762,20 +767,20 @@ pub fn save_settings_patch(
         } else {
             IniDocument::parse_plain("")
         };
-        // If switching to classic/modern profile, rewrite bindings 1:1 with mouse.rs first (M3).
+        // Validate and apply requested controls profile (`classic`, `modern`, `custom`) 1:1 with mouse.rs (M3).
         let profile_req = patch
             .controls
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("profile"))
             .map(|(_, v)| v.trim().to_ascii_lowercase());
         if let Some(ref prof) = profile_req
-            && (prof == "classic" || prof == "modern")
+            && !prof.is_empty()
         {
             apply_controls_profile_to_doc(&mut doc, prof)?;
         }
         for (k, v) in &patch.controls {
             if k.eq_ignore_ascii_case("profile")
-                && matches!(profile_req.as_deref(), Some("classic") | Some("modern"))
+                && profile_req.as_deref().is_some_and(|p| !p.is_empty())
             {
                 continue;
             }
@@ -785,7 +790,12 @@ pub fn save_settings_patch(
                 doc.set_controls(k, v.trim());
             }
         }
-        atomic_write(path, doc.to_text().as_bytes())?;
+        staged.push((path, doc.to_text()));
+    }
+
+    // Phase 2: All 3 files validated cleanly; commit atomically.
+    for (path, text) in staged {
+        atomic_write(path, text.as_bytes())?;
     }
 
     load_all_settings(settings_path, menu_path, controls_path)
@@ -1470,7 +1480,7 @@ mod tests {
                                 "{preset:?} must not write dead key {key}"
                             );
                         }
-                        // Safety caps: rt_local_shadows <= low, global_illumination_quality <= high
+                        // Safety bounds: rt_local_shadows <= low, global_illumination_quality in [medium, high]
                         if let Some(rt) = patch.settings.get("rt_local_shadows") {
                             assert!(
                                 matches!(rt.as_str(), "off" | "low"),
@@ -1479,8 +1489,8 @@ mod tests {
                         }
                         if let Some(gi) = patch.settings.get("global_illumination_quality") {
                             assert!(
-                                matches!(gi.as_str(), "low" | "medium" | "high"),
-                                "{preset:?} violated global_illumination_quality <= high: {gi}"
+                                matches!(gi.as_str(), "medium" | "high"),
+                                "{preset:?} violated global_illumination_quality in [medium, high]: {gi}"
                             );
                         }
                         // Every setting value must pass schema::validate_setting_value
@@ -1752,5 +1762,131 @@ mod tests {
         assert_eq!(vram_tier(&uma_fallback), VramTier::Vram8GbOrUnknown);
         let fallback_patch = compute_preset_patch(PresetId::Recommended, &uma_fallback, true, false);
         assert!(!fallback_patch.menu.contains_key("stream_budget"));
+    }
+
+    #[test]
+    fn failed_menu_validation_leaves_settings_ini_byte_identical() {
+        let dir = temp_dir("tx-fail");
+        let settings_path = dir.join("settings.ini");
+        let menu_path = dir.join("menu_style.ini");
+        let controls_path = dir.join("controls.ini");
+
+        let orig_settings = b"; keep header\n[picture]\nupscaler = fsr\nframe_rate = 60\n";
+        let orig_menu = b"console = series-x\n";
+        let orig_controls = b"profile = modern\nsensitivity = 1.0\n";
+        fs::write(&settings_path, orig_settings).unwrap();
+        fs::write(&menu_path, orig_menu).unwrap();
+        fs::write(&controls_path, orig_controls).unwrap();
+
+        // 1. Valid settings.ini change + invalid menu_style.ini stream_budget -> zero disk writes
+        let mut bad_menu = SettingsPatch::default();
+        bad_menu.settings.insert("upscaler".into(), "xess".into());
+        bad_menu.menu.insert("stream_budget".into(), "2000000".into());
+        let err = save_settings_patch(
+            Some(&settings_path),
+            Some(&menu_path),
+            Some(&controls_path),
+            &bad_menu,
+            false,
+        )
+        .expect_err("out-of-range stream_budget must fail");
+        assert!(err.contains("stream_budget"), "{err}");
+        assert_eq!(fs::read(&settings_path).unwrap(), orig_settings);
+        assert_eq!(fs::read(&menu_path).unwrap(), orig_menu);
+        assert_eq!(fs::read(&controls_path).unwrap(), orig_controls);
+
+        // 2. Valid settings.ini + valid menu_style.ini + invalid controls.ini profile -> zero disk writes
+        let mut bad_controls = SettingsPatch::default();
+        bad_controls.settings.insert("upscaler".into(), "xess".into());
+        bad_controls.menu.insert("console".into(), "series-s".into());
+        bad_controls.controls.insert("profile".into(), "bogus".into());
+        let err2 = save_settings_patch(
+            Some(&settings_path),
+            Some(&menu_path),
+            Some(&controls_path),
+            &bad_controls,
+            false,
+        )
+        .expect_err("unknown controls profile must fail");
+        assert!(err2.contains("Unknown controls profile"), "{err2}");
+        assert_eq!(fs::read(&settings_path).unwrap(), orig_settings);
+        assert_eq!(fs::read(&menu_path).unwrap(), orig_menu);
+        assert_eq!(fs::read(&controls_path).unwrap(), orig_controls);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_all_settings_never_writes_disk() {
+        let dir = temp_dir("read-only");
+        let settings_path = dir.join("settings.ini");
+        let menu_path = dir.join("menu_style.ini");
+        let controls_path = dir.join("controls.ini");
+
+        // Populate legacy/corrupt display labels that an older scrub-on-read would have rewritten.
+        let orig_settings =
+            b"[picture]\nexposure = 0.0 EV\nhdr_paper_white = 150 nits\nfov_third_on_foot = the title's own\nupscaler = xess\n";
+        let orig_menu = b"console = series-s\n";
+        let orig_controls = b"profile = modern\n";
+        fs::write(&settings_path, orig_settings).unwrap();
+        fs::write(&menu_path, orig_menu).unwrap();
+        fs::write(&controls_path, orig_controls).unwrap();
+
+        let snap = load_all_settings(
+            Some(&settings_path),
+            Some(&menu_path),
+            Some(&controls_path),
+        )
+        .unwrap();
+        assert_eq!(snap.settings.get("upscaler").map(String::as_str), Some("xess"));
+        assert_eq!(
+            snap.settings.get("exposure").map(String::as_str),
+            Some("0.0 EV"),
+            "load_all_settings must read verbatim without scrubbing on disk"
+        );
+        assert_eq!(fs::read(&settings_path).unwrap(), orig_settings);
+        assert_eq!(fs::read(&menu_path).unwrap(), orig_menu);
+        assert_eq!(fs::read(&controls_path).unwrap(), orig_controls);
+
+        // Ensure no stray temp files were created in the directory.
+        let mut entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["controls.ini", "menu_style.ini", "settings.ini"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_ui_contains_no_stale_3400_b580_guidance() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri parent")
+            .join("src");
+        assert!(src_dir.is_dir(), "expected launcher src dir at {}", src_dir.display());
+        let mut stack = vec![src_dir];
+        let mut hits = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("ts" | "tsx" | "js" | "jsx" | "css" | "html")
+                ) {
+                    let body = fs::read_to_string(&path).unwrap();
+                    if body.contains("3400") {
+                        hits.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "stale 3400 MiB B580 guidance must not remain in apps/larp-launcher/src/: {hits:?}"
+        );
     }
 }

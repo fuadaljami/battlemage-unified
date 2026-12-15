@@ -1160,8 +1160,8 @@ pub struct QualityPreset {
 }
 
 /// Shared AAA quality tiers (`low`, `medium`, `high`, `ultra`) built solely
-/// from real engine-read knobs and enforcing hardware safety caps
-/// (`rt_local_shadows <= low`, `global_illumination_quality <= high`, zero
+/// from real engine-read knobs and enforcing hardware safety bounds
+/// (`rt_local_shadows <= low`, `medium <= global_illumination_quality <= high`, zero
 /// `UNUSED_BY_TITLE_KEYS`, and no known-harmful engine overrides).
 pub const QUALITY_PRESETS: &[QualityPreset] = &[
     QualityPreset {
@@ -1170,7 +1170,8 @@ pub const QUALITY_PRESETS: &[QualityPreset] = &[
         about_key: "look.preset.low.about",
         entries: &[
             ("texture_detail", "1 level down"),
-            ("global_illumination_quality", "low"),
+            // Floor >= medium prevents RTGI lighting-flash regressions on Low.
+            ("global_illumination_quality", "medium"),
             ("lighting_quality", "low"),
             ("directional_shadow_quality", "low"),
             ("local_shadow_quality", "low"),
@@ -1564,7 +1565,17 @@ mod quality_preset_tests {
                         "preset {} must never set global_illumination_quality to ultra",
                         preset.id
                     );
-                    assert!(choice.value <= 2.0, "preset {} GI value exceeds high", preset.id);
+                    assert_ne!(
+                        value, "low",
+                        "preset {} must never set global_illumination_quality below medium (RTGI flicker floor)",
+                        preset.id
+                    );
+                    assert!(
+                        (1.0..=2.0).contains(&choice.value),
+                        "preset {} GI value {} must stay within [medium(1.0), high(2.0)]",
+                        preset.id,
+                        choice.value
+                    );
                 }
                 assert_ne!(
                     (key, value),
@@ -1598,6 +1609,11 @@ mod quality_preset_tests {
                     );
                 }
             }
+            assert!(
+                seen.contains("global_illumination_quality"),
+                "preset {} must set global_illumination_quality (>= medium floor)",
+                preset.id
+            );
         }
     }
 }

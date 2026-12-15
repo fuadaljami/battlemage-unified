@@ -370,11 +370,6 @@ async fn load_all_settings(app: State<'_, AppState>) -> Reply<AllSettingsSnapsho
     blocking(move || {
         let _io = st.settings_io.lock().unwrap();
         let resolved = st.resolved_paths();
-        if !st.runner.is_busy()
-            && let Some(sp) = resolved.settings_ini.as_deref()
-        {
-            let _ = settings_io::scrub_settings_ini(Path::new(sp), false);
-        }
         settings_io::load_all_settings(
             resolved.settings_ini.as_deref().map(Path::new),
             resolved.menu_style_ini.as_deref().map(Path::new),
