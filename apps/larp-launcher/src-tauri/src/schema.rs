@@ -446,14 +446,17 @@ mod tests {
         assert_eq!(validate_setting_value("hdr_paper_white", "150").unwrap(), "150");
         assert_eq!(validate_setting_value("texture_detail", "1 level down").unwrap(), "1 level down");
 
-        // Display-only labels from layer_default() MUST be rejected (M1)
+        // Display-only labels from layer_default() (old and updated) MUST be rejected (M1)
         assert!(validate_setting_value("exposure", "0.0 EV").is_err());
         assert!(validate_setting_value("hdr_paper_white", "150 nits").is_err());
         assert!(validate_setting_value("hdr_peak_nits", "the display's own").is_err());
+        assert!(validate_setting_value("hdr_peak_nits", "display peak").is_err());
         assert!(validate_setting_value("fov_third_on_foot", "the title's own").is_err());
+        assert!(validate_setting_value("fov_third_on_foot", "game default").is_err());
         assert!(
             validate_setting_value("upscaler", "DLSS where the card has it, else FSR").is_err()
         );
+        assert!(validate_setting_value("upscaler", "DLSS/FSR/XeSS by GPU").is_err());
         assert!(
             validate_setting_value(
                 "frame_generator",
@@ -461,6 +464,7 @@ mod tests {
             )
             .is_err()
         );
+        assert!(validate_setting_value("frame_generator", "XeSS/DLSS/FSR by GPU").is_err());
     }
 
     #[test]
@@ -468,13 +472,26 @@ mod tests {
         assert_eq!(CATALOGS.len(), 11);
         let locales = load_embedded_locales().expect("all 11 locales parse");
         assert_eq!(locales.len(), 11);
-        assert!(locales.iter().any(|l| l.tag == "en"));
+        let en = locales.iter().find(|l| l.tag == "en").expect("en locale present");
         assert!(locales.iter().any(|l| l.tag == "pt-BR"));
         assert!(locales.iter().any(|l| l.tag == "zh-CN"));
         assert!(locales.iter().any(|l| l.tag == "zh-TW"));
+        assert_eq!(en.messages.get("look.fg_backend.larp").map(String::as_str), Some("Built-in (NGX)"));
+        assert_eq!(en.messages.get("menu.value.default").map(String::as_str), Some("Auto"));
+        assert_eq!(en.messages.get("menu.value.title").map(String::as_str), Some("Game default"));
+        assert!(!en.messages.contains_key("look.default.layer"));
+        assert!(!en.messages.contains_key("look.default.title"));
+
+        let en_keys: Vec<&String> = en.messages.keys().collect();
         for locale in &locales {
             assert!(!locale.name.is_empty());
             assert!(!locale.messages.is_empty());
+            let keys: Vec<&String> = locale.messages.keys().collect();
+            assert_eq!(
+                keys, en_keys,
+                "locale {} message keys diverged from en.json",
+                locale.tag
+            );
         }
     }
 }

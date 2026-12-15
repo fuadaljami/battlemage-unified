@@ -47,9 +47,13 @@ fn virtual_hud_said(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
-pub(crate) fn active() -> bool {
-    !virtual_hud()
-        && larp_core::NATIVE_OUTPUT.get().is_some()
+/// Whether native ultrawide HUD layout remapping is available in this run.
+pub fn available() -> bool {
+    !virtual_hud() && larp_core::NATIVE_OUTPUT.get().is_some()
+}
+
+pub fn active() -> bool {
+    available()
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
 

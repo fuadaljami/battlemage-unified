@@ -62,6 +62,18 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+/// Runtime capability snapshot for [`Opt::when_with`].
+#[derive(Clone, Copy)]
+struct DynamicWhenCtx {
+    live: bool,
+    dlss_live: bool,
+    hud_virtual: bool,
+    hud_live: bool,
+    hud_native_available: bool,
+    xefg_presents: bool,
+    xefg_installed: bool,
+}
+
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -71,27 +83,55 @@ impl Opt {
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
-    /// When a change takes effect in this run. One of the layer's own
-    /// options does not go through the title's settings manager.
-    fn when(&self, live: bool) -> When {
+    /// Pure dynamic `When` evaluation against an explicit capability snapshot.
+    fn when_with(&self, ctx: DynamicWhenCtx) -> When {
         match self.def.when {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
-                && larp_gpu::hud_layout::virtual_hud() =>
+                && ctx.hud_virtual =>
             {
-                if larp_gpu::hud_layout::live() {
+                if ctx.hud_live {
                     When::Reset
                 } else {
                     When::Start("the experimental HUD frame reset is unavailable")
                 }
             }
-            When::Now | When::Reset if !live && self.def.target.in_block() => {
+            _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
+                && !ctx.hud_native_available =>
+            {
+                When::Start("only active on native ultrawide output")
+            }
+            _ if self.def.target == Target::FrameGenerator
+                && (ctx.xefg_presents
+                    || (ctx.xefg_installed
+                        && matches!(
+                            self.wanted.map_or(0u32, |i| self.def.choices[i].value as u32),
+                            0 | 5
+                        ))) =>
+            {
+                When::Start("switching to or from Intel XeSS frame generation takes effect at the next start")
+            }
+            When::Now | When::Reset if !ctx.live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
+            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !ctx.dlss_live => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
             w => w,
         }
+    }
+
+    /// When a change takes effect in this run. One of the layer's own
+    /// options does not go through the title's settings manager.
+    fn when(&self, live: bool) -> When {
+        self.when_with(DynamicWhenCtx {
+            live,
+            dlss_live: larp_gpu::dlss::live(),
+            hud_virtual: larp_gpu::hud_layout::virtual_hud(),
+            hud_live: larp_gpu::hud_layout::live(),
+            hud_native_available: larp_gpu::hud_layout::available(),
+            xefg_presents: larp_gpu::xefg::presents(),
+            xefg_installed: larp_gpu::xefg::installed(),
+        })
     }
 
     fn text(&self, pick: Pick) -> String {
@@ -111,13 +151,20 @@ impl Opt {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
+                if matches!(self.def.target, Target::Language) {
+                    return default_word.to_owned();
+                }
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
+                    Target::Upscaler => larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned(),
+                    Target::FrameGenerator => larp_core::i18n::text("menu.default.fg_by_gpu").to_owned(),
+                    Target::Fov(_) => larp_core::i18n::text("menu.value.title").to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
-                format!("{default_word} ({ours_label})")
+                if ours_label.eq_ignore_ascii_case(default_word) {
+                    default_word.to_owned()
+                } else {
+                    format!("{default_word} ({ours_label})")
+                }
             }
             None => {
                 let title_word = larp_core::i18n::text("menu.value.title");
@@ -536,17 +583,12 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
-        Target::Language
-        | Target::FirstPerson
-        | Target::Vignette
-        | Target::FilmGrain
-        | Target::LensFlares
-        | Target::HdrOutput
-        | Target::HdrPaperWhite
-        | Target::HdrPeakNits
-        | Target::Fov(_)
-        | Target::Field { .. }
-        | Target::OutputSize { .. } => String::new(),
+        Target::HdrOutput => larp_gpu::hdr::status(),
+        Target::HdrPaperWhite | Target::HdrPeakNits => larp_gpu::hdr::sub_status(),
+        Target::FirstPerson => crate::firstperson::status(),
+        Target::Vignette | Target::FilmGrain | Target::LensFlares => crate::screenfx::status(),
+        Target::Fov(_) => crate::fov::status(),
+        Target::Language | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -2027,6 +2069,7 @@ mod tests {
     /// The only test of this module that switches `larp_core::i18n`.
     #[test]
     fn display_text_localizes_title_defaults() {
+        let _lock = test_globals();
         struct RestoreEnglish;
         impl Drop for RestoreEnglish {
             fn drop(&mut self) {
@@ -2042,17 +2085,136 @@ mod tests {
         let ssro_four = opt_with_title("ssro_sample_count", 4.0);
 
         larp_core::i18n::set_language(Some("en"));
-        assert_eq!(vol_custom.display_text(None), "title (custom)");
-        assert_eq!(vol_special.display_text(None), "title (special)");
-        assert_eq!(shadow_med.display_text(None), "title (medium)");
-        assert_eq!(blur_on.display_text(None), "title (on)");
-        assert_eq!(ssro_four.display_text(None), "title (4)");
+        assert_eq!(vol_custom.display_text(None), "Game default (custom)");
+        assert_eq!(vol_special.display_text(None), "Game default (special)");
+        assert_eq!(shadow_med.display_text(None), "Game default (medium)");
+        assert_eq!(blur_on.display_text(None), "Game default (on)");
+        assert_eq!(ssro_four.display_text(None), "Game default (4)");
 
         larp_core::i18n::set_language(Some("zh-CN"));
-        assert_eq!(vol_custom.display_text(None), "游戏原值 (自定义)");
-        assert_eq!(vol_special.display_text(None), "游戏原值 (特殊)");
-        assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
-        assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
-        assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+        assert_eq!(vol_custom.display_text(None), "游戏默认 (自定义)");
+        assert_eq!(vol_special.display_text(None), "游戏默认 (特殊)");
+        assert_eq!(shadow_med.display_text(None), "游戏默认 (中)");
+        assert_eq!(blur_on.display_text(None), "游戏默认 (开)");
+        assert_eq!(ssro_four.display_text(None), "游戏默认 (4)");
+    }
+
+    #[test]
+    fn wire_default_unchanged_while_display_separates_auto_and_game_default() {
+        let _lock = test_globals();
+        larp_core::i18n::set_language(Some("en"));
+
+        let opt_for = |key: &str, title: Option<f64>| {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
+            Opt { def, wanted: None, running: None, queued: None, title, env: None }
+        };
+
+        // Wire token "default" parses identically to None for both layer and title settings.
+        let upscaler = opt_for("upscaler", None);
+        let fg = opt_for("frame_generator", None);
+        let mode = opt_for("upscaler_mode", None);
+        let lang = opt_for("language", None);
+        let peak = opt_for("hdr_peak_nits", None);
+        let fov = opt_for("fov_third_on_foot", None);
+        let shadows = opt_for("directional_shadow_quality", Some(1.0));
+        let fps = opt_for("frame_rate", None);
+
+        for o in [&upscaler, &fg, &mode, &lang, &peak, &fov, &shadows, &fps] {
+            assert_eq!(parse(o.def, "default"), Some(None), "wire token 'default' must parse for {}", o.def.key);
+        }
+
+        // Layer-resolved display uses clean "Auto" (no "Default (Larp)", no "Auto (auto)").
+        assert_eq!(upscaler.display_text(None), "Auto (DLSS/FSR/XeSS by GPU)");
+        assert_eq!(fg.display_text(None), "Auto (XeSS/DLSS/FSR by GPU)");
+        assert_eq!(mode.display_text(None), "Auto (performance)");
+        assert_eq!(lang.display_text(None), "Auto");
+        assert_eq!(peak.display_text(None), "Auto (display peak)");
+        assert_eq!(fov.display_text(None), "Auto (Game default)");
+
+        // Title-resolved display uses "Game default" with captured value when known.
+        assert_eq!(shadows.display_text(None), "Game default (medium)");
+        assert_eq!(fps.display_text(None), "Game default");
+
+        // Fresh INI on disk keeps wire token "default".
+        let fresh = file::default_text();
+        assert!(fresh.contains("upscaler = default\n"));
+        assert!(fresh.contains("frame_rate = default\n"));
+    }
+
+    #[test]
+    fn dynamic_when_matrix_tracks_xefg_boundary_and_inactive_hud() {
+        use larp_game::settings::When;
+
+        let make_opt = |key: &str, choice: Option<&str>| {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
+            let wanted = choice.map(|text| {
+                def.choices
+                    .iter()
+                    .position(|c| c.text == text)
+                    .unwrap_or_else(|| panic!("choice {text} for {key}"))
+            });
+            Opt { def, wanted, running: None, queued: None, title: None, env: None }
+        };
+
+        let base_ctx = super::DynamicWhenCtx {
+            live: true,
+            dlss_live: true,
+            hud_virtual: false,
+            hud_live: false,
+            hud_native_available: true,
+            xefg_presents: false,
+            xefg_installed: false,
+        };
+
+        // frame_generator: when XeFG owns the swap chain, switching requires next start.
+        let xefg_active_ctx = super::DynamicWhenCtx { xefg_presents: true, xefg_installed: true, ..base_ctx };
+        for pick in [None, Some("xess"), Some("fsr"), Some("mvfg"), Some("dlss"), Some("ditto")] {
+            let opt = make_opt("frame_generator", pick);
+            assert!(
+                matches!(opt.when_with(xefg_active_ctx), When::Start(_)),
+                "xefg_presents=true must yield When::Start for {pick:?}"
+            );
+        }
+
+        // frame_generator: XeFG installed but does not own swap chain yet ->
+        // crossing into XeFG (auto or xess) is Start; switching among non-XeFG stays Now.
+        let xefg_installed_only = super::DynamicWhenCtx { xefg_presents: false, xefg_installed: true, ..base_ctx };
+        for pick in [None, Some("xess")] {
+            let opt = make_opt("frame_generator", pick);
+            assert!(
+                matches!(opt.when_with(xefg_installed_only), When::Start(_)),
+                "entering XeFG from non-XeFG chain must yield When::Start for {pick:?}"
+            );
+        }
+        for pick in [Some("dlss"), Some("fsr"), Some("mvfg"), Some("ditto")] {
+            let opt = make_opt("frame_generator", pick);
+            assert_eq!(
+                opt.when_with(xefg_installed_only),
+                When::Now,
+                "non-XeFG switch without XeFG chain must stay When::Now for {pick:?}"
+            );
+        }
+
+        // frame_generator: XeFG not installed -> all choices stay When::Now.
+        for pick in [None, Some("dlss"), Some("fsr"), Some("mvfg"), Some("ditto"), Some("xess")] {
+            let opt = make_opt("frame_generator", pick);
+            assert_eq!(opt.when_with(base_ctx), When::Now);
+        }
+
+        // hud_placement & hud_scale: inactive on non-ultrawide -> Start; active on native ultrawide -> Now.
+        let non_uw_ctx = super::DynamicWhenCtx { hud_native_available: false, ..base_ctx };
+        for key in ["hud_placement", "hud_scale"] {
+            let opt = make_opt(key, None);
+            assert!(
+                matches!(opt.when_with(non_uw_ctx), When::Start(_)),
+                "{key} must downgrade to When::Start when native ultrawide is inactive"
+            );
+            assert_eq!(opt.when_with(base_ctx), When::Now, "{key} is When::Now on native ultrawide");
+
+            let vhud_live = super::DynamicWhenCtx { hud_virtual: true, hud_live: true, ..non_uw_ctx };
+            let vhud_dead = super::DynamicWhenCtx { hud_virtual: true, hud_live: false, ..non_uw_ctx };
+            assert_eq!(opt.when_with(vhud_live), When::Reset);
+            assert!(matches!(opt.when_with(vhud_dead), When::Start(_)));
+        }
     }
 }

@@ -2684,6 +2684,7 @@ extern "C" fn first_person_select() {
 /// before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
+        larp_hle::firstperson::record_hook_other_build();
         tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
         return;
     };
@@ -2695,8 +2696,14 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
-        Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+        Ok(()) => {
+            larp_hle::firstperson::record_hook_placed();
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+        }
+        Err(e) => {
+            larp_hle::firstperson::record_hook_failed();
+            tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva);
+        }
     }
 }
 

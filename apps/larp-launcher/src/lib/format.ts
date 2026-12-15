@@ -106,9 +106,10 @@ export interface ResReadout {
  * Output: `resolution` setting (e.g. 1920x1080), else Series S 1920x1080 /
  * Series X 3840x2160. Render: upscaler mode factor (Native 1, Ultra Quality
  * 0.77, Quality 2/3, Balanced 0.58, Performance 0.5, Ultra Performance 1/3,
- * each side rounded to a multiple of 16); with the title's own upscaler
- * (`off`) the `scaling_mode` fraction is used. When render scale / mode is
- * unset or `default`, displays `Default (title automatic)` (M8).
+ * each side rounded to a multiple of 16); when `upscaler_mode` is unset,
+ * `default`, or `auto`, the layer's true default is Performance (0.5x).
+ * With the title's own upscaler (`off`), the `scaling_mode` fraction is used
+ * or `Game default` when unset/`default`.
  */
 export function computeResReadout(opts: {
   resolution: string | undefined;
@@ -143,6 +144,7 @@ export function computeResReadout(opts: {
     "ultra performance": 1 / 3,
   };
   let factor: number | null = null;
+  let autoPerfDefault = false;
   const upscaler = (opts.upscaler ?? "").trim().toLowerCase();
   const upscalerMode = (opts.upscalerMode ?? "").trim().toLowerCase();
   const scalingMode = (opts.scalingMode ?? "").trim().toLowerCase();
@@ -152,7 +154,10 @@ export function computeResReadout(opts: {
     if (sm) {
       factor = parseInt(sm[1], 10) / Math.max(1, parseInt(sm[2], 10));
     }
-  } else if (upscalerMode && upscalerMode !== "default" && modeFactors[upscalerMode] !== undefined) {
+  } else if (!upscalerMode || upscalerMode === "default" || upscalerMode === "auto") {
+    factor = modeFactors.performance;
+    autoPerfDefault = true;
+  } else if (modeFactors[upscalerMode] !== undefined) {
     factor = modeFactors[upscalerMode];
   }
 
@@ -163,19 +168,23 @@ export function computeResReadout(opts: {
       renderW: null,
       renderH: null,
       percent: null,
-      label: `Output ${outW} × ${outH} → Default (title automatic)`,
+      label:
+        upscaler === "off"
+          ? `Output ${outW} × ${outH} → Game default`
+          : `Output ${outW} × ${outH} → Auto`,
     };
   }
 
   const renderW = round16(outW * factor);
   const renderH = round16(outH * factor);
   const percent = Math.round((100 * renderW) / outW);
+  const suffix = autoPerfDefault ? ", Auto · Performance (0.5x)" : "";
   return {
     outW,
     outH,
     renderW,
     renderH,
     percent,
-    label: `Output ${outW} × ${outH} → Render ${renderW} × ${renderH} (${percent}%)`,
+    label: `Output ${outW} × ${outH} → Render ${renderW} × ${renderH} (${percent}%${suffix})`,
   };
 }

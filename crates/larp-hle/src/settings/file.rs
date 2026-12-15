@@ -2,7 +2,7 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use larp_game::settings::{Page, SETTINGS, Setting, When};
+use larp_game::settings::{Page, SETTINGS, Setting, When, is_unused_by_title};
 
 pub(super) struct File {
     lines: Vec<String>,
@@ -219,6 +219,10 @@ fn localize_start_reason(why: &str) -> &str {
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
+        "only active on native ultrawide output" => "setting.start_reason.hud_inactive",
+        "switching to or from Intel XeSS frame generation takes effect at the next start" => {
+            "setting.start_reason.xefg_swap_chain"
+        }
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -248,7 +252,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && !is_unused_by_title(s.key)) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
@@ -403,6 +407,8 @@ mod tests {
     /// under the default (English) catalog.
     #[test]
     fn mapped_start_reasons_keep_their_localised_text() {
+        let _lock = super::super::test_globals();
+        larp_core::i18n::set_language(Some("en"));
         let mapped = [
             ("the title makes its window and back buffers at this size once, at start", "setting.start_reason.resolution"),
             ("no hook of the condition of the settings manager's update", "setting.start_reason.no_update_hook"),
@@ -420,6 +426,8 @@ mod tests {
     /// text must be built from the catalog entry, like the mapped reasons.
     #[test]
     fn unmapped_start_reasons_have_locale_keys() {
+        let _lock = super::super::test_globals();
+        larp_core::i18n::set_language(Some("en"));
         for (why, key) in [
             (
                 "host GPU upload buffers are chosen once at device startup",
@@ -428,6 +436,14 @@ mod tests {
             (
                 "the experimental HUD frame reset is unavailable",
                 "setting.start_reason.hud_reset",
+            ),
+            (
+                "only active on native ultrawide output",
+                "setting.start_reason.hud_inactive",
+            ),
+            (
+                "switching to or from Intel XeSS frame generation takes effect at the next start",
+                "setting.start_reason.xefg_swap_chain",
             ),
         ] {
             assert!(
@@ -438,5 +454,37 @@ mod tests {
             let expected = larp_core::i18n::format("menu.effect.start", &[&larp_core::i18n::text(key)]);
             assert_eq!(out, expected);
         }
+    }
+
+    #[test]
+    fn fresh_default_text_omits_unused_by_title_keys_while_legacy_ini_still_parses() {
+        use larp_game::settings::UNUSED_BY_TITLE_KEYS;
+
+        let fresh = default_text();
+        let parsed = File::parse(&fresh);
+        let keys: Vec<&str> = parsed.entries().map(|e| e.key).collect();
+
+        for &dead in UNUSED_BY_TITLE_KEYS {
+            assert!(
+                !keys.contains(&dead),
+                "fresh settings.ini must omit dead key {dead}"
+            );
+            assert!(
+                !fresh.contains(&format!("{dead} =")),
+                "fresh settings.ini text must not emit {dead}"
+            );
+        }
+        // Live settings remain emitted with wire value "default".
+        assert!(keys.contains(&"upscaler"));
+        assert!(keys.contains(&"frame_rate"));
+        assert!(keys.contains(&"directional_shadow_quality"));
+
+        // Existing user INIs that still contain dead keys remain readable.
+        let legacy = File::parse("[untested]\ntexture_quality = high\nasync_compute_enabled = on\n");
+        let legacy_entries: Vec<(&str, &str)> = legacy.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(
+            legacy_entries,
+            [("texture_quality", "high"), ("async_compute_enabled", "on")]
+        );
     }
 }

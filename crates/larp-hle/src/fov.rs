@@ -15,7 +15,7 @@
 //! has zoomed in (none from [`ZOOM_VERTICAL`] down, a weapon's scope). A
 //! choice never narrows the title's view.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -159,6 +159,27 @@ unsafe extern "C" fn making_viewport(regs: *mut Regs) {
     }
 }
 
+/// Hook install outcome for menu status reporting.
+static PLACED: AtomicU8 = AtomicU8::new(PLACED_NOT_TRIED);
+const PLACED_NOT_TRIED: u8 = 0;
+const PLACED_YES: u8 = 1;
+const PLACED_OTHER_BUILD: u8 = 2;
+const PLACED_FAILED: u8 = 3;
+
+/// Status line for the four `fov_*` settings rows.
+pub fn status() -> String {
+    status_of(PLACED.load(Ordering::Relaxed)).to_owned()
+}
+
+fn status_of(placed: u8) -> &'static str {
+    match placed {
+        PLACED_YES => "active",
+        PLACED_OTHER_BUILD => "not for this game build (1.0.2.1 only)",
+        PLACED_FAILED => "hook failed (see the log)",
+        _ => "",
+    }
+}
+
 /// Redirects the call that makes the main viewport, if the image is build
 /// 1.0.2.1 (`blake3_hex`).
 ///
@@ -166,17 +187,22 @@ unsafe extern "C" fn making_viewport(regs: *mut Regs) {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        PLACED.store(PLACED_OTHER_BUILD, Ordering::Relaxed);
         tracing::warn!("field of view: not for this build, the FOV options do nothing");
         return;
     }
     // SAFETY: the caller's promise; the bytes are checked to be that call first.
     match unsafe { callhook::redirect_call(base + VIEWPORT_CALL_SITE, base + VIEWPORT_FROM_FRAME, making_viewport) } {
         Ok(()) => {
+            PLACED.store(PLACED_YES, Ordering::Relaxed);
             // SAFETY: the caller's image, of the build checked above.
             unsafe { vehicle::know_image(base) };
             tracing::info!("field of view: hook installed (F10, the four FOV rows)");
         }
-        Err(e) => tracing::warn!(error = %e, "field of view: not hooked, the FOV options do nothing"),
+        Err(e) => {
+            PLACED.store(PLACED_FAILED, Ordering::Relaxed);
+            tracing::warn!(error = %e, "field of view: not hooked, the FOV options do nothing");
+        }
     }
 }
 
@@ -229,5 +255,13 @@ mod tests {
         assert_eq!(view_of(true, Seat::AircraftPilot), FovView::FirstVehicle);
         let slots = [FovView::ThirdOnFoot, FovView::ThirdVehicle, FovView::FirstOnFoot, FovView::FirstVehicle].map(slot);
         assert_eq!(slots, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn status_reports_hook_install_outcomes() {
+        assert_eq!(status_of(PLACED_NOT_TRIED), "");
+        assert_eq!(status_of(PLACED_YES), "active");
+        assert!(status_of(PLACED_OTHER_BUILD).contains("1.0.2.1"));
+        assert!(status_of(PLACED_FAILED).contains("failed"));
     }
 }

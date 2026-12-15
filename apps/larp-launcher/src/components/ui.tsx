@@ -153,6 +153,7 @@ export function DiscreteSlider({
   ariaLabel,
   onChange,
   isDefault,
+  resetLabel = "Default",
   onResetDefault,
 }: {
   stops: SliderStop[];
@@ -161,6 +162,7 @@ export function DiscreteSlider({
   ariaLabel: string;
   onChange: (value: string) => void;
   isDefault?: boolean;
+  resetLabel?: string;
   onResetDefault?: () => void;
 }) {
   const exactIdx = stops.findIndex((s) => s.value === value);
@@ -235,10 +237,10 @@ export function DiscreteSlider({
           type="button"
           className="l-btn !px-2 !py-0.5 !min-h-[26px] text-[11px]"
           disabled={disabled}
-          title="Reset to default"
+          title={`Reset to ${resetLabel}`}
           onClick={onResetDefault}
         >
-          Default
+          {resetLabel}
         </button>
       )}
     </div>
@@ -428,6 +430,7 @@ export function RowShell({
 const VENDOR_LOCKS: Record<string, { vendor: GpuVendor; badge: string }> = {
   reflex: { vendor: "nvidia", badge: "NVIDIA only" },
   nvapi_cvv: { vendor: "nvidia", badge: "NVIDIA only" },
+  fg_backend: { vendor: "nvidia", badge: "NVIDIA only" },
   antilag2: { vendor: "amd", badge: "AMD only" },
 };
 
@@ -458,7 +461,7 @@ const START_ABOUT: Record<string, string> = {
     "Show performance and setup tips in the overlay. (Environment override LARP_NO_ADVISOR=1 is inverted and forces it off.)",
   stream_budget: "Maximum texture/asset streaming pool; leave uncapped unless tuning VRAM pressure.",
   card_budget: "Override GPU video-memory budget reported to the title.",
-  fg_backend: "Frame generation backend path used by DLSS/Streamline.",
+  fg_backend: "NVIDIA DLSS only. Pacing backend for DLSS generated frames: Built-in (NGX) or NVIDIA Streamline.",
   mfg_unlocker: "Enable multi-frame generation unlock on supported drivers.",
   display_mode: "Window presentation mode on launch.",
   stretch: "Stretch output to fill the display window.",
@@ -489,14 +492,14 @@ function formatChoiceLabel(text: string): string {
   if (low === "on") return "On";
   if (low === "boost") return "Boost";
   if (low === "full") return "Full";
-  if (low === "default") return "Default";
+  if (low === "default") return "Auto";
   if (low === "centered") return "Centered";
   if (low === "screen edges") return "Screen Edges";
   return text;
 }
 
 function formatSettingSliderLabel(key: string, value: string): string {
-  if (value === "" || value === "default") return "Default";
+  if (value === "" || value === "default") return "Auto";
   if (key === "hdr_paper_white" || key === "hdr_peak_nits") return `${value} nits`;
   if (key === "exposure") return `${value} EV`;
   if (key === "gamma") {
@@ -514,10 +517,10 @@ function formatStartChoiceLabel(
   t: (key: string) => string
 ): string {
   if (start.key === "stream_budget" && choice.value === "") {
-    return "Uncapped (default)";
+    return "Auto (uncapped)";
   }
   if (start.key === "card_budget" && choice.value === "") {
-    return "Auto (default)";
+    return "Auto";
   }
   const translated = t(choice.labelKey);
   if (translated !== choice.labelKey) return translated;
@@ -525,7 +528,7 @@ function formatStartChoiceLabel(
     const n = Number(choice.value);
     return Number.isFinite(n) ? (n > 0 ? `+${n} dB` : `${n} dB`) : choice.value;
   }
-  return choice.value || "(default)";
+  return choice.value || "Auto";
 }
 
 function canUseSegmented(options: SegOption[], key: string): boolean {
@@ -570,9 +573,14 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
   const rec = ctx.recommendedMap[setting.key];
   const recDiffers = rec !== undefined && rec !== current;
   const hasChoices = setting.choices.length > 0;
-  const defaultDisplayLabel = setting.defaultValue
-    ? `Default (${setting.defaultValue})`
-    : "Default";
+  const isLayerDefault = setting.defaultValue !== null;
+  const shortDefaultLabel = isLayerDefault ? "Auto" : "Game default";
+  const defaultDisplayLabel = isLayerDefault
+    ? setting.defaultValue && setting.defaultValue.toLowerCase() !== "auto"
+      ? `Auto (${setting.defaultValue})`
+      : "Auto"
+    : "Game default";
+  const controlDisabled = ctx.disabled || setting.noReader;
 
   const activeEnvVal =
     setting.env && setting.env.startsWith("LARP_") ? ctx.activeEnv[setting.env] : undefined;
@@ -592,7 +600,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
     if (!SLIDER_SETTING_KEYS.has(setting.key) || !hasChoices) return null;
     const base: SliderStop[] = [];
     if (!setting.choices.some((c) => c.text === "default")) {
-      base.push({ value: "default", label: "Default" });
+      base.push({ value: "default", label: shortDefaultLabel });
     }
     for (const c of setting.choices) {
       base.push({
@@ -601,7 +609,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
       });
     }
     return base;
-  }, [setting, hasChoices]);
+  }, [setting, hasChoices, shortDefaultLabel]);
 
   const segOptions = useMemo<SegOption[] | null>(() => {
     if (sliderStops || !hasChoices) return null;
@@ -620,6 +628,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
     segOptions.some((o) => o.value === setting.defaultValue)
       ? setting.defaultValue
       : current;
+  const recDisplay = !rec || rec === "default" ? shortDefaultLabel : rec;
 
   return (
     <RowShell
@@ -627,8 +636,8 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
       label={setting.label || humanizeKey(setting.key)}
       labelTitle={labelTitle}
       about={
-        setting.defaultValue
-          ? `${setting.about}${setting.about ? " " : ""}Default: ${setting.defaultValue}.`
+        setting.defaultValue && setting.defaultValue.toLowerCase() !== "auto"
+          ? `${setting.about}${setting.about ? " " : ""}Auto: ${setting.defaultValue}.`
           : setting.about
       }
       badge={
@@ -650,7 +659,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
         ) : undefined
       }
       modified={modified}
-      dimmed={vendorMismatch}
+      dimmed={vendorMismatch || setting.noReader}
       highlight={ctx.highlightKey === setting.key}
     >
       <WhenPill setting={setting} />
@@ -658,15 +667,15 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
         <span
           className="l-badge"
           style={{ color: "var(--danger)", borderColor: "var(--danger)" }}
-          title="The game doesn't read this setting"
+          title="The game doesn't read this setting; shown read-only if present in an existing INI"
         >
-          <Lock size={11} /> Unused by title
+          <Lock size={11} /> Unused by title (read-only)
         </span>
       )}
       {setting.env && activeEnvVal !== undefined && (
         <ActiveEnvPill envName={setting.env} activeValue={activeEnvVal} />
       )}
-      {recDiffers && (
+      {recDiffers && !setting.noReader && (
         <button
           type="button"
           className="l-badge"
@@ -674,22 +683,23 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
             color: "var(--accent-2)",
             borderColor: "var(--accent)",
             background: "transparent",
-            cursor: ctx.disabled ? "not-allowed" : "pointer",
+            cursor: controlDisabled ? "not-allowed" : "pointer",
           }}
-          disabled={ctx.disabled}
+          disabled={controlDisabled}
           onClick={() => void ctx.applyRecommendedKey(setting.key)}
-          title={`Recommended: ${rec || "default"} — click Apply`}
+          title={`Recommended: ${recDisplay} — click Apply`}
         >
-          Recommended: {rec || "default"} [Apply]
+          Recommended: {recDisplay} [Apply]
         </button>
       )}
       {sliderStops ? (
         <DiscreteSlider
           stops={sliderStops}
           value={effectiveSliderVal}
-          disabled={ctx.disabled}
+          disabled={controlDisabled}
           ariaLabel={setting.label}
           isDefault={effectiveSliderVal === "default"}
+          resetLabel={shortDefaultLabel}
           onResetDefault={() => void ctx.setSettingValue(setting, "default")}
           onChange={(v) => void ctx.setSettingValue(setting, v)}
         />
@@ -698,7 +708,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
           <SegmentedControl
             options={segOptions}
             value={effectiveSegVal}
-            disabled={ctx.disabled}
+            disabled={controlDisabled}
             ariaLabel={setting.label}
             onChange={(v) => void ctx.setSettingValue(setting, v)}
           />
@@ -706,11 +716,11 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
             <button
               type="button"
               className="l-btn !px-2 !py-0.5 !min-h-[26px] text-[11px]"
-              disabled={ctx.disabled}
+              disabled={controlDisabled}
               title={`Reset to ${defaultDisplayLabel}`}
               onClick={() => void ctx.setSettingValue(setting, "default")}
             >
-              Default
+              {shortDefaultLabel}
             </button>
           )}
         </div>
@@ -718,7 +728,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
         <select
           className="l-select min-w-[170px]"
           value={current}
-          disabled={ctx.disabled}
+          disabled={controlDisabled}
           aria-label={setting.label}
           onChange={(e) => void ctx.setSettingValue(setting, e.target.value)}
         >
@@ -739,7 +749,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
           className="l-input min-w-[200px] tnum"
           value={current === "default" ? "" : current}
           placeholder={defaultDisplayLabel}
-          disabled={ctx.disabled}
+          disabled={controlDisabled}
           aria-label={setting.label}
           onChange={(e) => void ctx.setSettingValue(setting, e.target.value || "default")}
         />
@@ -801,13 +811,39 @@ export function StartControl({ start }: { start: StartDto }) {
     return canUseSegmented(opts, start.key) ? opts : null;
   }, [sliderStops, start, ctx.t]);
 
+  const vendorLock = VENDOR_LOCKS[start.key];
+  const vendorMismatch =
+    !!vendorLock &&
+    !!ctx.hardware &&
+    ctx.hardware.vendor !== "unknown" &&
+    ctx.hardware.vendor !== vendorLock.vendor;
+
   return (
     <RowShell
       id={`start-${start.key}`}
       label={humanizeKey(start.key)}
       labelTitle={labelTitle}
       about={START_ABOUT[start.key]}
+      badge={
+        vendorLock ? (
+          <span
+            className="l-badge"
+            style={{
+              color: vendorMismatch ? "var(--text-faint)" : "var(--text-muted)",
+              borderColor: "var(--border-strong)",
+            }}
+            title={
+              vendorMismatch
+                ? `Requires an ${vendorLock.badge.replace(" only", "")} GPU (detected: ${ctx.hardware?.gpuName ?? ctx.hardware?.vendor})`
+                : vendorLock.badge
+            }
+          >
+            {vendorLock.badge}
+          </span>
+        ) : undefined
+      }
       modified={modified}
+      dimmed={vendorMismatch}
       highlight={ctx.highlightKey === start.key}
     >
       {isLarpEnv && start.first && activeEnvVal !== undefined && (

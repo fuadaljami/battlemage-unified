@@ -1754,10 +1754,6 @@ fn view(s: &mut State) -> View {
                         }
                     }
                 };
-                if opt.env.is_none() {
-                    let key = if layer { "look.default.layer" } else { "look.default.title" };
-                    notes.push(format!("\t{}", t(key)));
-                }
                 if s.manager.is_none() && opt.def.target.in_block() {
                     notes.push(t("menu.status.no_hooks").to_owned());
                 }
@@ -3747,7 +3743,7 @@ mod tests {
             help_text: "Some help text that wraps cleanly inside the right inspector card.".into(),
             effect: EffectBadge { label: "Immediately".into(), tone: EffectTone::Now },
             current_value: Some("High".into()),
-            default_value: Some("Default (Game)".into()),
+            default_value: Some("Game default".into()),
             selected_modified: true,
             options: vec![("Low".into(), false), ("High".into(), true)],
             choosing: None,

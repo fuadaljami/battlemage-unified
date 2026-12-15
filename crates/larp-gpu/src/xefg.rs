@@ -344,7 +344,7 @@ impl UiMode {
 }
 
 /// Intel's swap chain presents in this run. Lock-free.
-pub(crate) fn presents() -> bool {
+pub fn presents() -> bool {
     ACTIVE_UI_MODE.presents()
 }
 

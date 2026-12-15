@@ -25,7 +25,7 @@
 //! watched in game with their rows off, which their rows say.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use larp_loader::callhook::{self, Regs};
 
@@ -224,6 +224,27 @@ unsafe extern "C" fn built(_rax: u64, back_to: *mut u64) {
     });
 }
 
+/// Hook install outcome for menu status reporting.
+static PLACED: AtomicU8 = AtomicU8::new(PLACED_NOT_TRIED);
+const PLACED_NOT_TRIED: u8 = 0;
+const PLACED_YES: u8 = 1;
+const PLACED_OTHER_BUILD: u8 = 2;
+const PLACED_FAILED: u8 = 3;
+
+/// Status line for the `vignette`, `film_grain`, and `lens_flares` rows.
+pub fn status() -> String {
+    status_of(PLACED.load(Ordering::Relaxed)).to_owned()
+}
+
+fn status_of(placed: u8) -> &'static str {
+    match placed {
+        PLACED_YES => "active",
+        PLACED_OTHER_BUILD => "not for this game build (1.0.2.1 only)",
+        PLACED_FAILED => "hook failed (see the log)",
+        _ => "",
+    }
+}
+
 /// Redirects the call that builds the post-processing settings, if the image
 /// is build 1.0.2.1 (`blake3_hex`).
 ///
@@ -231,12 +252,14 @@ unsafe extern "C" fn built(_rax: u64, back_to: *mut u64) {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        PLACED.store(PLACED_OTHER_BUILD, Ordering::Relaxed);
         tracing::warn!("screen effects: not for this build, the vignette, film grain and lens flares options do nothing");
         return;
     }
     let stub = match callhook::after_stub(built) {
         Ok(stub) => stub,
         Err(e) => {
+            PLACED.store(PLACED_FAILED, Ordering::Relaxed);
             tracing::warn!(error = %e, "screen effects: no return stub, the vignette, film grain and lens flares options do nothing");
             return;
         }
@@ -245,8 +268,14 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     RETURN_STUB.store(stub, Ordering::Release);
     // SAFETY: the caller's promise; the bytes are checked to be that call first.
     match unsafe { callhook::redirect_call(base + BUILD_CALL_SITE, base + BUILDER, building) } {
-        Ok(()) => tracing::info!("screen effects: hook installed (F10: vignette, film grain, lens flares)"),
-        Err(e) => tracing::warn!(error = %e, "screen effects: not hooked, the vignette, film grain and lens flares options do nothing"),
+        Ok(()) => {
+            PLACED.store(PLACED_YES, Ordering::Relaxed);
+            tracing::info!("screen effects: hook installed (F10: vignette, film grain, lens flares)");
+        }
+        Err(e) => {
+            PLACED.store(PLACED_FAILED, Ordering::Relaxed);
+            tracing::warn!(error = %e, "screen effects: not hooked, the vignette, film grain and lens flares options do nothing");
+        }
     }
 }
 
@@ -355,5 +384,13 @@ mod tests {
         // SAFETY: as above.
         unsafe { restore_vignettes(table.as_mut_ptr(), &were) };
         assert_eq!(table, before);
+    }
+
+    #[test]
+    fn status_reports_hook_install_outcomes() {
+        assert_eq!(status_of(PLACED_NOT_TRIED), "");
+        assert_eq!(status_of(PLACED_YES), "active");
+        assert!(status_of(PLACED_OTHER_BUILD).contains("1.0.2.1"));
+        assert!(status_of(PLACED_FAILED).contains("failed"));
     }
 }

@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use larp_game::settings::{SETTINGS, When};
+use larp_game::settings::{SETTINGS, When, is_unused_by_title};
 
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Profile};
 
@@ -85,6 +85,9 @@ fn not_kept(key: &str) -> bool {
 pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     let mut out = Vec::new();
     for o in &s.opts {
+        if is_unused_by_title(o.def.key) {
+            continue;
+        }
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
@@ -1014,5 +1017,45 @@ mod tests {
         }
         // A path that fits in columns is left whole.
         assert_eq!(shorten_tail(r"C:\张伟\a.ini", 13), r"C:\张伟\a.ini");
+    }
+
+    #[test]
+    fn snapshot_omits_unused_by_title_keys() {
+        use larp_game::settings::UNUSED_BY_TITLE_KEYS;
+
+        let s = State {
+            path: PathBuf::new(),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::super::Opt {
+                    def,
+                    wanted: if is_unused_by_title(def.key) { Some(0) } else { None },
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let exported = snapshot(&s);
+        let settings_keys: Vec<&str> = exported
+            .iter()
+            .filter(|e| e.section == SETTINGS_SECTION)
+            .map(|e| e.key.as_str())
+            .collect();
+
+        for &dead in UNUSED_BY_TITLE_KEYS {
+            assert!(
+                !settings_keys.contains(&dead),
+                "share export must omit dead key {dead}"
+            );
+        }
+        assert!(settings_keys.contains(&"upscaler"));
+        assert!(settings_keys.contains(&"gamma"));
     }
 }

@@ -399,11 +399,19 @@ export default function GraphicsPage() {
       >
         <div className="tnum text-xl font-bold">{readout.label}</div>
         <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
-          {upValue === "off"
-            ? `Active scaler: title's own upscaler (scaling_mode ${ctx.currentValue("scaling_mode") ?? "default"})`
-            : upValue === "" || upValue === "default"
-              ? `Active scaler: Default (layer automatic) · ${ctx.currentValue("upscaler_mode") ?? "Default (title automatic)"}`
-              : `Active scaler: ${ctx.currentValue("upscaler")} · ${ctx.currentValue("upscaler_mode") ?? "Default (title automatic)"}`}
+          {(() => {
+            if (upValue === "off") {
+              const sm = ctx.currentValue("scaling_mode");
+              return `Active scaler: Game default upscaler (scaling mode: ${!sm || sm === "default" ? "Game default" : sm})`;
+            }
+            const um = ctx.currentValue("upscaler_mode");
+            const modeText = !um || um === "default" || um === "auto" ? "Auto · Performance (0.5x)" : um;
+            const scalerText =
+              upValue === "" || upValue === "default"
+                ? "Auto (by GPU)"
+                : ctx.currentValue("upscaler");
+            return `Active scaler: ${scalerText} · ${modeText}`;
+          })()}
         </p>
         {needsSdkNotice && (
           <p className="text-sm mt-2 flex items-center gap-2 flex-wrap" style={{ color: sdkMissing ? "var(--warn)" : "var(--ok)" }}>
@@ -561,7 +569,7 @@ export default function GraphicsPage() {
                     checked={showUnused}
                     onChange={(e) => setShowUnused(e.target.checked)}
                   />
-                  <span>Show unused engine fields ({unusedSettings.length} hidden — no active effect in title)</span>
+                  <span>Show unused engine fields ({unusedSettings.length} hidden — read-only, no active effect in title)</span>
                 </label>
                 {showUnused && (
                   <div className="mt-2">

@@ -26,6 +26,15 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Runtime HDR10 probe / swap-chain state for menu status reporting.
+static HDR_STATE: AtomicU8 = AtomicU8::new(STATE_UNINITIALIZED);
+const STATE_UNINITIALIZED: u8 = 0;
+const STATE_OFF: u8 = 1;
+const STATE_ACTIVE: u8 = 2;
+const STATE_NO_DXGI_OUTPUT: u8 = 3;
+const STATE_DISPLAY_SDR: u8 = 4;
+const STATE_SDR_FORMAT: u8 = 5;
+const STATE_SET_CS_FAILED: u8 = 6;
 
 /// What the settings ask of HDR10 output: 0 nothing, 1 off, 2 on.
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
@@ -127,8 +136,10 @@ fn asked_on(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, env_max_nits, env_paper_white,
-        hdr_wanted, nits_wanted,
+        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, STATE_ACTIVE, STATE_DISPLAY_SDR,
+        STATE_NO_DXGI_OUTPUT, STATE_OFF, STATE_SDR_FORMAT, STATE_SET_CS_FAILED, ask_hdr,
+        asked_bits, asked_nits, asked_on, env_max_nits, env_paper_white, hdr_wanted, nits_wanted,
+        status_of, sub_status_of,
     };
     use std::sync::atomic::Ordering;
 
@@ -212,6 +223,22 @@ mod tests {
             assert!(!asked_on(v), "{v:?} does not");
         }
     }
+
+    #[test]
+    fn hdr_status_reports_active_next_start_and_sdr_fallbacks() {
+        assert_eq!(status_of(STATE_ACTIVE, true), "HDR10 active");
+        assert_eq!(status_of(STATE_ACTIVE, false), "HDR10 active (off from next start)");
+        assert!(status_of(STATE_DISPLAY_SDR, true).contains("Windows HDR is off"));
+        assert!(status_of(STATE_SDR_FORMAT, true).contains("10-bit"));
+        assert!(status_of(STATE_NO_DXGI_OUTPUT, true).contains("DXGI"));
+        assert!(status_of(STATE_SET_CS_FAILED, true).contains("SetColorSpace1"));
+        assert_eq!(status_of(STATE_OFF, true), "SDR this run (HDR10 from next start)");
+        assert_eq!(status_of(STATE_OFF, false), "");
+
+        assert_eq!(sub_status_of(STATE_ACTIVE, true), "HDR10 active");
+        assert_eq!(sub_status_of(STATE_OFF, false), "inactive: HDR10 is off");
+        assert!(sub_status_of(STATE_DISPLAY_SDR, true).contains("Windows HDR is off"));
+    }
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
@@ -252,15 +279,51 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     }
 }
 
+/// Status line for the `hdr` settings row.
+pub fn status() -> String {
+    status_of(HDR_STATE.load(Ordering::Relaxed), hdr_enabled()).to_owned()
+}
+
+/// Status line for HDR sub-settings (`hdr_paper_white`, `hdr_peak_nits`).
+pub fn sub_status() -> String {
+    sub_status_of(HDR_STATE.load(Ordering::Relaxed), hdr_enabled()).to_owned()
+}
+
+fn status_of(state: u8, wanted: bool) -> &'static str {
+    match (state, wanted) {
+        (STATE_ACTIVE, true) => "HDR10 active",
+        (STATE_ACTIVE, false) => "HDR10 active (off from next start)",
+        (STATE_NO_DXGI_OUTPUT, _) => "SDR fallback: could not query DXGI output",
+        (STATE_DISPLAY_SDR, _) => "SDR fallback: Windows HDR is off on display 0",
+        (STATE_SDR_FORMAT, _) => "SDR fallback: back buffer is not 10-bit",
+        (STATE_SET_CS_FAILED, _) => "SDR fallback: SetColorSpace1(HDR10) failed",
+        (STATE_OFF, true) => "SDR this run (HDR10 from next start)",
+        (STATE_UNINITIALIZED, true) => "HDR10 from next start",
+        _ => "",
+    }
+}
+
+fn sub_status_of(state: u8, wanted: bool) -> &'static str {
+    match state {
+        STATE_ACTIVE => "HDR10 active",
+        STATE_NO_DXGI_OUTPUT | STATE_DISPLAY_SDR | STATE_SDR_FORMAT | STATE_SET_CS_FAILED => {
+            status_of(state, wanted)
+        }
+        _ => "inactive: HDR10 is off",
+    }
+}
+
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
 /// `LARP_HDR=1` and the Windows display is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
     static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     *INFO.get_or_init(|| {
         if !hdr_enabled() {
+            HDR_STATE.store(STATE_OFF, Ordering::Relaxed);
             return None;
         }
         let Some(d) = output_desc() else {
+            HDR_STATE.store(STATE_NO_DXGI_OUTPUT, Ordering::Relaxed);
             tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
             return None;
         };
@@ -273,6 +336,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             "HDR display output queried via DXGI"
         );
         if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+            HDR_STATE.store(STATE_DISPLAY_SDR, Ordering::Relaxed);
             tracing::warn!(
                 color_space = d.ColorSpace.0,
                 "HDR: Windows display is not in HDR mode; falling back to SDR"
@@ -307,7 +371,8 @@ pub fn display_info() -> Option<[f32; 3]> {
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let has_info = display_info().is_some();
+    let want_hdr = has_info && format == DXGI_FORMAT_R10G10B10A2_UNORM;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     } else {
@@ -315,6 +380,16 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     };
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
+    if has_info {
+        let next_state = if format != DXGI_FORMAT_R10G10B10A2_UNORM {
+            STATE_SDR_FORMAT
+        } else if ok {
+            STATE_ACTIVE
+        } else {
+            STATE_SET_CS_FAILED
+        };
+        HDR_STATE.store(next_state, Ordering::Relaxed);
+    }
     if want_hdr {
         if ok {
             tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
