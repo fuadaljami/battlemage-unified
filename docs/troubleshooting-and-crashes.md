@@ -106,10 +106,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The title's render-target alias pool is full: the render targets it needs at one step (`rax`) are more than the pool larp gives it (`rcx`, 2 GiB in v1.3.0 and v1.3.1-rc.2). Seen on Series X at `3840x2160` with `upscaler_mode = native` and every `[untested]` quality option at `ultra`.
 - **Fix:** Fixed on the v1.3.1 release line from v1.3.1-rc.3: the pool is now as large as the title can count (4 GiB less 64 KiB; addresses only, no memory). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the `[untested]` quality options in `settings.ini` back to `default`.
 
-### `+0x2219650` — Crashes During Boot Screens on Series S
-- **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
-- **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
-- **Fix:** Open `Larp\data\7952987A\settings.ini` and change `upscaler_mode` to `quality` or `performance`, or use `series-x.cmd`.
+### `+0x2219650` — Crashes During Boot Screens (Series S DLAA or Low Streaming Pool Budget)
+- **Registers (`rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`):** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
+  - **Fix:** Open `Larp\data\7952987A\settings.ini` and change `upscaler_mode` to `quality` or `performance`, or use `series-x.cmd`.
+- **Registers (`rdx = rdi = 0x3fa`, `r8 = rsi = 0x10`):** The title's streaming pool budget was lowered far too low during graphics init (commonly on an integrated/UMA GPU such as Intel Arc 130V/140V or AMD Radeon 780M when an older build sized the auto budget from a tiny dedicated VRAM reservation instead of the WDDM local budget, or from an overly low manual `stream_budget`).
+  - **Fix:** Update to a build with UMA WDDM budget sizing, or set `stream_budget = 4000` (at least `2000`) in `data\7952987A\menu_style.ini` / `--stream-budget 4000`.
 
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
 - **Exact Cause:** Package mount failure — `appdata0.rpf` is missing, corrupted, renamed (e.g. `appdata0 (1).rpf`), or `game_scarlett_master.exe` is in a parent folder above the `.rpf` files.

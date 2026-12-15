@@ -393,6 +393,8 @@ export interface HardwareInfo {
   vendorId: number;
   deviceId: number;
   vramMb: number;
+  isUma?: boolean;
+  localBudgetMb?: number;
   driverVersion: string;
   rebarStatus: string;
   logicalCores: number;

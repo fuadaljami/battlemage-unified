@@ -903,12 +903,34 @@ enum VramTier {
     High,
 }
 
+fn is_uma_adapter(hw: &HardwareInfo) -> bool {
+    hw.is_uma
+        || (hw.vram_mb > 0
+            && hw.vram_mb < 1024
+            && (hw.local_budget_mb > hw.vram_mb.saturating_mul(2) || hw.total_ram_mb >= 8192))
+}
+
+fn effective_vram_mb(hw: &HardwareInfo) -> u64 {
+    if is_uma_adapter(hw) {
+        if hw.local_budget_mb > 0 {
+            hw.local_budget_mb
+        } else if hw.total_ram_mb > 0 {
+            hw.total_ram_mb / 2
+        } else {
+            0
+        }
+    } else {
+        hw.vram_mb
+    }
+}
+
 fn vram_tier(hw: &HardwareInfo) -> VramTier {
-    if hw.vram_mb == 0 {
+    let mem_mb = effective_vram_mb(hw);
+    if mem_mb == 0 {
         VramTier::Vram8GbOrUnknown
-    } else if hw.vram_mb <= 6656 {
+    } else if mem_mb <= 6656 {
         VramTier::Vram6Gb
-    } else if hw.vram_mb <= 9216 {
+    } else if mem_mb <= 9216 {
         VramTier::Vram8GbOrUnknown
     } else {
         VramTier::High
@@ -986,7 +1008,22 @@ pub fn compute_preset_patch(
 
     match id {
         PresetId::Recommended => {
-            if hw.vendor == GpuVendor::Intel && hw.vram_mb >= 9_500 {
+            if is_uma_adapter(hw) {
+                // Integrated / UMA GPU (e.g. Intel Arc 130V/140V, Radeon 780M):
+                // never tier a 128 MB BIOS reservation as a 6 GB discrete card, and do not
+                // clear `stream_budget` to auto (preserves user overrides on UMA).
+                apply_shared_quality_tier(&mut patch, "low");
+                if hw.vendor == GpuVendor::Intel {
+                    patch
+                        .settings
+                        .insert("global_illumination_quality".into(), "medium".into());
+                }
+                patch.menu.insert("console".into(), "series-s".into());
+                patch.settings.insert("texture_detail".into(), tex_detail.into());
+                patch.settings.insert("upscaler".into(), upscaler.into());
+                patch.settings.insert("upscaler_mode".into(), "balanced".into());
+                patch.settings.insert("frame_generation".into(), "off".into());
+            } else if hw.vendor == GpuVendor::Intel && hw.vram_mb >= 9_500 {
                 // Intel Arc >= 9.5 GiB (B570 10 GB / B580 12 GB): shared Low base (keeps
                 // rt_dynamic_shadows=off and low grass/tessellation/trees to avoid 10k-draw stalls)
                 // + Series-S-stable Medium lighting/GI/shadows/volumetrics/water/hair tiers
@@ -1161,6 +1198,8 @@ mod tests {
             },
             device_id: 0x1234,
             vram_mb,
+            is_uma: false,
+            local_budget_mb: 0,
             driver_version: "1.0".into(),
             rebar_status: "on".into(),
             logical_cores: 16,
@@ -1674,5 +1713,44 @@ mod tests {
         assert!(err.contains("locked"));
         assert!(!settings_path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uma_igpu_128mb_is_not_tiered_as_6gb_or_cleared_to_auto_stream_budget() {
+        let mut uma = mock_hw(GpuVendor::Intel, 128);
+        uma.gpu_name = Some("Intel(R) Arc(TM) 130V GPU".into());
+        uma.is_uma = true;
+        uma.local_budget_mb = 8382;
+        uma.total_ram_mb = 16384;
+
+        assert_eq!(vram_tier(&uma), VramTier::Vram8GbOrUnknown);
+        assert_eq!(safe_texture_detail(&uma), "1 level down");
+
+        let patch = compute_preset_patch(PresetId::Recommended, &uma, true, false);
+        assert_eq!(
+            patch.settings.get("global_illumination_quality").map(String::as_str),
+            Some("medium")
+        );
+        assert_eq!(
+            patch.settings.get("texture_detail").map(String::as_str),
+            Some("1 level down")
+        );
+        assert_eq!(patch.settings.get("upscaler").map(String::as_str), Some("xess"));
+        assert_eq!(patch.settings.get("upscaler_mode").map(String::as_str), Some("balanced"));
+        assert_eq!(patch.settings.get("frame_generation").map(String::as_str), Some("off"));
+        assert_eq!(patch.menu.get("console").map(String::as_str), Some("series-s"));
+        assert!(
+            !patch.menu.contains_key("stream_budget"),
+            "Recommended on UMA must not clear stream_budget back to auto"
+        );
+
+        // Even if D3D12 UMA probe failed, a 128 MB iGPU on a 16 GB system is still treated as UMA.
+        let mut uma_fallback = mock_hw(GpuVendor::Intel, 128);
+        uma_fallback.is_uma = false;
+        uma_fallback.local_budget_mb = 0;
+        uma_fallback.total_ram_mb = 16384;
+        assert_eq!(vram_tier(&uma_fallback), VramTier::Vram8GbOrUnknown);
+        let fallback_patch = compute_preset_patch(PresetId::Recommended, &uma_fallback, true, false);
+        assert!(!fallback_patch.menu.contains_key("stream_budget"));
     }
 }

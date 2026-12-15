@@ -37,6 +37,10 @@ pub struct HardwareInfo {
     pub vendor_id: u32,
     pub device_id: u32,
     pub vram_mb: u64,
+    #[serde(default)]
+    pub is_uma: bool,
+    #[serde(default)]
+    pub local_budget_mb: u64,
     pub driver_version: String,
     pub rebar_status: String,
     pub logical_cores: usize,
@@ -146,7 +150,8 @@ pub fn detect_hardware() -> HardwareInfo {
     use windows::Wdk::System::SystemServices::RtlGetVersion;
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-        IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1,
+        IDXGIAdapter3, IDXGIFactory1, IDXGIFactory6,
     };
     use windows::Win32::System::SystemInformation::{
         GlobalMemoryStatusEx, MEMORYSTATUSEX, OSVERSIONINFOW,
@@ -176,7 +181,7 @@ pub fn detect_hardware() -> HardwareInfo {
         })
     };
 
-    let (gpu_name, vendor_id, device_id, vram_mb) = match &primary_adapter {
+    let (gpu_name, vendor_id, device_id, vram_mb, shared_mb) = match &primary_adapter {
         Some((_, desc)) => {
             let name = String::from_utf16_lossy(&desc.Description)
                 .trim_end_matches('\0')
@@ -187,14 +192,31 @@ pub fn detect_hardware() -> HardwareInfo {
                 desc.VendorId,
                 desc.DeviceId,
                 (desc.DedicatedVideoMemory as u64) / (1024 * 1024),
+                (desc.SharedSystemMemory as u64) / (1024 * 1024),
             )
         }
-        None => (None, 0, 0, 0),
+        None => (None, 0, 0, 0, 0),
     };
 
-    let rebar_status = primary_adapter
+    let (rebar_status, is_uma) = primary_adapter.as_ref().map_or_else(
+        || ("Unknown".to_owned(), false),
+        |(adapter, _)| probe_d3d12_adapter_caps(adapter),
+    );
+
+    let local_budget_mb = primary_adapter
         .as_ref()
-        .map_or_else(|| "Unknown".to_owned(), |(adapter, _)| probe_rebar_status(adapter));
+        .and_then(|(adapter, _)| {
+            let adapter3 = adapter.cast::<IDXGIAdapter3>().ok()?;
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: plain DXGI local memory budget query on live adapter.
+            unsafe {
+                adapter3
+                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                    .ok()?;
+            }
+            Some(info.Budget / (1024 * 1024))
+        })
+        .unwrap_or(if is_uma { shared_mb } else { 0 });
 
     let driver_version = query_gpu_driver_version(vendor_id, device_id)
         .unwrap_or_else(|| "unknown".to_owned());
@@ -236,6 +258,8 @@ pub fn detect_hardware() -> HardwareInfo {
         vendor_id,
         device_id,
         vram_mb,
+        is_uma,
+        local_budget_mb,
         driver_version,
         rebar_status,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
@@ -245,16 +269,18 @@ pub fn detect_hardware() -> HardwareInfo {
     }
 }
 
-/// Probes Resizable BAR support via `D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported`
-/// on the given DXGI adapter using raw `D3D12CreateDevice` + COM vtable calls so no extra
-/// `windows` crate features are required.
+/// Probes Resizable BAR (`D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported`) and UMA
+/// (`D3D12_FEATURE_ARCHITECTURE1::UMA`) on the given DXGI adapter using raw `D3D12CreateDevice`
+/// + COM vtable calls so no extra `windows` crate features are required.
 #[cfg(windows)]
-fn probe_rebar_status(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> String {
+fn probe_d3d12_adapter_caps(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> (String, bool) {
     use std::ffi::c_void;
     use windows::core::{GUID, Interface};
 
     const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
-    // Verified against Windows SDK `um/d3d12.h`: `D3D12_FEATURE_D3D12_OPTIONS16 = 45`.
+    // Verified against Windows SDK `um/d3d12.h`:
+    // `D3D12_FEATURE_ARCHITECTURE1 = 16`, `D3D12_FEATURE_D3D12_OPTIONS16 = 45`.
+    const D3D12_FEATURE_ARCHITECTURE1: u32 = 16;
     const D3D12_FEATURE_D3D12_OPTIONS16: u32 = 45;
     const IID_ID3D12_DEVICE: GUID = GUID::from_values(
         0x1898_19f1,
@@ -270,6 +296,16 @@ fn probe_rebar_status(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -
     //               12 CreateCommandList, 13 CheckFeatureSupport
     const VTABLE_RELEASE: usize = 2;
     const VTABLE_CHECK_FEATURE_SUPPORT: usize = 13;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct D3D12FeatureDataArchitecture1 {
+        node_index: u32,
+        tile_based_renderer: i32,
+        uma: i32,
+        cache_coherent_uma: i32,
+        isolated_mmu: i32,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -309,19 +345,25 @@ fn probe_rebar_status(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -
         )
     };
     if hr < 0 || device.is_null() {
-        return "Unknown".to_owned();
+        return ("Unknown".to_owned(), false);
     }
 
+    let mut arch = D3D12FeatureDataArchitecture1::default();
     let mut options = D3D12FeatureDataOptions16::default();
     // SAFETY: `device` is a non-null `ID3D12Device` COM pointer whose first word is its vtable.
     // Slots 13 (`CheckFeatureSupport`) and 2 (`Release`) match `ID3D12DeviceVtbl` in `d3d12.h`,
-    // `options` is an 8-byte `D3D12_FEATURE_DATA_D3D12_OPTIONS16` buffer, and `device` is always
-    // released before returning.
-    let check_hr = unsafe {
+    // the buffers match their D3D12 feature structs, and `device` is always released before returning.
+    let (arch_hr, opt_hr) = unsafe {
         let vtable = *(device as *const *const *const c_void);
         let check_fn: CheckFeatureSupportFn =
             std::mem::transmute(*vtable.add(VTABLE_CHECK_FEATURE_SUPPORT));
-        let res = check_fn(
+        let a_res = check_fn(
+            device,
+            D3D12_FEATURE_ARCHITECTURE1,
+            std::ptr::from_mut(&mut arch).cast::<c_void>(),
+            std::mem::size_of::<D3D12FeatureDataArchitecture1>() as u32,
+        );
+        let o_res = check_fn(
             device,
             D3D12_FEATURE_D3D12_OPTIONS16,
             std::ptr::from_mut(&mut options).cast::<c_void>(),
@@ -329,16 +371,18 @@ fn probe_rebar_status(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -
         );
         let release_fn: ReleaseFn = std::mem::transmute(*vtable.add(VTABLE_RELEASE));
         release_fn(device);
-        res
+        (a_res, o_res)
     };
 
-    if check_hr < 0 {
+    let rebar = if opt_hr < 0 {
         "Unknown".to_owned()
     } else if options.gpu_upload_heap_supported != 0 {
         "Enabled".to_owned()
     } else {
         "Disabled".to_owned()
-    }
+    };
+    let is_uma = arch_hr >= 0 && arch.uma != 0;
+    (rebar, is_uma)
 }
 
 #[cfg(not(windows))]
@@ -349,6 +393,8 @@ pub fn detect_hardware() -> HardwareInfo {
         vendor_id: 0,
         device_id: 0,
         vram_mb: 0,
+        is_uma: false,
+        local_budget_mb: 0,
         driver_version: "unknown".to_owned(),
         rebar_status: "Unknown".to_owned(),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
@@ -857,6 +903,10 @@ pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
 
     // 1. GPU check
     let gpu_detail = match &hw.gpu_name {
+        Some(name) if hw.is_uma && hw.local_budget_mb > 0 => format!(
+            "{name} ({} MB dedicated / {} MB UMA budget, driver {}, PCI {:04X}:{:04X})",
+            hw.vram_mb, hw.local_budget_mb, hw.driver_version, hw.vendor_id, hw.device_id
+        ),
         Some(name) => format!(
             "{name} ({} MB VRAM, driver {}, PCI {:04X}:{:04X})",
             hw.vram_mb, hw.driver_version, hw.vendor_id, hw.device_id
@@ -1950,6 +2000,8 @@ mod tests {
                 vendor_id: 0x8086,
                 device_id: 0xE20B,
                 vram_mb: 12288,
+                is_uma: false,
+                local_budget_mb: 11500,
                 driver_version: "32.0.101.9175".into(),
                 rebar_status: "Enabled".into(),
                 logical_cores: 16,

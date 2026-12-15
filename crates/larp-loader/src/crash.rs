@@ -579,7 +579,17 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     // Said right under the address, where it is read first, and before the
     // frames: a fault while unwinding must not lose it.
-    if to_file && let Some(lines) = known_end_lines(at) {
+    if to_file
+        && let Some(lines) = known_end_lines(
+            at,
+            crate::hooks::CrashRegs {
+                rdx: context.Rdx,
+                rdi: context.Rdi,
+                r8: context.R8,
+                rsi: context.Rsi,
+            },
+        )
+    {
         for l in lines {
             line(l);
         }
@@ -967,9 +977,9 @@ fn module_and_offset(address: usize) -> Option<(String, usize)> {
 /// For an end of the title whose cause is known (`hooks::known_end`), the
 /// report's lines that say it, for the user who reads the address and would
 /// otherwise look it up in the troubleshooting page.
-fn known_end_lines(at: usize) -> Option<[String; 2]> {
+fn known_end_lines(at: usize, regs: crate::hooks::CrashRegs) -> Option<[String; 2]> {
     let (image, rva) = module_and_offset(at)?;
-    let end = crate::hooks::known_end(&image, rva)?;
+    let end = crate::hooks::known_end(&image, rva, regs)?;
     Some([
         format!("  known cause: {}", end.cause),
         format!(
