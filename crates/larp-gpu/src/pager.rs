@@ -247,10 +247,14 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// the title's pool budget.
 const AUTO_STREAM_BUDGET_GATE: u64 = 10 << 30;
 
-/// Minimum automatic streaming pool budget (1.5 GiB). Prevents starving the
-/// title's graphics init (`+0x2219650`) on UMA adapters or under transient
-/// memory pressure.
+/// Minimum automatic streaming pool budget on discrete cards (1.5 GiB).
 const AUTO_STREAM_BUDGET_FLOOR: u64 = 1536 << 20;
+
+/// Minimum automatic streaming pool budget on UMA / iGPU adapters (2400 MiB,
+/// matching upstream's UMA floor to stay above the `+0x2219650` init breakpoint
+/// and `+0x2279daa` prestream deadlock while staying below full 3977 MiB to
+/// avoid mip-heap `E_OUTOFMEMORY` on 16 GB shared-memory systems).
+const UMA_STREAM_BUDGET_FLOOR: u64 = 2400 << 20;
 
 /// The pool budget to lower the title's to: the launch's own where it asked
 /// for one, else — on a UMA adapter whose WDDM local budget is under 10 GiB,
@@ -275,7 +279,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64, is_uma: bo
         if process_budget == 0 || process_budget >= AUTO_STREAM_BUDGET_GATE {
             return 0;
         }
-        return (process_budget / 3).max(AUTO_STREAM_BUDGET_FLOOR) & !0xFFFF;
+        return (process_budget / 3).max(UMA_STREAM_BUDGET_FLOOR) & !0xFFFF;
     }
     if physical == 0 || physical >= AUTO_STREAM_BUDGET_GATE || process_budget == 0 {
         return 0;
@@ -1727,8 +1731,8 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 128 * MIB, true), 0);
         // UMA with unknown WDDM budget: leaves title's own budget.
         assert_eq!(auto_stream_budget(0, 0, 128 * MIB, true), 0);
-        // UMA under heavy pressure: clamped to AUTO_STREAM_BUDGET_FLOOR (never 42 MiB).
-        assert_eq!(auto_stream_budget(0, 3 << 30, 128 * MIB, true), AUTO_STREAM_BUDGET_FLOOR);
+        // UMA under heavy pressure: clamped to UMA_STREAM_BUDGET_FLOOR (2400 MiB, never 42 MiB).
+        assert_eq!(auto_stream_budget(0, 3 << 30, 128 * MIB, true), UMA_STREAM_BUDGET_FLOOR);
         // Defensive fallback if UMA query fails on a 128 MiB iGPU with 8382 MiB WDDM budget.
         assert_eq!(
             auto_stream_budget(0, 8382 * MIB, 128 * MIB, false),
