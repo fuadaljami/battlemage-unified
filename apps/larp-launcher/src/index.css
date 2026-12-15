@@ -263,6 +263,27 @@ input[type="checkbox"] {
   animation: l-warm-slide 1.25s ease-in-out infinite;
 }
 
+@keyframes l-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.l-pulse {
+  animation: l-pulse 1.35s ease-in-out infinite;
+}
+
+.l-skeleton {
+  display: block;
+  border-radius: 4px;
+  background: var(--bg-hover);
+  animation: l-pulse 1.35s ease-in-out infinite;
+}
+
 [data-theme="high-contrast"] :focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 2px;

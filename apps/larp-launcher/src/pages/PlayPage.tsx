@@ -236,6 +236,8 @@ export default function PlayPage() {
               <span className="l-dot l-dot-ok" /> Shaders ready
               {ctx.cacheInfo && ctx.cacheInfo.totalBytes > 0 ? (
                 <span className="tnum"> · Cache {fmtBytes(ctx.cacheInfo.totalBytes)}</span>
+              ) : ctx.extrasStatus.cache === "loading" && !ctx.cacheInfo ? (
+                <span className="tnum opacity-75"> · Checking cache…</span>
               ) : null}
             </span>
             {running && (
@@ -397,14 +399,25 @@ export default function PlayPage() {
         </div>
         <div className="l-card p-3">
           <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Cache / Shaders</div>
-          <div className="text-xl font-bold tnum mt-1">
-            {ctx.cacheInfo ? fmtBytes(ctx.cacheInfo.totalBytes) : "—"}
-          </div>
-          <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
-            {ctx.cacheInfo?.pipelineCache?.exists
-              ? `Pipeline ${fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes)} · ${ctx.cacheInfo.pipelineCache.fileCount} files`
-              : "No pipeline cache yet"}
-          </div>
+          {!ctx.cacheInfo && ctx.extrasStatus.cache === "loading" ? (
+            <>
+              <span className="l-skeleton h-6 w-24 mt-1.5" aria-hidden="true" />
+              <div className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
+                Scanning cache…
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="text-xl font-bold tnum mt-1">
+                {ctx.cacheInfo ? fmtBytes(ctx.cacheInfo.totalBytes) : "—"}
+              </div>
+              <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
+                {ctx.cacheInfo?.pipelineCache?.exists
+                  ? `Pipeline ${fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes)} · ${ctx.cacheInfo.pipelineCache.fileCount} files`
+                  : "No pipeline cache yet"}
+              </div>
+            </>
+          )}
         </div>
       </div>
 
@@ -511,29 +524,53 @@ export default function PlayPage() {
                   {ctx.state?.activeProfile ?? "default"}
                 </div>
                 <div className="text-xs tnum mt-0.5" style={{ color: "var(--text-muted)" }}>
-                  {ctx.profiles.length || 1} profile{(ctx.profiles.length || 1) === 1 ? "" : "s"}
+                  {ctx.extrasStatus.saves === "loading" && ctx.profiles.length === 0
+                    ? "Scanning profiles…"
+                    : `${ctx.profiles.length || 1} profile${(ctx.profiles.length || 1) === 1 ? "" : "s"}`}
                 </div>
               </div>
               <div className="l-card-2 p-3">
                 <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
                   Save Slots
                 </div>
-                <div className="font-bold text-sm tnum mt-1">{ctx.slots.length}</div>
-                <div className="text-xs truncate mt-0.5" style={{ color: "var(--text-muted)" }} title={latestSlot?.displayName ?? ""}>
-                  {latestSlot ? fmtEpoch(latestSlot.modifiedEpoch) : "No saves found"}
-                </div>
+                {ctx.extrasStatus.saves === "loading" && ctx.slots.length === 0 ? (
+                  <>
+                    <span className="l-skeleton h-4 w-10 mt-1.5" aria-hidden="true" />
+                    <div className="text-xs truncate mt-1" style={{ color: "var(--text-muted)" }}>
+                      Scanning saves…
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="font-bold text-sm tnum mt-1">{ctx.slots.length}</div>
+                    <div className="text-xs truncate mt-0.5" style={{ color: "var(--text-muted)" }} title={latestSlot?.displayName ?? ""}>
+                      {latestSlot ? fmtEpoch(latestSlot.modifiedEpoch) : "No saves found"}
+                    </div>
+                  </>
+                )}
               </div>
               <div className="l-card-2 p-3">
                 <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
                   Snapshots
                 </div>
-                <div className="font-bold text-sm tnum mt-1">
-                  {ctx.snapshots.length}
-                  {totalSnapshotBytes > 0 ? ` · ${fmtBytes(totalSnapshotBytes)}` : ""}
-                </div>
-                <div className="text-xs tnum truncate mt-0.5" style={{ color: "var(--text-muted)" }}>
-                  {latestSnapshot ? fmtEpoch(latestSnapshot.createdEpoch) : "No backups yet"}
-                </div>
+                {ctx.extrasStatus.saves === "loading" && ctx.snapshots.length === 0 ? (
+                  <>
+                    <span className="l-skeleton h-4 w-16 mt-1.5" aria-hidden="true" />
+                    <div className="text-xs truncate mt-1" style={{ color: "var(--text-muted)" }}>
+                      Scanning backups…
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="font-bold text-sm tnum mt-1">
+                      {ctx.snapshots.length}
+                      {totalSnapshotBytes > 0 ? ` · ${fmtBytes(totalSnapshotBytes)}` : ""}
+                    </div>
+                    <div className="text-xs tnum truncate mt-0.5" style={{ color: "var(--text-muted)" }}>
+                      {latestSnapshot ? fmtEpoch(latestSnapshot.createdEpoch) : "No backups yet"}
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           </Card>

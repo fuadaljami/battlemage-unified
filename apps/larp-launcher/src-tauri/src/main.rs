@@ -76,7 +76,7 @@ struct BootstrapPayload {
     app_version: String,
     state: LauncherState,
     resolved_paths: ResolvedPaths,
-    schema: SchemaBundle,
+    schema: &'static SchemaBundle,
     game_status: GameStatusPayload,
     active_env: BTreeMap<String, String>,
     notice: Option<String>,
@@ -211,7 +211,7 @@ async fn bootstrap(app: State<'_, AppState>) -> Reply<BootstrapPayload> {
     blocking(move || {
         let state_val = st.snapshot_state();
         let resolved_paths = resolve_paths(&state_val.paths);
-        let schema_bundle = schema::build_schema_bundle()?;
+        let schema_bundle = schema::cached_schema_bundle()?;
         let game_status = st.runner.status();
         let active_env = collect_active_larp_env();
         Ok(BootstrapPayload {

@@ -147,11 +147,15 @@ export default function SdkPage() {
             subtitle={v.subtitle}
             right={
               <>
-                {ctx.sdkScan && (
+                {ctx.sdkScan ? (
                   <span className="l-badge" style={toneStyle(badgeTone)}>
                     {v.readyText(ctx.sdkScan)}
                   </span>
-                )}
+                ) : ctx.extrasStatus.sdk === "loading" ? (
+                  <span className="l-badge l-pulse" style={toneStyle("neutral")}>
+                    Scanning…
+                  </span>
+                ) : null}
                 <button type="button" className="l-btn" onClick={() => void importFolder(v.id)}>
                   <Upload size={14} /> Import from folder…
                 </button>
@@ -162,7 +166,19 @@ export default function SdkPage() {
             }
           >
             {!ctx.sdkScan ? (
-              <p className="text-sm" style={{ color: "var(--text-muted)" }}>Scanning SDK folders…</p>
+              ctx.extrasStatus.sdk === "error" ? (
+                <p className="text-sm" style={{ color: "var(--text-muted)" }}>
+                  SDK scan unavailable — click Rescan to retry.
+                </p>
+              ) : (
+                <div className="flex flex-col gap-2 py-1" aria-busy="true">
+                  <span className="l-skeleton h-4 w-56" aria-hidden="true" />
+                  <span className="l-skeleton h-3 w-80 max-w-full" aria-hidden="true" />
+                  <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+                    Scanning SDK folders…
+                  </p>
+                </div>
+              )
             ) : dlls.length === 0 ? (
               <p className="text-sm" style={{ color: "var(--text-muted)" }}>
                 No DLLs registered for this vendor yet.
@@ -281,24 +297,41 @@ export default function SdkPage() {
         <div className="grid grid-cols-2 md:grid-cols-3 gap-x-6 gap-y-3 text-sm mb-4">
           <div>
             <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Total cache</div>
-            <div className="font-bold tnum text-lg mt-0.5">{ctx.cacheInfo ? fmtBytes(ctx.cacheInfo.totalBytes) : "—"}</div>
+            {!ctx.cacheInfo && ctx.extrasStatus.cache === "loading" ? (
+              <span className="l-skeleton h-6 w-24 mt-1.5" aria-hidden="true" />
+            ) : (
+              <div className="font-bold tnum text-lg mt-0.5">{ctx.cacheInfo ? fmtBytes(ctx.cacheInfo.totalBytes) : "—"}</div>
+            )}
           </div>
           <div>
             <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Pipeline cache</div>
-            <div className="font-bold tnum text-lg mt-0.5">
-              {ctx.cacheInfo?.pipelineCache?.exists ? fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes) : "—"}
-            </div>
-            <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
-              {ctx.cacheInfo?.pipelineCache?.exists
-                ? `${ctx.cacheInfo.pipelineCache.fileCount} files`
-                : "No pipeline cache yet"}
-            </div>
+            {!ctx.cacheInfo && ctx.extrasStatus.cache === "loading" ? (
+              <>
+                <span className="l-skeleton h-6 w-20 mt-1.5" aria-hidden="true" />
+                <div className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>Scanning cache…</div>
+              </>
+            ) : (
+              <>
+                <div className="font-bold tnum text-lg mt-0.5">
+                  {ctx.cacheInfo?.pipelineCache?.exists ? fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes) : "—"}
+                </div>
+                <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
+                  {ctx.cacheInfo?.pipelineCache?.exists
+                    ? `${ctx.cacheInfo.pipelineCache.fileCount} files`
+                    : "No pipeline cache yet"}
+                </div>
+              </>
+            )}
           </div>
           <div>
             <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Shader cache dir</div>
-            <div className="text-xs tnum mt-1 break-all" style={{ color: "var(--text-muted)" }}>
-              {ctx.cacheInfo?.cache?.path ?? "—"}
-            </div>
+            {!ctx.cacheInfo && ctx.extrasStatus.cache === "loading" ? (
+              <span className="l-skeleton h-4 w-48 max-w-full mt-1.5" aria-hidden="true" />
+            ) : (
+              <div className="text-xs tnum mt-1 break-all" style={{ color: "var(--text-muted)" }}>
+                {ctx.cacheInfo?.cache?.path ?? "—"}
+              </div>
+            )}
           </div>
         </div>
         <div className="flex gap-2 flex-wrap">

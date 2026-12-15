@@ -84,9 +84,18 @@ export function ProfilesPanel() {
       }
     >
       {ctx.profiles.length === 0 ? (
-        <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-          No profiles found yet — launch once or import saves.
-        </p>
+        ctx.extrasStatus.saves === "loading" ? (
+          <div className="flex flex-col gap-2 py-1" aria-busy="true">
+            <span className="l-skeleton h-4 w-44" aria-hidden="true" />
+            <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+              Scanning profiles…
+            </p>
+          </div>
+        ) : (
+          <p className="text-sm" style={{ color: "var(--text-muted)" }}>
+            No profiles found yet — launch once or import saves.
+          </p>
+        )
       ) : (
         <ul className="flex flex-col gap-2">
           {ctx.profiles.map((p) => (
@@ -203,9 +212,19 @@ export function SaveSlotsPanel() {
       }
     >
       {ctx.slots.length === 0 ? (
-        <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-          No save slots found. Configure the Data folder, then Refresh.
-        </p>
+        ctx.extrasStatus.saves === "loading" ? (
+          <div className="flex flex-col gap-2 py-1" aria-busy="true">
+            <span className="l-skeleton h-4 w-56 max-w-full" aria-hidden="true" />
+            <span className="l-skeleton h-3 w-40" aria-hidden="true" />
+            <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+              Scanning save slots…
+            </p>
+          </div>
+        ) : (
+          <p className="text-sm" style={{ color: "var(--text-muted)" }}>
+            No save slots found. Configure the Data folder, then Refresh.
+          </p>
+        )
       ) : (
         <ul className="flex flex-col divide-y" style={{ borderColor: "var(--border)" }}>
           {ctx.slots.map((s) => (
@@ -326,9 +345,18 @@ export function SnapshotsPanel() {
           </p>
         )}
         {ctx.snapshots.length === 0 ? (
-          <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-            No snapshots yet. One is taken automatically before launch, on live commits, and after clean exits.
-          </p>
+          ctx.extrasStatus.saves === "loading" ? (
+            <div className="flex flex-col gap-2 py-1" aria-busy="true">
+              <span className="l-skeleton h-4 w-52 max-w-full" aria-hidden="true" />
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                Scanning snapshot history…
+              </p>
+            </div>
+          ) : (
+            <p className="text-sm" style={{ color: "var(--text-muted)" }}>
+              No snapshots yet. One is taken automatically before launch, on live commits, and after clean exits.
+            </p>
+          )
         ) : (
           <ul className="flex flex-col divide-y">
             {ctx.snapshots.map((s) => (

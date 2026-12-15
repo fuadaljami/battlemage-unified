@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import type { ExtrasStatus } from "./lib/bootstrapHydration";
 import type {
   AllSettingsSnapshot,
   BootstrapPayload,
@@ -44,6 +45,8 @@ export interface LauncherContextValue {
   warmProgress: WarmProgressPayload | null;
   warming: boolean;
   loading: boolean;
+  extrasStatus: ExtrasStatus;
+  extrasLoading: boolean;
   fatalError: string | null;
   toast: string | null;
   notify: (msg: string) => void;

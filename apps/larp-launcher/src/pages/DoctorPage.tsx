@@ -148,7 +148,8 @@ export default function DoctorPage() {
     }
   };
 
-  const hw = report?.hardware;
+  const hw = report?.hardware ?? ctx.hardware;
+  const hwLoading = !hw && (busy || ctx.extrasStatus.hardware === "loading");
 
   return (
     <div className="flex flex-col gap-4">
@@ -180,9 +181,17 @@ export default function DoctorPage() {
             <Field label="CPU cores" value={String(hw.logicalCores)} />
             <Field label="OS" value={hw.osVersion || "—"} />
           </dl>
+        ) : hwLoading ? (
+          <div className="flex flex-col gap-2 py-1" aria-busy="true">
+            <span className="l-skeleton h-4 w-64 max-w-full" aria-hidden="true" />
+            <span className="l-skeleton h-4 w-48 max-w-full" aria-hidden="true" />
+            <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+              Scanning hardware…
+            </p>
+          </div>
         ) : (
           <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-            {busy ? "Scanning hardware…" : "No hardware report yet — Re-run Doctor."}
+            No hardware report yet — Re-run Doctor.
           </p>
         )}
       </Card>

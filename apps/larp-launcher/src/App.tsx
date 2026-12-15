@@ -50,6 +50,14 @@ import {
 } from "./context";
 import { useGamepadNav } from "./hooks/useGamepadNav";
 import { errText, humanizeKey } from "./lib/format";
+import {
+  createBootstrapHydrator,
+  formatExtrasStatusMessage,
+  INITIAL_EXTRAS_STATUS,
+  isAnyExtrasLoading,
+  type BootstrapHydrator,
+  type ExtrasStatus,
+} from "./lib/bootstrapHydration";
 import { Card, Modal } from "./components/ui";
 import PlayPage from "./pages/PlayPage";
 import GraphicsPage from "./pages/GraphicsPage";
@@ -187,6 +195,7 @@ export default function App() {
   const [warmProgress, setWarmProgress] = useState<WarmProgressPayload | null>(null);
   const warmDismissTimer = useRef<number | null>(null);
   const [loading, setLoading] = useState(true);
+  const [extrasStatus, setExtrasStatus] = useState<ExtrasStatus>(INITIAL_EXTRAS_STATUS);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -242,71 +251,6 @@ export default function App() {
     [schema, locale]
   );
 
-  const refreshRecommended = useCallback(async () => {
-    try {
-      const rows = await ipc.presetPreview("recommended");
-      setRecommendedRows(rows);
-    } catch {
-      /* recommended chips are best-effort */
-    }
-  }, []);
-
-  const refreshSaves = useCallback(async () => {
-    const [s, p, sn] = await Promise.allSettled([
-      ipc.listSaveSlots(),
-      ipc.listProfiles(),
-      ipc.listSnapshots(),
-    ]);
-    if (s.status === "fulfilled") setSlots(s.value);
-    if (p.status === "fulfilled") setProfiles(p.value);
-    if (sn.status === "fulfilled") setSnapshots(sn.value);
-  }, []);
-
-  const refreshCache = useCallback(async () => {
-    try {
-      setCacheInfo(await ipc.cacheInfo());
-    } catch {
-      /* cache sizes best-effort */
-    }
-  }, []);
-
-  const refreshSdk = useCallback(async () => {
-    try {
-      setSdkScan(await ipc.sdkScan());
-    } catch {
-      /* SDK scan best-effort */
-    }
-  }, []);
-
-  const refreshExtras = useCallback(async () => {
-    await Promise.allSettled([
-      refreshSaves(),
-      refreshCache(),
-      refreshSdk(),
-      (async () => {
-        try {
-          setHardware(await ipc.hardwareInfo());
-        } catch {
-          /* hardware best-effort */
-        }
-      })(),
-      (async () => {
-        try {
-          setSplash(await ipc.readSplash("splash"));
-        } catch {
-          setSplash(null);
-        }
-      })(),
-      (async () => {
-        try {
-          setLogo(await ipc.readSplash("logo"));
-        } catch {
-          setLogo(null);
-        }
-      })(),
-    ]);
-  }, [refreshCache, refreshSaves, refreshSdk]);
-
   const applyBootstrap = useCallback((b: BootstrapPayload) => {
     setBootstrap(b);
     setGameStatus(b.gameStatus);
@@ -319,6 +263,53 @@ export default function App() {
     setUiScaleState(pct);
     void applyZoom(pct);
   }, []);
+
+  const hydratorRef = useRef<BootstrapHydrator | null>(null);
+  if (!hydratorRef.current) {
+    hydratorRef.current = createBootstrapHydrator(
+      {
+        bootstrap: () => ipc.bootstrap(),
+        loadAllSettings: () => ipc.loadAllSettings(),
+        presetPreviewRecommended: () => ipc.presetPreview("recommended"),
+        listSaveSlots: () => ipc.listSaveSlots(),
+        listProfiles: () => ipc.listProfiles(),
+        listSnapshots: () => ipc.listSnapshots(),
+        cacheInfo: () => ipc.cacheInfo(),
+        sdkScan: () => ipc.sdkScan(),
+        hardwareInfo: () => ipc.hardwareInfo(),
+        readSplash: (kind) => ipc.readSplash(kind),
+      },
+      {
+        onBootstrap: applyBootstrap,
+        onSettings: setSnap,
+        onShellUnlocked: () => {
+          setFatalError(null);
+          setLoading(false);
+        },
+        onRecommended: setRecommendedRows,
+        onSaves: (partial) => {
+          if (partial.slots !== undefined) setSlots(partial.slots);
+          if (partial.profiles !== undefined) setProfiles(partial.profiles);
+          if (partial.snapshots !== undefined) setSnapshots(partial.snapshots);
+        },
+        onCache: setCacheInfo,
+        onSdk: setSdkScan,
+        onHardware: setHardware,
+        onSplash: setSplash,
+        onLogo: setLogo,
+        onProbeState: (key, probeState) => {
+          setExtrasStatus((prev) => (prev[key] === probeState ? prev : { ...prev, [key]: probeState }));
+        },
+      }
+    );
+  }
+  const hydrator = hydratorRef.current;
+
+  const refreshRecommended = useCallback(() => hydrator.refreshRecommended(), [hydrator]);
+  const refreshSaves = useCallback(() => hydrator.refreshSaves(), [hydrator]);
+  const refreshCache = useCallback(() => hydrator.refreshCache(), [hydrator]);
+  const refreshSdk = useCallback(() => hydrator.refreshSdk(), [hydrator]);
+  const refreshBackground = useCallback(() => hydrator.refreshBackground(), [hydrator]);
 
   const resolvedTheme = useMemo(
     () => resolveEffectiveTheme(theme, hardware?.vendor),
@@ -346,37 +337,22 @@ export default function App() {
     setLocaleState(matched);
   }, [snap, schema]);
 
-  const refreshBootstrap = useCallback(async () => {
-    const b = await ipc.bootstrap();
-    applyBootstrap(b);
-    try {
-      setSnap(await ipc.loadAllSettings());
-    } catch {
-      /* settings load retried on next refresh */
-    }
-    await refreshRecommended();
-    await refreshExtras();
-  }, [applyBootstrap, refreshExtras, refreshRecommended]);
+  const refreshBootstrap = useCallback(() => hydrator.hydrateShell(), [hydrator]);
 
-  // Initial load
+  // Initial load: unlock shell immediately once bootstrap + settings finish,
+  // while hardware/SDK/cache/save/preset probes stream asynchronously in the background.
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        await refreshBootstrap();
-        if (!cancelled) setLoading(false);
-      } catch (e) {
-        if (!cancelled) {
-          setFatalError(errText(e));
-          setLoading(false);
-        }
+    hydrator.activate();
+    void hydrator.hydrateShell().catch((e) => {
+      if (!hydrator.isDisposed()) {
+        setFatalError(errText(e));
+        setLoading(false);
       }
-    })();
+    });
     return () => {
-      cancelled = true;
+      hydrator.dispose();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [hydrator]);
 
   // Events
   useEffect(() => {
@@ -759,15 +735,15 @@ export default function App() {
       setBootstrap((b) => (b ? { ...b, state: r.state, resolvedPaths: r.resolvedPaths } : b));
       void (async () => {
         try {
-          setSnap(await ipc.loadAllSettings());
+          const nextSnap = await ipc.loadAllSettings();
+          if (!hydrator.isDisposed()) setSnap(nextSnap);
         } catch {
           /* ignore */
         }
-        await refreshExtras();
-        await refreshRecommended();
+        void refreshBackground();
       })();
     },
-    [refreshExtras, refreshRecommended]
+    [hydrator, refreshBackground]
   );
 
   const savePathsNow = useCallback(
@@ -886,6 +862,9 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [presetModal, closeModalOpen, closeTopModal]);
 
+  const extrasLoading = useMemo(() => isAnyExtrasLoading(extrasStatus), [extrasStatus]);
+  const extrasStatusMessage = useMemo(() => formatExtrasStatusMessage(extrasStatus), [extrasStatus]);
+
   const ctxValue: LauncherContextValue = {
     page,
     setPage,
@@ -899,6 +878,8 @@ export default function App() {
     warmProgress,
     warming,
     loading,
+    extrasStatus,
+    extrasLoading,
     fatalError,
     toast,
     notify,
@@ -981,12 +962,12 @@ export default function App() {
             onClick={() => {
               setLoading(true);
               setFatalError(null);
-              void refreshBootstrap()
-                .then(() => setLoading(false))
-                .catch((e) => {
+              void refreshBootstrap().catch((e) => {
+                if (!hydrator.isDisposed()) {
                   setFatalError(errText(e));
                   setLoading(false);
-                });
+                }
+              });
             }}
           >
             Retry
@@ -1083,11 +1064,23 @@ export default function App() {
                 {!sidebarCollapsed && <span className="truncate">Launcher v{appVersion}</span>}
               </li>
               <li className="flex items-start gap-2">
-                <span className={`l-dot mt-1 ${hardware ? "l-dot-ok" : "l-dot-warn"}`} />
+                <span
+                  className={`l-dot mt-1 ${
+                    hardware
+                      ? "l-dot-ok"
+                      : extrasStatus.hardware === "loading"
+                        ? "l-dot-warn l-pulse"
+                        : "l-dot-warn"
+                  }`}
+                />
                 {!sidebarCollapsed && (
                   <div className="min-w-0 leading-snug">
-                    <div className="truncate font-medium" title={hardware?.gpuName ?? ""}>
-                      {hardware?.gpuName ?? "GPU —"}
+                    <div
+                      className="truncate font-medium"
+                      style={!hardware && extrasStatus.hardware === "loading" ? { color: "var(--text-muted)" } : undefined}
+                      title={hardware?.gpuName ?? ""}
+                    >
+                      {hardware?.gpuName ?? (extrasStatus.hardware === "loading" ? "Detecting GPU…" : "GPU —")}
                     </div>
                     {hardware?.driverVersion && (
                       <div className="text-[11px] tnum truncate" style={{ color: "var(--text-faint)" }}>
@@ -1254,6 +1247,22 @@ export default function App() {
               {running && gameStatus.pid != null && (
                 <span className="tnum font-normal">PID {gameStatus.pid}</span>
               )}
+            </div>
+          )}
+
+          {extrasStatusMessage && (
+            <div
+              className="flex items-center gap-2 px-4 py-1.5 text-xs flex-none"
+              style={{
+                background: "var(--bg-card-2)",
+                borderBottom: "var(--border-width) solid var(--border)",
+                color: "var(--text-muted)",
+              }}
+              role="status"
+              aria-live="polite"
+            >
+              <span className="l-dot l-dot-warn l-pulse" />
+              <span>{extrasStatusMessage}</span>
             </div>
           )}
 
