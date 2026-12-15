@@ -4361,6 +4361,53 @@ const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
 const LEASE_BEHIND: usize = 2;
 
+/// Returns true only when all three allocator lease slots (`LEASE_LIST`,
+/// `LEASE_PRELUDE`, `LEASE_BEHIND`) have been cleared, matching
+/// [`HostList::release`].
+pub(crate) fn all_leases_released<T>(leases: &[Option<T>; 3]) -> bool {
+    leases.iter().all(Option::is_none)
+}
+
+/// Stack-only trace of steps executed during [`HostList::close`] for
+/// diagnosing `ID3D12GraphicsCommandList::Close` failures (`0x80070057`)
+/// with zero heap allocation on the hot path.
+#[derive(Default)]
+pub(crate) struct CloseSteps {
+    steps: [&'static str; 8],
+    len: usize,
+}
+
+impl CloseSteps {
+    #[inline]
+    pub(crate) fn push(&mut self, step: &'static str) {
+        if self.len < self.steps.len() {
+            self.steps[self.len] = step;
+            self.len += 1;
+        }
+    }
+
+    pub(crate) fn format_summary(
+        &self,
+        id: u64,
+        title: bool,
+        dirty: bool,
+        work: u8,
+        pix_open: u32,
+    ) -> String {
+        let mut out = format!(
+            "id={id} title={title} dirty={dirty} work={work:#x} pix_open={pix_open} steps=["
+        );
+        for (i, step) in self.steps[..self.len].iter().enumerate() {
+            if i > 0 {
+                out.push_str(" -> ");
+            }
+            out.push_str(step);
+        }
+        out.push(']');
+        out
+    }
+}
+
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
 pub(crate) const STAMPS: u32 = 4096;
@@ -13205,19 +13252,29 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        let mut steps = CloseSteps::default();
         self.leave_mesh();
+        steps.push("leave_mesh");
         crate::query::close(self);
+        steps.push("query::close");
         self.card_budget_out();
+        steps.push("card_budget_out");
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
         self.deferred().at_close.run(true);
+        steps.push("at_close.run");
         // After everything else the list records.
         self.own_back();
+        steps.push("own_back");
         crate::cardzones::close(self);
+        steps.push("cardzones::close");
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
-        for _ in 0..open {
-            // SAFETY: an open host list; balances open BeginEvent calls before Close.
-            unsafe { self.cmd.EndEvent() };
+        if open > 0 {
+            for _ in 0..open {
+                // SAFETY: an open host list; balances open BeginEvent calls before Close.
+                unsafe { self.cmd.EndEvent() };
+            }
+            steps.push("EndEvent");
         }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -13227,11 +13284,19 @@ impl HostList {
                 self.cmd.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.cmd.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
+            steps.push("stamps");
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.cmd.Close() } {
+            let ctx = steps.format_summary(
+                self.id.load(Ordering::Relaxed),
+                self.title,
+                self.dirty.load(Ordering::Relaxed),
+                self.work.load(Ordering::Relaxed),
+                open,
+            );
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid ({ctx})"
             ));
         }
         self.closed_side(LEASE_LIST);
@@ -13273,10 +13338,10 @@ impl HostList {
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
-    /// opened since: it holds nothing, and its allocator may have been
-    /// reset, so it is not to be run.
+    /// opened since: it holds nothing, and its allocators (list, prelude,
+    /// behind) have all been released, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
-        self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
+        all_leases_released(&self.leases.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
@@ -14699,6 +14764,16 @@ impl HostList {
     pub(crate) fn scratch_kept(&self) -> u64 {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         scratch.chunks.iter().map(|c| c.1).sum()
+    }
+
+    /// Capacity in bytes of the list's device-local indirect-arguments scratch
+    /// buffer, for read-only telemetry.
+    pub(crate) fn indirect_capacity(&self) -> u64 {
+        self.indirect_args
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |&(_, cap)| cap)
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each

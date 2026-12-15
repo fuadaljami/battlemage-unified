@@ -508,7 +508,18 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = if larp_tracy::connected() {
+        match MIPS.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _wait = larp_tracy::zone!("mips: wait for the mip store");
+                MIPS.lock().unwrap_or_else(|e| e.into_inner())
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        }
+    } else {
+        MIPS.lock().unwrap_or_else(|e| e.into_inner())
+    };
     f(g.get_or_insert_with(Mips::default))
 }
 
@@ -541,7 +552,19 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut g = if larp_tracy::connected() {
+        match OPS.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _wait = larp_tracy::zone!("mips: wait for queued copies");
+                OPS.lock().unwrap_or_else(|e| e.into_inner())
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        }
+    } else {
+        OPS.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    std::mem::take(&mut *g)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1686,6 +1709,7 @@ impl Store {
         if self.kept.is_empty() {
             return;
         }
+        let _zone = larp_tracy::zone!("mips: trim kept store");
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
@@ -1845,7 +1869,10 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
+    {
+        let _zone = larp_tracy::zone!("mips: trim before copies");
+        with_mips(|m| m.store.trim());
+    }
     check_compaction();
 }
 
@@ -1953,6 +1980,7 @@ fn check_compaction() {
     if let Ok(mut guard) = MIPS.try_lock()
         && let Some(m) = guard.as_mut()
     {
+        let _zone = larp_tracy::zone!("mips: compact sparse heaps");
         compact(m, &sparse);
     }
 }

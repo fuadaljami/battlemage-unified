@@ -401,6 +401,8 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
+    let pools = crate::list::pool_stats();
+    let (placed_len, placed_bytes) = crate::resource::placed_texture_stats();
     let list = |place: Place| {
         a.largest(place)
             .iter()
@@ -432,7 +434,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     );
     tracing::debug!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -465,6 +467,18 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
-        crate::cardmem::line(&a, kept)
+        crate::cardmem::line(&a, kept),
+        format_args!(
+            "; pools: kept_dropped {} ({} MB, {} B), idle {} (indirect {} MB, {} B), placed_textures {} ({} MB, {} B)",
+            pools.kept_dropped_len,
+            mb(pools.kept_dropped_bytes),
+            pools.kept_dropped_bytes,
+            pools.idle_len,
+            mb(pools.idle_indirect_bytes),
+            pools.idle_indirect_bytes,
+            placed_len,
+            mb(placed_bytes),
+            placed_bytes,
+        )
     );
 }

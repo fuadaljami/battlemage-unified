@@ -167,6 +167,50 @@ impl OpenEvents {
 /// stays here for the run.
 static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
 
+/// Read-only snapshot of [`KEPT_DROPPED`] and [`IDLE`] host-list pool sizes
+/// and retained GPU/upload buffer bytes for the 30 s `hostmem` summary line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolStats {
+    pub(crate) kept_dropped_len: usize,
+    pub(crate) kept_dropped_bytes: u64,
+    pub(crate) idle_len: usize,
+    pub(crate) idle_indirect_bytes: u64,
+}
+
+fn sum_kept_bytes(items: impl IntoIterator<Item = (u64, u64)>) -> (usize, u64) {
+    items.into_iter().fold((0usize, 0u64), |(len, bytes), (scratch, indirect)| {
+        (len + 1, bytes.saturating_add(scratch.saturating_add(indirect)))
+    })
+}
+
+fn sum_idle_bytes(items: impl IntoIterator<Item = u64>) -> (usize, u64) {
+    items.into_iter().fold((0usize, 0u64), |(len, bytes), indirect| {
+        (len + 1, bytes.saturating_add(indirect))
+    })
+}
+
+/// Lightweight read-only snapshot of [`KEPT_DROPPED`] `(len, retained_bytes)`
+/// and [`IDLE`] `(len, indirect_bytes)` without mutating either pool.
+pub(crate) fn pool_stats() -> PoolStats {
+    let (kept_dropped_len, kept_dropped_bytes) = {
+        let kept = KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner());
+        sum_kept_bytes(
+            kept.iter()
+                .map(|item| (item.0.scratch_kept(), item.0.indirect_capacity())),
+        )
+    };
+    let (idle_len, idle_indirect_bytes) = {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        sum_idle_bytes(idle.0.iter().map(|item| item.0.indirect_capacity()))
+    };
+    PoolStats {
+        kept_dropped_len,
+        kept_dropped_bytes,
+        idle_len,
+        idle_indirect_bytes,
+    }
+}
+
 /// Where a dropped title list's host list goes: back to [`IDLE`] when it was
 /// given back already ([`crate::host::HostList::released`], holding no
 /// allocator and nothing recorded since), so the next [`fresh_list`] /
@@ -5669,6 +5713,93 @@ mod list_cut_tests {
         // never released or reused on drop: its command memory stays kept
         // for the run (#2246, `keep_command_memory`).
         assert_eq!(dropped_sink(false), DroppedSink::Kept);
+    }
+
+    #[test]
+    fn close_step_tag_and_kept_dropped_gauge_snapshot() {
+        // 1. Close-step trace formatting (zero-alloc stack recorder for 0x80070057 diagnostics).
+        let empty = crate::host::CloseSteps::default();
+        assert_eq!(
+            empty.format_summary(7, true, false, 0, 0),
+            "id=7 title=true dirty=false work=0x0 pix_open=0 steps=[]"
+        );
+
+        let mut steps = crate::host::CloseSteps::default();
+        for step in [
+            "leave_mesh",
+            "query::close",
+            "card_budget_out",
+            "at_close.run",
+            "own_back",
+            "cardzones::close",
+            "EndEvent",
+            "stamps",
+            "overflow_ignored",
+        ] {
+            steps.push(step);
+        }
+        assert_eq!(
+            steps.format_summary(42, true, true, 0x83, 2),
+            "id=42 title=true dirty=true work=0x83 pix_open=2 steps=[leave_mesh -> query::close -> card_budget_out -> at_close.run -> own_back -> cardzones::close -> EndEvent -> stamps]"
+        );
+
+        let mut partial = crate::host::CloseSteps::default();
+        partial.push("leave_mesh");
+        partial.push("query::close");
+        partial.push("own_back");
+        assert_eq!(
+            partial.format_summary(99, false, true, 0x1, 0),
+            "id=99 title=false dirty=true work=0x1 pix_open=0 steps=[leave_mesh -> query::close -> own_back]"
+        );
+
+        // 2. Synthetic KEPT_DROPPED / IDLE byte snapshot accounting.
+        assert_eq!(sum_kept_bytes(std::iter::empty()), (0, 0));
+        assert_eq!(sum_idle_bytes(std::iter::empty()), (0, 0));
+
+        let (kept_len, kept_bytes) = sum_kept_bytes([
+            (64 << 10, 128 << 10),
+            (0, 64 << 10),
+            (256 << 10, 0),
+        ]);
+        let (idle_len, idle_bytes) = sum_idle_bytes([0, 64 << 10, 192 << 10]);
+        assert_eq!(
+            PoolStats {
+                kept_dropped_len: kept_len,
+                kept_dropped_bytes: kept_bytes,
+                idle_len,
+                idle_indirect_bytes: idle_bytes,
+            },
+            PoolStats {
+                kept_dropped_len: 3,
+                kept_dropped_bytes: 512 << 10,
+                idle_len: 3,
+                idle_indirect_bytes: 256 << 10,
+            }
+        );
+        // Saturating byte accumulation never panics on extreme values.
+        assert_eq!(sum_kept_bytes([(u64::MAX, 16)]), (1, u64::MAX));
+        assert_eq!(sum_idle_bytes([u64::MAX, 64]), (2, u64::MAX));
+
+        // 3. 3-lease `all_leases_released` parity (list, prelude, behind).
+        assert!(crate::host::all_leases_released::<u8>(&[None, None, None]));
+        assert_eq!(
+            dropped_sink(crate::host::all_leases_released::<u8>(&[None, None, None])),
+            DroppedSink::Idle
+        );
+        // Any unreleased slot (main list, prelude, or behind) returns false so the
+        // host is never recycled to IDLE with a live allocator lease.
+        assert!(!crate::host::all_leases_released(&[Some(0u8), None, None]));
+        assert!(!crate::host::all_leases_released(&[None, Some(1u8), None]));
+        assert!(!crate::host::all_leases_released(&[None, None, Some(2u8)]));
+        assert!(!crate::host::all_leases_released(&[Some(0u8), Some(1u8), Some(2u8)]));
+        assert_eq!(
+            dropped_sink(crate::host::all_leases_released(&[None, Some(1u8), None])),
+            DroppedSink::Kept
+        );
+        assert_eq!(
+            dropped_sink(crate::host::all_leases_released(&[None, None, Some(2u8)])),
+            DroppedSink::Kept
+        );
     }
 
     #[test]

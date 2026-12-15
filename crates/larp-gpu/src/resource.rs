@@ -2310,6 +2310,34 @@ pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
+/// Read-only snapshot of [`PLACED_TEXTURES`] `(len, bytes)` counting host GPU
+/// bytes (host copy + colour twin) for placed textures whose host copies exist,
+/// without mutating [`PLACED_TEXTURES`] or creating host copies.
+pub(crate) fn placed_texture_stats() -> (u64, u64) {
+    // Kept for the run (`PLACED_TEXTURES` is append-only).
+    let placed: Vec<usize> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .copied()
+        .collect();
+    let len = placed.len() as u64;
+    let mut bytes = 0u64;
+    for p in placed {
+        let made = resource(p as This)
+            .host
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((host, twin)) = made.as_ref() {
+            bytes = bytes
+                .saturating_add(host.bytes)
+                .saturating_add(twin.as_ref().map_or(0, |t| t.colour.bytes));
+        }
+    }
+    (len, bytes)
+}
+
 /// The host GPU's copy of a title resource, if it has one: made now if
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
