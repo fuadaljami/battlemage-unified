@@ -434,18 +434,10 @@ fn pre_exposure_override() -> bool {
     *ON.get_or_init(|| parse_pre_exposure_override(std::env::var("LARP_XESS_PRE_EXPOSURE").ok().as_deref()))
 }
 
-/// Parses `LARP_XESS_SHARPEN`: off by default so unclamped linear-HDR NIS
-/// sharpening does not run on top of XeSS; `1`/`on`/`true` opts back in.
-fn parse_xess_sharpen(val: Option<&str>) -> bool {
-    matches!(
-        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "on" | "true")
-    )
-}
-
-fn xess_sharpen_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_xess_sharpen(std::env::var("LARP_XESS_SHARPEN").ok().as_deref()))
+/// Returns `true` when the live `upscaler_sharpening` strength should run
+/// the NIS sharpening pass after XeSS dispatch (matching DLSS's live slider).
+fn should_record_xess_sharpen(strength: f32) -> bool {
+    strength.is_finite() && strength > 0.0
 }
 
 /// Converts the title's `pre_exposure` into XeSS's `xessSetExposureMultiplier`.
@@ -1463,8 +1455,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
-        if xess_sharpen_enabled() {
-            crate::sharpen::record(list, state, out_raw, ctx_flags & FFX_HDR != 0);
+        let hdr = ctx_flags & FFX_HDR != 0;
+        if should_record_xess_sharpen(crate::sharpen::strength()) {
+            crate::sharpen::record(list, state, out_raw, hdr);
+        } else {
+            crate::sharpen::note_dispatch(hdr);
         }
         crate::dlssfg::dispatched(
             list,
@@ -1586,13 +1581,17 @@ mod tests {
     }
 
     #[test]
-    fn xess_sharpen_defaults_off_and_accepts_opt_in() {
-        assert!(!parse_xess_sharpen(None));
-        assert!(!parse_xess_sharpen(Some("0")));
-        assert!(!parse_xess_sharpen(Some("false")));
-        assert!(parse_xess_sharpen(Some("1")));
-        assert!(parse_xess_sharpen(Some("on")));
-        assert!(parse_xess_sharpen(Some(" TRUE ")));
+    fn xess_records_sharpen_iff_strength_positive() {
+        assert!(!should_record_xess_sharpen(0.0));
+        assert!(!should_record_xess_sharpen(-0.0));
+        assert!(!should_record_xess_sharpen(-0.5));
+        assert!(!should_record_xess_sharpen(f32::NAN));
+        assert!(!should_record_xess_sharpen(f32::INFINITY));
+        assert!(!should_record_xess_sharpen(f32::NEG_INFINITY));
+        assert!(should_record_xess_sharpen(0.1));
+        assert!(should_record_xess_sharpen(0.3));
+        assert!(should_record_xess_sharpen(0.5));
+        assert!(should_record_xess_sharpen(1.0));
     }
 
     #[test]

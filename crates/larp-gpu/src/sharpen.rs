@@ -392,14 +392,20 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
-/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
+/// Records that a NIS-eligible upscaler (DLSS or XeSS) dispatched in HDR or
+/// SDR so F10 status knows the active colour space even while strength is 0.
+pub(crate) fn note_dispatch(hdr: bool) {
+    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+    HDR.store(hdr, Relaxed);
+}
+
+/// A DLSS or XeSS evaluation was recorded into `list`,
 /// writing `output` (the host texture of the title's output) in linear HDR
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
 pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
-    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
-    HDR.store(hdr, Relaxed);
+    note_dispatch(hdr);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
         return;
@@ -469,22 +475,40 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
 
 /// For the settings menu: which sharpener runs, or why none.
 pub fn status() -> String {
-    if strength() <= 0.0 {
+    status_for(
+        strength(),
+        GIVEN_UP.get().map(String::as_str),
+        crate::dlss::upscaler(),
+        LAST_DLSS.load(Relaxed) != 0,
+        HDR.load(Relaxed),
+    )
+}
+
+fn status_for(strength: f32, given_up: Option<&str>, upscaler: u32, ran: bool, hdr: bool) -> String {
+    if !strength.is_finite() || strength <= 0.0 {
         return larp_core::i18n::text("status.sharpen_off").to_owned();
     }
-    if let Some(why) = GIVEN_UP.get() {
-        return larp_core::i18n::format("status.sharpen_nis_failed", &[why]);
+    if let Some(why) = given_up {
+        return larp_core::i18n::format("status.sharpen_nis_failed", &[&why]);
     }
-    match crate::dlss::upscaler() {
-        crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
-            let mode = if HDR.load(Relaxed) {
-                larp_core::i18n::text("status.sharpen_mode_hdr")
+    match upscaler {
+        crate::dlss::DLSS | crate::dlss::XESS => {
+            let text = if ran {
+                let mode = if hdr {
+                    larp_core::i18n::text("status.sharpen_mode_hdr")
+                } else {
+                    "SDR"
+                };
+                larp_core::i18n::format("status.sharpen_nis_mode", &[&mode])
             } else {
-                "SDR"
+                larp_core::i18n::text("status.sharpen_nis").to_owned()
             };
-            larp_core::i18n::format("status.sharpen_nis_mode", &[&mode])
+            if upscaler == crate::dlss::XESS {
+                text.replace("DLSS", "XeSS")
+            } else {
+                text
+            }
         }
-        crate::dlss::DLSS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }
@@ -504,4 +528,47 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_for;
+
+    #[test]
+    fn sharpen_status_reports_xess_active_and_off() {
+        assert_eq!(status_for(0.0, None, crate::dlss::XESS, true, true), "Off.");
+        assert_eq!(status_for(-0.2, None, crate::dlss::XESS, false, false), "Off.");
+        assert_eq!(status_for(f32::NAN, None, crate::dlss::XESS, true, true), "Off.");
+
+        assert_eq!(
+            status_for(0.3, None, crate::dlss::XESS, false, false),
+            "NVIDIA Image Scaling on XeSS's picture."
+        );
+        assert_eq!(
+            status_for(0.5, None, crate::dlss::XESS, true, true),
+            "NVIDIA Image Scaling on XeSS's picture (linear HDR)."
+        );
+        assert_eq!(
+            status_for(0.5, None, crate::dlss::XESS, true, false),
+            "NVIDIA Image Scaling on XeSS's picture (SDR)."
+        );
+        assert_eq!(
+            status_for(0.5, Some("compile error"), crate::dlss::XESS, true, true),
+            "NVIDIA Image Scaling failed: compile error."
+        );
+
+        // Parity with DLSS, FSR, and the title's own upscaler.
+        assert_eq!(
+            status_for(0.5, None, crate::dlss::DLSS, true, true),
+            "NVIDIA Image Scaling on DLSS's picture (linear HDR)."
+        );
+        assert_eq!(
+            status_for(0.5, None, crate::dlss::FSR, true, true),
+            "FSR's own sharpening (RCAS)."
+        );
+        assert_eq!(
+            status_for(0.5, None, crate::dlss::OWN, false, false),
+            "The title's own upscaler is not sharpened."
+        );
+    }
 }
