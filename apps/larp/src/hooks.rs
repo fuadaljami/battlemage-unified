@@ -1438,7 +1438,9 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(windows)]
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
+    let xell_frame = larp_gpu::xefg::simulation_start();
     let result = original(state);
+    larp_gpu::xefg::simulation_end(xell_frame);
     larp_hle::reflex::tick_end();
     result
 }

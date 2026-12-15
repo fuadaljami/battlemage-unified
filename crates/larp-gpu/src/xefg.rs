@@ -26,7 +26,8 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
@@ -418,11 +419,39 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
+// The SDK 3.0.2 layouts above require both DLLs to implement the 1.3+ ABI within major 1.
+fn version_gate(fg: Option<Version>, xell: Option<Version>) -> Result<(String, String), String> {
+    let (Some(fg), Some(xell)) = (fg, xell) else {
+        return Err("libxess_fg.dll / libxell.dll version query missing or failed".to_owned());
+    };
+    let compatible = |v: &Version| v.major == 1 && v.minor >= 3;
+    let label = |v: &Version| format!("{}.{}.{}", v.major, v.minor, v.patch);
+    if !compatible(&fg) || !compatible(&xell) {
+        return Err(format!(
+            "libxess_fg.dll {} / libxell.dll {} require ABI major 1, minor >= 3",
+            label(&fg), label(&xell)
+        ));
+    }
+    Ok((label(&fg), label(&xell)))
+}
+
+fn sleep_mode_ok(code: i32) -> bool {
+    code == SUCCESS
+}
+
 fn load_from_dir(dir: &Path) -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
     };
-    let open = |name: &str| -> Result<*mut c_void, String> {
+    // Unload rejected candidates before the next directory resolves its XeLL dependency.
+    struct Library(Handle);
+    impl Drop for Library {
+        fn drop(&mut self) {
+            // SAFETY: each guard owns one successful LoadLibraryExW reference.
+            unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
+        }
+    }
+    let open = |name: &str| -> Result<Library, String> {
         let path = dir.join(name);
         if !path.is_file() {
             return Err(format!("no {}", path.display()));
@@ -433,60 +462,44 @@ fn load_from_dir(dir: &Path) -> Result<Api, String> {
         if module.is_null() {
             Err(format!("{} did not load ({})", path.display(), std::io::Error::last_os_error()))
         } else {
-            Ok(module)
+            Ok(Library(module))
         }
     };
     // Always load `libxell.dll` BEFORE `libxess_fg.dll` so XeFG resolves its XeLL dependency
     // from the exact same folder.
     let xell = open("libxell.dll")?;
     let fg = open("libxess_fg.dll")?;
-    let find = |m: *mut c_void, name: &CStr| -> Result<usize, String> {
+    let find = |m: &Library, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a NUL-terminated export name.
-        unsafe { GetProcAddress(m, name.as_ptr().cast()) }
+        unsafe { GetProcAddress(m.0, name.as_ptr().cast()) }
             .map(|f| f as usize)
             .ok_or_else(|| format!("missing export {}", name.to_string_lossy()))
     };
     macro_rules! f {
         ($m:expr, $n:literal) => {
             // SAFETY: the SDK's export signature matches the field type.
-            unsafe { std::mem::transmute::<usize, _>(find($m, $n)?) }
+            unsafe { std::mem::transmute::<usize, _>(find(&$m, $n)?) }
         };
     }
     macro_rules! opt_f {
         ($m:expr, $n:literal) => {
-            find($m, $n).ok().map(|addr| {
+            find(&$m, $n).ok().map(|addr| {
                 // SAFETY: the SDK's export signature matches the field type.
                 unsafe { std::mem::transmute::<usize, _>(addr) }
             })
         };
     }
-    if let Ok(addr) = find(fg, c"xefgSwapChainGetVersion") {
-        let mut fg_ver = Version::default();
-        // SAFETY: `xefgSwapChainGetVersion(xefg_swapchain_version_t*) -> i32`.
-        let get_fg_ver: unsafe extern "C" fn(*mut Version) -> i32 = unsafe { std::mem::transmute(addr) };
-        // SAFETY: stack output struct.
-        if unsafe { get_fg_ver(&mut fg_ver) } == SUCCESS {
-            let _ = VERSION.set(format!("{}.{}.{}", fg_ver.major, fg_ver.minor, fg_ver.patch));
-        }
-    }
-    if let Ok(addr) = find(xell, c"xellGetVersion") {
-        let mut xell_ver = Version::default();
-        // SAFETY: `xellGetVersion(xell_version_t*) -> i32`.
-        let get_xell_ver: unsafe extern "C" fn(*mut Version) -> i32 = unsafe { std::mem::transmute(addr) };
-        // SAFETY: stack output struct.
-        if unsafe { get_xell_ver(&mut xell_ver) } == SUCCESS {
-            let _ = XELL_VERSION.set(format!("{}.{}.{}", xell_ver.major, xell_ver.minor, xell_ver.patch));
-        }
-    }
-    let set_interpolated = opt_f!(fg, c"xefgSwapChainSetNumInterpolatedFrames");
-    tracing::info!(
-        dir = %dir.display(),
-        xefg = VERSION.get().map_or("?", String::as_str),
-        xell = XELL_VERSION.get().map_or("?", String::as_str),
-        multi_frame = set_interpolated.is_some(),
-        "XeSS-FG + XeLL: libraries loaded"
-    );
-    Ok(Api {
+    let query = |get: Option<unsafe extern "C" fn(*mut Version) -> i32>| {
+        let get = get?;
+        let mut version = Version::default();
+        // SAFETY: both version exports take the same 8-byte stack output.
+        (unsafe { get(&mut version) } == SUCCESS).then_some(version)
+    };
+    let (fg_version, xell_version) = version_gate(
+        query(opt_f!(fg, c"xefgSwapChainGetVersion")),
+        query(opt_f!(xell, c"xellGetVersion")),
+    )?;
+    let api = Api {
         create: f!(fg, c"xefgSwapChainD3D12CreateContext"),
         destroy: f!(fg, c"xefgSwapChainDestroy"),
         set_logging: f!(fg, c"xefgSwapChainSetLoggingCallback"),
@@ -494,7 +507,7 @@ fn load_from_dir(dir: &Path) -> Result<Api, String> {
         init_from_desc: f!(fg, c"xefgSwapChainD3D12InitFromSwapChainDesc"),
         swap_chain_ptr: f!(fg, c"xefgSwapChainD3D12GetSwapChainPtr"),
         properties: f!(fg, c"xefgSwapChainGetProperties"),
-        set_interpolated,
+        set_interpolated: opt_f!(fg, c"xefgSwapChainSetNumInterpolatedFrames"),
         set_enabled: f!(fg, c"xefgSwapChainSetEnabled"),
         tag_resource: f!(fg, c"xefgSwapChainD3D12TagFrameResource"),
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
@@ -505,7 +518,19 @@ fn load_from_dir(dir: &Path) -> Result<Api, String> {
         xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
         xell_sleep: f!(xell, c"xellSleep"),
         xell_marker: f!(xell, c"xellAddMarkerData"),
-    })
+    };
+    // Only a complete pair may back the process-lifetime API and version strings.
+    std::mem::forget((fg, xell));
+    let _ = VERSION.set(fg_version);
+    let _ = XELL_VERSION.set(xell_version);
+    tracing::info!(
+        dir = %dir.display(),
+        xefg = VERSION.get().map_or("?", String::as_str),
+        xell = XELL_VERSION.get().map_or("?", String::as_str),
+        multi_frame = api.set_interpolated.is_some(),
+        "XeSS-FG + XeLL: libraries loaded"
+    );
+    Ok(api)
 }
 
 fn load() -> Result<Api, String> {
@@ -560,14 +585,12 @@ unsafe extern "C" fn log(message: *const c_char, level: u32, _: *mut c_void) {
 struct Running {
     fg: Handle,
     xell: Handle,
-    id: u32,
+    cycle: MarkerCycle,
     flags: u32,
     interpolated: u32,
     most: u32,
     enabled: bool,
-    tagged: bool,
     slept: Option<u32>,
-    last_present: Option<std::time::Instant>,
     meter: Meter,
 }
 
@@ -617,6 +640,11 @@ impl Meter {
         let secs = now.duration_since(self.start).as_secs_f64();
         if secs >= 5.0 {
             tracing::info!(
+                sim_start_skips = SIM_START_SKIPS.swap(0, Relaxed),
+                sim_end_skips = SIM_END_SKIPS.swap(0, Relaxed),
+                submit_skips = SUBMIT_SKIPS.swap(0, Relaxed),
+                marker_busy = MARKER_BUSY.swap(0, Relaxed),
+                marker_errors = MARKER_ERRORS.swap(0, Relaxed),
                 "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
                 f64::from(self.presents) / secs,
                 self.shown as f64 / secs,
@@ -635,12 +663,20 @@ impl Meter {
     }
 }
 
-// SAFETY: accessed only under the host presenter lock (via `RUNNING`).
+// SAFETY: RUNNING serializes marker calls. Only the presenter uses FG or sleeps,
+// and it pins the contexts with PRESENTER while RUNNING is released for XeLL sleep.
 unsafe impl Send for Running {}
 
+// Lock order: PRESENTER then RUNNING. Tick/submit only try RUNNING. Carry the next
+// id across recreation so an outstanding tick cannot end a new context's simulation.
+static PRESENTER: Mutex<u32> = Mutex::new(0);
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 
-fn held() -> std::sync::MutexGuard<'static, Option<Running>> {
+fn presenter() -> MutexGuard<'static, u32> {
+    PRESENTER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn held() -> MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -669,6 +705,13 @@ pub(crate) fn swap_chain(
     }
     // SAFETY: live XeLL context. Enable `bLowLatencyMode` (bit 0) as required by XeSS-FG SDK.
     let sleep_code = unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
+    if !sleep_mode_ok(sleep_code) {
+        // SAFETY: XeFG has not acquired this context. The host creates a standard swap chain.
+        unsafe { (api.xell_destroy)(xell) };
+        failed(format!("XeLL low-latency mode refused ({sleep_code})"));
+        tracing::warn!(sleep_code, low_latency = false, "XeLL low latency unavailable, using standard swap chain");
+        return None;
+    }
     tracing::info!(
         version = XELL_VERSION.get().map_or("?", String::as_str),
         sleep_mode_result = sleep_code,
@@ -765,17 +808,16 @@ pub(crate) fn swap_chain(
         ui_mode = "auto",
         "XeSS frame generation: its swap chain presents"
     );
+    let next_id = presenter();
     *held() = Some(Running {
         fg,
         xell,
-        id: 0,
+        cycle: MarkerCycle::new(*next_id),
         flags,
         interpolated,
         most,
         enabled: false,
-        tagged: false,
         slept: None,
-        last_present: None,
         meter: Meter::new(),
     });
     ACTIVE_UI_MODE.0.store(params.ui_mode, Release);
@@ -789,11 +831,11 @@ pub(crate) fn swap_chain(
 /// Pauses XeFG cleanly before `ResizeBuffers` or teardown (after the GPU queue has settled)
 /// so internal frame history resets cleanly.
 pub(crate) fn before_resize() {
+    let _presenter = presenter();
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
-    r.tagged = false;
-    r.last_present = None;
+    r.cycle.advance();
     set_enabled(api, r, false);
 }
 
@@ -801,10 +843,12 @@ pub(crate) fn before_resize() {
 /// Caller MUST settle the GPU and drop every COM reference to the XeFG `IDXGISwapChain3`
 /// before calling this so `xefgSwapChainDestroy` sees zero live swap-chain references.
 pub(crate) fn destroy() {
+    let mut next_id = presenter();
     let taken = held().take();
     ACTIVE_UI_MODE.0.store(NOT_MADE, Release);
     LAST_SHOWN_PER_FRAME.store(1, Relaxed);
     let Some(mut r) = taken else { return };
+    *next_id = r.cycle.id.wrapping_add(1);
     let Some(api) = api() else { return };
     set_enabled(api, &mut r, false);
     // SAFETY: swap chain COM references have been released and GPU settled by caller.
@@ -869,10 +913,132 @@ fn frame_render_time_ms(elapsed_ms: f32) -> f32 {
     }
 }
 
-fn elapsed_frame_ms(last_present: Option<std::time::Instant>, now: std::time::Instant) -> f32 {
-    last_present.map_or(0.0, |last| {
-        frame_render_time_ms(now.saturating_duration_since(last).as_secs_f32() * 1000.0)
-    })
+// A phase belongs only to this id. No independent flags or timestamps survive advance().
+#[derive(PartialEq)]
+enum Phase {
+    Idle,
+    Simulating(Instant),
+    Simulated,
+    Submitting(Instant),
+    Submitted,
+    Presenting,
+    Closed,
+}
+
+struct MarkerCycle {
+    id: u32,
+    phase: Phase,
+    active: Duration,
+}
+
+impl MarkerCycle {
+    fn new(id: u32) -> Self {
+        Self { id, phase: Phase::Idle, active: Duration::ZERO }
+    }
+
+    fn simulation_start(&mut self, now: Instant) -> bool {
+        if self.phase != Phase::Idle {
+            return false;
+        }
+        self.phase = Phase::Simulating(now);
+        true
+    }
+
+    fn simulation_end(&mut self, id: u32, now: Instant) -> bool {
+        let Phase::Simulating(start) = self.phase else { return false };
+        if id != self.id {
+            return false;
+        }
+        self.active = now.saturating_duration_since(start);
+        self.phase = Phase::Simulated;
+        true
+    }
+
+    fn render_submit_start(&mut self, now: Instant) -> bool {
+        if self.phase != Phase::Simulated {
+            return false;
+        }
+        self.phase = Phase::Submitting(now);
+        true
+    }
+
+    // Finish the submit interval once, before sleep. Never charge the gap after simulation.
+    fn seal(&mut self, now: Instant) -> f32 {
+        match self.phase {
+            Phase::Submitting(start) => {
+                self.active += now.saturating_duration_since(start);
+                self.phase = Phase::Submitted;
+            }
+            Phase::Idle | Phase::Simulating(_) | Phase::Simulated => self.phase = Phase::Closed,
+            _ => {}
+        }
+        frame_render_time_ms(self.active.as_secs_f32() * 1000.0)
+    }
+
+    fn before_present(&mut self, now: Instant) -> bool {
+        self.seal(now);
+        if self.phase != Phase::Submitted {
+            return false;
+        }
+        self.phase = Phase::Presenting;
+        true
+    }
+
+    fn advance(&mut self) {
+        *self = Self::new(self.id.wrapping_add(1));
+    }
+}
+
+static SIM_START_SKIPS: AtomicU64 = AtomicU64::new(0);
+static SIM_END_SKIPS: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_SKIPS: AtomicU64 = AtomicU64::new(0);
+static MARKER_BUSY: AtomicU64 = AtomicU64::new(0);
+static MARKER_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+impl Running {
+    fn mark(&mut self, api: &Api, marker: u32) -> bool {
+        // SAFETY: RUNNING pins XeLL and serializes each transition with its SDK call.
+        if unsafe { (api.xell_marker)(self.xell, self.cycle.id, marker) } != SUCCESS {
+            self.cycle.phase = Phase::Closed;
+            MARKER_ERRORS.fetch_add(1, Relaxed);
+            return false;
+        }
+        true
+    }
+}
+
+fn try_marker(marker: u32, skips: &AtomicU64, transition: impl FnOnce(&mut MarkerCycle) -> bool) -> Option<u32> {
+    if !presents() {
+        return None;
+    }
+    // Ownership is published after API initialization. Never load libraries or wait here.
+    let Ok(api) = API.get()? else { return None };
+    if let Ok(mut running) = RUNNING.try_lock() {
+        if let Some(r) = running.as_mut() {
+            if transition(&mut r.cycle) && r.mark(api, marker) {
+                return Some(r.cycle.id);
+            }
+        }
+    } else {
+        MARKER_BUSY.fetch_add(1, Relaxed);
+    }
+    skips.fetch_add(1, Relaxed);
+    None
+}
+
+/// Stamp the tick that actually started this simulation, even if Present overtakes it.
+pub fn simulation_start() -> Option<u32> {
+    try_marker(XELL_SIMULATION_START, &SIM_START_SKIPS, |c| c.simulation_start(Instant::now()))
+}
+
+pub fn simulation_end(frame: Option<u32>) {
+    if let Some(id) = frame {
+        try_marker(XELL_SIMULATION_END, &SIM_END_SKIPS, |c| c.simulation_end(id, Instant::now()));
+    }
+}
+
+pub(crate) fn render_submit_start() {
+    try_marker(XELL_RENDERSUBMIT_START, &SUBMIT_SKIPS, |c| c.render_submit_start(Instant::now()));
 }
 
 /// Tags the frame about to be presented on `copy` (the present copy list, never split by
@@ -888,6 +1054,7 @@ pub(crate) fn tag(
     input: Option<XefgInputs>,
     _hudless: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, [u32; 2])>,
 ) -> Option<(ID3D12Resource, ID3D12Resource)> {
+    let presenter = presenter();
     let mut running = held();
     let Some(r) = running.as_mut() else {
         return input.map(|i| (i.depth, i.vectors));
@@ -895,15 +1062,10 @@ pub(crate) fn tag(
     let Some(api) = api() else {
         return input.map(|i| (i.depth, i.vectors));
     };
-    let id = r.id;
-    sleep(api, r);
-    // SAFETY: live XeLL context; markers for this frame id.
-    unsafe {
-        for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
-            (api.xell_marker)(r.xell, id, marker);
-        }
-    }
-    r.tagged = false;
+    let id = r.cycle.id;
+    let frame_ms = r.cycle.seal(Instant::now());
+    let mut running = sleep(api, &presenter, running);
+    let r = running.as_mut().expect("presenter pins the running context");
     let want = asked();
     if want == 0 {
         set_enabled(api, r, false);
@@ -964,8 +1126,6 @@ pub(crate) fn tag(
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
     let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
     let motion_scale = input.vectors_scale.map(|v| if v == 0.0 || !v.is_finite() { 1.0 } else { v });
-    let now = std::time::Instant::now();
-    let frame_ms = if r.enabled { elapsed_frame_ms(r.last_present, now) } else { 0.0 };
     let constants = FrameConstants {
         view,
         projection,
@@ -1025,23 +1185,32 @@ pub(crate) fn tag(
         return Some((input.depth, input.vectors));
     }
     clear_failed();
-    r.tagged = true;
     set_enabled(api, r, true);
-    r.last_present = Some(now);
     Some((input.depth, input.vectors))
 }
 
-/// XeLL's wait before frame `r.id`, strictly once per id.
-fn sleep(api: &Api, r: &mut Running) {
-    if r.slept != Some(r.id) {
-        let started = std::time::Instant::now();
-        // SAFETY: live XeLL context.
-        unsafe { (api.xell_sleep)(r.xell, r.id) };
-        let ms = started.elapsed().as_secs_f32() * 1000.0;
-        r.meter.sleep_ms += f64::from(ms);
-        r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
-        r.slept = Some(r.id);
+/// Reserve the wait once per id. Only marker hooks can run while the presenter sleeps.
+fn sleep(
+    api: &Api,
+    _presenter: &MutexGuard<'_, u32>,
+    mut running: MutexGuard<'static, Option<Running>>,
+) -> MutexGuard<'static, Option<Running>> {
+    let r = running.as_mut().expect("live presenter");
+    let (xell, id) = (r.xell, r.cycle.id);
+    if r.slept == Some(id) {
+        return running;
     }
+    r.slept = Some(id);
+    drop(running);
+    let started = Instant::now();
+    // SAFETY: destroy, replacement, resize and id advance all require PRESENTER.
+    unsafe { (api.xell_sleep)(xell, id) };
+    let ms = started.elapsed().as_secs_f32() * 1000.0;
+    let mut running = held();
+    let r = running.as_mut().expect("presenter pins the running context");
+    r.meter.sleep_ms += f64::from(ms);
+    r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
+    running
 }
 
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
@@ -1049,7 +1218,6 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
         // SAFETY: live context.
         unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
         r.enabled = on;
-        r.last_present = None;
         if !on {
             r.meter.pauses += 1;
             LAST_SHOWN_PER_FRAME.store(1, Relaxed);
@@ -1059,46 +1227,45 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 
 /// Right before `Present`: emit XeLL markers and hand the frame's `presentId` to XeSS-FG.
 pub(crate) fn before_present() {
-    let running = held();
-    let Some(r) = running.as_ref() else { return };
+    let _presenter = presenter();
+    let mut running = held();
+    let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
-    // SAFETY: live contexts.
-    unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
-        (api.set_present_id)(r.fg, r.id);
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
+    let submitted = r.cycle.before_present(Instant::now()) && r.mark(api, XELL_RENDERSUBMIT_END);
+    // SAFETY: the live FG context needs its id even when XeLL markers were skipped.
+    unsafe { (api.set_present_id)(r.fg, r.cycle.id) };
+    if submitted {
+        r.mark(api, XELL_PRESENT_START);
     }
 }
 
 /// Right after `Present`: record honest `framesPresented`, advance frame id, and run XeLL sleep
 /// for the next frame.
 pub(crate) fn after_present() {
+    let presenter = presenter();
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
-    // SAFETY: live contexts and stack output struct.
-    unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
+    if r.cycle.phase == Phase::Presenting {
+        r.mark(api, XELL_PRESENT_END);
     }
+    // SAFETY: live context and stack output struct.
+    unsafe { (api.last_status)(r.fg, &mut status) };
     let actual = shown_per_frame_from_status(r.enabled, &status);
     LAST_SHOWN_PER_FRAME.store(actual, Relaxed);
-    r.id = r.id.wrapping_add(1);
     r.meter.presented(status.frames_presented);
-    // Next frame starts here on the presenting thread: XeLL's wait for it.
-    sleep(api, r);
     if r.enabled && status.frame_gen_result < 0 {
         tracing::warn!(
             result = status.frame_gen_result,
             "XeSS frame generation: generating failed; paused for this frame"
         );
         set_enabled(api, r, false);
-        return;
-    }
-    if actual > 1 && GENERATED.fetch_add(u64::from(actual - 1), Relaxed) == 0 {
+    } else if actual > 1 && GENERATED.fetch_add(u64::from(actual - 1), Relaxed) == 0 {
         tracing::info!(shown = actual, "XeSS frame generation: generating");
     }
+    r.cycle.advance();
+    drop(sleep(api, &presenter, running));
 }
 
 #[cfg(test)]
@@ -1183,8 +1350,6 @@ mod tests {
 
     #[test]
     fn xefg_frame_render_time_is_finite_and_non_negative() {
-        use std::time::{Duration, Instant};
-
         assert_eq!(frame_render_time_ms(16.666), 16.666);
         assert_eq!(frame_render_time_ms(0.0), 0.0);
         assert_eq!(frame_render_time_ms(-0.0), 0.0);
@@ -1193,12 +1358,103 @@ mod tests {
         assert_eq!(frame_render_time_ms(f32::INFINITY), 0.0);
         assert_eq!(frame_render_time_ms(f32::NEG_INFINITY), 0.0);
 
-        let t0 = Instant::now();
-        let t1 = t0 + Duration::from_micros(16_667);
-        assert_eq!(elapsed_frame_ms(None, t0), 0.0);
-        assert_eq!(elapsed_frame_ms(Some(t0), t0), 0.0);
-        assert_eq!(elapsed_frame_ms(Some(t1), t0), 0.0);
-        let dt = elapsed_frame_ms(Some(t0), t1);
-        assert!((dt - 16.667).abs() < 0.01, "unexpected dt {dt}");
+        let now = Instant::now();
+        let mut c = MarkerCycle::new(0);
+        assert!(c.simulation_start(now + Duration::from_millis(1)));
+        assert!(c.simulation_end(0, now));
+        assert_eq!(c.seal(now), 0.0);
+    }
+
+    #[test]
+    fn xefg_version_gate_and_render_time_excludes_sleep_wait() {
+        let v = |major, minor, patch| Some(Version { major, minor, patch, reserved: 0 });
+        let good = || v(1, 3, 1);
+        assert_eq!(version_gate(good(), v(1, 4, 0)).unwrap(), ("1.3.1".into(), "1.4.0".into()));
+        assert!(version_gate(v(1, 4, 0), good()).is_ok());
+        for (major, minor, patch) in [(1, 2, 9), (0, 9, 0), (2, 0, 0)] {
+            let bad = || v(major, minor, patch);
+            for result in [version_gate(bad(), good()), version_gate(good(), bad())] {
+                let why = result.unwrap_err();
+                assert!(why.contains("libxess_fg.dll") && why.contains("libxell.dll"));
+            }
+        }
+        assert!(version_gate(None, good()).is_err());
+        assert!(version_gate(good(), None).is_err());
+        assert!(sleep_mode_ok(0));
+        assert!(!sleep_mode_ok(-1));
+        assert!(!sleep_mode_ok(2));
+
+        let mut c = MarkerCycle::new(7);
+        let tick = Instant::now();
+        let end = tick + Duration::from_millis(2);
+        let submit = end + Duration::from_micros(10_700);
+        let tag = submit + Duration::from_millis(4);
+        let present = tag + Duration::from_millis(5);
+        assert!(c.simulation_start(tick));
+        assert!(!c.render_submit_start(tick));
+        assert!(c.simulation_end(7, end));
+        assert!(!c.simulation_end(7, submit));
+        assert!(c.render_submit_start(submit));
+        assert!(!c.render_submit_start(tag));
+        let ms = c.seal(tag);
+        assert_eq!(ms, 6.0);
+        assert!(ms < 16.7);
+        assert!(c.before_present(present));
+        assert!(!c.before_present(present));
+        assert_eq!(c.seal(present), ms);
+        assert!(c.phase == Phase::Presenting);
+    }
+
+    #[test]
+    fn xefg_tick_overtaken_by_present_cannot_end_next_tick_during_sleep() {
+        let mut c = MarkerCycle::new(41);
+        let t = Instant::now();
+        assert!(c.simulation_start(t));
+        let stale = c.id;
+        assert!(!c.before_present(t));
+        assert!(!c.simulation_end(stale, t));
+        c.advance();
+        assert!(!c.simulation_end(stale, t));
+        // Next tick completes while the presenter is asleep for 5 ms.
+        assert!(c.simulation_start(t));
+        assert!(!c.simulation_end(stale, t));
+        assert!(c.simulation_end(42, t + Duration::from_millis(2)));
+        assert_eq!(c.seal(t + Duration::from_millis(5)), 2.0);
+    }
+
+    #[test]
+    fn xefg_skipped_start_and_sealed_frames_reject_orphans_and_late_markers() {
+        let mut c = MarkerCycle::new(8);
+        let t = Instant::now();
+        assert!(!c.simulation_end(8, t));
+        assert!(!c.render_submit_start(t));
+        assert!(!c.before_present(t));
+        assert!(c.phase != Phase::Presenting);
+        assert!(!c.simulation_start(t));
+        assert_eq!(c.seal(t), 0.0);
+        c.advance();
+        assert!(c.simulation_start(t));
+        assert!(c.simulation_end(9, t));
+        c.seal(t);
+        assert!(!c.simulation_start(t));
+        assert!(!c.render_submit_start(t));
+        assert!(!c.before_present(t));
+        c.advance();
+        assert!(c.simulation_start(t));
+    }
+
+    #[test]
+    fn xefg_resize_advances_even_an_unfinished_simulation() {
+        let mut c = MarkerCycle::new(u32::MAX);
+        let t = Instant::now();
+        assert!(c.simulation_start(t));
+        assert!(!c.simulation_start(t));
+        let old = c.id;
+        c.advance();
+        assert_eq!(c.id, 0);
+        assert!(c.simulation_start(t));
+        assert!(!c.simulation_end(old, t));
+        assert!(!c.simulation_start(t));
+        assert!(c.simulation_end(0, t));
     }
 }
