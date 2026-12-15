@@ -995,7 +995,7 @@ enum NvidiaShadowPolicy {
 }
 
 /// Selects how `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is loaded:
-/// - Only NVIDIA Blackwell (`RTX 50xx`) on `616.00..621.00` triggers `ptxas` OOM
+/// - Only NVIDIA Blackwell (`RTX 50xx`) on `>= 616.00` triggers `ptxas` OOM
 ///   (#249/#230/#520/#750); it automatically selects the `-Od` sidecar (falling back to
 ///   `SkipMissingOd` if `nvidia-od/` is absent).
 /// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
@@ -1023,7 +1023,7 @@ fn nvidia_shadow_policy(
         Some("0" | "off" | "skip") => return NvidiaShadowPolicy::SkipByOverride,
         _ => {}
     }
-    if is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v)) {
+    if is_blackwell && driver_version.is_some_and(|v| v >= 61600) {
         return if has_od {
             NvidiaShadowPolicy::UseOd
         } else {
@@ -1069,7 +1069,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                     tracing::warn!(
                         hash,
                         driver = format_args!("{}.{:02}", version / 100, version % 100),
-                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+                        "shader replacement skipped on NVIDIA Blackwell >= 616.00 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
                     );
                 } else {
                     tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
@@ -1081,7 +1081,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 tracing::info!(
                     hash,
                     driver = %driver,
-                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
+                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell >= 616.00 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
                 );
                 od_variant?
             }
@@ -1445,10 +1445,18 @@ mod tests {
     #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
         const H: &str = "191ecaed66eea3b1";
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61692), false, false), NvidiaShadowPolicy::UseO3);
+        // Non-Blackwell NVIDIA (e.g. Ada/Ampere/Turing) keeps -O3 across 616+ and 621.47+.
+        for drv in [61692, 61742, 62147, 65000] {
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), false, true), NvidiaShadowPolicy::UseO3);
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), false, false), NvidiaShadowPolicy::UseO3);
+        }
 
-        for drv in [61656, 61664, 61692, 61714] {
+        // Non-NVIDIA adapters (Intel Arc / AMD Radeon: no NVIDIA driver version, not Blackwell) stay untouched.
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, false, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, false, false), NvidiaShadowPolicy::UseO3);
+
+        // Blackwell on driver >= 616.00 (including 621.47 and 650.00) selects -Od when present, or SkipMissingOd when absent.
+        for drv in [61600, 61656, 61664, 61692, 61714, 62147, 65000] {
             assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true), NvidiaShadowPolicy::UseOd);
             assert_eq!(
                 nvidia_shadow_policy(H, "compute", None, Some(drv), true, false),
@@ -1456,7 +1464,11 @@ mod tests {
             );
         }
 
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true), NvidiaShadowPolicy::UseO3);
+        // Blackwell below 616.00 or without a known driver version keeps existing -O3 behavior.
+        for drv in [57283, 61599] {
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true), NvidiaShadowPolicy::UseO3);
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, false), NvidiaShadowPolicy::UseO3);
+        }
         assert_eq!(nvidia_shadow_policy(H, "compute", None, None, true, true), NvidiaShadowPolicy::UseO3);
 
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
