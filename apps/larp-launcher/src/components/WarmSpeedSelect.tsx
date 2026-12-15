@@ -1,4 +1,5 @@
 import { AlertTriangle } from "lucide-react";
+import { useLauncher } from "../context";
 import type { HardwareInfo } from "../ipc-contract";
 
 export type WarmSpeedId = "auto" | "quiet" | "fast" | "max";
@@ -46,14 +47,14 @@ export function WarmSpeedSelect({
   hardware,
   compact,
 }: WarmSpeedSelectProps) {
+  const { uiT } = useLauncher();
   const cores = Math.max(
     1,
     hardware?.logicalCores ?? (typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 4) ?? 4
   );
   const fastJobs = Math.max(1, Math.floor(cores * 0.75));
   const warnRam = isLowRamForMaxWarm(value, hardware);
-  const warnMsg =
-    "Max (All Threads) can spike RAM/commit usage on ≤ 16 GB systems; Auto or Quiet is safer.";
+  const warnMsg = uiT("warm.lowRamTitle");
 
   return (
     <div className="inline-flex items-center gap-1.5 flex-wrap">
@@ -61,14 +62,14 @@ export function WarmSpeedSelect({
         className={`l-select ${compact ? "!py-1 !min-h-[30px] text-xs" : ""}`}
         value={value}
         disabled={disabled}
-        aria-label="Shader compile speed"
-        title={warnRam ? warnMsg : "Worker threads for offline shader pre-compilation (larp warm --jobs)"}
+        aria-label={uiT("warm.speedAria")}
+        title={warnRam ? warnMsg : uiT("warm.speedTitle")}
         onChange={(e) => onChange(e.target.value as WarmSpeedId)}
       >
-        <option value="auto">Speed: Auto</option>
-        <option value="quiet">Quiet (4 threads)</option>
-        <option value="fast">Fast (75% CPU · {fastJobs}T)</option>
-        <option value="max">Max (All · {cores}T)</option>
+        <option value="auto">{uiT("warm.speedAuto")}</option>
+        <option value="quiet">{uiT("warm.speedQuiet")}</option>
+        <option value="fast">{uiT("warm.speedFast", { jobs: fastJobs })}</option>
+        <option value="max">{uiT("warm.speedMax", { cores })}</option>
       </select>
       {warnRam && (
         <span
@@ -78,7 +79,7 @@ export function WarmSpeedSelect({
           role="note"
         >
           <AlertTriangle size={13} className="flex-none" />
-          <span>≤16 GB RAM: Max may spike memory</span>
+          <span>{uiT("warm.lowRamBadge")}</span>
         </span>
       )}
     </div>

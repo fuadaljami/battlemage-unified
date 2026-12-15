@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import type { ExtrasStatus } from "./lib/bootstrapHydration";
+import type { UiLocaleTag, UiTranslateFn } from "./lib/i18n";
 import type {
   AllSettingsSnapshot,
   BootstrapPayload,
@@ -62,8 +63,10 @@ export interface LauncherContextValue {
   uiScale: number;
   setUiScale: (pct: number) => void;
   locale: string;
+  resolvedLocale: UiLocaleTag;
   setLocale: (locale: string) => void;
   t: (key: string) => string;
+  uiT: UiTranslateFn;
   hardware: HardwareInfo | null;
   activeEnv: Record<string, string>;
   /** D4 read-only lock: true while the game or shader pre-compilation is running. */

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, MousePointerClick } from "lucide-react";
 import { useLauncher } from "../context";
 import { errText, humanizeKey } from "../lib/format";
+import type { UiKey } from "../lib/i18n";
 import { Card, RowShell, SegmentedControl, StartControl } from "../components/ui";
 
 type BindContext = "on-foot" | "driving" | "aircraft";
@@ -11,25 +12,25 @@ interface BindingAction {
   key: string;
   /** Optional Darner/pad aliases accepted by `mouse.rs::build_bindings` (checked before `key`). */
   aliases?: string[];
-  label: string;
+  labelKey: UiKey;
   padButton: string;
   context: BindContext;
   modernDef: string;
   classicDef: string;
 }
 
-const CONTEXT_META: Record<BindContext, { title: string; subtitle: string }> = {
+const CONTEXT_META: Record<BindContext, { titleKey: UiKey; subtitleKey: UiKey }> = {
   "on-foot": {
-    title: "On-Foot & General",
-    subtitle: "Movement, combat, camera, menus, and D-pad controls.",
+    titleKey: "controls.ctxOnFootTitle",
+    subtitleKey: "controls.ctxOnFootSub",
   },
   driving: {
-    title: "Driving",
-    subtitle: "Vehicle-only overrides active while behind the wheel.",
+    titleKey: "controls.ctxDrivingTitle",
+    subtitleKey: "controls.ctxDrivingSub",
   },
   aircraft: {
-    title: "Aircraft",
-    subtitle: "Pilot-seat overrides active while flying.",
+    titleKey: "controls.ctxAircraftTitle",
+    subtitleKey: "controls.ctxAircraftSub",
   },
 };
 
@@ -39,47 +40,47 @@ const CONTEXT_META: Record<BindContext, { title: string; subtitle: string }> = {
  * (`push_bind(&["a", "sprint"], A)`, `push_bind(&["x", "jump"], X)`, `push_bind(&["ls", "crouch"], LS)`).
  */
 const BINDINGS: BindingAction[] = [
-  { key: "move_up", aliases: ["moveup"], label: "Move forward / Gas", padButton: "LS Up", context: "on-foot", modernDef: "W", classicDef: "W" },
-  { key: "move_down", aliases: ["movedown"], label: "Move backward / Brake", padButton: "LS Down", context: "on-foot", modernDef: "S", classicDef: "S" },
-  { key: "move_left", aliases: ["moveleft"], label: "Strafe left / Steer left", padButton: "LS Left", context: "on-foot", modernDef: "A", classicDef: "A" },
-  { key: "move_right", aliases: ["moveright"], label: "Strafe right / Steer right", padButton: "LS Right", context: "on-foot", modernDef: "D", classicDef: "D" },
-  { key: "sprint", aliases: ["a"], label: "Jump / Confirm (A)", padButton: "Xbox A", context: "on-foot", modernDef: "Shift", classicDef: "Space" },
-  { key: "jump", aliases: ["x"], label: "Melee (X)", padButton: "Xbox X", context: "on-foot", modernDef: "Space", classicDef: "B" },
-  { key: "reload", aliases: ["b"], label: "Reload / Crouch / Back (B)", padButton: "Xbox B", context: "on-foot", modernDef: "R", classicDef: "Ctrl" },
-  { key: "enter_vehicle", aliases: ["y"], label: "Enter / Hijack (Y)", padButton: "Xbox Y", context: "on-foot", modernDef: "F", classicDef: "F, E" },
-  { key: "interact", label: "Interact (D-pad Right)", padButton: "D-pad Right", context: "on-foot", modernDef: "E", classicDef: "none" },
-  { key: "weapon_wheel", aliases: ["lb"], label: "Weapon wheel (LB)", padButton: "Xbox LB", context: "on-foot", modernDef: "Tab", classicDef: "Tab" },
-  { key: "cover", aliases: ["rb"], label: "Cover / Next inventory (RB)", padButton: "Xbox RB", context: "on-foot", modernDef: "Q", classicDef: "Q, Mouse3" },
-  { key: "crouch", aliases: ["ls"], label: "Sprint / Horn (LS)", padButton: "Xbox LS", context: "on-foot", modernDef: "Ctrl", classicDef: "Shift" },
-  { key: "look_behind", aliases: ["rs"], label: "Look behind (RS)", padButton: "Xbox RS", context: "on-foot", modernDef: "C", classicDef: "C" },
-  { key: "focus", label: "Focus / Special (LS+RS)", padButton: "LS + RS", context: "on-foot", modernDef: "CapsLock", classicDef: "CapsLock" },
-  { key: "menu", aliases: ["start"], label: "Pause / Menu (Start)", padButton: "Start", context: "on-foot", modernDef: "Esc", classicDef: "Esc" },
-  { key: "view", aliases: ["back", "select"], label: "Camera / View (Back)", padButton: "Back", context: "on-foot", modernDef: "V", classicDef: "V, M" },
-  { key: "dpad_up", aliases: ["dpadup"], label: "D-pad Up (Phone)", padButton: "D-pad Up", context: "on-foot", modernDef: "Up", classicDef: "Up, T" },
-  { key: "dpad_down", aliases: ["dpaddown"], label: "D-pad Down", padButton: "D-pad Down", context: "on-foot", modernDef: "Down", classicDef: "Down" },
-  { key: "dpad_left", aliases: ["dpadleft"], label: "D-pad Left", padButton: "D-pad Left", context: "on-foot", modernDef: "Left", classicDef: "Left" },
-  { key: "dpad_right", aliases: ["dpadright"], label: "D-pad Right", padButton: "D-pad Right", context: "on-foot", modernDef: "Right", classicDef: "Right" },
-  { key: "shoot_key", aliases: ["rt"], label: "Shoot fallback (RT)", padButton: "Xbox RT", context: "on-foot", modernDef: "X", classicDef: "X" },
-  { key: "aim_key", aliases: ["lt"], label: "Aim fallback (LT)", padButton: "Xbox LT", context: "on-foot", modernDef: "Z", classicDef: "Z" },
-  { key: "walk", label: "Walk (hold)", padButton: "Slow walk", context: "on-foot", modernDef: "none", classicDef: "G" },
-  { key: "handbrake", label: "Driving handbrake (A)", padButton: "Vehicle A", context: "driving", modernDef: "Space", classicDef: "Space" },
-  { key: "horn", label: "Horn (in vehicle)", padButton: "Vehicle LS", context: "driving", modernDef: "none", classicDef: "G" },
-  { key: "radio_wheel", label: "Radio / Vehicle menu", padButton: "Vehicle D-pad Left", context: "driving", modernDef: "none", classicDef: "Q" },
-  { key: "headlights", label: "Headlights (in vehicle)", padButton: "Vehicle X", context: "driving", modernDef: "none", classicDef: "H" },
-  { key: "flight_fire", aliases: ["flightfire"], label: "Aircraft: fire (RB)", padButton: "Pilot RB", context: "aircraft", modernDef: "none", classicDef: "Space, Num0" },
-  { key: "flight_gear", aliases: ["flightgear"], label: "Aircraft: landing gear (L3)", padButton: "Pilot LS", context: "aircraft", modernDef: "none", classicDef: "G" },
+  { key: "move_up", aliases: ["moveup"], labelKey: "controls.bind.move_up", padButton: "LS Up", context: "on-foot", modernDef: "W", classicDef: "W" },
+  { key: "move_down", aliases: ["movedown"], labelKey: "controls.bind.move_down", padButton: "LS Down", context: "on-foot", modernDef: "S", classicDef: "S" },
+  { key: "move_left", aliases: ["moveleft"], labelKey: "controls.bind.move_left", padButton: "LS Left", context: "on-foot", modernDef: "A", classicDef: "A" },
+  { key: "move_right", aliases: ["moveright"], labelKey: "controls.bind.move_right", padButton: "LS Right", context: "on-foot", modernDef: "D", classicDef: "D" },
+  { key: "sprint", aliases: ["a"], labelKey: "controls.bind.sprint", padButton: "Xbox A", context: "on-foot", modernDef: "Shift", classicDef: "Space" },
+  { key: "jump", aliases: ["x"], labelKey: "controls.bind.jump", padButton: "Xbox X", context: "on-foot", modernDef: "Space", classicDef: "B" },
+  { key: "reload", aliases: ["b"], labelKey: "controls.bind.reload", padButton: "Xbox B", context: "on-foot", modernDef: "R", classicDef: "Ctrl" },
+  { key: "enter_vehicle", aliases: ["y"], labelKey: "controls.bind.enter_vehicle", padButton: "Xbox Y", context: "on-foot", modernDef: "F", classicDef: "F, E" },
+  { key: "interact", labelKey: "controls.bind.interact", padButton: "D-pad Right", context: "on-foot", modernDef: "E", classicDef: "none" },
+  { key: "weapon_wheel", aliases: ["lb"], labelKey: "controls.bind.weapon_wheel", padButton: "Xbox LB", context: "on-foot", modernDef: "Tab", classicDef: "Tab" },
+  { key: "cover", aliases: ["rb"], labelKey: "controls.bind.cover", padButton: "Xbox RB", context: "on-foot", modernDef: "Q", classicDef: "Q, Mouse3" },
+  { key: "crouch", aliases: ["ls"], labelKey: "controls.bind.crouch", padButton: "Xbox LS", context: "on-foot", modernDef: "Ctrl", classicDef: "Shift" },
+  { key: "look_behind", aliases: ["rs"], labelKey: "controls.bind.look_behind", padButton: "Xbox RS", context: "on-foot", modernDef: "C", classicDef: "C" },
+  { key: "focus", labelKey: "controls.bind.focus", padButton: "LS + RS", context: "on-foot", modernDef: "CapsLock", classicDef: "CapsLock" },
+  { key: "menu", aliases: ["start"], labelKey: "controls.bind.menu", padButton: "Start", context: "on-foot", modernDef: "Esc", classicDef: "Esc" },
+  { key: "view", aliases: ["back", "select"], labelKey: "controls.bind.view", padButton: "Back", context: "on-foot", modernDef: "V", classicDef: "V, M" },
+  { key: "dpad_up", aliases: ["dpadup"], labelKey: "controls.bind.dpad_up", padButton: "D-pad Up", context: "on-foot", modernDef: "Up", classicDef: "Up, T" },
+  { key: "dpad_down", aliases: ["dpaddown"], labelKey: "controls.bind.dpad_down", padButton: "D-pad Down", context: "on-foot", modernDef: "Down", classicDef: "Down" },
+  { key: "dpad_left", aliases: ["dpadleft"], labelKey: "controls.bind.dpad_left", padButton: "D-pad Left", context: "on-foot", modernDef: "Left", classicDef: "Left" },
+  { key: "dpad_right", aliases: ["dpadright"], labelKey: "controls.bind.dpad_right", padButton: "D-pad Right", context: "on-foot", modernDef: "Right", classicDef: "Right" },
+  { key: "shoot_key", aliases: ["rt"], labelKey: "controls.bind.shoot_key", padButton: "Xbox RT", context: "on-foot", modernDef: "X", classicDef: "X" },
+  { key: "aim_key", aliases: ["lt"], labelKey: "controls.bind.aim_key", padButton: "Xbox LT", context: "on-foot", modernDef: "Z", classicDef: "Z" },
+  { key: "walk", labelKey: "controls.bind.walk", padButton: "Slow walk", context: "on-foot", modernDef: "none", classicDef: "G" },
+  { key: "handbrake", labelKey: "controls.bind.handbrake", padButton: "Vehicle A", context: "driving", modernDef: "Space", classicDef: "Space" },
+  { key: "horn", labelKey: "controls.bind.horn", padButton: "Vehicle LS", context: "driving", modernDef: "none", classicDef: "G" },
+  { key: "radio_wheel", labelKey: "controls.bind.radio_wheel", padButton: "Vehicle D-pad Left", context: "driving", modernDef: "none", classicDef: "Q" },
+  { key: "headlights", labelKey: "controls.bind.headlights", padButton: "Vehicle X", context: "driving", modernDef: "none", classicDef: "H" },
+  { key: "flight_fire", aliases: ["flightfire"], labelKey: "controls.bind.flight_fire", padButton: "Pilot RB", context: "aircraft", modernDef: "none", classicDef: "Space, Num0" },
+  { key: "flight_gear", aliases: ["flightgear"], labelKey: "controls.bind.flight_gear", padButton: "Pilot LS", context: "aircraft", modernDef: "none", classicDef: "G" },
 ];
 
-const RESERVED_ENGINE_HOTKEYS: Record<string, string> = {
-  F7: "First-person camera toggle",
-  F9: "Performance overlay",
-  F10: "In-game settings menu",
+const RESERVED_ENGINE_HOTKEY_KEYS: Record<string, UiKey> = {
+  F7: "controls.reservedF7",
+  F9: "controls.reservedF9",
+  F10: "controls.reservedF10",
 };
 
-const NUMERIC_SCALARS: { key: string; label: string; hint: string }[] = [
-  { key: "ads_sensitivity", label: "ADS sensitivity", hint: "Aim-down-sights sensitivity multiplier (default 1.0)" },
-  { key: "walk_scale", label: "Walk scale", hint: "Left-stick length while Walk is held (default 0.4)" },
-  { key: "stick_drag_range", label: "Stick drag range", hint: "Mouse travel range for stick-drag puzzles" },
+const NUMERIC_SCALARS: { key: string; labelKey: UiKey; hintKey: UiKey }[] = [
+  { key: "ads_sensitivity", labelKey: "controls.adsSensLabel", hintKey: "controls.adsSensHint" },
+  { key: "walk_scale", labelKey: "controls.walkScaleLabel", hintKey: "controls.walkScaleHint" },
+  { key: "stick_drag_range", labelKey: "controls.stickDragLabel", hintKey: "controls.stickDragHint" },
 ];
 
 function codeToBinding(e: KeyboardEvent): string | null {
@@ -150,6 +151,7 @@ function isBoolOn(val: string | undefined): boolean {
 
 export default function ControlsPage() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [capturing, setCapturing] = useState<string | null>(null);
   const captureRef = useRef<string | null>(null);
   captureRef.current = capturing;
@@ -217,7 +219,7 @@ export default function ControlsPage() {
       for (const owners of tokenOwners.values()) {
         if (owners.length < 2) continue;
         for (const owner of owners) {
-          const others = owners.filter((o) => o.key !== owner.key).map((o) => o.label);
+          const others = owners.filter((o) => o.key !== owner.key).map((o) => uiT(o.labelKey));
           const prev = conflicts.get(owner.key) ?? [];
           for (const lbl of others) {
             if (!prev.includes(lbl)) prev.push(lbl);
@@ -227,12 +229,12 @@ export default function ControlsPage() {
       }
     }
     return conflicts;
-  }, [ctx.snap, isClassic]);
+  }, [ctx.snap, isClassic, uiT]);
 
-  const bindControlKey = (writeKey: string, value: string, actionLabel = "Bind") => {
+  const bindControlKey = (writeKey: string, value: string, actionLabel = uiT("controls.actionBind")) => {
     void ctx
       .patch({ controls: { [writeKey]: value, profile: "custom" } })
-      .catch((err) => ctx.notify(`${actionLabel} failed: ${errText(err)}`));
+      .catch((err) => ctx.notify(uiT("controls.actionFailed", { action: actionLabel, error: errText(err) })));
   };
 
   useEffect(() => {
@@ -248,19 +250,19 @@ export default function ControlsPage() {
       if (!key) return;
       if (e.key === "Escape") return;
       if (e.key === "Backspace" || e.key === "Delete") {
-        bindControlKey(writeKey, "none", "Clear binding");
+        bindControlKey(writeKey, "none", uiT("controls.actionClear"));
         return;
       }
       const name = codeToBinding(e);
       if (name) {
-        const reserved = RESERVED_ENGINE_HOTKEYS[name.toUpperCase()];
-        if (reserved) {
+        const reservedKey = RESERVED_ENGINE_HOTKEY_KEYS[name.toUpperCase()];
+        if (reservedKey) {
           ctx.notify(
-            `${name.toUpperCase()} is reserved by the engine (${reserved}) and cannot be bound.`
+            uiT("controls.reservedHotkey", { key: name.toUpperCase(), reason: uiT(reservedKey) })
           );
           return;
         }
-        bindControlKey(writeKey, name, "Bind");
+        bindControlKey(writeKey, name, uiT("controls.actionBind"));
       }
     };
     const onMouse = (e: MouseEvent) => {
@@ -275,7 +277,7 @@ export default function ControlsPage() {
       setCapturing(null);
       if (!key) return;
       if (e.button >= 0 && e.button <= 4) {
-        bindControlKey(writeKey, `Mouse${e.button + 1}`, "Bind");
+        bindControlKey(writeKey, `Mouse${e.button + 1}`, uiT("controls.actionBind"));
       }
     };
     const t = window.setTimeout(() => {
@@ -292,23 +294,30 @@ export default function ControlsPage() {
 
   const scalarStarts = ["sensitivity", "invert_y", "wheel_invert", "vehicle_auto_center"].filter((k) => startByKey(k));
 
+  const capturingActionLabel = capturing
+    ? (() => {
+        const found = BINDINGS.find((b) => b.key === capturing);
+        return found ? uiT(found.labelKey) : humanizeKey(capturing, ctx.t, uiT);
+      })()
+    : "";
+
   return (
     <div className="flex flex-col gap-4">
-      <Card title="Input Profile" subtitle="Keyboard and mouse layout preset saved to controls.ini.">
+      <Card title={uiT("controls.profileCardTitle")} subtitle={uiT("controls.profileCardSub")}>
         <RowShell
           id="control-profile"
-          label="Profile"
-          about="Choose Classic PC, Modern PC, or customize individual bindings below."
+          label={uiT("controls.profileLabel")}
+          about={uiT("controls.profileAbout")}
         >
           <SegmentedControl
             options={[
-              { value: "classic", label: "Classic PC" },
-              { value: "modern", label: "Modern PC" },
-              { value: "custom", label: "Custom" },
+              { value: "classic", label: uiT("controls.profileClassic") },
+              { value: "modern", label: uiT("controls.profileModern") },
+              { value: "custom", label: uiT("controls.profileCustom") },
             ]}
             value={profile === "modern" || profile === "custom" ? profile : "classic"}
             disabled={ctx.disabled}
-            ariaLabel="Input profile"
+            ariaLabel={uiT("controls.profileAria")}
             onChange={(v) =>
               void ctx.applyControlsProfile(v as "classic" | "modern" | "custom")
             }
@@ -316,32 +325,32 @@ export default function ControlsPage() {
         </RowShell>
       </Card>
 
-      <Card title="Mouse & Driving" subtitle="Mouse look sensitivity, vehicle steering, and combat shortcuts.">
+      <Card title={uiT("controls.mouseDrivingTitle")} subtitle={uiT("controls.mouseDrivingSub")}>
         {scalarStarts.map((k) => {
           const s = startByKey(k);
           return s ? <StartControl key={k} start={s} /> : null;
         })}
         <ToggleControlRow
           controlKey="keyboard_driving"
-          label="Keyboard driving"
-          about="Drive vehicles with WASD and Space handbrake instead of mouse triggers."
+          label={uiT("controls.keyboardDrivingLabel")}
+          about={uiT("controls.keyboardDrivingAbout")}
         />
         <ToggleControlRow
           controlKey="lmb_melee"
-          label="LMB melee"
-          about="On foot and unarmed, Left Mouse Button also performs melee (X)."
+          label={uiT("controls.lmbMeleeLabel")}
+          about={uiT("controls.lmbMeleeAbout")}
         />
         <ToggleControlRow
           controlKey="flight_mouse"
-          label="Flight mouse"
-          about="Allow mouse steering while flying in the pilot seat."
+          label={uiT("controls.flightMouseLabel")}
+          about={uiT("controls.flightMouseAbout")}
         />
         {NUMERIC_SCALARS.map((s) => (
-          <ScalarRow key={s.key} scalarKey={s.key} label={s.label} hint={s.hint} />
+          <ScalarRow key={s.key} scalarKey={s.key} label={uiT(s.labelKey)} hint={uiT(s.hintKey)} />
         ))}
       </Card>
 
-      <Card title="Controller & DualSense" subtitle="Gamepad detection, on-screen button prompts, and DualSense triggers, lightbar, and haptics.">
+      <Card title={uiT("controls.padCardTitle")} subtitle={uiT("controls.padCardSub")}>
         {padKeys.map((k) => {
           const s = startByKey(k);
           return s ? <StartControl key={k} start={s} /> : null;
@@ -349,12 +358,12 @@ export default function ControlsPage() {
       </Card>
 
       <Card
-        title="Keybindings"
-        subtitle="Click a binding, then press any key or mouse button (Mouse1–Mouse5). Esc cancels, Backspace/Delete clears to none."
+        title={uiT("controls.keybindingsTitle")}
+        subtitle={uiT("controls.keybindingsSub")}
         right={
           capturing ? (
             <span className="l-badge" style={{ color: "var(--warn)", borderColor: "var(--warn)" }}>
-              Listening for {BINDINGS.find((b) => b.key === capturing)?.label ?? humanizeKey(capturing)}… Esc to cancel
+              {uiT("controls.listening", { action: capturingActionLabel })}
             </span>
           ) : undefined
         }
@@ -362,14 +371,15 @@ export default function ControlsPage() {
         {(["on-foot", "driving", "aircraft"] as BindContext[]).map((context) => {
           const items = BINDINGS.filter((b) => b.context === context);
           const meta = CONTEXT_META[context];
+          const contextTitle = uiT(meta.titleKey);
           return (
             <div key={context} className="mb-5 last:mb-0">
               <div className="flex items-baseline justify-between gap-2 pb-1.5 mb-1 border-b" style={{ borderColor: "var(--border-strong)" }}>
                 <h4 className="text-xs font-bold uppercase tracking-wider" style={{ color: "var(--accent-2)" }}>
-                  {meta.title}
+                  {contextTitle}
                 </h4>
                 <span className="text-[11px]" style={{ color: "var(--text-faint)" }}>
-                  {meta.subtitle}
+                  {uiT(meta.subtitleKey)}
                 </span>
               </div>
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-x-6">
@@ -389,15 +399,15 @@ export default function ControlsPage() {
                     >
                       <div className="min-w-0">
                         <div className="font-semibold text-[13px] truncate cursor-help" title={iniTooltip}>
-                          {b.label}
+                          {uiT(b.labelKey)}
                         </div>
                         <div className="text-xs tnum" style={{ color: "var(--text-faint)" }} title={iniTooltip}>
-                          {b.padButton} · default {def}
+                          {uiT("controls.defaultVal", { pad: b.padButton, def })}
                         </div>
                         {conflictLabels && conflictLabels.length > 0 && (
                           <div className="text-xs flex items-center gap-1 mt-0.5" style={{ color: "var(--warn)" }}>
                             <AlertTriangle size={12} className="flex-none" />
-                            <span>Duplicate in {meta.title.toLowerCase()} — shares key with {conflictLabels[0]}</span>
+                            <span>{uiT("controls.duplicateWarn", { context: contextTitle, other: conflictLabels[0] })}</span>
                           </div>
                         )}
                       </div>
@@ -409,26 +419,26 @@ export default function ControlsPage() {
                               data-capture-action="1"
                               className="l-btn !px-2 !min-h-[28px] text-xs"
                               disabled={ctx.disabled}
-                              title="Explicitly bind Escape key"
+                              title={uiT("controls.bindEscTip")}
                               onClick={() => {
                                 setCapturing(null);
-                                bindControlKey(writeKey, "ESC", "Bind");
+                                bindControlKey(writeKey, "ESC", uiT("controls.actionBind"));
                               }}
                             >
-                              Bind Esc
+                              {uiT("controls.bindEsc")}
                             </button>
                             <button
                               type="button"
                               data-capture-action="1"
                               className="l-btn !px-2 !min-h-[28px] text-xs"
                               disabled={ctx.disabled}
-                              title="Explicitly bind Backspace key"
+                              title={uiT("controls.bindBackspaceTip")}
                               onClick={() => {
                                 setCapturing(null);
-                                bindControlKey(writeKey, "BACKSPACE", "Bind");
+                                bindControlKey(writeKey, "BACKSPACE", uiT("controls.actionBind"));
                               }}
                             >
-                              Bind Backspace
+                              {uiT("controls.bindBackspace")}
                             </button>
                           </>
                         )}
@@ -438,11 +448,11 @@ export default function ControlsPage() {
                           className={`l-btn !min-w-[112px] tnum ${isCapturing ? "l-btn-primary" : ""}`}
                           disabled={ctx.disabled}
                           onClick={() => setCapturing(isCapturing ? null : b.key)}
-                          title="Click, then press a key or mouse button"
+                          title={uiT("controls.clickToBindTip")}
                         >
                           {isCapturing ? (
                             <>
-                              <MousePointerClick size={13} /> Press key…
+                              <MousePointerClick size={13} /> {uiT("controls.pressKey")}
                             </>
                           ) : (
                             value
@@ -453,13 +463,13 @@ export default function ControlsPage() {
                           data-capture-action={isCapturing ? "1" : undefined}
                           className="l-btn !min-h-[28px]"
                           disabled={ctx.disabled}
-                          title="Clear to none"
+                          title={uiT("controls.clearToNoneTip")}
                           onClick={() => {
                             if (isCapturing) setCapturing(null);
-                            bindControlKey(writeKey, "none", "Clear binding");
+                            bindControlKey(writeKey, "none", uiT("controls.actionClear"));
                           }}
                         >
-                          Clear
+                          {uiT("common.clear")}
                         </button>
                       </div>
                     </div>
@@ -470,8 +480,7 @@ export default function ControlsPage() {
           );
         })}
         <p className="text-xs mt-3" style={{ color: "var(--text-muted)" }}>
-          Duplicate warnings are checked separately for On-Foot, Driving, and Aircraft contexts so shared keys like{" "}
-          <span className="tnum">Space</span> (handbrake / flight fire) do not conflict.
+          {uiT("controls.duplicateFootnote")}
         </p>
       </Card>
     </div>
@@ -488,6 +497,7 @@ function ToggleControlRow({
   about: string;
 }) {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const on = isBoolOn(ctx.currentValue(controlKey));
   return (
     <RowShell
@@ -499,8 +509,8 @@ function ToggleControlRow({
     >
       <SegmentedControl
         options={[
-          { value: "0", label: "Off" },
-          { value: "1", label: "On" },
+          { value: "0", label: uiT("common.off") },
+          { value: "1", label: uiT("common.on") },
         ]}
         value={on ? "1" : "0"}
         disabled={ctx.disabled}
@@ -521,6 +531,7 @@ function ScalarRow({
   hint: string;
 }) {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [draft, setDraft] = useState<string | null>(null);
   const value = draft ?? ctx.currentValue(scalarKey) ?? "";
   return (
@@ -534,7 +545,7 @@ function ScalarRow({
       <input
         className="l-input min-w-[130px] tnum"
         value={value}
-        placeholder="(default)"
+        placeholder={uiT("common.defaultParen")}
         disabled={ctx.disabled}
         aria-label={label}
         onChange={(e) => setDraft(e.target.value)}

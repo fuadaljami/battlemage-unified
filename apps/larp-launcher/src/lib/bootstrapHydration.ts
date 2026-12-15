@@ -11,11 +11,32 @@ export const INITIAL_EXTRAS_STATUS: ExtrasStatus = {
   assets: "idle",
 };
 
-const PROBE_STATUS_LABELS: ReadonlyArray<{ key: ProbeKey; label: string }> = [
-  { key: "hardware", label: "hardware" },
-  { key: "sdk", label: "SDKs" },
-  { key: "cache", label: "cache" },
-  { key: "saves", label: "saves" },
+export type ExtrasStatusKey =
+  | "hydration.probe.hardware"
+  | "hydration.probe.sdk"
+  | "hydration.probe.cache"
+  | "hydration.probe.saves"
+  | "hydration.checkingRecommended"
+  | "hydration.loadingArtwork"
+  | "hydration.checkingOne"
+  | "hydration.checkingTwo"
+  | "hydration.checkingMany"
+  | "hydration.listSep";
+
+export type ExtrasStatusTranslator = (
+  key: ExtrasStatusKey,
+  vars?: Record<string, string | number>
+) => string;
+
+const PROBE_STATUS_LABELS: ReadonlyArray<{
+  key: ProbeKey;
+  i18nKey: Extract<ExtrasStatusKey, `hydration.probe.${string}`>;
+  label: string;
+}> = [
+  { key: "hardware", i18nKey: "hydration.probe.hardware", label: "hardware" },
+  { key: "sdk", i18nKey: "hydration.probe.sdk", label: "SDKs" },
+  { key: "cache", i18nKey: "hydration.probe.cache", label: "cache" },
+  { key: "saves", i18nKey: "hydration.probe.saves", label: "saves" },
 ];
 
 export function isAnyExtrasLoading(status: ExtrasStatus): boolean {
@@ -29,16 +50,34 @@ export function isAnyExtrasLoading(status: ExtrasStatus): boolean {
   );
 }
 
-export function formatExtrasStatusMessage(status: ExtrasStatus): string | null {
-  const active = PROBE_STATUS_LABELS.filter((p) => status[p.key] === "loading").map((p) => p.label);
+export function formatExtrasStatusMessage(
+  status: ExtrasStatus,
+  translate?: ExtrasStatusTranslator
+): string | null {
+  const active = PROBE_STATUS_LABELS.filter((p) => status[p.key] === "loading").map((p) =>
+    translate ? translate(p.i18nKey) : p.label
+  );
   if (active.length === 0) {
-    if (status.recommended === "loading") return "Checking recommended preset…";
-    if (status.assets === "loading") return "Loading artwork…";
+    if (status.recommended === "loading") {
+      return translate ? translate("hydration.checkingRecommended") : "Checking recommended preset…";
+    }
+    if (status.assets === "loading") {
+      return translate ? translate("hydration.loadingArtwork") : "Loading artwork…";
+    }
     return null;
   }
-  if (active.length === 1) return `Checking ${active[0]}…`;
-  if (active.length === 2) return `Checking ${active[0]} & ${active[1]}…`;
-  return `Checking ${active.slice(0, -1).join(", ")} & ${active[active.length - 1]}…`;
+  if (active.length === 1) {
+    return translate ? translate("hydration.checkingOne", { a: active[0] }) : `Checking ${active[0]}…`;
+  }
+  if (active.length === 2) {
+    return translate
+      ? translate("hydration.checkingTwo", { a: active[0], b: active[1] })
+      : `Checking ${active[0]} & ${active[1]}…`;
+  }
+  const sep = translate ? translate("hydration.listSep") : ", ";
+  const head = active.slice(0, -1).join(sep);
+  const last = active[active.length - 1];
+  return translate ? translate("hydration.checkingMany", { head, last }) : `Checking ${head} & ${last}…`;
 }
 
 export interface SavesPartial<TSlots, TProfiles, TSnaps> {

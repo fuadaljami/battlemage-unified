@@ -17,40 +17,42 @@ import {
 import { useLauncher } from "../context";
 import { ipc, type ConfiguredPaths, type LaunchMode, type PathValidationKind } from "../ipc-contract";
 import { errText, fmtBytes, fmtEpoch, fmtPlaytime } from "../lib/format";
+import type { UiKey } from "../lib/i18n";
 import { Card, SegmentedControl, StreamBudgetControl } from "../components/ui";
 import { WarmProgressCard } from "../components/WarmProgressCard";
 import { WarmSpeedSelect, resolveWarmJobs, type WarmSpeedId } from "../components/WarmSpeedSelect";
 
-const LAUNCH_MODES: { id: LaunchMode; label: string }[] = [
-  { id: "normal", label: "Normal" },
-  { id: "cardTimes", label: "Profile (LARP_CARD_TIMES=1)" },
-  { id: "debugDred30s", label: "30s D3D12 Debug + DRED" },
+const LAUNCH_MODES: { id: LaunchMode; labelKey: UiKey }[] = [
+  { id: "normal", labelKey: "play.modeNormal" },
+  { id: "cardTimes", labelKey: "play.modeCardTimes" },
+  { id: "debugDred30s", labelKey: "play.modeDebugDred" },
 ];
 
 interface PathField {
   key: keyof ConfiguredPaths;
-  label: string;
+  labelKey: UiKey;
   kind: PathValidationKind;
   pickDir: boolean;
-  hint: string;
+  hintKey: UiKey;
 }
 
 const PATH_FIELDS: PathField[] = [
   {
     key: "gameDir",
-    label: "Game Folder",
+    labelKey: "play.pathGameDir",
     kind: "gameDir",
     pickDir: true,
-    hint: "Pick the ...\\Game\\ subfolder containing MicrosoftGame.config (not the outer parent folder)",
+    hintKey: "play.pathGameDirHint",
   },
-  { key: "larpExe", label: "larp.exe", kind: "larpExe", pickDir: false, hint: "The runtime executable (larp.exe)" },
-  { key: "dataDir", label: "Data Folder", kind: "dataDir", pickDir: true, hint: "Title data (settings & saves)" },
-  { key: "cacheDir", label: "Cache Folder", kind: "cacheDir", pickDir: true, hint: "Shader & pipeline cache" },
-  { key: "presentmonExe", label: "PresentMon exe", kind: "presentmonExe", pickDir: false, hint: "Auto-detected or pick PresentMon*.exe" },
+  { key: "larpExe", labelKey: "play.pathLarpExe", kind: "larpExe", pickDir: false, hintKey: "play.pathLarpExeHint" },
+  { key: "dataDir", labelKey: "play.pathDataDir", kind: "dataDir", pickDir: true, hintKey: "play.pathDataDirHint" },
+  { key: "cacheDir", labelKey: "play.pathCacheDir", kind: "cacheDir", pickDir: true, hintKey: "play.pathCacheDirHint" },
+  { key: "presentmonExe", labelKey: "play.pathPresentmonExe", kind: "presentmonExe", pickDir: false, hintKey: "play.pathPresentmonExeHint" },
 ];
 
 export default function PlayPage() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [mode, setMode] = useState<LaunchMode>("normal");
   const [warmSpeed, setWarmSpeed] = useState<WarmSpeedId>("auto");
   const [bannerDismissed, setBannerDismissed] = useState(false);
@@ -117,7 +119,7 @@ export default function PlayPage() {
       const r = await ipc.validatePathInput(field.kind, value);
       setValidations((v) => ({
         ...v,
-        [field.kind]: r.ok ? "✓ OK" : `✗ ${r.error ?? "Invalid path"}`,
+        [field.kind]: r.ok ? uiT("play.pathOk") : `✗ ${r.error ?? uiT("play.pathInvalid")}`,
       }));
     } catch (e) {
       setValidations((v) => ({ ...v, [field.kind]: `✗ ${errText(e)}` }));
@@ -130,13 +132,13 @@ export default function PlayPage() {
         ? await open({ directory: true, multiple: false })
         : await open({
             multiple: false,
-            filters: [{ name: "Executable", extensions: ["exe"] }],
+            filters: [{ name: uiT("play.dialogExecutable"), extensions: ["exe"] }],
           });
       if (!picked || Array.isArray(picked)) return;
       setPaths((p) => ({ ...p, [field.key]: picked }));
       void validate(field, picked);
     } catch (e) {
-      ctx.notify(`Folder picker failed: ${errText(e)}`);
+      ctx.notify(uiT("play.folderPickerFailed", { error: errText(e) }));
     }
   };
 
@@ -163,9 +165,9 @@ export default function PlayPage() {
     };
     try {
       await ctx.savePathsNow(clean);
-      ctx.notify("Paths saved. Resolved folders refreshed.");
+      ctx.notify(uiT("play.pathsSaved"));
     } catch (e) {
-      ctx.notify(`Save paths failed: ${errText(e)}`);
+      ctx.notify(uiT("play.savePathsFailed", { error: errText(e) }));
     }
   };
 
@@ -176,16 +178,16 @@ export default function PlayPage() {
       await ipc.saveLaunchPrefs(next);
       await ctx.refreshBootstrap();
     } catch (e) {
-      ctx.notify(`Launch option failed: ${errText(e)}`);
+      ctx.notify(uiT("play.launchOptionFailed", { error: errText(e) }));
     }
   };
 
   const measure = async () => {
     try {
       const r = await ipc.startPresentmonCapture();
-      ctx.notify(`PresentMon capture started (PID ${r.pid}) → ${r.outputCsv}`);
+      ctx.notify(uiT("play.presentmonStarted", { pid: r.pid, csv: r.outputCsv }));
     } catch (e) {
-      ctx.notify(`PresentMon failed: ${errText(e)}`);
+      ctx.notify(uiT("play.presentmonFailed", { error: errText(e) }));
     }
   };
 
@@ -233,16 +235,18 @@ export default function PlayPage() {
               className="l-badge"
               style={{ color: "var(--accent-2)", borderColor: "var(--accent)", background: "rgba(5,8,14,0.58)" }}
             >
-              <span className="l-dot l-dot-ok" /> Shaders ready
+              <span className="l-dot l-dot-ok" /> {uiT("play.shadersReady")}
               {ctx.cacheInfo && ctx.cacheInfo.totalBytes > 0 ? (
-                <span className="tnum"> · Cache {fmtBytes(ctx.cacheInfo.totalBytes)}</span>
+                <span className="tnum">{uiT("play.cacheSize", { size: fmtBytes(ctx.cacheInfo.totalBytes) })}</span>
               ) : ctx.extrasStatus.cache === "loading" && !ctx.cacheInfo ? (
-                <span className="tnum opacity-75"> · Checking cache…</span>
+                <span className="tnum opacity-75">{uiT("play.checkingCache")}</span>
               ) : null}
             </span>
             {running && (
               <span className="l-badge tnum" style={{ color: "#fff", background: "var(--danger)", borderColor: "var(--danger)" }}>
-                RUNNING{ctx.gameStatus.pid ? ` · PID ${ctx.gameStatus.pid}` : ""}
+                {ctx.gameStatus.pid
+                  ? uiT("play.runningBadgePid", { pid: ctx.gameStatus.pid })
+                  : uiT("play.runningBadge")}
               </span>
             )}
           </div>
@@ -257,7 +261,7 @@ export default function PlayPage() {
                   backdropFilter: "blur(6px)",
                 }}
               >
-                <img src={ctx.logo} alt={`${title} logo`} className="w-full h-full object-contain p-1" />
+                <img src={ctx.logo} alt={uiT("play.logoAlt", { title })} className="w-full h-full object-contain p-1" />
               </div>
             )}
             <div className="min-w-0">
@@ -265,7 +269,7 @@ export default function PlayPage() {
                 {title}
               </h1>
               <p className="text-sm text-slate-200 tnum break-all mt-0.5">
-                {ctx.resolved?.gameExe ?? ctx.resolved?.gameDir ?? "Game folder not configured yet"}
+                {ctx.resolved?.gameExe ?? ctx.resolved?.gameDir ?? uiT("play.gameFolderUnconfigured")}
               </p>
               {manifest?.publisher && (
                 <p className="text-xs text-slate-300 mt-0.5">{manifest.publisher}</p>
@@ -291,23 +295,23 @@ export default function PlayPage() {
               onClick={() => void (running ? ctx.stopGame() : ctx.startGame(mode))}
             >
               {running ? <Square size={18} /> : <Play size={18} />}
-              {running ? "STOP" : `PLAY (${consoleIsSeriesS ? "Series S" : "Series X"})`}
+              {running ? uiT("play.stopBtn") : uiT("play.playBtn", { profile: consoleIsSeriesS ? "Series S" : "Series X" })}
             </button>
             <select
               className="l-select"
               value={mode}
               disabled={running || warming}
-              aria-label="Launch mode"
+              aria-label={uiT("play.launchModeAria")}
               onChange={(e) => setMode(e.target.value as LaunchMode)}
             >
               {LAUNCH_MODES.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.label}
+                  {uiT(m.labelKey)}
                 </option>
               ))}
             </select>
             <button type="button" className="l-btn" onClick={() => void measure()}>
-              <Activity size={15} /> Measure (PresentMon)
+              <Activity size={15} /> {uiT("play.measureBtn")}
             </button>
             <button
               type="button"
@@ -315,14 +319,14 @@ export default function PlayPage() {
               disabled={!canWarm}
               title={
                 !ctx.resolved?.larpExe
-                  ? "Configure larp.exe path first"
+                  ? uiT("warm.tipConfigureExe")
                   : warming
-                    ? "Shader pre-compilation in progress"
-                    : "Pre-translate cached shaders and compile GPU pipelines offline"
+                    ? uiT("warm.tipInProgress")
+                    : uiT("warm.tipAction")
               }
               onClick={() => void ctx.startWarm(undefined, resolveWarmJobs(warmSpeed, ctx.hardware))}
             >
-              <Flame size={15} /> Pre-compile Shaders
+              <Flame size={15} /> {uiT("warm.btnLabel")}
             </button>
             <WarmSpeedSelect
               value={warmSpeed}
@@ -333,10 +337,10 @@ export default function PlayPage() {
           </div>
           <p className="text-xs text-slate-300">
             {running
-              ? "Game is running — settings & saves are read-only until it exits."
+              ? uiT("play.hintRunning")
               : warming
-                ? "Shader pre-compilation is running — settings & saves are locked until it finishes."
-                : "Settings apply on launch; changes marked Start or Re-init take effect on next restart or renderer re-init."}
+                ? uiT("play.hintWarming")
+                : uiT("play.hintIdle")}
           </p>
         </div>
       </section>
@@ -353,11 +357,11 @@ export default function PlayPage() {
         >
           <Zap size={18} style={{ color: "var(--warn)" }} className="flex-none" />
           <p className="flex-1 min-w-[220px] text-sm">
-            <strong style={{ color: "var(--warn)" }}>Performance check:</strong>{" "}
+            <strong style={{ color: "var(--warn)" }}>{uiT("play.perfCheckHeading")}</strong>{" "}
             {lowFps
-              ? `last session averaged ${telemetry?.lastSessionFps?.toFixed(0)} FPS (< 25).`
-              : "your current settings differ from the recommended profile for this PC."}{" "}
-            Review the recommended preset before applying.
+              ? uiT("play.perfCheckLowFps", { fps: telemetry?.lastSessionFps?.toFixed(0) ?? "0" })
+              : uiT("play.perfCheckDiffers")}{" "}
+            {uiT("play.perfCheckReview")}
           </p>
           <button
             type="button"
@@ -365,12 +369,12 @@ export default function PlayPage() {
             disabled={ctx.disabled}
             onClick={() => void ctx.openPreset("recommended")}
           >
-            Optimize…
+            {uiT("play.optimizeBtn")}
           </button>
           <button
             type="button"
             className="l-btn l-btn-ghost !px-2"
-            aria-label="Dismiss optimization banner"
+            aria-label={uiT("play.dismissOptimizeAria")}
             onClick={() => setBannerDismissed(true)}
           >
             <X size={16} />
@@ -381,29 +385,31 @@ export default function PlayPage() {
       {/* Summary strip */}
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
         <div className="l-card p-3">
-          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Play time</div>
+          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statPlayTime")}</div>
           <div className="text-xl font-bold tnum mt-1">{fmtPlaytime(telemetry?.totalPlaySecs ?? 0)}</div>
-          <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>{telemetry?.launches ?? 0} launches</div>
+          <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>{uiT("play.statLaunches", { count: telemetry?.launches ?? 0 })}</div>
         </div>
         <div className="l-card p-3">
-          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Last played</div>
-          <div className="text-[15px] font-bold tnum mt-1">{fmtEpoch(telemetry?.lastPlayedEpoch)}</div>
+          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statLastPlayed")}</div>
+          <div className="text-[15px] font-bold tnum mt-1">{fmtEpoch(telemetry?.lastPlayedEpoch, ctx.resolvedLocale)}</div>
           <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
-            {telemetry?.lastSessionFps != null ? `Last session ${telemetry.lastSessionFps.toFixed(0)} FPS` : "No FPS recorded yet"}
+            {telemetry?.lastSessionFps != null
+              ? uiT("play.statLastSessionFps", { fps: telemetry.lastSessionFps.toFixed(0) })
+              : uiT("play.statNoFps")}
           </div>
         </div>
         <div className="l-card p-3">
-          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Console Profile</div>
+          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statConsoleProfile")}</div>
           <div className="text-xl font-bold mt-1">{consoleIsSeriesS ? "Series S" : "Series X"}</div>
           <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>{consoleLabel}</div>
         </div>
         <div className="l-card p-3">
-          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Cache / Shaders</div>
+          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statCacheShaders")}</div>
           {!ctx.cacheInfo && ctx.extrasStatus.cache === "loading" ? (
             <>
               <span className="l-skeleton h-6 w-24 mt-1.5" aria-hidden="true" />
               <div className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
-                Scanning cache…
+                {uiT("play.scanningCache")}
               </div>
             </>
           ) : (
@@ -413,8 +419,11 @@ export default function PlayPage() {
               </div>
               <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
                 {ctx.cacheInfo?.pipelineCache?.exists
-                  ? `Pipeline ${fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes)} · ${ctx.cacheInfo.pipelineCache.fileCount} files`
-                  : "No pipeline cache yet"}
+                  ? uiT("play.pipelineSummary", {
+                      size: fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes),
+                      count: ctx.cacheInfo.pipelineCache.fileCount,
+                    })
+                  : uiT("play.noPipelineCache")}
               </div>
             </>
           )}
@@ -424,40 +433,40 @@ export default function PlayPage() {
       {/* Main 2-column Bento grid */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
         <div className="flex flex-col gap-4">
-          <Card title="Launch Options" subtitle="Per-launch overrides applied when starting larp.exe.">
+          <Card title={uiT("play.launchOptionsTitle")} subtitle={uiT("play.launchOptionsSub")}>
             <div className="flex flex-col gap-3">
               <div className="flex items-start justify-between gap-3 text-sm">
                 <div className="min-w-0">
-                  <span className="font-medium block">Console</span>
+                  <span className="font-medium block">{uiT("play.consoleLabel")}</span>
                   <span className="text-xs block" style={{ color: "var(--text-faint)" }}>
                     {consoleOverride
-                      ? `Per-launch CLI override: --console ${consoleOverride}`
+                      ? uiT("play.consoleCliOverride", { value: consoleOverride })
                       : menuConsole
-                        ? `Auto (clears CLI override; menu_style.ini: ${menuConsole})`
-                        : "Auto (clears CLI override; engine default: series-x)"}
+                        ? uiT("play.consoleMenuDefault", { value: menuConsole })
+                        : uiT("play.consoleEngineDefault")}
                   </span>
                 </div>
                 <SegmentedControl
                   options={[
-                    { value: "", label: "Auto" },
+                    { value: "", label: uiT("common.auto") },
                     { value: "series-x", label: "Series X" },
                     { value: "series-s", label: "Series S" },
                   ]}
                   value={consoleOverride ?? ""}
                   disabled={ctx.disabled}
-                  ariaLabel="Console profile override"
+                  ariaLabel={uiT("play.consoleAria")}
                   onChange={(c) => void setLaunch({ consoleOverride: c === "" ? null : c })}
                 />
               </div>
               <div className="flex items-start justify-between gap-3 text-sm">
                 <div className="min-w-0">
-                  <span className="font-medium block">Stream Budget (MiB)</span>
+                  <span className="font-medium block">{uiT("play.streamBudgetLabel")}</span>
                   <span className="text-xs block" style={{ color: "var(--text-faint)" }}>
                     {ctx.state?.launch.streamBudgetOverride != null
-                      ? `Per-launch CLI override: --stream-budget ${ctx.state.launch.streamBudgetOverride} MiB`
+                      ? uiT("play.streamBudgetCli", { value: ctx.state.launch.streamBudgetOverride })
                       : ctx.snap?.menu["stream_budget"]
-                        ? `Auto (clears CLI override; menu_style.ini: ${ctx.snap.menu["stream_budget"]} MiB)`
-                        : "Auto (clears CLI override; engine native budget)"}
+                        ? uiT("play.streamBudgetMenu", { value: ctx.snap.menu["stream_budget"] })
+                        : uiT("play.streamBudgetEngine")}
                   </span>
                 </div>
                 <StreamBudgetControl
@@ -467,7 +476,7 @@ export default function PlayPage() {
                       : String(ctx.state.launch.streamBudgetOverride)
                   }
                   disabled={ctx.disabled}
-                  ariaLabel="Launch Stream Budget override (MiB)"
+                  ariaLabel={uiT("play.streamBudgetAria")}
                   onCommit={(next) =>
                     void setLaunch({
                       streamBudgetOverride: next === "" ? null : Number(next),
@@ -478,19 +487,19 @@ export default function PlayPage() {
               </div>
               <div className="flex items-center justify-between gap-3 text-sm">
                 <div className="min-w-0">
-                  <span className="font-medium block">Skip Intro Videos (-skipToIIS)</span>
+                  <span className="font-medium block">{uiT("play.skipIntroLabel")}</span>
                   <span className="text-xs block" style={{ color: "var(--text-faint)" }}>
-                    Skips startup logos and 4K intro videos straight to the title screen.
+                    {uiT("play.skipIntroSub")}
                   </span>
                 </div>
                 <SegmentedControl
                   options={[
-                    { value: "0", label: "Off" },
-                    { value: "1", label: "On" },
+                    { value: "0", label: uiT("common.off") },
+                    { value: "1", label: uiT("common.on") },
                   ]}
                   value={ctx.state?.launch.skipToIis ? "1" : "0"}
                   disabled={ctx.disabled}
-                  ariaLabel="Skip Intro Videos (-skipToIIS)"
+                  ariaLabel={uiT("play.skipIntroLabel")}
                   onChange={(v) => void setLaunch({ skipToIis: v === "1" })}
                 />
               </div>
@@ -501,63 +510,65 @@ export default function PlayPage() {
           <Card
             title={
               <span className="flex items-center gap-2">
-                <History size={16} /> Saves &amp; Backups
+                <History size={16} /> {uiT("play.savesCardTitle")}
               </span>
             }
-            subtitle="Active profile, live save slots, and snapshot protection."
+            subtitle={uiT("play.savesCardSub")}
             right={
               <button
                 type="button"
                 className="l-btn l-btn-primary !min-h-[30px]"
                 onClick={() => ctx.setPage("saves")}
               >
-                Open Saves &amp; History <ArrowRight size={14} />
+                {uiT("play.openSavesBtn")} <ArrowRight size={14} />
               </button>
             }
           >
             <div className="grid grid-cols-3 gap-3">
               <div className="l-card-2 p-3">
                 <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
-                  Active Profile
+                  {uiT("play.activeProfile")}
                 </div>
                 <div className="font-bold text-sm mt-1 truncate">
                   {ctx.state?.activeProfile ?? "default"}
                 </div>
                 <div className="text-xs tnum mt-0.5" style={{ color: "var(--text-muted)" }}>
                   {ctx.extrasStatus.saves === "loading" && ctx.profiles.length === 0
-                    ? "Scanning profiles…"
-                    : `${ctx.profiles.length || 1} profile${(ctx.profiles.length || 1) === 1 ? "" : "s"}`}
+                    ? uiT("play.scanningProfiles")
+                    : (ctx.profiles.length || 1) === 1
+                      ? uiT("play.profileCountOne")
+                      : uiT("play.profileCount", { count: ctx.profiles.length || 1 })}
                 </div>
               </div>
               <div className="l-card-2 p-3">
                 <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
-                  Save Slots
+                  {uiT("play.saveSlots")}
                 </div>
                 {ctx.extrasStatus.saves === "loading" && ctx.slots.length === 0 ? (
                   <>
                     <span className="l-skeleton h-4 w-10 mt-1.5" aria-hidden="true" />
                     <div className="text-xs truncate mt-1" style={{ color: "var(--text-muted)" }}>
-                      Scanning saves…
+                      {uiT("play.scanningSaves")}
                     </div>
                   </>
                 ) : (
                   <>
                     <div className="font-bold text-sm tnum mt-1">{ctx.slots.length}</div>
                     <div className="text-xs truncate mt-0.5" style={{ color: "var(--text-muted)" }} title={latestSlot?.displayName ?? ""}>
-                      {latestSlot ? fmtEpoch(latestSlot.modifiedEpoch) : "No saves found"}
+                      {latestSlot ? fmtEpoch(latestSlot.modifiedEpoch, ctx.resolvedLocale) : uiT("play.noSavesFound")}
                     </div>
                   </>
                 )}
               </div>
               <div className="l-card-2 p-3">
                 <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
-                  Snapshots
+                  {uiT("play.snapshots")}
                 </div>
                 {ctx.extrasStatus.saves === "loading" && ctx.snapshots.length === 0 ? (
                   <>
                     <span className="l-skeleton h-4 w-16 mt-1.5" aria-hidden="true" />
                     <div className="text-xs truncate mt-1" style={{ color: "var(--text-muted)" }}>
-                      Scanning backups…
+                      {uiT("play.scanningBackups")}
                     </div>
                   </>
                 ) : (
@@ -567,7 +578,7 @@ export default function PlayPage() {
                       {totalSnapshotBytes > 0 ? ` · ${fmtBytes(totalSnapshotBytes)}` : ""}
                     </div>
                     <div className="text-xs tnum truncate mt-0.5" style={{ color: "var(--text-muted)" }}>
-                      {latestSnapshot ? fmtEpoch(latestSnapshot.createdEpoch) : "No backups yet"}
+                      {latestSnapshot ? fmtEpoch(latestSnapshot.createdEpoch, ctx.resolvedLocale) : uiT("play.noBackupsYet")}
                     </div>
                   </>
                 )}
@@ -577,32 +588,33 @@ export default function PlayPage() {
         </div>
 
         <Card
-          title="Paths Setup"
-          subtitle="Active paths auto-detected from your workspace and validated live."
+          title={uiT("play.pathsTitle")}
+          subtitle={uiT("play.pathsSub")}
           right={
             <button type="button" className="l-btn l-btn-primary" onClick={() => void savePaths()}>
-              Save paths
+              {uiT("play.savePathsBtn")}
             </button>
           }
         >
           <div className="flex flex-col gap-2.5">
             {PATH_FIELDS.map((f) => {
               const isAuto = isFieldAuto(f.key);
+              const fieldLabel = uiT(f.labelKey);
               return (
                 <div key={f.key}>
                   <label className="text-xs font-semibold flex items-center gap-1.5 flex-wrap mb-1" htmlFor={`path-${f.key}`}>
-                    <span>{f.label}</span>
+                    <span>{fieldLabel}</span>
                     {isAuto && (
                       <span
                         className="l-badge !py-0 !px-1.5 text-[10px]"
                         style={{ color: "var(--accent-2)", borderColor: "var(--border-strong)", background: "var(--accent-soft)" }}
-                        title="Auto-detected active path (leave unchanged to keep auto-detection)"
+                        title={uiT("play.pathAutoTip")}
                       >
-                        Auto
+                        {uiT("common.auto")}
                       </span>
                     )}
                     <span className="font-normal" style={{ color: "var(--text-faint)" }}>
-                      {f.hint}
+                      {uiT(f.hintKey)}
                     </span>
                   </label>
                   <div className="flex gap-2">
@@ -610,7 +622,7 @@ export default function PlayPage() {
                       id={`path-${f.key}`}
                       className="l-input flex-1 min-w-0 tnum"
                       value={paths[f.key] ?? ""}
-                      placeholder={ctx.resolved?.[f.key] ?? (f.key === "presentmonExe" ? "Auto-detected or pick PresentMon*.exe…" : "Not detected")}
+                      placeholder={ctx.resolved?.[f.key] ?? (f.key === "presentmonExe" ? uiT("play.pathPresentmonPlaceholder") : uiT("play.pathNotDetected"))}
                       onChange={(e) =>
                         setPaths((p) => ({ ...p, [f.key]: e.target.value }))
                       }
@@ -620,7 +632,7 @@ export default function PlayPage() {
                       type="button"
                       className="l-btn flex-none"
                       onClick={() => void pick(f)}
-                      aria-label={`Browse ${f.label}`}
+                      aria-label={uiT("play.browseAria", { label: fieldLabel })}
                     >
                       <FolderOpen size={15} />
                     </button>
@@ -635,7 +647,7 @@ export default function PlayPage() {
                   )}
                   {f.key === "gameDir" && ctx.resolved?.gameExe && (
                     <p className="text-xs mt-1 tnum break-all" style={{ color: "var(--text-muted)" }}>
-                      Executable: {ctx.resolved.gameExe}
+                      {uiT("play.executableLabel", { path: ctx.resolved.gameExe })}
                     </p>
                   )}
                 </div>
@@ -655,9 +667,9 @@ export default function PlayPage() {
         >
           <span className="flex items-center gap-2">
             {logOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-            Live Log
+            {uiT("play.liveLog")}
             <span className="tnum font-normal text-xs" style={{ color: "var(--text-muted)" }}>
-              {ctx.logs.length} lines
+              {uiT("play.logLines", { count: ctx.logs.length })}
             </span>
           </span>
           {logOpen && (
@@ -668,7 +680,7 @@ export default function PlayPage() {
                   checked={autoScroll}
                   onChange={(e) => setAutoScroll(e.target.checked)}
                 />
-                Auto-scroll
+                {uiT("play.autoScroll")}
               </label>
               <span
                 role="button"
@@ -679,7 +691,7 @@ export default function PlayPage() {
                   if (e.key === "Enter") ctx.clearLogs();
                 }}
               >
-                <Trash2 size={13} /> Clear
+                <Trash2 size={13} /> {uiT("common.clear")}
               </span>
             </span>
           )}
@@ -690,7 +702,7 @@ export default function PlayPage() {
             className="px-4 pb-3 h-56 overflow-y-auto tnum text-xs leading-relaxed whitespace-pre-wrap break-all"
             style={{ color: "var(--text-muted)" }}
           >
-            {ctx.logs.length ? ctx.logs.join("\n") : "No log lines yet — launch the game or run diagnostics."}
+            {ctx.logs.length ? ctx.logs.join("\n") : uiT("play.noLogLines")}
           </div>
         )}
       </section>

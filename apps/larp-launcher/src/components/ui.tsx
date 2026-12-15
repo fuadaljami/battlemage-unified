@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Lock, X } from "lucide-react";
-import { useLauncher } from "../context";
+import { LauncherContext, useLauncher } from "../context";
 import type { GpuVendor, SettingDto, StartDto } from "../ipc-contract";
 import { humanizeKey } from "../lib/format";
+import type { UiKey, UiTranslateFn } from "../lib/i18n";
 
 export function Card({
   id,
@@ -50,6 +51,8 @@ export function Modal({
   onClose: () => void;
   wide?: boolean;
 }) {
+  const ctx = useContext(LauncherContext);
+  const closeLabel = ctx?.uiT("common.close") ?? "Close";
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
@@ -67,7 +70,7 @@ export function Modal({
       >
         <div className="flex items-center justify-between gap-3 mb-3">
           <h2 className="font-bold text-lg">{title}</h2>
-          <button type="button" className="l-btn l-btn-ghost !px-2" onClick={onClose} aria-label="Close">
+          <button type="button" className="l-btn l-btn-ghost !px-2" onClick={onClose} aria-label={closeLabel}>
             <X size={18} />
           </button>
         </div>
@@ -78,24 +81,25 @@ export function Modal({
 }
 
 export function WhenPill({ setting }: { setting: SettingDto }) {
+  const { uiT } = useLauncher();
   const w = setting.when;
   if (w.kind === "now") {
     return (
-      <span className="l-badge l-pill-now" title="Applies immediately without restarting">
-        Now
+      <span className="l-badge l-pill-now" title={uiT("common.whenNowTip")}>
+        {uiT("common.whenNow")}
       </span>
     );
   }
   if (w.kind === "reset") {
     return (
-      <span className="l-badge l-pill-reset" title="Re-initializes the renderer when changed">
-        Re-init
+      <span className="l-badge l-pill-reset" title={uiT("common.whenResetTip")}>
+        {uiT("common.whenReset")}
       </span>
     );
   }
   return (
     <span className="l-badge l-pill-start" title={w.reason}>
-      Start
+      {uiT("common.whenStart")}
     </span>
   );
 }
@@ -153,7 +157,7 @@ export function DiscreteSlider({
   ariaLabel,
   onChange,
   isDefault,
-  resetLabel = "Default",
+  resetLabel,
   onResetDefault,
 }: {
   stops: SliderStop[];
@@ -165,6 +169,8 @@ export function DiscreteSlider({
   resetLabel?: string;
   onResetDefault?: () => void;
 }) {
+  const ctx = useContext(LauncherContext);
+  const resolvedResetLabel = resetLabel ?? ctx?.uiT("common.default") ?? "Default";
   const exactIdx = stops.findIndex((s) => s.value === value);
   const currentIdx = exactIdx >= 0 ? exactIdx : 0;
   const [draftIdx, setDraftIdx] = useState<number | null>(null);
@@ -175,7 +181,7 @@ export function DiscreteSlider({
   }, [value]);
 
   const activeIdx = draftIdx ?? currentIdx;
-  const activeStop = stops[activeIdx] ?? { value, label: value || "Default" };
+  const activeStop = stops[activeIdx] ?? { value, label: value || resolvedResetLabel };
   const displayLabel = exactIdx < 0 && draftIdx === null ? value || activeStop.label : activeStop.label;
 
   const commit = (idx: number) => {
@@ -237,10 +243,10 @@ export function DiscreteSlider({
           type="button"
           className="l-btn !px-2 !py-0.5 !min-h-[26px] text-[11px]"
           disabled={disabled}
-          title={`Reset to ${resetLabel}`}
+          title={ctx ? ctx.uiT("common.resetTo", { label: resolvedResetLabel }) : `Reset to ${resolvedResetLabel}`}
           onClick={onResetDefault}
         >
-          {resetLabel}
+          {resolvedResetLabel}
         </button>
       )}
     </div>
@@ -252,8 +258,8 @@ export const STREAM_BUDGET_PRESETS = [2048, 3072, 4096, 6144, 8192] as const;
 export function StreamBudgetControl({
   value,
   disabled,
-  autoLabel = "Auto",
-  ariaLabel = "Stream Budget (MiB)",
+  autoLabel,
+  ariaLabel,
   onCommit,
   onError,
 }: {
@@ -264,6 +270,10 @@ export function StreamBudgetControl({
   onCommit: (next: string) => void;
   onError?: (msg: string) => void;
 }) {
+  const ctx = useContext(LauncherContext);
+  const uiT = ctx?.uiT;
+  const resolvedAutoLabel = autoLabel ?? uiT?.("common.auto") ?? "Auto";
+  const resolvedAriaLabel = ariaLabel ?? uiT?.("streamBudget.aria") ?? "Stream Budget (MiB)";
   const normalized = value.trim();
   const [draft, setDraft] = useState<string>(normalized);
 
@@ -279,13 +289,19 @@ export function StreamBudgetControl({
       return;
     }
     if (!/^\d+$/.test(trimmed)) {
-      onError?.("Stream Budget must be blank (Auto) or a whole number in MiB (1–1048576).");
+      onError?.(
+        uiT?.("streamBudget.errInvalid") ??
+          "Stream Budget must be blank (Auto) or a whole number in MiB (1–1048576)."
+      );
       setDraft(normalized);
       return;
     }
     const n = Number(trimmed);
     if (!Number.isSafeInteger(n) || n < 1 || n > 1048576) {
-      onError?.("Stream Budget must be between 1 and 1048576 MiB (use Auto to clear, never 0).");
+      onError?.(
+        uiT?.("streamBudget.errRange") ??
+          "Stream Budget must be between 1 and 1048576 MiB (use Auto to clear, never 0)."
+      );
       setDraft(normalized);
       return;
     }
@@ -307,7 +323,7 @@ export function StreamBudgetControl({
             if (normalized !== "") onCommit("");
           }}
         >
-          {autoLabel}
+          {resolvedAutoLabel}
         </button>
         {STREAM_BUDGET_PRESETS.map((mib) => {
           const s = String(mib);
@@ -338,9 +354,9 @@ export function StreamBudgetControl({
           step={1}
           className="l-input !py-1 !min-h-[28px] w-[132px] text-xs tnum"
           value={draft}
-          placeholder="Custom MiB (Auto)"
+          placeholder={uiT?.("streamBudget.placeholder") ?? "Custom MiB (Auto)"}
           disabled={disabled}
-          aria-label={ariaLabel}
+          aria-label={resolvedAriaLabel}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
@@ -363,7 +379,7 @@ export function StreamBudgetControl({
             disabled={disabled}
             onClick={() => commitCustom(draft)}
           >
-            Apply
+            {uiT?.("common.apply") ?? "Apply"}
           </button>
         )}
       </div>
@@ -392,6 +408,8 @@ export function RowShell({
   children: ReactNode;
   highlight?: boolean;
 }) {
+  const ctx = useContext(LauncherContext);
+  const modifiedLabel = ctx?.uiT("common.modifiedFromDefault") ?? "Modified from default";
   return (
     <div
       id={id}
@@ -411,8 +429,8 @@ export function RowShell({
             <span
               className="l-dot"
               style={{ background: "var(--warn)" }}
-              title="Modified from default"
-              aria-label="Modified from default"
+              title={modifiedLabel}
+              aria-label={modifiedLabel}
             />
           )}
         </div>
@@ -427,11 +445,11 @@ export function RowShell({
   );
 }
 
-const VENDOR_LOCKS: Record<string, { vendor: GpuVendor; badge: string }> = {
-  reflex: { vendor: "nvidia", badge: "NVIDIA only" },
-  nvapi_cvv: { vendor: "nvidia", badge: "NVIDIA only" },
-  fg_backend: { vendor: "nvidia", badge: "NVIDIA only" },
-  antilag2: { vendor: "amd", badge: "AMD only" },
+const VENDOR_LOCKS: Record<string, { vendor: GpuVendor; vendorName: string; badgeKey: UiKey }> = {
+  reflex: { vendor: "nvidia", vendorName: "NVIDIA", badgeKey: "common.nvidiaOnly" },
+  nvapi_cvv: { vendor: "nvidia", vendorName: "NVIDIA", badgeKey: "common.nvidiaOnly" },
+  fg_backend: { vendor: "nvidia", vendorName: "NVIDIA", badgeKey: "common.nvidiaOnly" },
+  antilag2: { vendor: "amd", vendorName: "AMD", badgeKey: "common.amdOnly" },
 };
 
 const SLIDER_SETTING_KEYS = new Set([
@@ -486,20 +504,28 @@ const START_ABOUT: Record<string, string> = {
   haptics_gain: "DualSense haptics output gain in decibels (dB).",
 };
 
-function formatChoiceLabel(text: string): string {
+function formatChoiceLabel(
+  text: string,
+  t: (key: string) => string,
+  uiT: UiTranslateFn
+): string {
   const low = text.toLowerCase();
-  if (low === "off") return "Off";
-  if (low === "on") return "On";
-  if (low === "boost") return "Boost";
-  if (low === "full") return "Full";
-  if (low === "default") return "Auto";
-  if (low === "centered") return "Centered";
-  if (low === "screen edges") return "Screen Edges";
+  if (low === "default") return uiT("common.auto");
+  if (low === "centered") return uiT("common.centered");
+  if (low === "screen edges") return uiT("common.screenEdges");
+  const slug = low.replace(/[\s-]+/g, "_");
+  const schemaKey = `menu.choice.${slug}`;
+  const schemaHit = t(schemaKey);
+  if (schemaHit !== schemaKey) return schemaHit;
+  if (low === "off") return uiT("common.off");
+  if (low === "on") return uiT("common.on");
+  if (low === "boost") return uiT("common.boost");
+  if (low === "full") return uiT("common.full");
   return text;
 }
 
-function formatSettingSliderLabel(key: string, value: string): string {
-  if (value === "" || value === "default") return "Auto";
+function formatSettingSliderLabel(key: string, value: string, uiT: UiTranslateFn): string {
+  if (value === "" || value === "default") return uiT("common.auto");
   if (key === "hdr_paper_white" || key === "hdr_peak_nits") return `${value} nits`;
   if (key === "exposure") return `${value} EV`;
   if (key === "gamma") {
@@ -507,28 +533,30 @@ function formatSettingSliderLabel(key: string, value: string): string {
     return Number.isFinite(n) ? `${value} (${(n * 0.0533 + 1.6).toFixed(2)})` : value;
   }
   if (key.startsWith("fov_")) return `${value}°`;
-  if (key === "upscaler_sharpening") return value === "off" ? "Off" : value;
+  if (key === "upscaler_sharpening") return value === "off" ? uiT("common.off") : value;
   return value;
 }
 
 function formatStartChoiceLabel(
   start: StartDto,
   choice: { value: string; labelKey: string },
-  t: (key: string) => string
+  t: (key: string) => string,
+  uiT: UiTranslateFn
 ): string {
   if (start.key === "stream_budget" && choice.value === "") {
-    return "Auto (uncapped)";
+    return uiT("common.autoUncapped");
   }
   if (start.key === "card_budget" && choice.value === "") {
-    return "Auto";
+    return uiT("common.auto");
   }
   const translated = t(choice.labelKey);
   if (translated !== choice.labelKey) return translated;
+  if (choice.labelKey === "look.fg_backend.larp") return uiT("common.builtInNgx");
   if (start.key === "haptics_gain") {
     const n = Number(choice.value);
     return Number.isFinite(n) ? (n > 0 ? `+${n} dB` : `${n} dB`) : choice.value;
   }
-  return choice.value || "Auto";
+  return choice.value || uiT("common.auto");
 }
 
 function canUseSegmented(options: SegOption[], key: string): boolean {
@@ -540,15 +568,15 @@ function canUseSegmented(options: SegOption[], key: string): boolean {
 }
 
 function ActiveEnvPill({ envName, activeValue }: { envName: string; activeValue: string }) {
-  const invertedNote =
-    envName === "LARP_NO_ADVISOR" ? " (inverted: 1 forces Advisor off)" : "";
+  const { uiT } = useLauncher();
+  const invertedNote = envName === "LARP_NO_ADVISOR" ? uiT("common.envAdvisorInverted") : "";
   return (
     <span
       className="l-badge tnum"
       style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
-      title={`Active environment override: ${envName}=${activeValue}${invertedNote}`}
+      title={`${uiT("common.envOverrideTip", { name: envName, value: activeValue })}${invertedNote}`}
     >
-      Env: {envName}
+      {uiT("common.envPrefix", { name: envName })}
     </span>
   );
 }
@@ -567,6 +595,7 @@ function normalizeSliderSettingValue(setting: SettingDto, raw: string): string {
  *  range slider with live value readout (numeric scales), or select/text fallback. */
 export function SettingControl({ setting }: { setting: SettingDto }) {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const rawCurrent = ctx.currentValue(setting.key);
   const current = rawCurrent && rawCurrent.trim() !== "" ? rawCurrent : "default";
   const modified = ctx.isModified(setting.key, "default");
@@ -574,21 +603,31 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
   const recDiffers = rec !== undefined && rec !== current;
   const hasChoices = setting.choices.length > 0;
   const isLayerDefault = setting.defaultValue !== null;
-  const shortDefaultLabel = isLayerDefault ? "Auto" : "Game default";
+  const shortDefaultLabel = isLayerDefault ? uiT("common.auto") : uiT("common.gameDefault");
   const defaultDisplayLabel = isLayerDefault
     ? setting.defaultValue && setting.defaultValue.toLowerCase() !== "auto"
-      ? `Auto (${setting.defaultValue})`
-      : "Auto"
-    : "Game default";
+      ? uiT("common.autoValue", { value: setting.defaultValue })
+      : uiT("common.auto")
+    : uiT("common.gameDefault");
   const controlDisabled = ctx.disabled || setting.noReader;
+
+  const tLabelKey = `setting.${setting.key}.label`;
+  const tLabel = ctx.t(tLabelKey);
+  const displayLabel = tLabel !== tLabelKey ? tLabel : setting.label || humanizeKey(setting.key, ctx.t, uiT);
+  const tAboutKey = `setting.${setting.key}.about`;
+  const tAbout = ctx.t(tAboutKey);
+  const displayAbout = tAbout !== tAboutKey ? tAbout : setting.about;
 
   const activeEnvVal =
     setting.env && setting.env.startsWith("LARP_") ? ctx.activeEnv[setting.env] : undefined;
   const labelTitle = setting.env
-    ? `Environment variable: ${setting.env}${activeEnvVal !== undefined ? ` (active: ${activeEnvVal})` : " (not set)"}`
+    ? activeEnvVal !== undefined
+      ? uiT("common.envVarActive", { name: setting.env, value: activeEnvVal })
+      : uiT("common.envVarNotSet", { name: setting.env })
     : undefined;
 
   const vendorLock = VENDOR_LOCKS[setting.key];
+  const vendorBadge = vendorLock ? uiT(vendorLock.badgeKey) : "";
   const vendorMismatch =
     !!vendorLock &&
     !!ctx.hardware &&
@@ -605,20 +644,20 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
     for (const c of setting.choices) {
       base.push({
         value: c.text,
-        label: formatSettingSliderLabel(setting.key, c.text),
+        label: formatSettingSliderLabel(setting.key, c.text, uiT),
       });
     }
     return base;
-  }, [setting, hasChoices, shortDefaultLabel]);
+  }, [setting, hasChoices, shortDefaultLabel, uiT]);
 
   const segOptions = useMemo<SegOption[] | null>(() => {
     if (sliderStops || !hasChoices) return null;
     const opts = setting.choices.map((c) => ({
       value: c.text,
-      label: formatChoiceLabel(c.text),
+      label: formatChoiceLabel(c.text, ctx.t, uiT),
     }));
     return canUseSegmented(opts, setting.key) ? opts : null;
-  }, [sliderStops, hasChoices, setting.choices, setting.key]);
+  }, [sliderStops, hasChoices, setting.choices, setting.key, ctx.t, uiT]);
 
   const effectiveSliderVal = sliderStops ? normalizeSliderSettingValue(setting, current) : current;
   const effectiveSegVal =
@@ -633,12 +672,12 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
   return (
     <RowShell
       id={`setting-${setting.key}`}
-      label={setting.label || humanizeKey(setting.key)}
+      label={displayLabel}
       labelTitle={labelTitle}
       about={
         setting.defaultValue && setting.defaultValue.toLowerCase() !== "auto"
-          ? `${setting.about}${setting.about ? " " : ""}Auto: ${setting.defaultValue}.`
-          : setting.about
+          ? `${displayAbout}${displayAbout ? " " : ""}${uiT("common.autoSentence", { value: setting.defaultValue })}`
+          : displayAbout
       }
       badge={
         vendorLock ? (
@@ -650,11 +689,14 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
             }}
             title={
               vendorMismatch
-                ? `Requires an ${vendorLock.badge.replace(" only", "")} GPU (detected: ${ctx.hardware?.gpuName ?? ctx.hardware?.vendor})`
-                : vendorLock.badge
+                ? uiT("common.vendorRequiresGpu", {
+                    vendor: vendorLock.vendorName,
+                    gpu: ctx.hardware?.gpuName ?? ctx.hardware?.vendor ?? "",
+                  })
+                : vendorBadge
             }
           >
-            {vendorLock.badge}
+            {vendorBadge}
           </span>
         ) : undefined
       }
@@ -667,9 +709,9 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
         <span
           className="l-badge"
           style={{ color: "var(--danger)", borderColor: "var(--danger)" }}
-          title="The game doesn't read this setting; shown read-only if present in an existing INI"
+          title={uiT("common.unusedByTitleTip")}
         >
-          <Lock size={11} /> Unused by title (read-only)
+          <Lock size={11} /> {uiT("common.unusedByTitle")}
         </span>
       )}
       {setting.env && activeEnvVal !== undefined && (
@@ -687,9 +729,9 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
           }}
           disabled={controlDisabled}
           onClick={() => void ctx.applyRecommendedKey(setting.key)}
-          title={`Recommended: ${recDisplay} — click Apply`}
+          title={uiT("common.recommendedTip", { value: recDisplay })}
         >
-          Recommended: {recDisplay} [Apply]
+          {uiT("common.recommendedBadge", { value: recDisplay })}
         </button>
       )}
       {sliderStops ? (
@@ -697,7 +739,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
           stops={sliderStops}
           value={effectiveSliderVal}
           disabled={controlDisabled}
-          ariaLabel={setting.label}
+          ariaLabel={displayLabel}
           isDefault={effectiveSliderVal === "default"}
           resetLabel={shortDefaultLabel}
           onResetDefault={() => void ctx.setSettingValue(setting, "default")}
@@ -709,7 +751,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
             options={segOptions}
             value={effectiveSegVal}
             disabled={controlDisabled}
-            ariaLabel={setting.label}
+            ariaLabel={displayLabel}
             onChange={(v) => void ctx.setSettingValue(setting, v)}
           />
           {modified && (
@@ -717,7 +759,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
               type="button"
               className="l-btn !px-2 !py-0.5 !min-h-[26px] text-[11px]"
               disabled={controlDisabled}
-              title={`Reset to ${defaultDisplayLabel}`}
+              title={uiT("common.resetTo", { label: defaultDisplayLabel })}
               onClick={() => void ctx.setSettingValue(setting, "default")}
             >
               {shortDefaultLabel}
@@ -729,7 +771,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
           className="l-select min-w-[170px]"
           value={current}
           disabled={controlDisabled}
-          aria-label={setting.label}
+          aria-label={displayLabel}
           onChange={(e) => void ctx.setSettingValue(setting, e.target.value)}
         >
           {!setting.choices.some((c) => c.text === "default") && (
@@ -737,7 +779,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
           )}
           {setting.choices.map((c) => (
             <option key={`${setting.key}:${c.text}`} value={c.text}>
-              {formatChoiceLabel(c.text)}
+              {formatChoiceLabel(c.text, ctx.t, uiT)}
             </option>
           ))}
           {current !== "default" && !setting.choices.some((c) => c.text === current) && (
@@ -750,7 +792,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
           value={current === "default" ? "" : current}
           placeholder={defaultDisplayLabel}
           disabled={controlDisabled}
-          aria-label={setting.label}
+          aria-label={displayLabel}
           onChange={(e) => void ctx.setSettingValue(setting, e.target.value || "default")}
         />
       )}
@@ -761,19 +803,27 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
 /** Control for a STARTS entry (menu_style.ini or controls.ini store). */
 export function StartControl({ start }: { start: StartDto }) {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const current = ctx.currentValue(start.key) ?? start.defaultValue ?? "";
   const modified = ctx.isModified(start.key, start.defaultValue);
   const rec = ctx.recommendedMap[start.key];
   const recDiffers = rec !== undefined && rec !== current;
 
+  const displayLabel = humanizeKey(start.key, ctx.t, uiT);
+  const tAboutKey = `look.start.${start.key}.about`;
+  const tAbout = ctx.t(tAboutKey);
+  const displayAbout = tAbout !== tAboutKey ? tAbout : START_ABOUT[start.key];
+
   const isLarpEnv = !!start.first && start.first.startsWith("LARP_");
   const activeEnvVal = isLarpEnv && start.first ? ctx.activeEnv[start.first] : undefined;
   const labelTitle = start.first
     ? isLarpEnv
-      ? `Environment variable: ${start.first}${
-          start.key === "advisor" ? " (inverted: 1 disables Advisor)" : ""
-        }${activeEnvVal !== undefined ? ` — active: ${activeEnvVal}` : " (not set)"}`
-      : `CLI flag: ${start.first}`
+      ? `${
+          activeEnvVal !== undefined
+            ? uiT("common.envVarActive", { name: start.first, value: activeEnvVal })
+            : uiT("common.envVarNotSet", { name: start.first })
+        }${start.key === "advisor" ? uiT("common.envVarAdvisorInverted") : ""}`
+      : uiT("common.cliFlag", { flag: start.first })
     : undefined;
 
   const sliderStops = useMemo<SliderStop[] | null>(() => {
@@ -781,7 +831,7 @@ export function StartControl({ start }: { start: StartDto }) {
     const mapped = start.values.map((v) => ({
       value: v.value,
       num: Number(v.value),
-      label: formatStartChoiceLabel(start, v, ctx.t),
+      label: formatStartChoiceLabel(start, v, ctx.t, uiT),
     }));
     // Sort numerically ascending since schema puts defaults at index 0 (e.g. panel_opacity, sensitivity, haptics_gain).
     mapped.sort((a, b) => a.num - b.num);
@@ -792,13 +842,13 @@ export function StartControl({ start }: { start: StartDto }) {
           ? `${Number(m.value).toFixed(2).replace(/\.00$/, ".0")}×`
           : m.label,
     }));
-  }, [start, ctx.t]);
+  }, [start, ctx.t, uiT]);
 
   const segOptions = useMemo<SegOption[] | null>(() => {
     if (sliderStops) return null;
     const opts = start.values.map((v) => ({
       value: v.value,
-      label: formatStartChoiceLabel(start, v, ctx.t),
+      label: formatStartChoiceLabel(start, v, ctx.t, uiT),
     }));
     // Normalize Off before On on 2-option switches for left=Off, right=On consistency.
     if (
@@ -809,21 +859,23 @@ export function StartControl({ start }: { start: StartDto }) {
       opts.reverse();
     }
     return canUseSegmented(opts, start.key) ? opts : null;
-  }, [sliderStops, start, ctx.t]);
+  }, [sliderStops, start, ctx.t, uiT]);
 
   const vendorLock = VENDOR_LOCKS[start.key];
+  const vendorBadge = vendorLock ? uiT(vendorLock.badgeKey) : "";
   const vendorMismatch =
     !!vendorLock &&
     !!ctx.hardware &&
     ctx.hardware.vendor !== "unknown" &&
     ctx.hardware.vendor !== vendorLock.vendor;
+  const recDisplay = rec || uiT("common.default");
 
   return (
     <RowShell
       id={`start-${start.key}`}
-      label={humanizeKey(start.key)}
+      label={displayLabel}
       labelTitle={labelTitle}
-      about={START_ABOUT[start.key]}
+      about={displayAbout}
       badge={
         vendorLock ? (
           <span
@@ -834,11 +886,14 @@ export function StartControl({ start }: { start: StartDto }) {
             }}
             title={
               vendorMismatch
-                ? `Requires an ${vendorLock.badge.replace(" only", "")} GPU (detected: ${ctx.hardware?.gpuName ?? ctx.hardware?.vendor})`
-                : vendorLock.badge
+                ? uiT("common.vendorRequiresGpu", {
+                    vendor: vendorLock.vendorName,
+                    gpu: ctx.hardware?.gpuName ?? ctx.hardware?.vendor ?? "",
+                  })
+                : vendorBadge
             }
           >
-            {vendorLock.badge}
+            {vendorBadge}
           </span>
         ) : undefined
       }
@@ -861,9 +916,9 @@ export function StartControl({ start }: { start: StartDto }) {
           }}
           disabled={ctx.disabled}
           onClick={() => void ctx.applyRecommendedKey(start.key)}
-          title={`Recommended: ${rec || "default"} — click Apply`}
+          title={uiT("common.recommendedTip", { value: recDisplay })}
         >
-          Recommended: {rec || "default"} [Apply]
+          {uiT("common.recommendedBadge", { value: recDisplay })}
         </button>
       )}
       {sliderStops ? (
@@ -871,7 +926,7 @@ export function StartControl({ start }: { start: StartDto }) {
           stops={sliderStops}
           value={current}
           disabled={ctx.disabled}
-          ariaLabel={humanizeKey(start.key)}
+          ariaLabel={displayLabel}
           isDefault={current === start.defaultValue}
           onResetDefault={() => void ctx.setStartValue(start, start.defaultValue)}
           onChange={(v) => void ctx.setStartValue(start, v)}
@@ -881,7 +936,7 @@ export function StartControl({ start }: { start: StartDto }) {
           options={segOptions}
           value={current}
           disabled={ctx.disabled}
-          ariaLabel={humanizeKey(start.key)}
+          ariaLabel={displayLabel}
           onChange={(v) => void ctx.setStartValue(start, v)}
         />
       ) : (
@@ -889,12 +944,12 @@ export function StartControl({ start }: { start: StartDto }) {
           className="l-select min-w-[170px]"
           value={current}
           disabled={ctx.disabled}
-          aria-label={humanizeKey(start.key)}
+          aria-label={displayLabel}
           onChange={(e) => void ctx.setStartValue(start, e.target.value)}
         >
           {start.values.map((v) => (
             <option key={`${start.key}:${v.value}`} value={v.value}>
-              {formatStartChoiceLabel(start, v, ctx.t)}
+              {formatStartChoiceLabel(start, v, ctx.t, uiT)}
             </option>
           ))}
           {current && !start.values.some((v) => v.value === current) && (

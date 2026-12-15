@@ -50,6 +50,7 @@ import {
 } from "./context";
 import { useGamepadNav } from "./hooks/useGamepadNav";
 import { errText, humanizeKey } from "./lib/format";
+import { createUiTranslator, resolveUiLocale, type UiKey } from "./lib/i18n";
 import {
   createBootstrapHydrator,
   formatExtrasStatusMessage,
@@ -66,12 +67,12 @@ import SavesPage from "./pages/SavesPage";
 import DoctorPage from "./pages/DoctorPage";
 import SdkPage from "./pages/SdkPage";
 
-const THEMES = [
-  { id: "auto", label: "Auto (Match GPU)" },
-  { id: "graphite", label: "Graphite" },
-  { id: "daylight", label: "Daylight" },
-  { id: "high-contrast", label: "High-Contrast" },
-] as const;
+const THEMES: readonly { id: string; labelKey: UiKey }[] = [
+  { id: "auto", labelKey: "theme.auto" },
+  { id: "graphite", labelKey: "theme.graphite" },
+  { id: "daylight", labelKey: "theme.daylight" },
+  { id: "high-contrast", labelKey: "theme.highContrast" },
+];
 
 const FONTS = [
   { id: "jakarta", label: "Jakarta" },
@@ -87,23 +88,23 @@ function nearestScalePct(pct: number): number {
   );
 }
 
-const NAV: { id: PageId; label: string; icon: typeof Play }[] = [
-  { id: "play", label: "Play", icon: Play },
-  { id: "graphics", label: "Graphics", icon: Settings2 },
-  { id: "controls", label: "Controls", icon: Gamepad2 },
-  { id: "saves", label: "Saves & History", icon: History },
-  { id: "doctor", label: "System Doctor", icon: HeartPulse },
-  { id: "sdk", label: "SDK & Cache", icon: Puzzle },
+const NAV: { id: PageId; labelKey: UiKey; icon: typeof Play }[] = [
+  { id: "play", labelKey: "nav.play", icon: Play },
+  { id: "graphics", labelKey: "nav.graphics", icon: Settings2 },
+  { id: "controls", labelKey: "nav.controls", icon: Gamepad2 },
+  { id: "saves", labelKey: "nav.saves", icon: History },
+  { id: "doctor", labelKey: "nav.doctor", icon: HeartPulse },
+  { id: "sdk", labelKey: "nav.sdk", icon: Puzzle },
 ];
 
 const DEAD_START_KEYS = new Set(["panel_shown", "graphics_preset"]);
 
-const PRESET_TITLES: Record<PresetId, string> = {
-  recommended: "Recommended (This PC)",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  ultra: "Ultra",
+const PRESET_TITLE_KEYS: Record<PresetId, UiKey> = {
+  recommended: "preset.recommended",
+  low: "preset.low",
+  medium: "preset.medium",
+  high: "preset.high",
+  ultra: "preset.ultra",
 };
 
 const CONTROLS_START_KEYS = new Set([
@@ -235,10 +236,19 @@ export default function App() {
   const resolved = bootstrap?.resolvedPaths ?? null;
   const schema = bootstrap?.schema ?? null;
 
+  const resolvedLocale = useMemo(() => resolveUiLocale(locale), [locale]);
+  const uiT = useMemo(() => createUiTranslator(resolvedLocale), [resolvedLocale]);
+  const uiTRef = useRef(uiT);
+  uiTRef.current = uiT;
+
+  useEffect(() => {
+    document.documentElement.lang = resolvedLocale;
+  }, [resolvedLocale]);
+
   const t = useCallback(
     (key: string): string => {
       if (!schema) return key;
-      const want = locale === "auto" ? "en" : locale;
+      const want = resolvedLocale;
       const catalog =
         schema.locales.find((l) => l.tag === want) ??
         schema.locales.find((l) => l.aliases.includes(want)) ??
@@ -248,7 +258,7 @@ export default function App() {
       const en = schema.locales.find((l) => l.tag === "en");
       return en?.messages[key] ?? key;
     },
-    [schema, locale]
+    [schema, resolvedLocale]
   );
 
   const applyBootstrap = useCallback((b: BootstrapPayload) => {
@@ -382,12 +392,21 @@ export default function App() {
         );
         if (payload.settings) setSnap(payload.settings);
         if (payload.error) {
-          notify(`Session ended with an error: ${payload.error}`);
+          notify(uiTRef.current("toast.sessionError", { error: payload.error }));
+        } else if (payload.lastSessionFps != null) {
+          notify(
+            uiTRef.current("toast.sessionEndedFps", {
+              code: payload.exitCode ?? "?",
+              secs: payload.durationSecs,
+              fps: payload.lastSessionFps.toFixed(0),
+            })
+          );
         } else {
           notify(
-            `Session ended (exit ${payload.exitCode ?? "?"}, ${payload.durationSecs}s${
-              payload.lastSessionFps != null ? `, ${payload.lastSessionFps.toFixed(0)} FPS` : ""
-            }). Settings reloaded from disk.`
+            uiTRef.current("toast.sessionEnded", {
+              code: payload.exitCode ?? "?",
+              secs: payload.durationSecs,
+            })
           );
         }
         void refreshRecommended();
@@ -419,17 +438,17 @@ export default function App() {
             if (payload.message.toLowerCase().includes("no shader catalog")) {
               notify(payload.message);
             } else if (payload.elapsedMs != null) {
-              notify(`Shaders pre-compiled in ${(payload.elapsedMs / 1000).toFixed(1)}s`);
+              notify(uiTRef.current("toast.warmDoneElapsed", { secs: (payload.elapsedMs / 1000).toFixed(1) }));
             } else {
-              notify(payload.message || "Shaders pre-compiled.");
+              notify(payload.message || uiTRef.current("toast.warmDone"));
             }
             warmDismissTimer.current = window.setTimeout(() => {
               setWarmProgress((cur) => (cur && !cur.running ? null : cur));
             }, 12000);
           } else if (payload.stage === "cancelled") {
-            notify("Shader pre-compilation cancelled.");
+            notify(uiTRef.current("toast.warmCancelled"));
           } else if (payload.stage === "error") {
-            notify(`Shader pre-compilation failed: ${payload.message}`);
+            notify(uiTRef.current("toast.warmFailed", { error: payload.message }));
           }
         }
       })
@@ -459,7 +478,7 @@ export default function App() {
         setBootstrap((b) => (b ? { ...b, state: s } : b));
         return s;
       } catch (e) {
-        notify(`Saving preferences failed: ${errText(e)}`);
+        notify(uiTRef.current("toast.savePrefsFailed", { error: errText(e) }));
         return current;
       }
     },
@@ -525,7 +544,7 @@ export default function App() {
   const patch = useCallback(
     async (p: SettingsPatch) => {
       if (disabled) {
-        notify("Settings are locked while the game or shader pre-compilation is running.");
+        notify(uiTRef.current("toast.settingsLocked"));
         throw new Error("locked");
       }
       const next = await ipc.saveSettingsPatch(p);
@@ -538,7 +557,7 @@ export default function App() {
   const setLocale = useCallback(
     (loc: string) => {
       if (disabled) {
-        notify("Settings are locked while the game or shader pre-compilation is running.");
+        notify(uiTRef.current("toast.settingsLocked"));
         return;
       }
       const wire = loc === "auto" ? "default" : loc;
@@ -548,7 +567,7 @@ export default function App() {
         })
         .catch((e) => {
           const msg = errText(e);
-          if (msg !== "locked") notify(`Save language failed: ${msg}`);
+          if (msg !== "locked") notify(uiTRef.current("toast.saveLanguageFailed", { error: msg }));
         });
     },
     [disabled, notify, patch]
@@ -563,7 +582,9 @@ export default function App() {
           await patch({ settings: { [setting.key]: value } });
         }
       } catch (e) {
-        if (errText(e) !== "locked") notify(`Save ${setting.key} failed: ${errText(e)}`);
+        if (errText(e) !== "locked") {
+          notify(uiTRef.current("toast.saveKeyFailed", { key: setting.key, error: errText(e) }));
+        }
       }
     },
     [patch, schema, notify]
@@ -575,7 +596,9 @@ export default function App() {
         if (start.store === "menu") await patch({ menu: { [start.key]: value } });
         else await patch({ controls: { [start.key]: value } });
       } catch (e) {
-        if (errText(e) !== "locked") notify(`Save ${start.key} failed: ${errText(e)}`);
+        if (errText(e) !== "locked") {
+          notify(uiTRef.current("toast.saveKeyFailed", { key: start.key, error: errText(e) }));
+        }
       }
     },
     [patch, notify]
@@ -591,7 +614,7 @@ export default function App() {
   const applyControlsProfile = useCallback(
     async (profile: "classic" | "modern" | "custom") => {
       if (disabled) {
-        notify("Settings are locked while the game or shader pre-compilation is running.");
+        notify(uiTRef.current("toast.settingsLocked"));
         throw new Error("locked");
       }
       try {
@@ -599,13 +622,13 @@ export default function App() {
         setSnap(next);
         const label =
           profile === "classic"
-            ? "Classic PC"
+            ? uiTRef.current("controls.profileClassic")
             : profile === "modern"
-              ? "Modern PC"
-              : "Custom";
-        notify(`Input profile switched to ${label}.`);
+              ? uiTRef.current("controls.profileModern")
+              : uiTRef.current("controls.profileCustom");
+        notify(uiTRef.current("toast.profileSwitched", { label }));
       } catch (e) {
-        notify(`Switch input profile failed: ${errText(e)}`);
+        notify(uiTRef.current("toast.profileSwitchFailed", { error: errText(e) }));
       }
     },
     [disabled, notify]
@@ -633,9 +656,11 @@ export default function App() {
         } else {
           await patch({ settings: { [key]: row.target } });
         }
-        notify(`Applied recommended value for ${key}.`);
+        notify(uiTRef.current("toast.recommendedApplied", { key }));
       } catch (e) {
-        if (errText(e) !== "locked") notify(`Apply recommended ${key} failed: ${errText(e)}`);
+        if (errText(e) !== "locked") {
+          notify(uiTRef.current("toast.recommendedFailed", { key, error: errText(e) }));
+        }
       }
     },
     [recommendedRows, patch, schema, notify]
@@ -647,7 +672,7 @@ export default function App() {
         const rows = await ipc.presetPreview(id);
         setPresetModal({ id, rows });
       } catch (e) {
-        notify(`Preset preview failed: ${errText(e)}`);
+        notify(uiTRef.current("toast.presetPreviewFailed", { error: errText(e) }));
       }
     },
     [notify]
@@ -662,11 +687,11 @@ export default function App() {
       const next = await ipc.applyPreset(id);
       setSnap(next);
       setPresetModal(null);
-      notify(`Preset "${PRESET_TITLES[id]}" applied.`);
+      notify(uiTRef.current("toast.presetApplied", { name: uiTRef.current(PRESET_TITLE_KEYS[id]) }));
       void refreshRecommended();
       void refreshBootstrap();
     } catch (e) {
-      notify(`Apply preset failed: ${errText(e)}`);
+      notify(uiTRef.current("toast.presetApplyFailed", { error: errText(e) }));
     }
   }, [presetModal, notify, refreshRecommended, refreshBootstrap]);
 
@@ -675,9 +700,9 @@ export default function App() {
       try {
         const s = await ipc.startGame(mode);
         setGameStatus(s);
-        notify(s.message || "Game starting…");
+        notify(s.message || uiTRef.current("toast.gameStarting"));
       } catch (e) {
-        notify(`Launch failed: ${errText(e)}`);
+        notify(uiTRef.current("toast.launchFailed", { error: errText(e) }));
       }
     },
     [notify]
@@ -691,9 +716,9 @@ export default function App() {
       } catch {
         setGameStatus((g) => ({ ...g, running: false, pid: null }));
       }
-      notify("Stop requested — waiting for clean exit.");
+      notify(uiTRef.current("toast.stopRequested"));
     } catch (e) {
-      notify(`Stop failed: ${errText(e)}`);
+      notify(uiTRef.current("toast.stopFailed", { error: errText(e) }));
     }
   }, [notify]);
 
@@ -707,7 +732,7 @@ export default function App() {
         const initial = await ipc.startWarm(shadersOnly ?? null, jobs ?? null);
         setWarmProgress(initial);
       } catch (e) {
-        notify(`Pre-compile Shaders failed: ${errText(e)}`);
+        notify(uiTRef.current("toast.warmStartFailed", { error: errText(e) }));
       }
     },
     [notify]
@@ -716,9 +741,9 @@ export default function App() {
   const stopWarm = useCallback(async () => {
     try {
       await ipc.stopWarm();
-      notify("Cancelling shader pre-compilation…");
+      notify(uiTRef.current("toast.warmCancelling"));
     } catch (e) {
-      notify(`Cancel pre-compilation failed: ${errText(e)}`);
+      notify(uiTRef.current("toast.warmCancelFailed", { error: errText(e) }));
     }
   }, [notify]);
 
@@ -782,27 +807,40 @@ export default function App() {
     const out: { key: string; label: string; page: PageId; kind: "setting" | "start" }[] = [];
     schema.settings.forEach((s) => {
       if (s.noReader) return;
+      const tLabelKey = `setting.${s.key}.label`;
+      const tLabel = t(tLabelKey);
+      const displayLabel = tLabel !== tLabelKey ? tLabel : s.label || humanizeKey(s.key, t, uiT);
+      const tAboutKey = `setting.${s.key}.about`;
+      const tAbout = t(tAboutKey);
+      const displayAbout = tAbout !== tAboutKey ? tAbout : s.about;
       if (
         s.key.toLowerCase().includes(q) ||
         s.label.toLowerCase().includes(q) ||
-        s.about.toLowerCase().includes(q)
+        s.about.toLowerCase().includes(q) ||
+        displayLabel.toLowerCase().includes(q) ||
+        displayAbout.toLowerCase().includes(q)
       ) {
-        out.push({ key: s.key, label: s.label || humanizeKey(s.key), page: "graphics", kind: "setting" });
+        out.push({ key: s.key, label: displayLabel, page: "graphics", kind: "setting" });
       }
     });
     schema.starts.forEach((s) => {
       if (DEAD_START_KEYS.has(s.key)) return;
-      if (s.key.toLowerCase().includes(q) || humanizeKey(s.key).toLowerCase().includes(q)) {
+      const displayLabel = humanizeKey(s.key, t, uiT);
+      if (
+        s.key.toLowerCase().includes(q) ||
+        humanizeKey(s.key).toLowerCase().includes(q) ||
+        displayLabel.toLowerCase().includes(q)
+      ) {
         out.push({
           key: s.key,
-          label: humanizeKey(s.key),
+          label: displayLabel,
           page: CONTROLS_START_KEYS.has(s.key) ? "controls" : "graphics",
           kind: "start",
         });
       }
     });
     return out.slice(0, 10);
-  }, [searchQuery, schema]);
+  }, [searchQuery, schema, t, uiT]);
 
   const closeTopModal = useCallback(() => {
     if (presetModal) setPresetModal(null);
@@ -863,7 +901,10 @@ export default function App() {
   }, [presetModal, closeModalOpen, closeTopModal]);
 
   const extrasLoading = useMemo(() => isAnyExtrasLoading(extrasStatus), [extrasStatus]);
-  const extrasStatusMessage = useMemo(() => formatExtrasStatusMessage(extrasStatus), [extrasStatus]);
+  const extrasStatusMessage = useMemo(
+    () => formatExtrasStatusMessage(extrasStatus, uiT),
+    [extrasStatus, uiT]
+  );
 
   const ctxValue: LauncherContextValue = {
     page,
@@ -895,8 +936,10 @@ export default function App() {
     uiScale,
     setUiScale,
     locale,
+    resolvedLocale,
     setLocale,
     t,
+    uiT,
     hardware,
     activeEnv: bootstrap?.activeEnv ?? {},
     disabled,
@@ -942,7 +985,7 @@ export default function App() {
   if (loading) {
     return (
       <div className="h-full flex items-center justify-center" style={{ background: "var(--bg-canvas)" }}>
-        <p style={{ color: "var(--text-muted)" }}>Loading Battlemage Unified…</p>
+        <p style={{ color: "var(--text-muted)" }}>{uiT("shell.loading")}</p>
       </div>
     );
   }
@@ -950,11 +993,10 @@ export default function App() {
   if (fatalError) {
     return (
       <div className="h-full flex items-center justify-center p-6" style={{ background: "var(--bg-canvas)" }}>
-        <Card title="Launcher failed to start" className="max-w-xl w-full">
+        <Card title={uiT("shell.fatalTitle")} className="max-w-xl w-full">
           <p className="text-sm break-all" style={{ color: "var(--danger)" }}>{fatalError}</p>
           <p className="text-sm mt-2" style={{ color: "var(--text-muted)" }}>
-            The Tauri backend did not answer <span className="tnum">bootstrap</span>. Restart the launcher; if this
-            persists, bundle the logs from the Play page Live Log after a successful start.
+            {uiT("shell.fatalBody")}
           </p>
           <button
             type="button"
@@ -970,7 +1012,7 @@ export default function App() {
               });
             }}
           >
-            Retry
+            {uiT("common.retry")}
           </button>
         </Card>
       </div>
@@ -1006,17 +1048,18 @@ export default function App() {
               type="button"
               className="l-btn l-btn-ghost !px-1.5 !min-h-[28px]"
               onClick={() => setSidebarCollapsed((c) => !c)}
-              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-              title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-label={sidebarCollapsed ? uiT("shell.expandSidebar") : uiT("shell.collapseSidebar")}
+              title={sidebarCollapsed ? uiT("shell.expandSidebar") : uiT("shell.collapseSidebar")}
             >
               <PanelLeft size={16} />
             </button>
           </div>
 
-          <nav className="flex flex-col gap-1 p-2 flex-1" aria-label="Pages">
+          <nav className="flex flex-col gap-1 p-2 flex-1" aria-label={uiT("nav.pagesAria")}>
             {NAV.map((n, i) => {
               const Icon = n.icon;
               const active = page === n.id;
+              const label = uiT(n.labelKey);
               return (
                 <button
                   key={n.id}
@@ -1028,10 +1071,10 @@ export default function App() {
                       : { color: "var(--text-muted)", border: "var(--border-width) solid transparent" }
                   }
                   onClick={() => setPage(n.id)}
-                  title={`${n.label} (Ctrl+${i + 1})`}
+                  title={uiT("nav.shortcutTitle", { label, num: i + 1 })}
                 >
                   <Icon size={17} className="flex-none" />
-                  {!sidebarCollapsed && <span className="truncate flex-1">{n.label}</span>}
+                  {!sidebarCollapsed && <span className="truncate flex-1">{label}</span>}
                   {!sidebarCollapsed && (
                     <span className="tnum text-[10px] opacity-70">Ctrl+{i + 1}</span>
                   )}
@@ -1044,7 +1087,7 @@ export default function App() {
           <div className="p-3" style={{ borderTop: "var(--border-width) solid var(--border)" }}>
             {!sidebarCollapsed && (
               <div className="text-[10px] font-bold uppercase tracking-widest mb-2" style={{ color: "var(--text-faint)" }}>
-                Status
+                {uiT("shell.statusHeading")}
               </div>
             )}
             <ul className="flex flex-col gap-1.5 text-xs">
@@ -1052,16 +1095,16 @@ export default function App() {
                 <span className={`l-dot ${runtimeReady ? "l-dot-ok" : "l-dot-bad"}`} />
                 {!sidebarCollapsed && (
                   <span className="truncate">
-                    Runtime{" "}
+                    {uiT("shell.runtime")}{" "}
                     <span style={{ color: runtimeReady ? "var(--ok)" : "var(--danger)" }}>
-                      {runtimeReady ? "Ready" : "Missing"}
+                      {runtimeReady ? uiT("common.ready") : uiT("common.missing")}
                     </span>
                   </span>
                 )}
               </li>
               <li className="flex items-center gap-2">
                 <span className="l-dot l-dot-ok" />
-                {!sidebarCollapsed && <span className="truncate">Launcher v{appVersion}</span>}
+                {!sidebarCollapsed && <span className="truncate">{uiT("shell.launcherVersion", { version: appVersion })}</span>}
               </li>
               <li className="flex items-start gap-2">
                 <span
@@ -1080,11 +1123,11 @@ export default function App() {
                       style={!hardware && extrasStatus.hardware === "loading" ? { color: "var(--text-muted)" } : undefined}
                       title={hardware?.gpuName ?? ""}
                     >
-                      {hardware?.gpuName ?? (extrasStatus.hardware === "loading" ? "Detecting GPU…" : "GPU —")}
+                      {hardware?.gpuName ?? (extrasStatus.hardware === "loading" ? uiT("shell.detectingGpu") : uiT("shell.gpuNone"))}
                     </div>
                     {hardware?.driverVersion && (
                       <div className="text-[11px] tnum truncate" style={{ color: "var(--text-faint)" }}>
-                        Driver {hardware.driverVersion}
+                        {uiT("shell.driverVersion", { version: hardware.driverVersion })}
                       </div>
                     )}
                   </div>
@@ -1095,10 +1138,12 @@ export default function App() {
                 {!sidebarCollapsed && (
                   <span>
                     {running
-                      ? `Running${gameStatus.pid ? ` (PID ${gameStatus.pid})` : ""}`
+                      ? gameStatus.pid
+                        ? uiT("shell.runningPid", { pid: gameStatus.pid })
+                        : uiT("shell.running")
                       : warming
-                        ? "Pre-compiling…"
-                        : "Idle"}
+                        ? uiT("shell.precompiling")
+                        : uiT("shell.idle")}
                   </span>
                 )}
               </li>
@@ -1122,9 +1167,9 @@ export default function App() {
               <input
                 ref={searchRef}
                 className="l-input w-full !pl-8 !py-1 !min-h-[30px] text-xs"
-                placeholder="Search… (Ctrl+K)"
+                placeholder={uiT("shell.searchPlaceholder")}
                 value={searchQuery}
-                aria-label="Search all settings"
+                aria-label={uiT("shell.searchAria")}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
                   setSearchOpen(true);
@@ -1165,27 +1210,27 @@ export default function App() {
             </div>
 
             <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
-              <span className="hidden xl:inline">Theme</span>
+              <span className="hidden xl:inline">{uiT("shell.themeLabel")}</span>
               <select
                 className="l-select !py-1 !min-h-[30px] text-xs w-[156px]"
                 value={theme}
-                aria-label="Theme"
-                title={theme === "auto" && resolvedTheme.gpuName ? `Theme: Auto (${resolvedTheme.gpuName})` : "Theme"}
+                aria-label={uiT("shell.themeLabel")}
+                title={theme === "auto" && resolvedTheme.gpuName ? uiT("shell.themeAutoTitle", { gpu: resolvedTheme.gpuName }) : uiT("shell.themeLabel")}
                 onChange={(e) => setTheme(e.target.value)}
               >
                 {THEMES.map((th) => (
                   <option key={th.id} value={th.id}>
                     {th.id === "auto"
                       ? resolvedTheme.gpuName
-                        ? `Auto (${resolvedTheme.gpuName})`
-                        : th.label
-                      : th.label}
+                        ? uiT("theme.autoWithGpu", { gpu: resolvedTheme.gpuName })
+                        : uiT(th.labelKey)
+                      : uiT(th.labelKey)}
                   </option>
                 ))}
               </select>
             </label>
 
-            <div className="l-seg flex-none" role="group" aria-label="Font family" title="Interface typography">
+            <div className="l-seg flex-none" role="group" aria-label={uiT("shell.fontAria")} title={uiT("shell.fontTitle")}>
               {FONTS.map((f) => (
                 <button
                   key={f.id}
@@ -1200,12 +1245,12 @@ export default function App() {
             </div>
 
             <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
-              <span>Scale</span>
+              <span>{uiT("shell.scaleLabel")}</span>
               <select
                 className="l-select !py-1 !min-h-[30px] text-xs w-[76px] tnum"
                 value={uiScale}
-                aria-label="UI scale percent"
-                title="UI scale"
+                aria-label={uiT("shell.scaleAria")}
+                title={uiT("shell.scaleTitle")}
                 onChange={(e) => setUiScale(Number(e.target.value))}
               >
                 {SCALE_OPTIONS.map((pct) => (
@@ -1217,15 +1262,15 @@ export default function App() {
             </label>
 
             <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
-              <span className="hidden xl:inline">Lang</span>
+              <span className="hidden xl:inline">{uiT("shell.langLabel")}</span>
               <select
                 className="l-select !py-1 !min-h-[30px] text-xs w-[116px]"
                 value={locale}
-                aria-label="In-game F10/F9 & settings language"
-                title="In-game F10/F9 & settings language"
+                aria-label={uiT("shell.langAria")}
+                title={uiT("shell.langTitle")}
                 onChange={(e) => setLocale(e.target.value)}
               >
-                <option value="auto">Auto</option>
+                <option value="auto">{uiT("common.auto")}</option>
                 {(schema?.locales ?? []).map((l) => (
                   <option key={l.tag} value={l.tag}>
                     {l.name} ({l.tag})
@@ -1243,7 +1288,7 @@ export default function App() {
               role="alert"
             >
               <Lock size={16} />
-              Game or shader pre-compilation running — settings locked
+              {uiT("shell.lockBanner")}
               {running && gameStatus.pid != null && (
                 <span className="tnum font-normal">PID {gameStatus.pid}</span>
               )}
@@ -1302,17 +1347,19 @@ export default function App() {
       {/* CloseRequested confirmation */}
       {closeModalOpen && (
         <Modal
-          title={warming && !running ? "Quit while pre-compiling shaders?" : "Quit while the game is running?"}
+          title={warming && !running ? uiT("modal.quitWarmTitle") : uiT("modal.quitGameTitle")}
           onClose={() => setCloseModalOpen(false)}
         >
           <p className="text-sm leading-relaxed">
             {warming && !running
-              ? "Shader pre-compilation is still running. Stop it cleanly before quitting so cached shaders flush safely, or keep it running."
-              : `The game (larp.exe) is still running${gameStatus.pid ? ` (PID ${gameStatus.pid})` : ""}. Quitting the launcher now would orphan the game. Stop the game cleanly first, or keep playing.`}
+              ? uiT("modal.quitWarmBody")
+              : gameStatus.pid
+                ? uiT("modal.quitGameBodyPid", { pid: gameStatus.pid })
+                : uiT("modal.quitGameBody")}
           </p>
           <div className="flex gap-2 justify-end mt-5 flex-wrap">
             <button type="button" className="l-btn" onClick={() => setCloseModalOpen(false)}>
-              {warming && !running ? "Keep Running" : "Keep Playing"}
+              {warming && !running ? uiT("modal.keepRunning") : uiT("modal.keepPlaying")}
             </button>
             <button
               type="button"
@@ -1321,10 +1368,10 @@ export default function App() {
                 setCloseModalOpen(false);
                 void ipc
                   .forceQuitApp(true)
-                  .catch((e) => notify(`Force quit failed: ${errText(e)}`));
+                  .catch((e) => notify(uiTRef.current("toast.forceQuitFailed", { error: errText(e) })));
               }}
             >
-              {warming && !running ? "Stop Pre-compilation & Quit" : "Stop Game Cleanly & Quit"}
+              {warming && !running ? uiT("modal.stopWarmQuit") : uiT("modal.stopGameQuit")}
             </button>
           </div>
         </Modal>
@@ -1332,23 +1379,22 @@ export default function App() {
 
       {/* Preset diff modal */}
       {presetModal && (
-        <Modal title={`Apply preset: ${PRESET_TITLES[presetModal.id]}`} onClose={closePreset} wide>
+        <Modal title={uiT("modal.presetTitle", { name: uiT(PRESET_TITLE_KEYS[presetModal.id]) })} onClose={closePreset} wide>
           <p className="text-sm mb-3" style={{ color: "var(--text-muted)" }}>
-            Every change below will be written on confirm. <span className="tnum">When</span> = Now (live),
-            Re-init (re-initializes renderer), Start (next launch). Nothing is applied until you confirm.
+            {uiT("modal.presetLead")}
           </p>
           {presetModal.rows.length === 0 ? (
-            <p className="text-sm">This preset makes no changes from your current settings.</p>
+            <p className="text-sm">{uiT("modal.presetNoChanges")}</p>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="text-left text-xs uppercase" style={{ color: "var(--text-faint)" }}>
-                    <th className="py-1.5 pr-3">File</th>
-                    <th className="py-1.5 pr-3">Key</th>
-                    <th className="py-1.5 pr-3">Current</th>
-                    <th className="py-1.5 pr-3">Target</th>
-                    <th className="py-1.5">When</th>
+                    <th className="py-1.5 pr-3">{uiT("modal.colFile")}</th>
+                    <th className="py-1.5 pr-3">{uiT("modal.colKey")}</th>
+                    <th className="py-1.5 pr-3">{uiT("modal.colCurrent")}</th>
+                    <th className="py-1.5 pr-3">{uiT("modal.colTarget")}</th>
+                    <th className="py-1.5">{uiT("modal.colWhen")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1356,9 +1402,9 @@ export default function App() {
                     <tr key={`${r.file}:${r.key}:${i}`} className="border-t" style={{ borderColor: "var(--border)" }}>
                       <td className="py-1.5 pr-3 tnum text-xs">{r.file}</td>
                       <td className="py-1.5 pr-3 tnum font-semibold">{r.key}</td>
-                      <td className="py-1.5 pr-3 tnum">{r.current || "(default)"}</td>
+                      <td className="py-1.5 pr-3 tnum">{r.current || uiT("common.defaultParen")}</td>
                       <td className="py-1.5 pr-3 tnum" style={{ color: "var(--accent-2)" }}>
-                        {r.target || "(default)"}
+                        {r.target || uiT("common.defaultParen")}
                       </td>
                       <td className="py-1.5">
                         <span
@@ -1370,7 +1416,7 @@ export default function App() {
                                 : "l-pill-start"
                           }`}
                         >
-                          {r.when === "now" ? "Now" : r.when === "reset" ? "Re-init" : "Start"}
+                          {r.when === "now" ? uiT("common.whenNow") : r.when === "reset" ? uiT("common.whenReset") : uiT("common.whenStart")}
                         </span>
                       </td>
                     </tr>
@@ -1381,7 +1427,7 @@ export default function App() {
           )}
           <div className="flex gap-2 justify-end mt-5">
             <button type="button" className="l-btn" onClick={closePreset}>
-              Cancel
+              {uiT("common.cancel")}
             </button>
             <button
               type="button"
@@ -1389,7 +1435,7 @@ export default function App() {
               disabled={ctxValue.disabled || presetModal.rows.length === 0}
               onClick={() => void confirmPreset()}
             >
-              Apply preset
+              {uiT("modal.applyPreset")}
             </button>
           </div>
         </Modal>

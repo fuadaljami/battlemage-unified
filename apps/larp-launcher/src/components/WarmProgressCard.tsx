@@ -26,17 +26,17 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
   const stageTitle = (() => {
     switch (wp.stage) {
       case "shaders":
-        return "Stage 1/2 · Translating Shaders";
+        return ctx.uiT("warm.stageShaders");
       case "pipelines":
-        return "Stage 2/2 · Compiling GPU Pipelines";
+        return ctx.uiT("warm.stagePipelines");
       case "done":
-        return isNoCatalog ? "No catalog yet" : "Complete";
+        return isNoCatalog ? ctx.uiT("warm.stageNoCatalog") : ctx.uiT("warm.stageDone");
       case "cancelled":
-        return "Cancelled";
+        return ctx.uiT("warm.stageCancelled");
       case "error":
-        return "Pre-compilation Error";
+        return ctx.uiT("warm.stageError");
       default:
-        return "Pre-compiling Shaders";
+        return ctx.uiT("warm.stageDefault");
     }
   })();
 
@@ -91,7 +91,7 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
               className="l-badge"
               style={{ color: "var(--accent-2)", borderColor: "var(--accent)", background: "var(--accent-soft)" }}
             >
-              <Flame size={11} /> Offline Warm
+              <Flame size={11} /> {ctx.uiT("warm.offlineBadge")}
             </span>
           )}
         </div>
@@ -113,13 +113,13 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
               className="l-btn l-btn-danger !min-h-[28px] !px-2.5 !py-1 text-xs"
               onClick={() => void ctx.stopWarm()}
             >
-              <Square size={12} /> Cancel
+              <Square size={12} /> {ctx.uiT("common.cancel")}
             </button>
           ) : (
             <button
               type="button"
               className="l-btn l-btn-ghost !min-h-[26px] !px-1.5"
-              aria-label="Dismiss shader pre-compilation status"
+              aria-label={ctx.uiT("warm.dismissAria")}
               onClick={ctx.dismissWarm}
             >
               <X size={14} />
@@ -157,10 +157,10 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
             <span>
               <strong style={{ color: "var(--text)" }}>{wp.done}</strong> / {wp.total}
             </span>
-            <span>cached {wp.cached}</span>
-            <span>new {wp.built}</span>
+            <span>{ctx.uiT("warm.cached", { count: wp.cached })}</span>
+            <span>{ctx.uiT("warm.new", { count: wp.built })}</span>
             <span style={wp.failed > 0 ? { color: "var(--danger)", fontWeight: 700 } : undefined}>
-              failed {wp.failed}
+              {ctx.uiT("warm.failed", { count: wp.failed })}
             </span>
           </div>
         )}

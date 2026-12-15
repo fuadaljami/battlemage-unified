@@ -18,36 +18,38 @@ import {
 import { useLauncher } from "../context";
 import { ipc, type DoctorReport } from "../ipc-contract";
 import { errText, fmtBytes, fmtMib } from "../lib/format";
+import type { UiTranslateFn } from "../lib/i18n";
 import { Card } from "../components/ui";
 
-function severityBadge(sev: string) {
+function severityBadge(sev: string, uiT: UiTranslateFn) {
   if (sev === "ok")
     return (
       <span className="l-badge" style={{ color: "var(--ok)", borderColor: "var(--ok)" }}>
-        <CheckCircle2 size={12} /> OK
+        <CheckCircle2 size={12} /> {uiT("common.ok")}
       </span>
     );
   if (sev === "warn")
     return (
       <span className="l-badge" style={{ color: "var(--warn)", borderColor: "var(--warn)" }}>
-        <AlertTriangle size={12} /> Warning
+        <AlertTriangle size={12} /> {uiT("common.warning")}
       </span>
     );
   if (sev === "problem")
     return (
       <span className="l-badge" style={{ color: "var(--danger)", borderColor: "var(--danger)" }}>
-        <XCircle size={12} /> Problem
+        <XCircle size={12} /> {uiT("common.problem")}
       </span>
     );
   return (
     <span className="l-badge">
-      <HelpCircle size={12} /> Unknown
+      <HelpCircle size={12} /> {uiT("common.unknown")}
     </span>
   );
 }
 
 export default function DoctorPage() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [diagOut, setDiagOut] = useState<string | null>(null);
@@ -58,7 +60,7 @@ export default function DoctorPage() {
       const r = await ipc.doctorRun();
       setReport(r);
     } catch (e) {
-      ctx.notify(`Doctor failed: ${errText(e)}`);
+      ctx.notify(ctx.uiT("doctor.failed", { error: errText(e) }));
     } finally {
       setBusy(false);
     }
@@ -77,7 +79,7 @@ export default function DoctorPage() {
       setDiagOut(r.message);
       await run();
     } catch (e) {
-      ctx.notify(`Enable Dev Mode failed: ${errText(e)}`);
+      ctx.notify(uiT("doctor.enableDevModeFailed", { error: errText(e) }));
     } finally {
       setBusy(false);
     }
@@ -91,25 +93,25 @@ export default function DoctorPage() {
       setDiagOut(r.message);
       await run();
     } catch (e) {
-      ctx.notify(`NVIDIA shader heap fix failed: ${errText(e)}`);
+      ctx.notify(uiT("doctor.nvHeapFixFailed", { error: errText(e) }));
     } finally {
       setBusy(false);
     }
   };
 
   const diag = async (label: string, fn: () => Promise<string>) => {
-    setDiagOut(`${label} running…`);
+    setDiagOut(uiT("doctor.diagRunning", { label }));
     try {
       const out = await fn();
       setDiagOut(`${label}: ${out}`);
-      ctx.notify(`${label} finished.`);
+      ctx.notify(uiT("doctor.diagFinished", { label }));
     } catch (e) {
-      setDiagOut(`${label} failed: ${errText(e)}`);
+      setDiagOut(uiT("doctor.diagFailed", { label, error: errText(e) }));
     }
   };
 
   const copyTesterReport = async () => {
-    setDiagOut("Generating tester report…");
+    setDiagOut(uiT("doctor.generatingReport"));
     try {
       const md = await ipc.buildTesterReport();
       let copied = false;
@@ -120,31 +122,29 @@ export default function DoctorPage() {
         copied = false;
       }
       setDiagOut(md);
-      ctx.notify(
-        copied
-          ? "Tester report copied to clipboard (Markdown)."
-          : "Tester report generated below (clipboard unavailable — copy manually)."
-      );
+      ctx.notify(copied ? uiT("doctor.reportCopied") : uiT("doctor.reportManualCopy"));
     } catch (e) {
-      setDiagOut(`Tester Report failed: ${errText(e)}`);
-      ctx.notify(`Tester Report failed: ${errText(e)}`);
+      const msg = uiT("doctor.reportFailed", { error: errText(e) });
+      setDiagOut(msg);
+      ctx.notify(msg);
     }
   };
 
   const exportTesterBundle = async () => {
-    setDiagOut("Building tester bundle (.zip)…");
+    setDiagOut(uiT("doctor.buildingBundle"));
     try {
       const r = await ipc.exportTesterBundle();
       const summary = [
-        `Archive: ${r.archivePath}`,
-        `Size: ${fmtBytes(r.sizeBytes)} (${r.sizeBytes.toLocaleString()} bytes)`,
-        `Included files (${r.includedFiles.length}): ${r.includedFiles.join(", ")}`,
+        uiT("doctor.bundleArchive", { path: r.archivePath }),
+        uiT("doctor.bundleSize", { size: fmtBytes(r.sizeBytes), bytes: r.sizeBytes.toLocaleString() }),
+        uiT("doctor.bundleFiles", { count: r.includedFiles.length, list: r.includedFiles.join(", ") }),
       ].join("\n");
       setDiagOut(summary);
-      ctx.notify(`Tester bundle exported (${fmtBytes(r.sizeBytes)}) and revealed in Explorer.`);
+      ctx.notify(uiT("doctor.bundleExported", { size: fmtBytes(r.sizeBytes) }));
     } catch (e) {
-      setDiagOut(`Export Tester Bundle failed: ${errText(e)}`);
-      ctx.notify(`Export Tester Bundle failed: ${errText(e)}`);
+      const msg = uiT("doctor.bundleFailed", { error: errText(e) });
+      setDiagOut(msg);
+      ctx.notify(msg);
     }
   };
 
@@ -155,48 +155,48 @@ export default function DoctorPage() {
     <div className="flex flex-col gap-4">
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div>
-          <h2 className="text-2xl font-black">System Doctor</h2>
+          <h2 className="text-2xl font-black">{uiT("doctor.title")}</h2>
           <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
-            Hardware detection and one-click fixes for the checks that bite first.
+            {uiT("doctor.subtitle")}
           </p>
         </div>
         <button type="button" className="l-btn" disabled={busy} onClick={() => void run()}>
-          <RefreshCw size={14} /> Re-run Doctor
+          <RefreshCw size={14} /> {uiT("doctor.rerunBtn")}
         </button>
       </div>
 
-      <Card title={<span className="flex items-center gap-2"><Cpu size={17} /> Hardware</span>}>
+      <Card title={<span className="flex items-center gap-2"><Cpu size={17} /> {uiT("doctor.hardwareTitle")}</span>}>
         {hw ? (
           <dl className="grid grid-cols-2 md:grid-cols-3 gap-x-6 gap-y-3 text-sm">
-            <Field label="GPU" value={hw.gpuName ?? "Unknown"} />
+            <Field label={uiT("doctor.fieldGpu")} value={hw.gpuName ?? uiT("common.unknown")} />
             <Field
-              label="Vendor / Device"
+              label={uiT("doctor.fieldVendorDevice")}
               value={`${hw.vendor} · 0x${hw.vendorId.toString(16).toUpperCase().padStart(4, "0")} / 0x${hw.deviceId.toString(16).toUpperCase().padStart(4, "0")}`}
             />
-            <Field label="VRAM" value={fmtMib(hw.vramMb)} />
-            <Field label="Driver" value={hw.driverVersion || "—"} />
-            <Field label="Resizable BAR" value={hw.rebarStatus || "—"} />
-            <Field label="Power plan" value={report?.powerPlanName ?? "—"} />
-            <Field label="RAM / Commit limit" value={`${fmtMib(hw.totalRamMb)} / ${fmtMib(hw.commitLimitMb)}`} />
-            <Field label="CPU cores" value={String(hw.logicalCores)} />
-            <Field label="OS" value={hw.osVersion || "—"} />
+            <Field label={uiT("doctor.fieldVram")} value={fmtMib(hw.vramMb)} />
+            <Field label={uiT("doctor.fieldDriver")} value={hw.driverVersion || "—"} />
+            <Field label={uiT("doctor.fieldRebar")} value={hw.rebarStatus || "—"} />
+            <Field label={uiT("doctor.fieldPowerPlan")} value={report?.powerPlanName ?? "—"} />
+            <Field label={uiT("doctor.fieldRamCommit")} value={`${fmtMib(hw.totalRamMb)} / ${fmtMib(hw.commitLimitMb)}`} />
+            <Field label={uiT("doctor.fieldCpuCores")} value={String(hw.logicalCores)} />
+            <Field label={uiT("doctor.fieldOs")} value={hw.osVersion || "—"} />
           </dl>
         ) : hwLoading ? (
           <div className="flex flex-col gap-2 py-1" aria-busy="true">
             <span className="l-skeleton h-4 w-64 max-w-full" aria-hidden="true" />
             <span className="l-skeleton h-4 w-48 max-w-full" aria-hidden="true" />
             <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-              Scanning hardware…
+              {uiT("doctor.scanningHardware")}
             </p>
           </div>
         ) : (
           <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-            No hardware report yet — Re-run Doctor.
+            {uiT("doctor.noHardwareReport")}
           </p>
         )}
       </Card>
 
-      <Card title="Doctor Checks" subtitle="Automated Windows environment, memory, and driver checks.">
+      <Card title={uiT("doctor.checksTitle")} subtitle={uiT("doctor.checksSub")}>
         {report ? (
           <div className="flex flex-col">
             {report.checks.map((c) => (
@@ -208,22 +208,22 @@ export default function DoctorPage() {
                 <div className="min-w-[240px] flex-1">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-semibold text-[13px]">{c.title}</span>
-                    {severityBadge(c.severity)}
+                    {severityBadge(c.severity, uiT)}
                   </div>
                   <p className="text-xs mt-1 leading-snug" style={{ color: "var(--text-muted)" }}>
                     {c.detail}
-                    {c.action ? <span className="block mt-0.5">Suggested: {c.action}</span> : null}
+                    {c.action ? <span className="block mt-0.5">{uiT("doctor.suggested", { action: c.action })}</span> : null}
                   </p>
                 </div>
                 <div className="flex gap-2 flex-none">
                   {c.id === "dev_mode" && !report.devModeEnabled && (
                     <button type="button" className="l-btn l-btn-primary" disabled={busy} onClick={() => void enableDevMode()}>
-                      <Wrench size={14} /> Enable Dev Mode
+                      <Wrench size={14} /> {uiT("doctor.enableDevMode")}
                     </button>
                   )}
                   {c.id === "nv_shader_heap" && hw?.vendor === "nvidia" && (
                     <button type="button" className="l-btn l-btn-primary" disabled={busy} onClick={() => void fixHeap()}>
-                      <Wrench size={14} /> Set 2048 MB
+                      <Wrench size={14} /> {uiT("doctor.set2048Mb")}
                     </button>
                   )}
                 </div>
@@ -231,86 +231,86 @@ export default function DoctorPage() {
             ))}
             {report.proxyDllsFound.length > 0 && (
               <p className="text-xs mt-2 tnum" style={{ color: "var(--text-muted)" }}>
-                Proxy DLLs found: {report.proxyDllsFound.join(", ")}
+                {uiT("doctor.proxyDllsFound", { list: report.proxyDllsFound.join(", ") })}
               </p>
             )}
           </div>
         ) : (
           <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-            {busy ? "Running checks…" : "No report yet."}
+            {busy ? uiT("doctor.runningChecks") : uiT("doctor.noReportYet")}
           </p>
         )}
       </Card>
 
-      <Card title="One-Click Diagnostics" subtitle="Timed captures and log bundles for bug reports.">
+      <Card title={uiT("doctor.diagTitle")} subtitle={uiT("doctor.diagSub")}>
         <div className="flex gap-2 flex-wrap">
           <button
             type="button"
             className="l-btn l-btn-primary"
             onClick={() => void copyTesterReport()}
           >
-            <Copy size={14} /> Copy Tester Report (Markdown)
+            <Copy size={14} /> {uiT("doctor.copyTesterReport")}
           </button>
           <button
             type="button"
             className="l-btn l-btn-primary"
             onClick={() => void exportTesterBundle()}
           >
-            <Package size={14} /> Export Tester Bundle (.zip)
+            <Package size={14} /> {uiT("doctor.exportTesterBundle")}
           </button>
           <button
             type="button"
             className="l-btn"
             disabled={ctx.disabled}
             onClick={() =>
-              void diag("Profile Run", async () => {
+              void diag(uiT("doctor.diagProfileLabel"), async () => {
                 await ctx.startGame("cardTimes");
-                return "launched with LARP_CARD_TIMES=1";
+                return uiT("doctor.diagProfileLaunched");
               })
             }
           >
-            <Activity size={14} /> Profile Run (LARP_CARD_TIMES=1)
+            <Activity size={14} /> {uiT("doctor.profileRunBtn")}
           </button>
           <button
             type="button"
             className="l-btn l-btn-primary"
             onClick={() => void copyTesterReport()}
           >
-            <Copy size={14} /> Copy Tester Report (Markdown)
+            <Copy size={14} /> {uiT("doctor.copyTesterReport")}
           </button>
           <button
             type="button"
             className="l-btn l-btn-primary"
             onClick={() => void exportTesterBundle()}
           >
-            <Package size={14} /> Export Tester Bundle (.zip)
+            <Package size={14} /> {uiT("doctor.exportTesterBundle")}
           </button>
           <button
             type="button"
             className="l-btn"
             disabled={ctx.disabled}
             onClick={() =>
-              void diag("30s Debug + DRED", async () => {
+              void diag(uiT("doctor.diagDredLabel"), async () => {
                 await ctx.startGame("debugDred30s");
-                return "launched 30s D3D12 debug + DRED (LARP_D3D12_DRED=1 for hangs)";
+                return uiT("doctor.diagDredLaunched");
               })
             }
           >
-            <Bug size={14} /> 30s D3D12 Debug + DRED
+            <Bug size={14} /> {uiT("doctor.debugDredBtn")}
           </button>
           <button
             type="button"
             className="l-btn l-btn-primary"
             onClick={() => void copyTesterReport()}
           >
-            <Copy size={14} /> Copy Tester Report (Markdown)
+            <Copy size={14} /> {uiT("doctor.copyTesterReport")}
           </button>
           <button
             type="button"
             className="l-btn l-btn-primary"
             onClick={() => void exportTesterBundle()}
           >
-            <Package size={14} /> Export Tester Bundle (.zip)
+            <Package size={14} /> {uiT("doctor.exportTesterBundle")}
           </button>
           <button
             type="button"
@@ -319,23 +319,25 @@ export default function DoctorPage() {
             onClick={() =>
               void diag("PresentMon", async () => {
                 const r = await ipc.startPresentmonCapture();
-                return `capture PID ${r.pid} → ${r.outputCsv}`;
+                return uiT("doctor.diagPresentmonCapture", { pid: r.pid, csv: r.outputCsv });
               })
             }
           >
-            <Zap size={14} /> Start PresentMon 30s Capture
+            <Zap size={14} /> {uiT("doctor.presentmonBtn")}
           </button>
           <button
             type="button"
             className="l-btn"
             onClick={() =>
-              void diag("Bundle Logs", async () => {
+              void diag(uiT("doctor.diagBundleLogsLabel"), async () => {
                 const r = await ipc.runZipLogs();
-                return r.archivePath ? `zip-logs → ${r.archivePath} (exit ${r.exitCode})` : `zip-logs exit ${r.exitCode}: ${r.output}`;
+                return r.archivePath
+                  ? uiT("doctor.diagZipLogsPath", { path: r.archivePath, code: r.exitCode ?? "?" })
+                  : uiT("doctor.diagZipLogsOut", { code: r.exitCode ?? "?", output: r.output });
               })
             }
           >
-            <MonitorDown size={14} /> Bundle Logs (zip-logs)
+            <MonitorDown size={14} /> {uiT("doctor.bundleLogsBtn")}
           </button>
           <button
             type="button"
@@ -343,11 +345,11 @@ export default function DoctorPage() {
             onClick={() =>
               void diag("larp recommend", async () => {
                 const r = await ipc.runLarpRecommend();
-                return `exit ${r.exitCode}${r.output ? `: ${r.output.slice(0, 300)}` : ""}`;
+                return `${uiT("doctor.diagExit", { code: r.exitCode ?? "?" })}${r.output ? `: ${r.output.slice(0, 300)}` : ""}`;
               })
             }
           >
-            <Wrench size={14} /> Run larp recommend
+            <Wrench size={14} /> {uiT("doctor.runRecommendBtn")}
           </button>
         </div>
         {diagOut && (
@@ -361,26 +363,25 @@ export default function DoctorPage() {
       </Card>
 
       <Card
-        title={<span className="flex items-center gap-2"><ShieldAlert size={17} style={{ color: "var(--danger)" }} /> Read-Only: Intel Arc B580 Guardrails</span>}
-        subtitle="Proven traps on B580 — reference only; the launcher never applies these."
+        title={<span className="flex items-center gap-2"><ShieldAlert size={17} style={{ color: "var(--danger)" }} /> {uiT("doctor.guardrailsTitle")}</span>}
+        subtitle={uiT("doctor.guardrailsSub")}
       >
         <ul className="text-sm flex flex-col gap-1.5 list-disc pl-5">
           <li>
-            <span className="tnum font-semibold">LIST_CUT &gt; 192</span> — crashes / device loss on B580 above this pipeline-list cut.
+            <span className="tnum font-semibold">LIST_CUT &gt; 192</span> — {uiT("doctor.guardrailListCut")}
           </li>
           <li>
-            <span className="tnum font-semibold">UAV_ORDER=1</span> — breaks unordered-access ordering the title relies on.
+            <span className="tnum font-semibold">UAV_ORDER=1</span> — {uiT("doctor.guardrailUavOrder")}
           </li>
           <li>
-            <span className="tnum font-semibold">NO_LIVE_QUADS=all</span> — disables live quad traversal entirely; do not blanket-disable.
+            <span className="tnum font-semibold">NO_LIVE_QUADS=all</span> — {uiT("doctor.guardrailNoLiveQuads")}
           </li>
           <li>
-            <span className="tnum font-semibold">FAST_FP</span> — fast-math shortcuts that silently corrupt B580 shader output.
+            <span className="tnum font-semibold">FAST_FP</span> — {uiT("doctor.guardrailFastFp")}
           </li>
         </ul>
         <p className="text-xs mt-3" style={{ color: "var(--text-muted)" }}>
-          If a B580 hang mentions <span className="tnum">0x887A0005</span> / <span className="tnum">0x887A0006</span>, capture
-          logs with <span className="tnum">LARP_D3D12_DRED=1</span> using the 30s debug launch above.
+          {uiT("doctor.guardrailDredNote")}
         </p>
       </Card>
     </div>

@@ -3,14 +3,13 @@ import { ProfilesPanel, SaveSlotsPanel, SnapshotsPanel } from "../components/Sav
 
 export default function SavesPage() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   return (
     <div className="flex flex-col gap-4">
       <div>
-        <h2 className="text-2xl font-black">Saves &amp; History</h2>
+        <h2 className="text-2xl font-black">{uiT("saves.pageTitle")}</h2>
         <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
-          Player profiles, live save slots and the snapshot timeline. Imports and restores always take a
-          safety backup first
-          {ctx.disabled ? " — writes are locked while the game is running (D4)." : "."}
+          {ctx.disabled ? uiT("saves.pageSubLocked") : uiT("saves.pageSub")}
         </p>
       </div>
       <ProfilesPanel />

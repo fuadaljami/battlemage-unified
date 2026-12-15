@@ -4,6 +4,7 @@ import { CheckCircle2, Copy, ExternalLink, Flame, FolderOpen, Info, RefreshCw, U
 import { useLauncher } from "../context";
 import { ipc, type OpenFolderKind, type SdkScanResult, type SdkVendor } from "../ipc-contract";
 import { errText, fmtBytes } from "../lib/format";
+import type { UiKey, UiTranslateFn } from "../lib/i18n";
 import { Card } from "../components/ui";
 import { WarmProgressCard } from "../components/WarmProgressCard";
 import { WarmSpeedSelect, resolveWarmJobs, type WarmSpeedId } from "../components/WarmSpeedSelect";
@@ -12,30 +13,32 @@ type BadgeTone = "ok" | "warn" | "neutral";
 
 const VENDORS: {
   id: SdkVendor;
-  title: string;
-  subtitle: string;
-  readyText: (s: SdkScanResult) => string;
+  titleKey: UiKey;
+  subtitleKey: UiKey;
+  readyText: (s: SdkScanResult, uiT: UiTranslateFn) => string;
   tone: (s: SdkScanResult) => BadgeTone;
 }[] = [
   {
     id: "intelXess",
-    title: "Intel XeSS SR + XeSS-FG + XeLL",
-    subtitle: "Intel Arc upscaling, frame generation and low-latency DLLs.",
-    readyText: (s) => `SR ${s.xessSrReady ? "ready" : "missing"} · FG ${s.xessFgReady ? "ready" : "missing"}`,
+    titleKey: "sdk.vendorXessTitle",
+    subtitleKey: "sdk.vendorXessSub",
+    readyText: (s, uiT) =>
+      `SR ${s.xessSrReady ? uiT("sdk.statusReady") : uiT("sdk.statusMissing")} · FG ${s.xessFgReady ? uiT("sdk.statusReady") : uiT("sdk.statusMissing")}`,
     tone: (s) => (s.xessSrReady && s.xessFgReady ? "ok" : s.xessSrReady || s.xessFgReady ? "warn" : "neutral"),
   },
   {
     id: "nvidiaDlss",
-    title: "NVIDIA DLSS / Streamline",
-    subtitle: "DLSS super resolution and frame generation (Streamline).",
-    readyText: (s) => `SR ${s.dlssSrReady ? "ready" : "missing"} · FG ${s.dlssFgReady ? "ready" : "missing"}`,
+    titleKey: "sdk.vendorDlssTitle",
+    subtitleKey: "sdk.vendorDlssSub",
+    readyText: (s, uiT) =>
+      `SR ${s.dlssSrReady ? uiT("sdk.statusReady") : uiT("sdk.statusMissing")} · FG ${s.dlssFgReady ? uiT("sdk.statusReady") : uiT("sdk.statusMissing")}`,
     tone: (s) => (s.dlssSrReady && s.dlssFgReady ? "ok" : s.dlssSrReady || s.dlssFgReady ? "warn" : "neutral"),
   },
   {
     id: "amdFsr",
-    title: "AMD FSR",
-    subtitle: "FidelityFX Super Resolution proxy DLLs.",
-    readyText: (s) => `FSR ${s.fsrReady ? "ready" : "missing"}`,
+    titleKey: "sdk.vendorFsrTitle",
+    subtitleKey: "sdk.vendorFsrSub",
+    readyText: (s, uiT) => `FSR ${s.fsrReady ? uiT("sdk.statusReady") : uiT("sdk.statusMissing")}`,
     tone: (s) => (s.fsrReady ? "ok" : "neutral"),
   },
 ];
@@ -46,17 +49,18 @@ function toneStyle(tone: BadgeTone): { color: string; borderColor: string } {
   return { color: "var(--text-muted)", borderColor: "var(--border-strong)" };
 }
 
-const FOLDERS: { kind: OpenFolderKind; label: string }[] = [
-  { kind: "cache", label: "Cache" },
-  { kind: "data", label: "Data" },
-  { kind: "logs", label: "Logs" },
-  { kind: "snapshots", label: "Snapshots" },
-  { kind: "saves", label: "Saves" },
-  { kind: "game", label: "Game" },
+const FOLDERS: { kind: OpenFolderKind; labelKey: UiKey }[] = [
+  { kind: "cache", labelKey: "sdk.folderCache" },
+  { kind: "data", labelKey: "sdk.folderData" },
+  { kind: "logs", labelKey: "sdk.folderLogs" },
+  { kind: "snapshots", labelKey: "sdk.folderSnapshots" },
+  { kind: "saves", labelKey: "sdk.folderSaves" },
+  { kind: "game", labelKey: "sdk.folderGame" },
 ];
 
 export default function SdkPage() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [warmSpeed, setWarmSpeed] = useState<WarmSpeedId>("auto");
 
   useEffect(() => {
@@ -71,32 +75,34 @@ export default function SdkPage() {
       if (!picked || Array.isArray(picked)) return;
       const r = await ipc.sdkImportFolder(vendor, picked);
       ctx.notify(
-        `Imported ${r.imported.length} DLL(s) → ${r.destDir}${r.skipped.length ? ` (skipped ${r.skipped.length})` : ""}.`
+        r.skipped.length
+          ? uiT("sdk.importedDllsSkipped", { count: r.imported.length, dest: r.destDir, skipped: r.skipped.length })
+          : uiT("sdk.importedDlls", { count: r.imported.length, dest: r.destDir })
       );
       await ctx.refreshSdk();
     } catch (e) {
-      ctx.notify(`SDK import failed: ${errText(e)}`);
+      ctx.notify(uiT("sdk.importFailed", { error: errText(e) }));
     }
   };
 
   const openOfficial = async (vendor: SdkVendor) => {
     try {
       const url = await ipc.sdkOpenOfficialPage(vendor);
-      ctx.notify(`Official download page: ${url}`);
+      ctx.notify(uiT("sdk.officialUrl", { url }));
       try {
         window.open(url, "_blank", "noopener");
       } catch {
         /* clipboard/display above is the fallback */
       }
     } catch (e) {
-      ctx.notify(`Could not open official page: ${errText(e)}`);
+      ctx.notify(uiT("sdk.officialFailed", { error: errText(e) }));
     }
   };
 
   const copySha = async (sha: string) => {
     try {
       await navigator.clipboard.writeText(sha);
-      ctx.notify("SHA-256 copied to clipboard.");
+      ctx.notify(uiT("sdk.shaCopied"));
     } catch {
       ctx.notify(sha);
     }
@@ -105,9 +111,9 @@ export default function SdkPage() {
   const openFolder = async (kind: OpenFolderKind) => {
     try {
       const p = await ipc.openFolder(kind);
-      ctx.notify(`Opened ${p}`);
+      ctx.notify(uiT("sdk.openedFolder", { path: p }));
     } catch (e) {
-      ctx.notify(`Open folder failed: ${errText(e)}`);
+      ctx.notify(uiT("sdk.openFolderFailed", { error: errText(e) }));
     }
   };
 
@@ -120,9 +126,9 @@ export default function SdkPage() {
     <div className="flex flex-col gap-4">
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div>
-          <h2 className="text-2xl font-black">SDK &amp; Cache</h2>
+          <h2 className="text-2xl font-black">{uiT("sdk.title")}</h2>
           <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
-            Upscaler SDK DLLs are user-supplied — import them from an official download, never bundled here.
+            {uiT("sdk.subtitle")}
           </p>
         </div>
         <button
@@ -130,10 +136,10 @@ export default function SdkPage() {
           className="l-btn"
           onClick={async () => {
             await ctx.refreshSdk();
-            ctx.notify("SDK folders rescanned.");
+            ctx.notify(uiT("sdk.rescanned"));
           }}
         >
-          <RefreshCw size={14} /> Rescan
+          <RefreshCw size={14} /> {uiT("sdk.rescanBtn")}
         </button>
       </div>
 
@@ -143,24 +149,24 @@ export default function SdkPage() {
         return (
           <Card
             key={v.id}
-            title={v.title}
-            subtitle={v.subtitle}
+            title={uiT(v.titleKey)}
+            subtitle={uiT(v.subtitleKey)}
             right={
               <>
                 {ctx.sdkScan ? (
                   <span className="l-badge" style={toneStyle(badgeTone)}>
-                    {v.readyText(ctx.sdkScan)}
+                    {v.readyText(ctx.sdkScan, uiT)}
                   </span>
                 ) : ctx.extrasStatus.sdk === "loading" ? (
                   <span className="l-badge l-pulse" style={toneStyle("neutral")}>
-                    Scanning…
+                    {uiT("sdk.scanning")}
                   </span>
                 ) : null}
                 <button type="button" className="l-btn" onClick={() => void importFolder(v.id)}>
-                  <Upload size={14} /> Import from folder…
+                  <Upload size={14} /> {uiT("sdk.importFromFolder")}
                 </button>
                 <button type="button" className="l-btn" onClick={() => void openOfficial(v.id)}>
-                  <ExternalLink size={14} /> Open official download page
+                  <ExternalLink size={14} /> {uiT("sdk.openOfficialPage")}
                 </button>
               </>
             }
@@ -168,20 +174,20 @@ export default function SdkPage() {
             {!ctx.sdkScan ? (
               ctx.extrasStatus.sdk === "error" ? (
                 <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-                  SDK scan unavailable — click Rescan to retry.
+                  {uiT("sdk.scanUnavailable")}
                 </p>
               ) : (
                 <div className="flex flex-col gap-2 py-1" aria-busy="true">
                   <span className="l-skeleton h-4 w-56" aria-hidden="true" />
                   <span className="l-skeleton h-3 w-80 max-w-full" aria-hidden="true" />
                   <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-                    Scanning SDK folders…
+                    {uiT("sdk.scanningFolders")}
                   </p>
                 </div>
               )
             ) : dlls.length === 0 ? (
               <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-                No DLLs registered for this vendor yet.
+                {uiT("sdk.noDllsRegistered")}
               </p>
             ) : (
               <ul className="flex flex-col">
@@ -207,7 +213,7 @@ export default function SdkPage() {
                             {d.name}
                             {isLegacyFsrOptional && (
                               <span className="font-normal ml-1.5" style={{ color: "var(--text-faint)" }}>
-                                (legacy/optional)
+                                {uiT("sdk.legacyOptional")}
                               </span>
                             )}
                           </span>
@@ -221,7 +227,7 @@ export default function SdkPage() {
                                   : { color: "var(--text-muted)", borderColor: "var(--border-strong)" }
                             }
                           >
-                            {d.found ? "Found" : isLegacyFsrOptional ? "Optional" : "Missing"}
+                            {d.found ? uiT("common.found") : isLegacyFsrOptional ? uiT("common.optional") : uiT("common.missing")}
                           </span>
                           {d.fileVersion && <span className="l-badge tnum">v{d.fileVersion}</span>}
                           {d.productName && (
@@ -231,8 +237,8 @@ export default function SdkPage() {
                         <div className="text-xs mt-1 break-all tnum" style={{ color: "var(--text-muted)" }}>
                           {d.path ??
                             (isLegacyFsrOptional
-                              ? "Not needed — modular FidelityFX loader & upscaler are active"
-                              : "Not installed")}
+                              ? uiT("sdk.legacyFsrNotNeeded")
+                              : uiT("sdk.notInstalled"))}
                           {d.sizeBytes != null ? ` · ${fmtBytes(d.sizeBytes)}` : ""}
                         </div>
                         {d.sha256 && (
@@ -240,7 +246,7 @@ export default function SdkPage() {
                             type="button"
                             className="text-xs tnum mt-1 flex items-center gap-1 hover:underline"
                             style={{ color: "var(--text-muted)" }}
-                            title="Copy full SHA-256"
+                            title={uiT("sdk.copyShaTip")}
                             onClick={() => void copySha(d.sha256!)}
                           >
                             SHA-256 {d.sha256.slice(0, 16)}… <Copy size={11} />
@@ -257,8 +263,8 @@ export default function SdkPage() {
       })}
 
       <Card
-        title="Cache & Folders"
-        subtitle="Pipeline cache reuse is scoped per-adapter/driver (never share blobs across GPUs)."
+        title={uiT("sdk.cacheFoldersTitle")}
+        subtitle={uiT("sdk.cacheFoldersSub")}
         right={
           <>
             <button
@@ -267,14 +273,14 @@ export default function SdkPage() {
               disabled={ctx.running || ctx.warming || !ctx.resolved?.larpExe}
               title={
                 !ctx.resolved?.larpExe
-                  ? "Configure larp.exe path first"
+                  ? uiT("warm.tipConfigureExe")
                   : ctx.warming
-                    ? "Shader pre-compilation in progress"
-                    : "Pre-translate cached shaders and compile GPU pipelines offline"
+                    ? uiT("warm.tipInProgress")
+                    : uiT("warm.tipAction")
               }
               onClick={() => void ctx.startWarm(undefined, resolveWarmJobs(warmSpeed, ctx.hardware))}
             >
-              <Flame size={14} /> Pre-compile Shaders
+              <Flame size={14} /> {uiT("warm.btnLabel")}
             </button>
             <WarmSpeedSelect
               value={warmSpeed}
@@ -284,7 +290,7 @@ export default function SdkPage() {
               compact
             />
             <button type="button" className="l-btn" onClick={() => void ctx.refreshCache()}>
-              <RefreshCw size={14} /> Refresh sizes
+              <RefreshCw size={14} /> {uiT("sdk.refreshSizes")}
             </button>
           </>
         }
@@ -296,7 +302,7 @@ export default function SdkPage() {
         )}
         <div className="grid grid-cols-2 md:grid-cols-3 gap-x-6 gap-y-3 text-sm mb-4">
           <div>
-            <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Total cache</div>
+            <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("sdk.totalCache")}</div>
             {!ctx.cacheInfo && ctx.extrasStatus.cache === "loading" ? (
               <span className="l-skeleton h-6 w-24 mt-1.5" aria-hidden="true" />
             ) : (
@@ -304,11 +310,11 @@ export default function SdkPage() {
             )}
           </div>
           <div>
-            <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Pipeline cache</div>
+            <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("sdk.pipelineCache")}</div>
             {!ctx.cacheInfo && ctx.extrasStatus.cache === "loading" ? (
               <>
                 <span className="l-skeleton h-6 w-20 mt-1.5" aria-hidden="true" />
-                <div className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>Scanning cache…</div>
+                <div className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>{uiT("play.scanningCache")}</div>
               </>
             ) : (
               <>
@@ -317,14 +323,14 @@ export default function SdkPage() {
                 </div>
                 <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
                   {ctx.cacheInfo?.pipelineCache?.exists
-                    ? `${ctx.cacheInfo.pipelineCache.fileCount} files`
-                    : "No pipeline cache yet"}
+                    ? uiT("sdk.pipelineFiles", { count: ctx.cacheInfo.pipelineCache.fileCount })
+                    : uiT("play.noPipelineCache")}
                 </div>
               </>
             )}
           </div>
           <div>
-            <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Shader cache dir</div>
+            <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("sdk.shaderCacheDir")}</div>
             {!ctx.cacheInfo && ctx.extrasStatus.cache === "loading" ? (
               <span className="l-skeleton h-4 w-48 max-w-full mt-1.5" aria-hidden="true" />
             ) : (
@@ -337,7 +343,7 @@ export default function SdkPage() {
         <div className="flex gap-2 flex-wrap">
           {FOLDERS.map((f) => (
             <button key={f.kind} type="button" className="l-btn" onClick={() => void openFolder(f.kind)}>
-              <FolderOpen size={14} /> {f.label}
+              <FolderOpen size={14} /> {uiT(f.labelKey)}
             </button>
           ))}
         </div>

@@ -13,10 +13,12 @@ import {
 import { useLauncher } from "../context";
 import { ipc, type SnapshotInfo } from "../ipc-contract";
 import { errText, fmtBytes, fmtEpoch, fmtKb } from "../lib/format";
+import type { UiKey, UiTranslateFn } from "../lib/i18n";
 import { Card, Modal } from "./ui";
 
 export function ProfilesPanel() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [newName, setNewName] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -28,10 +30,10 @@ export function ProfilesPanel() {
       const profiles = await ipc.createProfile(name);
       ctx.setProfiles(profiles);
       setNewName("");
-      ctx.notify(`Profile "${name}" created.`);
+      ctx.notify(uiT("saves.profileCreated", { name }));
       await ctx.refreshSaves();
     } catch (e) {
-      ctx.notify(`Create profile failed: ${errText(e)}`);
+      ctx.notify(uiT("saves.profileCreateFailed", { error: errText(e) }));
     } finally {
       setBusy(false);
     }
@@ -46,10 +48,12 @@ export function ProfilesPanel() {
       ctx.setSlots(r.slots);
       void ctx.refreshBootstrap();
       ctx.notify(
-        `Switched to "${r.activeProfile}"${r.backupSnapshotId ? ` (backup ${r.backupSnapshotId})` : ""}.`
+        r.backupSnapshotId
+          ? uiT("saves.profileSwitchedBackup", { name: r.activeProfile, id: r.backupSnapshotId })
+          : uiT("saves.profileSwitched", { name: r.activeProfile })
       );
     } catch (e) {
-      ctx.notify(`Switch profile failed: ${errText(e)}`);
+      ctx.notify(uiT("saves.profileSwitchFailed", { error: errText(e) }));
     } finally {
       setBusy(false);
     }
@@ -57,20 +61,20 @@ export function ProfilesPanel() {
 
   return (
     <Card
-      title="Player Profiles"
-      subtitle="SARC save containers are grouped per profile."
+      title={uiT("saves.profilesTitle")}
+      subtitle={uiT("saves.profilesSub")}
       right={
         <div className="flex gap-2">
           <input
             className="l-input w-36"
-            placeholder="New profile name"
+            placeholder={uiT("saves.newProfilePlaceholder")}
             value={newName}
             disabled={ctx.disabled || busy}
             onChange={(e) => setNewName(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") void create();
             }}
-            aria-label="New profile name"
+            aria-label={uiT("saves.newProfilePlaceholder")}
           />
           <button
             type="button"
@@ -78,7 +82,7 @@ export function ProfilesPanel() {
             disabled={ctx.disabled || busy || !newName.trim()}
             onClick={() => void create()}
           >
-            <Plus size={14} /> New Profile
+            <Plus size={14} /> {uiT("saves.newProfileBtn")}
           </button>
         </div>
       }
@@ -88,12 +92,12 @@ export function ProfilesPanel() {
           <div className="flex flex-col gap-2 py-1" aria-busy="true">
             <span className="l-skeleton h-4 w-44" aria-hidden="true" />
             <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-              Scanning profiles…
+              {uiT("saves.scanningProfiles")}
             </p>
           </div>
         ) : (
           <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-            No profiles found yet — launch once or import saves.
+            {uiT("saves.noProfiles")}
           </p>
         )
       ) : (
@@ -110,11 +114,13 @@ export function ProfilesPanel() {
                     className="l-badge"
                     style={{ color: "var(--accent-text)", background: "var(--accent)", borderColor: "var(--accent)" }}
                   >
-                    IN USE
+                    {uiT("saves.inUse")}
                   </span>
                 )}
                 <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-                  {p.slotCount} slot{p.slotCount === 1 ? "" : "s"} · last modified {fmtEpoch(p.lastModifiedEpoch)}
+                  {p.slotCount === 1
+                    ? uiT("saves.profileMetaOne", { date: fmtEpoch(p.lastModifiedEpoch, ctx.resolvedLocale) })
+                    : uiT("saves.profileMeta", { count: p.slotCount, date: fmtEpoch(p.lastModifiedEpoch, ctx.resolvedLocale) })}
                 </div>
               </div>
               {!p.active && (
@@ -124,7 +130,7 @@ export function ProfilesPanel() {
                   disabled={ctx.disabled || busy}
                   onClick={() => void switchTo(p.name)}
                 >
-                  Switch
+                  {uiT("saves.switchBtn")}
                 </button>
               )}
             </li>
@@ -137,23 +143,35 @@ export function ProfilesPanel() {
 
 export function SaveSlotsPanel() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [busy, setBusy] = useState(false);
 
   const importZip = async () => {
     try {
       const picked = await open({
         multiple: false,
-        filters: [{ name: "Save ZIP", extensions: ["zip"] }],
+        filters: [{ name: uiT("saves.dialogSaveZip"), extensions: ["zip"] }],
       });
       if (!picked || Array.isArray(picked)) return;
       setBusy(true);
       const r = await ipc.importSavesZip(picked);
       ctx.notify(
-        `Imported ${r.importedFiles} files (${r.slotsFound} slots, ${fmtBytes(r.totalBytes)})${r.backupSnapshotId ? ` — pre-import backup ${r.backupSnapshotId}` : ""}.`
+        r.backupSnapshotId
+          ? uiT("saves.importedZipBackup", {
+              files: r.importedFiles,
+              slots: r.slotsFound,
+              size: fmtBytes(r.totalBytes),
+              id: r.backupSnapshotId,
+            })
+          : uiT("saves.importedZip", {
+              files: r.importedFiles,
+              slots: r.slotsFound,
+              size: fmtBytes(r.totalBytes),
+            })
       );
       await ctx.refreshSaves();
     } catch (e) {
-      ctx.notify(`Import ZIP failed: ${errText(e)}`);
+      ctx.notify(uiT("saves.importZipFailed", { error: errText(e) }));
     } finally {
       setBusy(false);
     }
@@ -166,11 +184,15 @@ export function SaveSlotsPanel() {
       setBusy(true);
       const r = await ipc.importSavesFolder(picked);
       ctx.notify(
-        `Imported ${r.importedFiles} files (${r.slotsFound} slots, ${fmtBytes(r.totalBytes)}).`
+        uiT("saves.importedFolder", {
+          files: r.importedFiles,
+          slots: r.slotsFound,
+          size: fmtBytes(r.totalBytes),
+        })
       );
       await ctx.refreshSaves();
     } catch (e) {
-      ctx.notify(`Import folder failed: ${errText(e)}`);
+      ctx.notify(uiT("saves.importFolderFailed", { error: errText(e) }));
     } finally {
       setBusy(false);
     }
@@ -178,13 +200,13 @@ export function SaveSlotsPanel() {
 
   const exportZip = async () => {
     try {
-      const dest = await saveDialog({ filters: [{ name: "Save ZIP", extensions: ["zip"] }] });
+      const dest = await saveDialog({ filters: [{ name: uiT("saves.dialogSaveZip"), extensions: ["zip"] }] });
       if (!dest) return;
       setBusy(true);
       const r = await ipc.exportSavesZip(dest);
-      ctx.notify(`Exported ${r.fileCount} files (${fmtBytes(r.totalBytes)}) to ${dest}.`);
+      ctx.notify(uiT("saves.exportedZip", { files: r.fileCount, size: fmtBytes(r.totalBytes), dest }));
     } catch (e) {
-      ctx.notify(`Export ZIP failed: ${errText(e)}`);
+      ctx.notify(uiT("saves.exportZipFailed", { error: errText(e) }));
     } finally {
       setBusy(false);
     }
@@ -192,21 +214,21 @@ export function SaveSlotsPanel() {
 
   return (
     <Card
-      title="Save Files"
-      subtitle="Live SARC slots in your saves folder."
+      title={uiT("saves.filesTitle")}
+      subtitle={uiT("saves.filesSub")}
       right={
         <>
           <button type="button" className="l-btn" disabled={busy} onClick={() => void ctx.refreshSaves()}>
-            <RefreshCw size={14} /> Refresh
+            <RefreshCw size={14} /> {uiT("common.refresh")}
           </button>
           <button type="button" className="l-btn" disabled={ctx.disabled || busy} onClick={() => void importZip()}>
-            <Upload size={14} /> Import ZIP
+            <Upload size={14} /> {uiT("saves.importZipBtn")}
           </button>
           <button type="button" className="l-btn" disabled={ctx.disabled || busy} onClick={() => void importFolder()}>
-            <FolderOpen size={14} /> Import Folder
+            <FolderOpen size={14} /> {uiT("saves.importFolderBtn")}
           </button>
           <button type="button" className="l-btn" disabled={busy} onClick={() => void exportZip()}>
-            <Download size={14} /> Export ZIP
+            <Download size={14} /> {uiT("saves.exportZipBtn")}
           </button>
         </>
       }
@@ -217,12 +239,12 @@ export function SaveSlotsPanel() {
             <span className="l-skeleton h-4 w-56 max-w-full" aria-hidden="true" />
             <span className="l-skeleton h-3 w-40" aria-hidden="true" />
             <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-              Scanning save slots…
+              {uiT("saves.scanningSlots")}
             </p>
           </div>
         ) : (
           <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-            No save slots found. Configure the Data folder, then Refresh.
+            {uiT("saves.noSlots")}
           </p>
         )
       ) : (
@@ -245,7 +267,7 @@ export function SaveSlotsPanel() {
               <div className="text-right flex-none">
                 <div className="tnum text-[13px]">{fmtKb(s.sizeKib)}</div>
                 <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
-                  {fmtEpoch(s.modifiedEpoch)}
+                  {fmtEpoch(s.modifiedEpoch, ctx.resolvedLocale)}
                 </div>
               </div>
             </li>
@@ -256,7 +278,17 @@ export function SaveSlotsPanel() {
   );
 }
 
-const TRIGGER_LABELS: Record<string, string> = {
+const TRIGGER_LABEL_KEYS: Record<string, UiKey> = {
+  "before-launch": "saves.triggerBeforeLaunch",
+  "live-commit": "saves.triggerLiveCommit",
+  "after-clean-exit": "saves.triggerAfterCleanExit",
+  manual: "saves.triggerManual",
+  "pre-import": "saves.triggerPreImport",
+  "pre-profile-switch": "saves.triggerPreProfileSwitch",
+  "pre-restore": "saves.triggerPreRestore",
+};
+
+const TRIGGER_LABELS_FALLBACK: Record<string, string> = {
   "before-launch": "Before launch",
   "live-commit": "Live commit",
   "after-clean-exit": "After clean exit",
@@ -266,12 +298,15 @@ const TRIGGER_LABELS: Record<string, string> = {
   "pre-restore": "Before restore",
 };
 
-export function triggerLabel(trigger: string): string {
-  return TRIGGER_LABELS[trigger] ?? trigger;
+export function triggerLabel(trigger: string, uiT?: UiTranslateFn): string {
+  const key = TRIGGER_LABEL_KEYS[trigger];
+  if (key && uiT) return uiT(key);
+  return TRIGGER_LABELS_FALLBACK[trigger] ?? trigger;
 }
 
 export function SnapshotsPanel() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [busyId, setBusyId] = useState<string | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<SnapshotInfo | null>(null);
   const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
@@ -280,10 +315,10 @@ export function SnapshotsPanel() {
     setBusyId("manual");
     try {
       const s = await ipc.createManualSnapshot("Manual");
-      if (s) ctx.notify(`Snapshot created: ${s.id}`);
+      if (s) ctx.notify(uiT("saves.snapshotCreated", { id: s.id }));
       await ctx.refreshSaves();
     } catch (e) {
-      ctx.notify(`Manual snapshot failed: ${errText(e)}`);
+      ctx.notify(uiT("saves.manualSnapshotFailed", { error: errText(e) }));
     } finally {
       setBusyId(null);
     }
@@ -295,11 +330,16 @@ export function SnapshotsPanel() {
       const r = await ipc.verifySnapshot(s.id);
       setVerifyMsg(
         r.ok
-          ? `${s.id}: SHA-256 verified OK (${r.checkedFiles} files).`
-          : `${s.id}: FAILED — missing [${r.missingFiles.join(", ")}], mismatched [${r.mismatchedFiles.join(", ")}], unexpected [${r.unexpectedFiles.join(", ")}]`
+          ? uiT("saves.verifyOk", { id: s.id, files: r.checkedFiles })
+          : uiT("saves.verifyFail", {
+              id: s.id,
+              missing: r.missingFiles.join(", "),
+              mismatched: r.mismatchedFiles.join(", "),
+              unexpected: r.unexpectedFiles.join(", "),
+            })
       );
     } catch (e) {
-      setVerifyMsg(`Verify ${s.id} failed: ${errText(e)}`);
+      setVerifyMsg(uiT("saves.verifyFailed", { id: s.id, error: errText(e) }));
     } finally {
       setBusyId(null);
     }
@@ -313,11 +353,20 @@ export function SnapshotsPanel() {
     try {
       const r = await ipc.restoreSnapshot(target.id);
       ctx.notify(
-        `Restored ${r.restoredContainers} container(s), ${r.restoredFiles} files${r.backupSnapshotId ? ` (pre-restore backup ${r.backupSnapshotId})` : ""}.`
+        r.backupSnapshotId
+          ? uiT("saves.restoredBackup", {
+              containers: r.restoredContainers,
+              files: r.restoredFiles,
+              id: r.backupSnapshotId,
+            })
+          : uiT("saves.restored", {
+              containers: r.restoredContainers,
+              files: r.restoredFiles,
+            })
       );
       await ctx.refreshSaves();
     } catch (e) {
-      ctx.notify(`Restore failed: ${errText(e)}`);
+      ctx.notify(uiT("saves.restoreFailed", { error: errText(e) }));
     } finally {
       setBusyId(null);
     }
@@ -326,15 +375,15 @@ export function SnapshotsPanel() {
   return (
     <>
       <Card
-        title="Save History"
-        subtitle="Point-in-time snapshots with SHA-256 verification."
+        title={uiT("saves.historyTitle")}
+        subtitle={uiT("saves.historySub")}
         right={
           <>
             <button type="button" className="l-btn" disabled={ctx.disabled || busyId !== null} onClick={() => void manual()}>
-              <Plus size={14} /> Manual Snapshot
+              <Plus size={14} /> {uiT("saves.manualSnapshotBtn")}
             </button>
             <button type="button" className="l-btn" disabled={busyId !== null} onClick={() => void ctx.refreshSaves()}>
-              <RefreshCw size={14} /> Refresh
+              <RefreshCw size={14} /> {uiT("common.refresh")}
             </button>
           </>
         }
@@ -349,12 +398,12 @@ export function SnapshotsPanel() {
             <div className="flex flex-col gap-2 py-1" aria-busy="true">
               <span className="l-skeleton h-4 w-52 max-w-full" aria-hidden="true" />
               <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-                Scanning snapshot history…
+                {uiT("saves.scanningHistory")}
               </p>
             </div>
           ) : (
             <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-              No snapshots yet. One is taken automatically before launch, on live commits, and after clean exits.
+              {uiT("saves.noSnapshots")}
             </p>
           )
         ) : (
@@ -363,13 +412,13 @@ export function SnapshotsPanel() {
               <li key={s.id} className="py-2.5 flex items-start justify-between gap-3 flex-wrap">
                 <div className="min-w-0">
                   <div className="font-semibold text-[13px]">
-                    {triggerLabel(s.trigger)}
+                    {triggerLabel(s.trigger, uiT)}
                     <span className="tnum font-normal ml-2" style={{ color: "var(--text-muted)" }}>
-                      {fmtEpoch(s.createdEpoch)}
+                      {fmtEpoch(s.createdEpoch, ctx.resolvedLocale)}
                     </span>
                   </div>
                   <div className="text-xs truncate" style={{ color: "var(--text-muted)" }}>
-                    {s.id} · {s.fileCount} files · {fmtBytes(s.totalBytes)}
+                    {uiT("saves.snapshotMeta", { id: s.id, files: s.fileCount, size: fmtBytes(s.totalBytes) })}
                   </div>
                 </div>
                 <div className="flex gap-2 flex-none">
@@ -379,7 +428,7 @@ export function SnapshotsPanel() {
                     disabled={busyId !== null}
                     onClick={() => void verify(s)}
                   >
-                    <CheckCircle2 size={14} /> Verify
+                    <CheckCircle2 size={14} /> {uiT("saves.verifyBtn")}
                   </button>
                   <button
                     type="button"
@@ -387,7 +436,7 @@ export function SnapshotsPanel() {
                     disabled={ctx.disabled || busyId !== null}
                     onClick={() => setRestoreTarget(s)}
                   >
-                    <Trash2 size={14} /> Restore
+                    <Trash2 size={14} /> {uiT("saves.restoreBtn")}
                   </button>
                 </div>
               </li>
@@ -397,18 +446,20 @@ export function SnapshotsPanel() {
       </Card>
 
       {restoreTarget && (
-        <Modal title="Restore this snapshot?" onClose={() => setRestoreTarget(null)}>
+        <Modal title={uiT("saves.restoreModalTitle")} onClose={() => setRestoreTarget(null)}>
           <p className="text-sm leading-relaxed">
-            Restoring <strong>{triggerLabel(restoreTarget.trigger)}</strong> (
-            <span className="tnum">{restoreTarget.id}</span>, {fmtEpoch(restoreTarget.createdEpoch)}) will
-            replace your live saves. A fresh pre-restore backup snapshot is taken first, so this is reversible.
+            {uiT("saves.restoreModalBody", {
+              trigger: triggerLabel(restoreTarget.trigger, uiT),
+              id: restoreTarget.id,
+              date: fmtEpoch(restoreTarget.createdEpoch, ctx.resolvedLocale),
+            })}
           </p>
           <div className="flex gap-2 justify-end mt-5">
             <button type="button" className="l-btn" onClick={() => setRestoreTarget(null)}>
-              Cancel
+              {uiT("common.cancel")}
             </button>
             <button type="button" className="l-btn l-btn-danger" onClick={() => void doRestore()}>
-              Restore snapshot
+              {uiT("saves.restoreConfirmBtn")}
             </button>
           </div>
         </Modal>

@@ -1,3 +1,5 @@
+import type { UiTranslateFn } from "./i18n";
+
 export function fmtBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -18,10 +20,10 @@ export function fmtPlaytime(totalSecs: number): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
-export function fmtEpoch(epochSecs: number | null | undefined): string {
+export function fmtEpoch(epochSecs: number | null | undefined, locale?: string): string {
   if (!epochSecs) return "—";
   const d = new Date(epochSecs * 1000);
-  return d.toLocaleString(undefined, {
+  return d.toLocaleString(locale, {
     year: "numeric",
     month: "short",
     day: "numeric",
@@ -73,7 +75,23 @@ const KEY_LABELS: Record<string, string> = {
   pipeline_cache_dir: "Pipeline Cache Dir",
 };
 
-export function humanizeKey(key: string): string {
+export function humanizeKey(
+  key: string,
+  t?: (k: string) => string,
+  uiT?: UiTranslateFn
+): string {
+  if (uiT) {
+    if (key === "keep_graphics_pipelines") return uiT("graphics.keepPipelinesTitle");
+    if (key === "pipeline_cache_dir") return uiT("graphics.pipelineDirTitle");
+  }
+  if (t) {
+    const startKey = `look.start.${key}.label`;
+    const startHit = t(startKey);
+    if (startHit !== startKey) return startHit;
+    const settingKey = `setting.${key}.label`;
+    const settingHit = t(settingKey);
+    if (settingHit !== settingKey) return settingHit;
+  }
   if (KEY_LABELS[key]) return KEY_LABELS[key];
   return key
     .replace(/[_-]+/g, " ")
@@ -117,6 +135,7 @@ export function computeResReadout(opts: {
   upscaler: string | undefined;
   upscalerMode: string | undefined;
   scalingMode: string | undefined;
+  uiT?: UiTranslateFn;
 }): ResReadout {
   let outW = 0;
   let outH = 0;
@@ -170,21 +189,29 @@ export function computeResReadout(opts: {
       percent: null,
       label:
         upscaler === "off"
-          ? `Output ${outW} × ${outH} → Game default`
-          : `Output ${outW} × ${outH} → Auto`,
+          ? opts.uiT
+            ? opts.uiT("format.outputGameDefault", { w: outW, h: outH })
+            : `Output ${outW} × ${outH} → Game default`
+          : opts.uiT
+            ? opts.uiT("format.outputAuto", { w: outW, h: outH })
+            : `Output ${outW} × ${outH} → Auto`,
     };
   }
 
   const renderW = round16(outW * factor);
   const renderH = round16(outH * factor);
   const percent = Math.round((100 * renderW) / outW);
-  const suffix = autoPerfDefault ? ", Auto · Performance (0.5x)" : "";
+  const label = opts.uiT
+    ? autoPerfDefault
+      ? opts.uiT("format.outputRenderAutoPerf", { w: outW, h: outH, rw: renderW, rh: renderH, pct: percent })
+      : opts.uiT("format.outputRender", { w: outW, h: outH, rw: renderW, rh: renderH, pct: percent })
+    : `Output ${outW} × ${outH} → Render ${renderW} × ${renderH} (${percent}%${autoPerfDefault ? ", Auto · Performance (0.5x)" : ""})`;
   return {
     outW,
     outH,
     renderW,
     renderH,
     percent,
-    label: `Output ${outW} × ${outH} → Render ${renderW} × ${renderH} (${percent}%${suffix})`,
+    label,
   };
 }

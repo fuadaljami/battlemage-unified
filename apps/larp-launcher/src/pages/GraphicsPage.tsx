@@ -4,27 +4,24 @@ import { AlertTriangle, CheckCircle2, Download, FolderOpen, RotateCcw, Upload, X
 import { useLauncher } from "../context";
 import { ipc, type PresetId, type SettingDto, type StartDto } from "../ipc-contract";
 import { computeResReadout, errText, humanizeKey } from "../lib/format";
+import type { UiKey } from "../lib/i18n";
 import { Card, RowShell, SegmentedControl, SettingControl, StartControl, StreamBudgetControl } from "../components/ui";
 
 const DEAD_START_KEYS = new Set(["panel_shown", "graphics_preset"]);
 
-const PRESET_FALLBACKS: { id: PresetId; title: string; desc: string }[] = [
-  {
-    id: "recommended",
-    title: "Recommended (This PC)",
-    desc: "Hardware-tuned profile: shared quality tier, safe VRAM/RAM texture cap, Auto stream budget, and installed upscaler/FG.",
-  },
-  { id: "low", title: "Low", desc: "Maximum headroom and lowest VRAM pressure. Matches F10 Low preset." },
-  { id: "medium", title: "Medium", desc: "Balanced visual fidelity and frame pacing. Matches F10 Medium preset." },
-  { id: "high", title: "High", desc: "Rich lighting, shadows, and reflections for 12–16 GB+ GPUs. Matches F10 High preset." },
-  { id: "ultra", title: "Ultra", desc: "Top quality with safety caps intact (GI High, RT Local Shadows Low). Matches F10 Ultra preset." },
+const PRESET_FALLBACKS: { id: PresetId; titleKey: UiKey; descKey: UiKey }[] = [
+  { id: "recommended", titleKey: "preset.recommended", descKey: "preset.recommendedDesc" },
+  { id: "low", titleKey: "preset.low", descKey: "preset.lowDesc" },
+  { id: "medium", titleKey: "preset.medium", descKey: "preset.mediumDesc" },
+  { id: "high", titleKey: "preset.high", descKey: "preset.highDesc" },
+  { id: "ultra", titleKey: "preset.ultra", descKey: "preset.ultraDesc" },
 ];
 
 interface Category {
   id: string;
-  shortLabel: string;
-  title: string;
-  subtitle: string;
+  shortLabelKey: UiKey;
+  titleKey: UiKey;
+  subtitleKey: UiKey;
   settings?: string[];
   starts?: string[];
   layer?: boolean;
@@ -33,17 +30,17 @@ interface Category {
 const CATEGORIES: Category[] = [
   {
     id: "cat-output",
-    shortLabel: "Output",
-    title: "Output",
-    subtitle: "Display mode, output resolution, and frame pacing.",
+    shortLabelKey: "graphics.jumpOutput",
+    titleKey: "graphics.catOutputTitle",
+    subtitleKey: "graphics.catOutputSub",
     settings: ["resolution", "frame_rate", "sync_interval"],
     starts: ["display_mode", "stretch"],
   },
   {
     id: "cat-upscaling",
-    shortLabel: "Upscaling & FG",
-    title: "Upscaling & Frame Generation",
-    subtitle: "DLSS / FSR / XeSS upscaling, frame generation, and low-latency modes.",
+    shortLabelKey: "graphics.jumpUpscaling",
+    titleKey: "graphics.catUpscalingTitle",
+    subtitleKey: "graphics.catUpscalingSub",
     settings: [
       "upscaler",
       "scaling_mode",
@@ -59,24 +56,24 @@ const CATEGORIES: Category[] = [
   },
   {
     id: "cat-hdr",
-    shortLabel: "HDR",
-    title: "HDR",
-    subtitle: "HDR10 output, paper white, peak brightness, and tone mapping.",
+    shortLabelKey: "graphics.jumpHdr",
+    titleKey: "graphics.catHdrTitle",
+    subtitleKey: "graphics.catHdrSub",
     settings: ["hdr", "hdr_paper_white", "hdr_peak_nits", "gamma", "exposure"],
   },
   {
     id: "cat-memory",
-    shortLabel: "Memory",
-    title: "Memory & Textures",
-    subtitle: "Streaming budgets, texture detail, and host VRAM options.",
+    shortLabelKey: "graphics.jumpMemory",
+    titleKey: "graphics.catMemoryTitle",
+    subtitleKey: "graphics.catMemorySub",
     settings: ["texture_detail", "nvapi_cvv"],
     starts: ["stream_budget", "card_budget"],
   },
   {
     id: "cat-camera",
-    shortLabel: "Camera",
-    title: "Camera & Effects",
-    subtitle: "Field of view, first-person toggle, film effects, and motion blur.",
+    shortLabelKey: "graphics.jumpCamera",
+    titleKey: "graphics.catCameraTitle",
+    subtitleKey: "graphics.catCameraSub",
     settings: [
       "fov_third_on_foot",
       "fov_third_vehicle",
@@ -93,9 +90,9 @@ const CATEGORIES: Category[] = [
   },
   {
     id: "cat-overlay",
-    shortLabel: "Overlay",
-    title: "Overlay (F9 / F12) Appearance",
-    subtitle: "In-game performance overlay panel shown with F9 and captured with F12.",
+    shortLabelKey: "graphics.jumpOverlay",
+    titleKey: "graphics.catOverlayTitle",
+    subtitleKey: "graphics.catOverlaySub",
     starts: [
       "perf_overlay",
       "panel_corner",
@@ -111,28 +108,29 @@ const CATEGORIES: Category[] = [
   },
   {
     id: "cat-layer",
-    shortLabel: "Layer",
-    title: "Layer & Cache",
-    subtitle: "Runtime workarounds and pipeline residency options stored in settings.ini.",
+    shortLabelKey: "graphics.jumpLayer",
+    titleKey: "graphics.catLayerTitle",
+    subtitleKey: "graphics.catLayerSub",
     settings: ["weather_fix"],
     layer: true,
   },
 ];
 
-const QUICK_JUMPS: { id: string; label: string }[] = [
-  { id: "cat-presets", label: "Presets" },
-  { id: "cat-output", label: "Output" },
-  { id: "cat-upscaling", label: "Upscaling & FG" },
-  { id: "cat-hdr", label: "HDR" },
-  { id: "cat-memory", label: "Memory" },
-  { id: "cat-camera", label: "Camera" },
-  { id: "cat-overlay", label: "Overlay" },
-  { id: "cat-layer", label: "Layer" },
-  { id: "cat-advanced", label: "Advanced" },
+const QUICK_JUMPS: { id: string; labelKey: UiKey }[] = [
+  { id: "cat-presets", labelKey: "graphics.jumpPresets" },
+  { id: "cat-output", labelKey: "graphics.jumpOutput" },
+  { id: "cat-upscaling", labelKey: "graphics.jumpUpscaling" },
+  { id: "cat-hdr", labelKey: "graphics.jumpHdr" },
+  { id: "cat-memory", labelKey: "graphics.jumpMemory" },
+  { id: "cat-camera", labelKey: "graphics.jumpCamera" },
+  { id: "cat-overlay", labelKey: "graphics.jumpOverlay" },
+  { id: "cat-layer", labelKey: "graphics.jumpLayer" },
+  { id: "cat-advanced", labelKey: "graphics.jumpAdvanced" },
 ];
 
 export default function GraphicsPage() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [untestedOpen, setUntestedOpen] = useState(false);
   const [untestedTab, setUntestedTab] = useState(0);
   const [showUnused, setShowUnused] = useState(false);
@@ -144,16 +142,18 @@ export default function GraphicsPage() {
     );
     return PRESET_FALLBACKS.map((fb) => {
       const qp = qpMap.get(fb.id);
-      if (!qp) return fb;
+      const fbTitle = uiT(fb.titleKey);
+      const fbDesc = uiT(fb.descKey);
+      if (!qp) return { id: fb.id, title: fbTitle, desc: fbDesc };
       const tLabel = ctx.t(qp.labelKey);
       const tAbout = ctx.t(qp.aboutKey);
       return {
         id: fb.id,
-        title: tLabel !== qp.labelKey ? tLabel : fb.title,
-        desc: tAbout !== qp.aboutKey ? tAbout : fb.desc,
+        title: tLabel !== qp.labelKey ? tLabel : fbTitle,
+        desc: tAbout !== qp.aboutKey ? tAbout : fbDesc,
       };
     });
-  }, [ctx.schema, ctx.t]);
+  }, [ctx.schema, ctx.t, uiT]);
 
   const settingByKey = useMemo(() => {
     const m = new Map<string, SettingDto>();
@@ -251,9 +251,9 @@ export default function GraphicsPage() {
     }
     try {
       await ctx.patch({ settings: settingsPatch, menu: menuPatch, controls: controlsPatch, layer: layerPatch });
-      ctx.notify(`"${c.title}" reverted to defaults.`);
+      ctx.notify(uiT("graphics.categoryReverted", { title: uiT(c.titleKey) }));
     } catch (e) {
-      ctx.notify(`Revert failed: ${errText(e)}`);
+      ctx.notify(uiT("graphics.revertFailed", { error: errText(e) }));
     }
   };
 
@@ -263,6 +263,7 @@ export default function GraphicsPage() {
     upscaler: ctx.currentValue("upscaler"),
     upscalerMode: ctx.currentValue("upscaler_mode"),
     scalingMode: ctx.currentValue("scaling_mode"),
+    uiT,
   });
 
   const fgValue = (ctx.currentValue("frame_generator") ?? "").toLowerCase();
@@ -282,9 +283,9 @@ export default function GraphicsPage() {
       const dest = await saveDialog({ filters: [{ name: "settings.ini", extensions: ["ini"] }] });
       if (!dest) return;
       await ipc.exportSettingsIni(dest);
-      ctx.notify(`Exported settings.ini → ${dest}`);
+      ctx.notify(uiT("graphics.exportedIni", { path: dest }));
     } catch (e) {
-      ctx.notify(`Export failed: ${errText(e)}`);
+      ctx.notify(uiT("graphics.exportFailed", { error: errText(e) }));
     }
   };
 
@@ -294,7 +295,9 @@ export default function GraphicsPage() {
       if (!picked || Array.isArray(picked)) return;
       const r = await ipc.importSettingsIni(picked);
       ctx.notify(
-        `Imported settings.ini${r.warnings.length ? ` (${r.warnings.length} warning(s): ${r.warnings[0]})` : ""}.`
+        r.warnings.length
+          ? uiT("graphics.importedIniWarn", { count: r.warnings.length, first: r.warnings[0] })
+          : uiT("graphics.importedIni")
       );
       try {
         await ipc.reloadAllSettings();
@@ -303,7 +306,7 @@ export default function GraphicsPage() {
         /* snap reload is best-effort */
       }
     } catch (e) {
-      ctx.notify(`Import failed: ${errText(e)}`);
+      ctx.notify(uiT("graphics.importFailed", { error: errText(e) }));
     }
   };
 
@@ -315,9 +318,9 @@ export default function GraphicsPage() {
     });
     try {
       await ctx.patch({ settings: settingsPatch });
-      ctx.notify("All picture settings reset to defaults.");
+      ctx.notify(uiT("graphics.resetAllDone"));
     } catch (e) {
-      ctx.notify(`Reset failed: ${errText(e)}`);
+      ctx.notify(uiT("graphics.resetFailed", { error: errText(e) }));
     }
   };
 
@@ -339,26 +342,26 @@ export default function GraphicsPage() {
       {/* Page Header with INI actions */}
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div>
-          <h2 className="text-2xl font-black">Graphics</h2>
+          <h2 className="text-2xl font-black">{uiT("graphics.title")}</h2>
           <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
-            Presets, upscaling, HDR, memory budgets, camera, and overlay settings.
+            {uiT("graphics.subtitle")}
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void exportIni()}>
-            <Download size={14} /> Export settings.ini
+            <Download size={14} /> {uiT("graphics.exportIni")}
           </button>
           <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void importIni()}>
-            <Upload size={14} /> Import settings.ini
+            <Upload size={14} /> {uiT("graphics.importIni")}
           </button>
           <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void resetAll()}>
-            <RotateCcw size={14} /> Reset to Defaults
+            <RotateCcw size={14} /> {uiT("graphics.resetAll")}
           </button>
         </div>
       </div>
 
       {/* Sticky quick-jump category pill bar */}
-      <nav className="l-jump-bar flex items-center gap-1.5 overflow-x-auto" aria-label="Graphics categories">
+      <nav className="l-jump-bar flex items-center gap-1.5 overflow-x-auto" aria-label={uiT("graphics.categoriesAria")}>
         {QUICK_JUMPS.map((j) => (
           <button
             key={j.id}
@@ -366,7 +369,7 @@ export default function GraphicsPage() {
             className="l-jump-pill"
             onClick={() => jumpToCategory(j.id)}
           >
-            {j.label}
+            {uiT(j.labelKey)}
           </button>
         ))}
       </nav>
@@ -386,7 +389,7 @@ export default function GraphicsPage() {
               {p.desc}
             </p>
             <span className="text-xs font-bold mt-3 inline-block" style={{ color: "var(--accent-2)" }}>
-              Preview diff →
+              {uiT("graphics.previewDiff")}
             </span>
           </button>
         ))}
@@ -394,23 +397,25 @@ export default function GraphicsPage() {
 
       {/* Live Output -> Render readout */}
       <Card
-        title="Output → Render"
-        subtitle="Computed live from your resolution, console profile, upscaler, and scaling mode."
+        title={uiT("graphics.outputRenderTitle")}
+        subtitle={uiT("graphics.outputRenderSub")}
       >
         <div className="tnum text-xl font-bold">{readout.label}</div>
         <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
           {(() => {
             if (upValue === "off") {
               const sm = ctx.currentValue("scaling_mode");
-              return `Active scaler: Game default upscaler (scaling mode: ${!sm || sm === "default" ? "Game default" : sm})`;
+              return uiT("graphics.activeScalerGameDefault", {
+                mode: !sm || sm === "default" ? uiT("common.gameDefault") : sm,
+              });
             }
             const um = ctx.currentValue("upscaler_mode");
-            const modeText = !um || um === "default" || um === "auto" ? "Auto · Performance (0.5x)" : um;
+            const modeText = !um || um === "default" || um === "auto" ? uiT("common.autoPerfDefault") : um;
             const scalerText =
               upValue === "" || upValue === "default"
-                ? "Auto (by GPU)"
-                : ctx.currentValue("upscaler");
-            return `Active scaler: ${scalerText} · ${modeText}`;
+                ? uiT("common.autoByGpu")
+                : ctx.currentValue("upscaler") ?? "";
+            return uiT("graphics.activeScaler", { scaler: scalerText, mode: modeText });
           })()}
         </p>
         {needsSdkNotice && (
@@ -418,9 +423,15 @@ export default function GraphicsPage() {
             {sdkMissing ? <AlertTriangle size={15} /> : <CheckCircle2 size={15} />}
             {ctx.sdkScan
               ? sdkMissing
-                ? "SDK DLLs unavailable — install DLLs in SDK & Cache."
-                : `SDK detected: XeSS SR ${ctx.sdkScan.xessSrReady ? "✓" : "✗"} · XeSS-FG ${ctx.sdkScan.xessFgReady ? "✓" : "✗"} · FSR ${ctx.sdkScan.fsrReady ? "✓" : "✗"} · DLSS SR ${ctx.sdkScan.dlssSrReady ? "✓" : "✗"} · DLSS-FG ${ctx.sdkScan.dlssFgReady ? "✓" : "✗"}`
-              : "Scanning SDK DLLs…"}
+                ? uiT("graphics.sdkUnavailable")
+                : uiT("graphics.sdkDetected", {
+                    xessSr: ctx.sdkScan.xessSrReady ? "✓" : "✗",
+                    xessFg: ctx.sdkScan.xessFgReady ? "✓" : "✗",
+                    fsr: ctx.sdkScan.fsrReady ? "✓" : "✗",
+                    dlssSr: ctx.sdkScan.dlssSrReady ? "✓" : "✗",
+                    dlssFg: ctx.sdkScan.dlssFgReady ? "✓" : "✗",
+                  })
+              : uiT("graphics.scanningSdkDlls")}
           </p>
         )}
       </Card>
@@ -434,15 +445,15 @@ export default function GraphicsPage() {
             id={c.id}
             title={
               <span className="flex items-center gap-2 flex-wrap">
-                {c.title}
+                {uiT(c.titleKey)}
                 {mod > 0 && (
                   <span className="l-badge tnum" style={{ color: "var(--warn)", borderColor: "var(--warn)" }}>
-                    {mod} modified
+                    {uiT("graphics.modifiedCount", { count: mod })}
                   </span>
                 )}
               </span>
             }
-            subtitle={c.subtitle}
+            subtitle={uiT(c.subtitleKey)}
             right={
               <button
                 type="button"
@@ -450,7 +461,7 @@ export default function GraphicsPage() {
                 disabled={ctx.disabled || mod === 0}
                 onClick={() => void revertCategory(c)}
               >
-                <RotateCcw size={13} /> Revert
+                <RotateCcw size={13} /> {uiT("common.revert")}
               </button>
             }
           >
@@ -482,11 +493,11 @@ export default function GraphicsPage() {
       {/* Any remaining picture settings / starts not bucketed above */}
       {(pictureExtras.length > 0 || startExtras.length > 0) && (
         <Card
-          title="All Other Settings"
-          subtitle="Every remaining tested option from the schema."
+          title={uiT("graphics.otherSettingsTitle")}
+          subtitle={uiT("graphics.otherSettingsSub")}
           right={
             <button type="button" className="l-btn" onClick={() => setExtrasOpen((o) => !o)}>
-              {extrasOpen ? "Collapse" : "Expand"}
+              {extrasOpen ? uiT("common.collapse") : uiT("common.expand")}
             </button>
           }
         >
@@ -501,9 +512,9 @@ export default function GraphicsPage() {
             </>
           ) : (
             <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-              {pictureExtras.length} settings · {startExtras.length} start options hidden.{" "}
+              {uiT("graphics.otherSettingsHidden", { settings: pictureExtras.length, starts: startExtras.length })}{" "}
               <button type="button" className="underline" onClick={() => setExtrasOpen(true)}>
-                Show all
+                {uiT("graphics.showAll")}
               </button>
             </p>
           )}
@@ -519,12 +530,12 @@ export default function GraphicsPage() {
           aria-expanded={untestedOpen}
         >
           <span>
-            <span className="font-bold text-[15px]">Advanced [untested] — {untested.length} settings</span>
+            <span className="font-bold text-[15px]">{uiT("graphics.advancedTitle", { count: untested.length })}</span>
             <span className="block text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-              Options without a verified reader on current main. Tread carefully.
+              {uiT("graphics.advancedSub")}
             </span>
           </span>
-          <span className="l-btn !min-h-[28px]">{untestedOpen ? "Collapse" : "Expand"}</span>
+          <span className="l-btn !min-h-[28px]">{untestedOpen ? uiT("common.collapse") : uiT("common.expand")}</span>
         </button>
         {untestedOpen && (
           <div className="mt-3">
@@ -534,9 +545,7 @@ export default function GraphicsPage() {
               role="alert"
             >
               <AlertTriangle size={16} className="flex-none mt-0.5" />
-              Caution: these {untested.length} settings are untested — changed values are written to
-              settings.ini but the game may ignore them, misread them, or behave unexpectedly. Prefer
-              the tested categories above.
+              {uiT("graphics.advancedWarning", { count: untested.length })}
             </p>
             <div className="flex gap-2 flex-wrap mb-2">
               {(ctx.schema.untestedTabs.length ? ctx.schema.untestedTabs : ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"]).map(
@@ -547,7 +556,7 @@ export default function GraphicsPage() {
                     className={`l-btn !min-h-[28px] ${untestedTab === i ? "l-btn-primary" : ""}`}
                     onClick={() => setUntestedTab(i)}
                   >
-                    {ctx.t(tab) !== tab ? ctx.t(tab) : humanizeKey(tab)}
+                    {ctx.t(tab) !== tab ? ctx.t(tab) : humanizeKey(tab, ctx.t, uiT)}
                   </button>
                 )
               )}
@@ -556,7 +565,7 @@ export default function GraphicsPage() {
               untestedForTab.map((s) => <SettingControl key={s.key} setting={s} />)
             ) : (
               <p className="text-sm py-2" style={{ color: "var(--text-muted)" }}>
-                No untested settings in this tab.
+                {uiT("graphics.noUntestedInTab")}
               </p>
             )}
 
@@ -569,7 +578,7 @@ export default function GraphicsPage() {
                     checked={showUnused}
                     onChange={(e) => setShowUnused(e.target.checked)}
                   />
-                  <span>Show unused engine fields ({unusedSettings.length} hidden — read-only, no active effect in title)</span>
+                  <span>{uiT("graphics.showUnused", { count: unusedSettings.length })}</span>
                 </label>
                 {showUnused && (
                   <div className="mt-2">
@@ -589,21 +598,23 @@ export default function GraphicsPage() {
 
 function StreamBudgetRow({ start }: { start: StartDto }) {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const current = (ctx.snap?.menu["stream_budget"] ?? "").trim();
   const rec = ctx.recommendedMap["stream_budget"];
   const recDiffers = rec !== undefined && rec !== current;
+  const recDisplay = rec ? `${rec} MiB` : uiT("common.auto");
 
   return (
     <RowShell
       id="start-stream_budget"
-      label="Stream Budget"
+      label={uiT("graphics.streamBudgetTitle")}
       labelTitle="menu_style.ini: stream_budget · CLI flag: --stream-budget (MiB)"
-      about="Texture/asset streaming pool cap in MiB (only lowers the title's pool). Leave on Auto (unset) for ≥10 GB GPUs including Intel Arc B580 12 GB so the native streaming pool stays intact; only lower manually if debugging VRAM pressure."
+      about={uiT("graphics.streamBudgetAbout")}
       modified={current.length > 0}
       highlight={ctx.highlightKey === "stream_budget"}
     >
-      <span className="l-badge l-pill-start" title="Applied at launch">
-        Start
+      <span className="l-badge l-pill-start" title={uiT("common.whenStartLaunchTip")}>
+        {uiT("common.whenStart")}
       </span>
       {recDiffers && (
         <button
@@ -617,15 +628,15 @@ function StreamBudgetRow({ start }: { start: StartDto }) {
           }}
           disabled={ctx.disabled}
           onClick={() => void ctx.applyRecommendedKey("stream_budget")}
-          title={`Recommended: ${rec ? `${rec} MiB` : "Auto"} — click Apply`}
+          title={uiT("common.recommendedTip", { value: recDisplay })}
         >
-          Recommended: {rec ? `${rec} MiB` : "Auto"} [Apply]
+          {uiT("common.recommendedBadge", { value: recDisplay })}
         </button>
       )}
       <StreamBudgetControl
         value={current}
         disabled={ctx.disabled}
-        ariaLabel="Stream Budget (MiB)"
+        ariaLabel={uiT("streamBudget.aria")}
         onCommit={(next) => void ctx.setStartValue(start, next)}
         onError={(msg) => ctx.notify(msg)}
       />
@@ -635,6 +646,7 @@ function StreamBudgetRow({ start }: { start: StartDto }) {
 
 function KeepGraphicsPipelinesRow() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   // M6: Engine reads [layer] keep_graphics_pipelines ONLY when exact "on".
   const raw = (ctx.snap?.layer["keep_graphics_pipelines"] ?? "").trim();
   const isOn = raw === "on";
@@ -643,32 +655,36 @@ function KeepGraphicsPipelinesRow() {
   return (
     <RowShell
       id="setting-keep_graphics_pipelines"
-      label="Keep Graphics Pipelines"
-      labelTitle={`[layer] keep_graphics_pipelines · Env: LARP_KEEP_GRAPHICS_PIPELINES${envVal !== undefined ? ` (active: ${envVal})` : " (not set)"}`}
-      about="Keep compiled graphics pipelines resident in memory across scene transitions (reduces hitching, increases commit usage)."
+      label={uiT("graphics.keepPipelinesTitle")}
+      labelTitle={`[layer] keep_graphics_pipelines · ${
+        envVal !== undefined
+          ? uiT("common.envVarActive", { name: "LARP_KEEP_GRAPHICS_PIPELINES", value: envVal })
+          : uiT("common.envVarNotSet", { name: "LARP_KEEP_GRAPHICS_PIPELINES" })
+      }`}
+      about={uiT("graphics.keepPipelinesAbout")}
       modified={isOn}
       highlight={ctx.highlightKey === "keep_graphics_pipelines"}
     >
-      <span className="l-badge l-pill-start" title="Read once at device startup">
-        Start
+      <span className="l-badge l-pill-start" title={uiT("common.whenStartDeviceTip")}>
+        {uiT("common.whenStart")}
       </span>
       {envVal !== undefined && (
         <span
           className="l-badge tnum"
           style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
-          title={`Active environment override: LARP_KEEP_GRAPHICS_PIPELINES=${envVal}`}
+          title={uiT("common.envOverrideTip", { name: "LARP_KEEP_GRAPHICS_PIPELINES", value: envVal })}
         >
-          Env: LARP_KEEP_GRAPHICS_PIPELINES
+          {uiT("common.envPrefix", { name: "LARP_KEEP_GRAPHICS_PIPELINES" })}
         </span>
       )}
       <SegmentedControl
         options={[
-          { value: "off", label: "Off" },
-          { value: "on", label: "On" },
+          { value: "off", label: uiT("common.off") },
+          { value: "on", label: uiT("common.on") },
         ]}
         value={isOn ? "on" : "off"}
         disabled={ctx.disabled}
-        ariaLabel="Keep Graphics Pipelines"
+        ariaLabel={uiT("graphics.keepPipelinesTitle")}
         onChange={(v) => void ctx.patch({ layer: { keep_graphics_pipelines: v === "on" ? "on" : "" } })}
       />
     </RowShell>
@@ -677,6 +693,7 @@ function KeepGraphicsPipelinesRow() {
 
 function PipelineCacheDirRow() {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [draft, setDraft] = useState<string | null>(null);
   const stored = ctx.snap?.layer["pipeline_cache_dir"] ?? "";
   const value = draft ?? stored;
@@ -688,40 +705,48 @@ function PipelineCacheDirRow() {
       if (!picked || Array.isArray(picked)) return;
       setDraft(null);
       await ctx.patch({ layer: { pipeline_cache_dir: picked } });
-      ctx.notify("Pipeline cache directory updated.");
+      ctx.notify(uiT("graphics.pipelineDirUpdated"));
     } catch (e) {
-      ctx.notify(`Folder picker failed: ${errText(e)}`);
+      ctx.notify(uiT("play.folderPickerFailed", { error: errText(e) }));
     }
   };
 
   return (
     <RowShell
       id="setting-pipeline_cache_dir"
-      label="Pipeline Cache Dir"
-      labelTitle={`[layer] pipeline_cache_dir · Env: LARP_PIPELINE_CACHE_DIR${envVal !== undefined ? ` (active: ${envVal})` : " (not set)"}`}
-      about="Custom directory for compiled PSO cache blobs. Leave empty to use the default cache folder."
+      label={uiT("graphics.pipelineDirTitle")}
+      labelTitle={`[layer] pipeline_cache_dir · ${
+        envVal !== undefined
+          ? uiT("common.envVarActive", { name: "LARP_PIPELINE_CACHE_DIR", value: envVal })
+          : uiT("common.envVarNotSet", { name: "LARP_PIPELINE_CACHE_DIR" })
+      }`}
+      about={uiT("graphics.pipelineDirAbout")}
       modified={stored.trim().length > 0}
       highlight={ctx.highlightKey === "pipeline_cache_dir"}
     >
-      <span className="l-badge l-pill-start" title="Read once at device startup">
-        Start
+      <span className="l-badge l-pill-start" title={uiT("common.whenStartDeviceTip")}>
+        {uiT("common.whenStart")}
       </span>
       {envVal !== undefined && (
         <span
           className="l-badge tnum"
           style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
-          title={`Active environment override: LARP_PIPELINE_CACHE_DIR=${envVal}`}
+          title={uiT("common.envOverrideTip", { name: "LARP_PIPELINE_CACHE_DIR", value: envVal })}
         >
-          Env: LARP_PIPELINE_CACHE_DIR
+          {uiT("common.envPrefix", { name: "LARP_PIPELINE_CACHE_DIR" })}
         </span>
       )}
       <div className="flex items-center gap-1.5">
         <input
           className="l-input min-w-[230px] tnum"
           value={value}
-          placeholder={ctx.resolved?.cacheDir ? `${ctx.resolved.cacheDir} (default)` : "Default cache folder"}
+          placeholder={
+            ctx.resolved?.cacheDir
+              ? uiT("graphics.pipelineDirPlaceholder", { path: ctx.resolved.cacheDir })
+              : uiT("graphics.pipelineDirDefaultPlaceholder")
+          }
           disabled={ctx.disabled}
-          aria-label="Pipeline Cache Dir"
+          aria-label={uiT("graphics.pipelineDirTitle")}
           onChange={(e) => setDraft(e.target.value)}
           onBlur={() => {
             if (draft !== null && draft.trim() !== stored.trim()) {
@@ -736,8 +761,8 @@ function PipelineCacheDirRow() {
           type="button"
           className="l-btn !px-2.5"
           disabled={ctx.disabled}
-          aria-label="Browse Pipeline Cache Dir"
-          title="Choose folder"
+          aria-label={uiT("graphics.pipelineDirBrowseAria")}
+          title={uiT("graphics.chooseFolder")}
           onClick={() => void browse()}
         >
           <FolderOpen size={15} />
@@ -747,8 +772,8 @@ function PipelineCacheDirRow() {
             type="button"
             className="l-btn !px-2"
             disabled={ctx.disabled}
-            aria-label="Clear custom Pipeline Cache Dir"
-            title="Reset to default cache folder"
+            aria-label={uiT("graphics.pipelineDirClearAria")}
+            title={uiT("graphics.pipelineDirResetTip")}
             onClick={() => {
               setDraft(null);
               void ctx.patch({ layer: { pipeline_cache_dir: "" } });
@@ -764,13 +789,15 @@ function PipelineCacheDirRow() {
 
 function LayerTextRow({ settingKey }: { settingKey: string }) {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const [draft, setDraft] = useState<string | null>(null);
   const value = draft ?? ctx.currentValue(settingKey) ?? "";
+  const label = humanizeKey(settingKey, ctx.t, uiT);
   return (
     <RowShell
       id={`setting-${settingKey}`}
-      label={humanizeKey(settingKey)}
-      about="Stored under [layer] in settings.ini."
+      label={label}
+      about={uiT("graphics.layerStoredAbout")}
       modified={value.trim().length > 0}
       highlight={ctx.highlightKey === settingKey}
     >
@@ -784,7 +811,7 @@ function LayerTextRow({ settingKey }: { settingKey: string }) {
             void ctx.patch({ layer: { [settingKey]: draft } }).then(() => setDraft(null));
           }
         }}
-        aria-label={humanizeKey(settingKey)}
+        aria-label={label}
       />
     </RowShell>
   );
@@ -792,6 +819,7 @@ function LayerTextRow({ settingKey }: { settingKey: string }) {
 
 function PanelColorRow({ startKey }: { startKey: string }) {
   const ctx = useLauncher();
+  const { uiT } = ctx;
   const start = ctx.schema?.starts.find((s) => s.key === startKey);
   if (!start) return null;
   const rawCurrent = ctx.currentValue(startKey) ?? start.defaultValue;
@@ -807,13 +835,15 @@ function PanelColorRow({ startKey }: { startKey: string }) {
   return (
     <RowShell
       id={`start-${startKey}`}
-      label="Panel Color"
+      label={uiT("graphics.panelColorTitle")}
       labelTitle={
         start.first
-          ? `Environment variable: ${start.first}${activeEnvVal !== undefined ? ` — active: ${activeEnvVal}` : " (not set)"}`
+          ? activeEnvVal !== undefined
+            ? uiT("common.envVarActive", { name: start.first, value: activeEnvVal })
+            : uiT("common.envVarNotSet", { name: start.first })
           : undefined
       }
-      about="Background tint for the F9/F12 performance overlay panel."
+      about={uiT("graphics.panelColorAbout")}
       modified={ctx.isModified(startKey, start.defaultValue)}
       highlight={ctx.highlightKey === startKey}
     >
@@ -821,15 +851,15 @@ function PanelColorRow({ startKey }: { startKey: string }) {
         <span
           className="l-badge tnum"
           style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
-          title={`Active environment override: ${start.first}=${activeEnvVal}`}
+          title={uiT("common.envOverrideTip", { name: start.first, value: activeEnvVal })}
         >
-          Env: {start.first}
+          {uiT("common.envPrefix", { name: start.first })}
         </span>
       )}
       <div className="flex items-center gap-1.5 flex-wrap justify-end max-w-[520px]">
         {start.values.map((v) => {
           const active = current === v.value;
-          const label = ctx.t(v.labelKey) !== v.labelKey ? ctx.t(v.labelKey) : humanizeKey(v.value);
+          const label = ctx.t(v.labelKey) !== v.labelKey ? ctx.t(v.labelKey) : humanizeKey(v.value, ctx.t, uiT);
           return (
             <button
               key={v.value}
@@ -846,7 +876,7 @@ function PanelColorRow({ startKey }: { startKey: string }) {
               }
               disabled={ctx.disabled}
               title={label}
-              aria-label={`Panel color ${label}`}
+              aria-label={uiT("graphics.panelColorAria", { label })}
               aria-pressed={active}
               onClick={() => void ctx.setStartValue(start, v.value)}
             >
