@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [main, amd-test, linux-test, 'v0.*']
   pull_request:
-    branches: [main, amd-test, linux-test]
+    branches: [main, amd-test, linux-test, 'v0.*']
   merge_group:
     branches: [main]
 
@@ -43,24 +43,64 @@ jobs:
       - name: Test PR guardrail cache classification
         run: node --test .github/tests/pr-guardrails-cache.test.cjs
 
-      - name: Validate locales JSON files
+      - name: Validate locales JSON files and 11-locale key parity
         run: |
-          if [ -d locales ]; then
-            python3 -c "
+          python3 - <<'PY'
           import glob, json, sys
+
+          paths = sorted(p.replace('\\', '/') for p in glob.glob('locales/*.json'))
+          if len(paths) != 11:
+              print(f'::error::Expected 11 locale files in locales/*.json, found {len(paths)}: {paths}')
+              sys.exit(1)
+
+          en_path = 'locales/en.json'
+          if en_path not in paths:
+              print(f'::error file={en_path}::Reference locale file missing.')
+              sys.exit(1)
+
+          parsed = {}
           ok = True
-          for p in sorted(glob.glob('locales/*.json')):
+          for p in paths:
               try:
                   with open(p, 'r', encoding='utf-8') as f:
-                      json.load(f)
+                      data = json.load(f)
               except Exception as e:
-                  print(f'::error file={p}::Invalid JSON: {e}')
+                  print(f'::error file={p}::Invalid UTF-8 JSON: {e}')
                   ok = False
+                  continue
+              if not isinstance(data, dict) or not isinstance(data.get('messages'), dict):
+                  print(f"::error file={p}::Locale JSON must be a JSON object containing a 'messages' object.")
+                  ok = False
+                  continue
+              parsed[p] = data
+
           if not ok:
               sys.exit(1)
-          print('All locales/*.json files are valid JSON.')
-          "
-          fi
+
+          en_top = set(parsed[en_path].keys())
+          en_msgs = set(parsed[en_path]['messages'].keys())
+
+          for p in paths:
+              if p == en_path:
+                  continue
+              top_keys = set(parsed[p].keys())
+              missing_top = sorted(en_top - top_keys)
+              extra_top = sorted(top_keys - en_top)
+              if missing_top or extra_top:
+                  print(f'::error file={p}::Top-level key mismatch vs {en_path}: missing={missing_top}, extra={extra_top}')
+                  ok = False
+
+              msg_keys = set(parsed[p]['messages'].keys())
+              missing_msgs = sorted(en_msgs - msg_keys)
+              extra_msgs = sorted(msg_keys - en_msgs)
+              if missing_msgs or extra_msgs:
+                  print(f'::error file={p}::Message key mismatch vs {en_path}: missing({len(missing_msgs)})={missing_msgs}, extra({len(extra_msgs)})={extra_msgs}')
+                  ok = False
+
+          if not ok:
+              sys.exit(1)
+          print(f'All {len(paths)} locales/*.json files are valid UTF-8 JSON with exact key-set parity ({len(en_msgs)} message keys) against {en_path}.')
+          PY
 
       - name: Block committed binaries and archives in PRs
         if: github.event_name == 'pull_request'
@@ -178,3 +218,40 @@ jobs:
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
+
+  launcher-windows:
+    name: Windows Launcher Build & Tests
+    needs: hygiene
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/larp-launcher/src-tauri
+          key: launcher-windows
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/larp-launcher/package-lock.json
+
+      - name: Install launcher frontend dependencies
+        working-directory: apps/larp-launcher
+        run: npm ci
+
+      - name: Build launcher frontend
+        working-directory: apps/larp-launcher
+        run: npm run build
+
+      - name: Run launcher Rust unit tests
+        run: cargo test --manifest-path apps/larp-launcher/src-tauri/Cargo.toml
