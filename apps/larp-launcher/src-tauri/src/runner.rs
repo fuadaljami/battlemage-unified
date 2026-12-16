@@ -292,6 +292,7 @@ impl GameRunner {
         state_lock: Arc<Mutex<LauncherState>>,
         settings_io_lock: Arc<Mutex<()>>,
     ) -> Result<GameStatusPayload, String> {
+        let _io = settings_io_lock.lock().unwrap();
         if self.is_busy() {
             return Err("Cannot start game while larp.exe or shader pre-compilation is running.".to_owned());
         }
@@ -325,11 +326,11 @@ impl GameRunner {
             (resolved.saves_dir.as_deref(), resolved.title_id.as_deref())
         {
             let hist_root = save_history_root(&launcher_data_dir);
-            if let Ok(Some(snap)) =
-                saves::create_snapshot(Path::new(saves_str), &hist_root, tid, "before_launch")
-            {
-                let _ = app.emit(EVENT_SAVE_SNAPSHOT, &snap);
-            }
+            let _ = emit_snapshot_or_warn(
+                &app,
+                "before_launch",
+                saves::create_snapshot(Path::new(saves_str), &hist_root, tid, "before_launch"),
+            );
         }
 
         // 2. Build argv
@@ -431,6 +432,7 @@ impl GameRunner {
                 watcher_stop: watcher_stop.clone(),
             });
         }
+        drop(_io);
 
         let status_payload = self.status();
         let _ = app.emit(EVENT_STATUS, &status_payload);
@@ -536,7 +538,9 @@ impl GameRunner {
         resolved: ResolvedPaths,
         shaders_only: Option<bool>,
         jobs: Option<u32>,
+        settings_io_lock: Arc<Mutex<()>>,
     ) -> Result<WarmProgressPayload, String> {
+        let _io = settings_io_lock.lock().unwrap();
         if self.is_busy() {
             return Err(
                 "Cannot pre-compile shaders while larp.exe or another pre-compilation is running."
@@ -632,6 +636,7 @@ impl GameRunner {
             });
             *self.warm_progress.lock().unwrap() = initial.clone();
         }
+        drop(_io);
         let _ = app.emit(EVENT_WARM_PROGRESS, &initial);
 
         let stdout_handle = child.stdout.take().map(|stdout| {
@@ -1216,11 +1221,11 @@ fn spawn_live_save_watcher(
                 && since.elapsed() >= Duration::from_secs(3)
             {
                 pending_since = None;
-                if let Ok(Some(snap)) =
-                    saves::create_snapshot(&saves_dir, &history_root, &title_id, "live_commit")
-                {
-                    let _ = app.emit(EVENT_SAVE_SNAPSHOT, &snap);
-                }
+                let _ = emit_snapshot_or_warn(
+                    &app,
+                    "live_commit",
+                    saves::create_snapshot(&saves_dir, &history_root, &title_id, "live_commit"),
+                );
             }
         }
     });
@@ -1259,23 +1264,21 @@ fn wait_for_session_end(
 
     let after_exit_snapshot = if exit_code == Some(0) {
         match (resolved.saves_dir.as_deref(), resolved.title_id.as_deref()) {
-            (Some(s), Some(tid)) => saves::create_snapshot(
-                Path::new(s),
-                &save_history_root(&launcher_data_dir),
-                tid,
+            (Some(s), Some(tid)) => emit_snapshot_or_warn(
+                &app,
                 "after_clean_exit",
-            )
-            .ok()
-            .flatten(),
+                saves::create_snapshot(
+                    Path::new(s),
+                    &save_history_root(&launcher_data_dir),
+                    tid,
+                    "after_clean_exit",
+                ),
+            ),
             _ => None,
         }
     } else {
         None
     };
-
-    if let Some(snap) = &after_exit_snapshot {
-        let _ = app.emit(EVENT_SAVE_SNAPSHOT, snap);
-    }
 
     let telemetry = {
         let mut st = state_lock.lock().unwrap();
@@ -1319,6 +1322,32 @@ fn wait_for_session_end(
             error: wait_err,
         },
     );
+}
+
+/// Emits `EVENT_SAVE_SNAPSHOT` on success or surfaces automatic backup errors
+/// as a launcher warning line via `EVENT_LOG` without blocking launch/exit.
+fn emit_snapshot_or_warn(
+    app: &AppHandle,
+    reason: &str,
+    res: Result<Option<SnapshotInfo>, String>,
+) -> Option<SnapshotInfo> {
+    match res {
+        Ok(Some(snap)) => {
+            let _ = app.emit(EVENT_SAVE_SNAPSHOT, &snap);
+            Some(snap)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            let _ = app.emit(
+                EVENT_LOG,
+                LogLinePayload {
+                    stream: "launcher".to_owned(),
+                    text: format!("Warning: automatic save backup ({reason}) failed: {e}"),
+                },
+            );
+            None
+        }
+    }
 }
 
 /// Parses the last FPS readout from `play.log` (matches `larp_gpu::host: <N.N> fps, ...`).

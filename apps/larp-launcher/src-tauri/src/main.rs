@@ -232,6 +232,23 @@ fn get_state(app: State<'_, AppState>) -> LauncherState {
     app.snapshot_state()
 }
 
+fn same_title_data_dir(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            #[cfg(windows)]
+            {
+                x.eq_ignore_ascii_case(y)
+            }
+            #[cfg(not(windows))]
+            {
+                x == y
+            }
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 #[tauri::command]
 async fn save_paths(app: State<'_, AppState>, paths: ConfiguredPaths) -> Reply<SavePathsResult> {
     let st = app.inner().clone();
@@ -251,7 +268,15 @@ async fn save_paths(app: State<'_, AppState>, paths: ConfiguredPaths) -> Reply<S
 
         let updated = {
             let mut guard = st.state.lock().unwrap();
+            let prev_title_data_dir = resolve_paths(&guard.paths).title_data_dir;
             guard.paths = paths;
+            let next_title_data_dir = resolve_paths(&guard.paths).title_data_dir;
+            if !same_title_data_dir(
+                prev_title_data_dir.as_deref(),
+                next_title_data_dir.as_deref(),
+            ) {
+                guard.active_profile = "default".to_owned();
+            }
             save_state(&st.data_dir, &guard)?;
             guard.clone()
         };
@@ -933,8 +958,13 @@ async fn start_warm(
                 hw.logical_cores.min(u32::MAX as usize) as u32,
             ))
         });
-        st.runner
-            .start_warm(app_handle, resolved, shaders_only, effective_jobs)
+        st.runner.start_warm(
+            app_handle,
+            resolved,
+            shaders_only,
+            effective_jobs,
+            st.settings_io.clone(),
+        )
     })
     .await
 }

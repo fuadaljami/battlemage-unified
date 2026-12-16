@@ -836,6 +836,7 @@ pub fn switch_profile(
 
     let live_saves = title_data_dir.join("saves");
     let backup = create_snapshot(&live_saves, history_root, title_id, "profile_switch")?;
+    let backup_id = backup.map(|b| b.id);
 
     let profiles_dir = title_data_dir.join("profiles");
     let from_holder = profiles_dir.join(&from_clean);
@@ -848,44 +849,110 @@ pub fn switch_profile(
     let from_slot = from_holder.join("saves");
     let to_slot = to_holder.join("saves");
 
-    if from_slot.exists() {
+    let displaced_slot = if from_slot.exists() {
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let displaced = from_holder.join(format!("saves.old.{seq}"));
         fs::rename(&from_slot, &displaced)
             .map_err(|e| format!("Failed moving prior profile backup: {e}"))?;
-        let _ = fs::remove_dir_all(&displaced);
-    }
-
-    let moved_live = if live_saves.exists() {
-        fs::rename(&live_saves, &from_slot)
-            .map_err(|e| format!("Failed stashing current saves for '{from_clean}': {e}"))?;
-        true
+        Some(displaced)
     } else {
-        fs::create_dir_all(&from_slot)
-            .map_err(|e| format!("Failed creating empty slot for '{from_clean}': {e}"))?;
-        false
+        None
     };
 
-    if to_slot.exists() {
-        if let Err(e) = fs::rename(&to_slot, &live_saves) {
-            // Rollback!
-            if moved_live {
-                let _ = fs::rename(&from_slot, &live_saves);
+    let stash_res = if live_saves.exists() {
+        fs::rename(&live_saves, &from_slot).map(|()| true)
+    } else {
+        fs::create_dir_all(&from_slot).map(|()| false)
+    };
+    let moved_live = match stash_res {
+        Ok(moved) => moved,
+        Err(e) => {
+            let mut notes = Vec::new();
+            if let Some(ref disp) = displaced_slot {
+                match fs::rename(disp, &from_slot) {
+                    Ok(()) => notes.push(format!("Prior slot restored to '{}'.", from_slot.display())),
+                    Err(re) => notes.push(format!(
+                        "Prior slot could not be restored ({re}); it remains at '{}'.",
+                        disp.display()
+                    )),
+                }
             }
+            if let Some(id) = backup_id.as_deref() {
+                notes.push(format!("Backup snapshot ID: {id}."));
+            }
+            let suffix = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", notes.join(" "))
+            };
             return Err(format!(
-                "Failed activating profile '{to_clean}' (rolled back): {e}"
+                "Failed stashing current saves for '{from_clean}': {e}.{suffix}"
             ));
         }
-    } else if let Err(e) = fs::create_dir_all(&live_saves) {
+    };
+
+    let activate_res = if to_slot.exists() {
+        fs::rename(&to_slot, &live_saves)
+    } else {
+        fs::create_dir_all(&live_saves)
+    };
+    if let Err(e) = activate_res {
+        let mut rollback_ok = true;
+        let mut notes = Vec::new();
+
         if moved_live {
-            let _ = fs::rename(&from_slot, &live_saves);
+            if let Err(re) = fs::rename(&from_slot, &live_saves) {
+                rollback_ok = false;
+                notes.push(format!(
+                    "Failed restoring live saves ({re}); your saves remain at '{}'.",
+                    from_slot.display()
+                ));
+            }
+        } else if displaced_slot.is_some() {
+            let _ = fs::remove_dir(&from_slot);
+        }
+
+        if let Some(ref disp) = displaced_slot {
+            if !from_slot.exists() {
+                if let Err(re) = fs::rename(disp, &from_slot) {
+                    rollback_ok = false;
+                    notes.push(format!(
+                        "Failed restoring displaced slot to '{}' ({re}); it remains at '{}'.",
+                        from_slot.display(),
+                        disp.display()
+                    ));
+                }
+            } else {
+                rollback_ok = false;
+                notes.push(format!(
+                    "Prior occupied slot remains at '{}'.",
+                    disp.display()
+                ));
+            }
+        }
+
+        let action = if to_slot.exists() {
+            format!("activating profile '{to_clean}'")
+        } else {
+            format!("creating fresh saves folder for '{to_clean}'")
+        };
+        if rollback_ok {
+            return Err(format!("Failed {action} (rolled back): {e}"));
+        }
+        if let Some(id) = backup_id.as_deref() {
+            notes.push(format!("Backup snapshot ID: {id}."));
         }
         return Err(format!(
-            "Failed creating fresh saves folder for '{to_clean}' (rolled back): {e}"
+            "Failed {action}: {e}. Rollback incomplete: {}",
+            notes.join(" ")
         ));
     }
 
-    Ok(backup.map(|b| b.id))
+    if let Some(disp) = displaced_slot {
+        let _ = fs::remove_dir_all(&disp);
+    }
+
+    Ok(backup_id)
 }
 
 /// Validates a ZIP entry name against Zip Slip (`..`, drive letters, ADS `:`, absolute paths).
@@ -1406,6 +1473,103 @@ mod tests {
         let root = temp_dir("reparse");
         let meta = fs::symlink_metadata(&root).unwrap();
         assert!(!is_reparse_point(&meta));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switch_profile_preserves_occupied_from_slot_when_activation_fails() {
+        let root = temp_dir("switch_fail");
+        let title_data = root.join("title_data");
+        let history = root.join("history");
+        let live_saves = title_data.join("saves");
+        write_sample_container(&live_saves, 1, b"live-v1");
+
+        let from_holder = title_data.join("profiles").join("default");
+        let from_slot = from_holder.join("saves");
+        fs::create_dir_all(&from_slot).unwrap();
+        fs::write(from_slot.join("prior.txt"), b"prior-occupied-slot").unwrap();
+
+        let to_slot = title_data.join("profiles").join("alt").join("saves");
+        fs::create_dir_all(&to_slot).unwrap();
+        let locked_path = to_slot.join("locked.txt");
+        fs::write(&locked_path, b"alt-save").unwrap();
+        // Hold a handle open inside `to_slot` without FILE_SHARE_DELETE so rename fails on Windows.
+        let lock_file = fs::File::open(&locked_path).unwrap();
+
+        let err = switch_profile(&title_data, &history, "1234ABCD", "default", "alt", false)
+            .expect_err("switch should fail when to_slot is locked");
+        drop(lock_file);
+
+        assert!(
+            err.contains("rolled back"),
+            "unexpected error message: {err}"
+        );
+        assert_eq!(
+            fs::read(from_slot.join("prior.txt")).unwrap(),
+            b"prior-occupied-slot"
+        );
+        assert_eq!(
+            fs::read(
+                live_saves
+                    .join("0123456789ABCDEF")
+                    .join("00000000-0000-0000-0000-000000000000")
+                    .join("SARC0001~deadbeefcafebabe")
+                    .join("v1")
+                    .join("1")
+            )
+            .unwrap(),
+            b"live-v1"
+        );
+        let leftover_displaced = fs::read_dir(&from_holder)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("saves.old."));
+        assert!(!leftover_displaced, "no displaced dir should remain after rollback");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switch_profile_cleans_up_displaced_slot_on_success() {
+        let root = temp_dir("switch_ok");
+        let title_data = root.join("title_data");
+        let history = root.join("history");
+        let live_saves = title_data.join("saves");
+        write_sample_container(&live_saves, 2, b"live-v2");
+
+        let from_holder = title_data.join("profiles").join("default");
+        let from_slot = from_holder.join("saves");
+        fs::create_dir_all(&from_slot).unwrap();
+        fs::write(from_slot.join("prior.txt"), b"stale-occupied").unwrap();
+
+        let to_slot = title_data.join("profiles").join("alt").join("saves");
+        fs::create_dir_all(&to_slot).unwrap();
+        fs::write(to_slot.join("alt.txt"), b"alt-save").unwrap();
+
+        let snap_id = switch_profile(&title_data, &history, "1234ABCD", "default", "alt", false)
+            .expect("switch should succeed");
+        assert!(snap_id.is_some());
+
+        assert_eq!(fs::read(live_saves.join("alt.txt")).unwrap(), b"alt-save");
+        assert!(!from_slot.join("prior.txt").exists());
+        assert_eq!(
+            fs::read(
+                from_slot
+                    .join("0123456789ABCDEF")
+                    .join("00000000-0000-0000-0000-000000000000")
+                    .join("SARC0001~deadbeefcafebabe")
+                    .join("v2")
+                    .join("1")
+            )
+            .unwrap(),
+            b"live-v2"
+        );
+        let leftover_displaced = fs::read_dir(&from_holder)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("saves.old."));
+        assert!(!leftover_displaced, "displaced slot must be cleaned up on success");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
