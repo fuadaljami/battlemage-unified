@@ -144,6 +144,15 @@ export default function SdkPage() {
         </button>
       </div>
 
+      <div className="flex flex-col gap-1.5">
+        <h3 className="text-sm font-bold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+          {uiT("sdk.optionalComponentsTitle")}
+        </h3>
+        <p className="l-card-2 px-3 py-2 text-xs leading-snug" style={{ color: "var(--text-muted)" }}>
+          {uiT("sdk.optionalComponentsGuide")}
+        </p>
+      </div>
+
       {VENDORS.map((v) => {
         const dlls = allDlls.filter((d) => d.vendor === v.id);
         const badgeTone = ctx.sdkScan ? v.tone(ctx.sdkScan) : "neutral";
@@ -250,7 +259,7 @@ export default function SdkPage() {
                             title={uiT("sdk.copyShaTip")}
                             onClick={() => void copySha(d.sha256!)}
                           >
-                            SHA-256 {d.sha256.slice(0, 16)}… <Copy size={11} />
+                            {uiT("sdk.fingerprintLabel")} {d.sha256.slice(0, 16)}… <Copy size={11} />
                           </button>
                         )}
                       </div>
@@ -296,6 +305,9 @@ export default function SdkPage() {
           </>
         }
       >
+        <p className="l-card-2 px-3 py-2 text-xs leading-snug mb-3" style={{ color: "var(--text-muted)" }}>
+          {uiT("sdk.shaderPrepGuide")}
+        </p>
         {ctx.warmProgress && ctx.warmProgress.stage !== "idle" && (
           <div className="mb-4">
             <WarmProgressCard compact />

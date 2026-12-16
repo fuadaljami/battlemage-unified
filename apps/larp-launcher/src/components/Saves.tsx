@@ -12,7 +12,7 @@ import {
   Upload,
 } from "lucide-react";
 import { useLauncher } from "../context";
-import { ipc, type SnapshotInfo } from "../ipc-contract";
+import { ipc, type SaveSlotInfo, type SnapshotInfo } from "../ipc-contract";
 import { errText, fmtBytes, fmtEpoch, fmtKb } from "../lib/format";
 import type { UiKey, UiTranslateFn } from "../lib/i18n";
 import { Card, Modal } from "./ui";
@@ -142,6 +142,14 @@ export function ProfilesPanel() {
   );
 }
 
+function friendlySaveLabel(s: SaveSlotInfo, uiT: UiTranslateFn): string {
+  const lower = s.containerName.toLowerCase();
+  if (lower === "player") return uiT("saves.labelPlayer");
+  if (s.isSarc || lower.startsWith("sarc")) return uiT("saves.labelSarc");
+  if (lower === "settingsprofilesettings") return uiT("saves.labelSettings");
+  return s.label || s.displayName || s.containerName;
+}
+
 export function SaveSlotsPanel() {
   const ctx = useLauncher();
   const { uiT } = ctx;
@@ -251,22 +259,27 @@ export function SaveSlotsPanel() {
       ) : (
         <ul className="flex flex-col divide-y" style={{ borderColor: "var(--border)" }}>
           {ctx.slots.map((s) => (
-            <li key={`${s.xuid}:${s.scid}:${s.containerName}`} className="py-2 flex items-start justify-between gap-3">
-              <div className="min-w-0">
+            <li key={`${s.xuid}:${s.scid}:${s.containerName}`} className="py-2.5 flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
                 <div className="font-semibold text-[13px] truncate">
-                  {s.label || s.displayName || s.containerName}
-                  {s.isSarc && (
-                    <span className="l-badge ml-2" style={{ color: "var(--accent-2)" }}>
-                      SARC
-                    </span>
-                  )}
+                  {friendlySaveLabel(s, uiT)}
                 </div>
-                <div className="text-xs truncate" style={{ color: "var(--text-muted)" }}>
-                  {s.containerName} · v{s.version} · {s.xuid}/{s.scid}
-                </div>
+                <details className="mt-1">
+                  <summary
+                    className="text-xs cursor-pointer select-none inline-block hover:underline"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {uiT("saves.technicalDetails")}
+                  </summary>
+                  <div className="text-xs tnum mt-1 break-all leading-relaxed" style={{ color: "var(--text-faint)" }}>
+                    {s.isSarc ? "SARC · " : ""}
+                    {s.containerName} · v{s.version} · {s.xuid}/{s.scid}
+                    {s.containerDir ? ` · ${s.containerDir}` : ""}
+                  </div>
+                </details>
               </div>
               <div className="text-right flex-none">
-                <div className="tnum text-[13px]">{fmtKb(s.sizeKib)}</div>
+                <div className="tnum text-[13px] font-semibold">{fmtKb(s.sizeKib)}</div>
                 <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
                   {fmtEpoch(s.modifiedEpoch, ctx.resolvedLocale)}
                 </div>
@@ -402,6 +415,16 @@ export function SnapshotsPanel() {
 
   return (
     <>
+      <div className="l-card-2 px-3.5 py-2.5 text-xs leading-relaxed" style={{ color: "var(--text-muted)" }}>
+        <div className="font-semibold mb-1" style={{ color: "var(--text)" }}>
+          {uiT("saves.howBackupsTitle")}
+        </div>
+        <ul className="list-disc pl-4 flex flex-col gap-0.5">
+          <li>{uiT("saves.howBackupsCheck")}</li>
+          <li>{uiT("saves.howBackupsRestore")}</li>
+        </ul>
+      </div>
+
       <Card
         title={uiT("saves.historyTitle")}
         subtitle={uiT("saves.historySub")}

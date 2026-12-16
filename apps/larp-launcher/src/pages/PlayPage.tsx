@@ -462,6 +462,12 @@ export default function PlayPage() {
                   onChange={(c) => void setLaunch({ consoleOverride: c === "" ? null : c })}
                 />
               </div>
+              <p
+                className="l-card-2 px-3 py-2 text-xs leading-snug"
+                style={{ color: "var(--text-muted)" }}
+              >
+                {uiT("play.consoleGuide")}
+              </p>
               <div className="flex items-start justify-between gap-3 text-sm">
                 <div className="min-w-0">
                   <span className="font-medium block">{uiT("play.streamBudgetLabel")}</span>

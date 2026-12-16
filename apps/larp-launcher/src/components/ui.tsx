@@ -759,7 +759,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
               type="button"
               className="l-btn !px-2 !py-0.5 !min-h-[26px] text-[11px]"
               disabled={controlDisabled}
-              title={uiT("common.resetTo", { label: defaultDisplayLabel })}
+              title={`${uiT("common.resetTo", { label: defaultDisplayLabel })} — ${isLayerDefault ? uiT("common.autoTip") : uiT("common.gameDefaultTip")}`}
               onClick={() => void ctx.setSettingValue(setting, "default")}
             >
               {shortDefaultLabel}

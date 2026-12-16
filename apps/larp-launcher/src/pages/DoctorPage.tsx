@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   Bug,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Cpu,
   HelpCircle,
@@ -47,12 +49,24 @@ function severityBadge(sev: string, uiT: UiTranslateFn) {
   );
 }
 
+function formatDoctorAction(action: string, uiT: UiTranslateFn): string {
+  switch (action) {
+    case "fix_nv_profile":
+      return uiT("doctor.actionFixNvProfile");
+    case "enable_dev_mode":
+      return uiT("doctor.actionEnableDevMode");
+    default:
+      return action;
+  }
+}
+
 export default function DoctorPage() {
   const ctx = useLauncher();
   const { uiT } = ctx;
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [diagOut, setDiagOut] = useState<string | null>(null);
+  const [advOpen, setAdvOpen] = useState(false);
 
   const run = useCallback(async () => {
     setBusy(true);
@@ -165,6 +179,63 @@ export default function DoctorPage() {
         </button>
       </div>
 
+      <p
+        className="l-card-2 px-3 py-2 text-xs leading-relaxed"
+        style={{ color: "var(--text-muted)" }}
+      >
+        {uiT("doctor.guideText")}
+      </p>
+
+      <Card title={uiT("doctor.checksTitle")} subtitle={uiT("doctor.checksSub")}>
+        {report ? (
+          <div className="flex flex-col">
+            {report.checks.map((c) => (
+              <div
+                key={c.id}
+                className="flex items-start justify-between gap-4 py-2.5 border-b last:border-b-0 flex-wrap"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <div className="min-w-[240px] flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-semibold text-[13px]">{c.title}</span>
+                    {severityBadge(c.severity, uiT)}
+                  </div>
+                  <p className="text-xs mt-1 leading-snug" style={{ color: "var(--text-muted)" }}>
+                    {c.detail}
+                    {c.action ? (
+                      <span className="block mt-0.5">
+                        {uiT("doctor.suggested", { action: formatDoctorAction(c.action, uiT) })}
+                      </span>
+                    ) : null}
+                  </p>
+                </div>
+                <div className="flex gap-2 flex-none">
+                  {c.id === "dev_mode" && !report.devModeEnabled && (
+                    <button type="button" className="l-btn l-btn-primary" disabled={busy} onClick={() => void enableDevMode()}>
+                      <Wrench size={14} /> {uiT("doctor.enableDevMode")}
+                    </button>
+                  )}
+                  {c.id === "nv_shader_heap" && hw?.vendor === "nvidia" && (
+                    <button type="button" className="l-btn l-btn-primary" disabled={busy} onClick={() => void fixHeap()}>
+                      <Wrench size={14} /> {uiT("doctor.set2048Mb")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+            {report.proxyDllsFound.length > 0 && (
+              <p className="text-xs mt-2 tnum" style={{ color: "var(--text-muted)" }}>
+                {uiT("doctor.proxyDllsFound", { list: report.proxyDllsFound.join(", ") })}
+              </p>
+            )}
+          </div>
+        ) : (
+          <p className="text-sm" style={{ color: "var(--text-muted)" }}>
+            {busy ? uiT("doctor.runningChecks") : uiT("doctor.noReportYet")}
+          </p>
+        )}
+      </Card>
+
       <Card title={<span className="flex items-center gap-2"><Cpu size={17} /> {uiT("doctor.hardwareTitle")}</span>}>
         {hw ? (
           <dl className="grid grid-cols-2 md:grid-cols-3 gap-x-6 gap-y-3 text-sm">
@@ -196,53 +267,28 @@ export default function DoctorPage() {
         )}
       </Card>
 
-      <Card title={uiT("doctor.checksTitle")} subtitle={uiT("doctor.checksSub")}>
-        {report ? (
-          <div className="flex flex-col">
-            {report.checks.map((c) => (
-              <div
-                key={c.id}
-                className="flex items-start justify-between gap-4 py-2.5 border-b last:border-b-0 flex-wrap"
-                style={{ borderColor: "var(--border)" }}
-              >
-                <div className="min-w-[240px] flex-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-semibold text-[13px]">{c.title}</span>
-                    {severityBadge(c.severity, uiT)}
-                  </div>
-                  <p className="text-xs mt-1 leading-snug" style={{ color: "var(--text-muted)" }}>
-                    {c.detail}
-                    {c.action ? <span className="block mt-0.5">{uiT("doctor.suggested", { action: c.action })}</span> : null}
-                  </p>
-                </div>
-                <div className="flex gap-2 flex-none">
-                  {c.id === "dev_mode" && !report.devModeEnabled && (
-                    <button type="button" className="l-btn l-btn-primary" disabled={busy} onClick={() => void enableDevMode()}>
-                      <Wrench size={14} /> {uiT("doctor.enableDevMode")}
-                    </button>
-                  )}
-                  {c.id === "nv_shader_heap" && hw?.vendor === "nvidia" && (
-                    <button type="button" className="l-btn l-btn-primary" disabled={busy} onClick={() => void fixHeap()}>
-                      <Wrench size={14} /> {uiT("doctor.set2048Mb")}
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-            {report.proxyDllsFound.length > 0 && (
-              <p className="text-xs mt-2 tnum" style={{ color: "var(--text-muted)" }}>
-                {uiT("doctor.proxyDllsFound", { list: report.proxyDllsFound.join(", ") })}
-              </p>
-            )}
-          </div>
-        ) : (
-          <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-            {busy ? uiT("doctor.runningChecks") : uiT("doctor.noReportYet")}
-          </p>
-        )}
-      </Card>
+      <section className="l-card p-4">
+        <button
+          type="button"
+          className="w-full flex items-center justify-between gap-3 text-left"
+          onClick={() => setAdvOpen((o) => !o)}
+          aria-expanded={advOpen}
+        >
+          <span className="flex items-center gap-2">
+            {advOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+            <span>
+              <span className="font-bold text-[15px]">{uiT("doctor.advancedTitle")}</span>
+              <span className="block text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+                {uiT("doctor.advancedSub")}
+              </span>
+            </span>
+          </span>
+          <span className="l-btn !min-h-[28px]">{advOpen ? uiT("common.collapse") : uiT("common.expand")}</span>
+        </button>
 
-      <Card title={uiT("doctor.diagTitle")} subtitle={uiT("doctor.diagSub")}>
+        {advOpen && (
+          <div className="mt-4 flex flex-col gap-4">
+            <Card title={uiT("doctor.diagTitle")} subtitle={uiT("doctor.diagSub")}>
         <div className="flex gap-2 flex-wrap">
           <button
             type="button"
@@ -358,6 +404,9 @@ export default function DoctorPage() {
           {uiT("doctor.guardrailDredNote")}
         </p>
       </Card>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

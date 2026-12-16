@@ -442,6 +442,13 @@ export default function GraphicsPage() {
         </div>
       </div>
 
+      <p
+        className="l-card-2 px-3 py-2 text-xs leading-snug"
+        style={{ color: "var(--text-muted)" }}
+      >
+        {uiT("graphics.autoVsDefaultGuide")}
+      </p>
+
       {/* Sticky quick-jump category pill bar */}
       <nav className="l-jump-bar flex items-center gap-1.5 overflow-x-auto" aria-label={uiT("graphics.categoriesAria")}>
         {QUICK_JUMPS.map((j) => (
@@ -603,8 +610,16 @@ export default function GraphicsPage() {
         </Card>
       )}
 
-      {/* Collapsed Advanced drawer: untested settings */}
+      {/* Collapsed Advanced drawer: experimental settings */}
       <section id="cat-advanced" className="l-card p-4 scroll-mt-14">
+        <p
+          className="text-xs px-3 py-2 rounded mb-3 flex gap-2 items-center"
+          style={{ background: "var(--bg-card-2)", border: "1px solid var(--warn)", color: "var(--warn)" }}
+          role="alert"
+        >
+          <AlertTriangle size={15} className="flex-none" />
+          <span>{uiT("graphics.advancedWarning", { count: untested.length })}</span>
+        </p>
         <button
           type="button"
           className="w-full flex items-center justify-between gap-3 text-left"
@@ -621,14 +636,6 @@ export default function GraphicsPage() {
         </button>
         {untestedOpen && (
           <div className="mt-3">
-            <p
-              className="text-sm px-3 py-2 rounded mb-3 flex gap-2 items-start"
-              style={{ background: "var(--bg-card-2)", border: "1px solid var(--warn)", color: "var(--warn)" }}
-              role="alert"
-            >
-              <AlertTriangle size={16} className="flex-none mt-0.5" />
-              {uiT("graphics.advancedWarning", { count: untested.length })}
-            </p>
             <div className="flex gap-2 flex-wrap mb-2">
               {(ctx.schema.untestedTabs.length ? ctx.schema.untestedTabs : ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"]).map(
                 (tab, i) => (

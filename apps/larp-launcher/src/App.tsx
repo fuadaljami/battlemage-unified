@@ -16,6 +16,7 @@ import {
   Puzzle,
   Search,
   Settings2,
+  SlidersHorizontal,
 } from "lucide-react";
 import {
   IPC_EVENTS,
@@ -90,13 +91,13 @@ function nearestScalePct(pct: number): number {
   );
 }
 
-const NAV: { id: PageId; labelKey: UiKey; icon: typeof Play }[] = [
-  { id: "play", labelKey: "nav.play", icon: Play },
-  { id: "graphics", labelKey: "nav.graphics", icon: Settings2 },
-  { id: "controls", labelKey: "nav.controls", icon: Gamepad2 },
-  { id: "saves", labelKey: "nav.saves", icon: History },
-  { id: "doctor", labelKey: "nav.doctor", icon: HeartPulse },
-  { id: "sdk", labelKey: "nav.sdk", icon: Puzzle },
+const NAV: { id: PageId; labelKey: UiKey; icon: typeof Play; groupKey: UiKey }[] = [
+  { id: "play", labelKey: "nav.play", icon: Play, groupKey: "nav.groupPlay" },
+  { id: "graphics", labelKey: "nav.graphics", icon: Settings2, groupKey: "nav.groupPlay" },
+  { id: "controls", labelKey: "nav.controls", icon: Gamepad2, groupKey: "nav.groupPlay" },
+  { id: "saves", labelKey: "nav.saves", icon: History, groupKey: "nav.groupData" },
+  { id: "doctor", labelKey: "nav.doctor", icon: HeartPulse, groupKey: "nav.groupTools" },
+  { id: "sdk", labelKey: "nav.sdk", icon: Puzzle, groupKey: "nav.groupTools" },
 ];
 
 const DEAD_START_KEYS = new Set(["panel_shown", "graphics_preset"]);
@@ -224,6 +225,8 @@ export default function App() {
   const [jumpRequest, setJumpRequest] = useState<JumpRequest | null>(null);
   const jumpSeqRef = useRef(0);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const appearanceRef = useRef<HTMLDivElement>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -355,6 +358,24 @@ export default function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-font", font);
   }, [font]);
+
+  useEffect(() => {
+    if (!appearanceOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (appearanceRef.current && !appearanceRef.current.contains(e.target as Node)) {
+        setAppearanceOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAppearanceOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [appearanceOpen]);
 
   useEffect(() => {
     if (!snap) return;
@@ -1118,25 +1139,35 @@ export default function App() {
               const Icon = n.icon;
               const active = page === n.id;
               const label = uiT(n.labelKey);
+              const showGroupHeader = !sidebarCollapsed && (i === 0 || NAV[i - 1].groupKey !== n.groupKey);
               return (
-                <button
-                  key={n.id}
-                  type="button"
-                  className={`flex items-center gap-2.5 px-2.5 py-2 rounded text-left text-[13px] font-semibold ${active ? "" : ""}`}
-                  style={
-                    active
-                      ? { background: "var(--accent)", color: "var(--accent-text)" }
-                      : { color: "var(--text-muted)", border: "var(--border-width) solid transparent" }
-                  }
-                  onClick={() => setPage(n.id)}
-                  title={uiT("nav.shortcutTitle", { label, num: i + 1 })}
-                >
-                  <Icon size={17} className="flex-none" />
-                  {!sidebarCollapsed && <span className="truncate flex-1">{label}</span>}
-                  {!sidebarCollapsed && (
-                    <span className="tnum text-[10px] opacity-70">Ctrl+{i + 1}</span>
+                <div key={n.id} className="flex flex-col">
+                  {showGroupHeader && (
+                    <div
+                      className={`px-2.5 pb-1 text-[10px] font-bold uppercase tracking-widest ${i === 0 ? "pt-1" : "pt-2.5"}`}
+                      style={{ color: "var(--text-faint)" }}
+                    >
+                      {uiT(n.groupKey)}
+                    </div>
                   )}
-                </button>
+                  <button
+                    type="button"
+                    className={`flex items-center gap-2.5 px-2.5 py-2 rounded text-left text-[13px] font-semibold ${active ? "" : ""}`}
+                    style={
+                      active
+                        ? { background: "var(--accent)", color: "var(--accent-text)" }
+                        : { color: "var(--text-muted)", border: "var(--border-width) solid transparent" }
+                    }
+                    onClick={() => setPage(n.id)}
+                    title={uiT("nav.shortcutTitle", { label, num: i + 1 })}
+                  >
+                    <Icon size={17} className="flex-none" />
+                    {!sidebarCollapsed && <span className="truncate flex-1">{label}</span>}
+                    {!sidebarCollapsed && (
+                      <span className="tnum text-[10px] opacity-70">Ctrl+{i + 1}</span>
+                    )}
+                  </button>
+                </div>
               );
             })}
           </nav>
@@ -1289,37 +1320,6 @@ export default function App() {
                 </select>
               </label>
 
-              <div className="l-seg flex-none" role="group" aria-label={uiT("shell.fontAria")} title={uiT("shell.fontTitle")}>
-                {FONTS.map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    className={`l-seg-btn !px-2 !py-0.5 !min-h-[24px] text-[11px] ${font === f.id ? "l-seg-btn-active" : ""}`}
-                    aria-pressed={font === f.id}
-                    onClick={() => setFont(f.id)}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
-
-              <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
-                <span>{uiT("shell.scaleLabel")}</span>
-                <select
-                  className="l-select !py-1 !min-h-[30px] text-xs w-[76px] tnum"
-                  value={uiScale}
-                  aria-label={uiT("shell.scaleAria")}
-                  title={uiT("shell.scaleTitle")}
-                  onChange={(e) => setUiScale(Number(e.target.value))}
-                >
-                  {SCALE_OPTIONS.map((pct) => (
-                    <option key={pct} value={pct}>
-                      {pct}%
-                    </option>
-                  ))}
-                </select>
-              </label>
-
               <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
                 <span className="hidden xl:inline">{uiT("shell.langLabel")}</span>
                 <select
@@ -1337,6 +1337,64 @@ export default function App() {
                   ))}
                 </select>
               </label>
+            </div>
+
+            <div ref={appearanceRef} className="relative flex-none">
+              <button
+                type="button"
+                className={`l-btn !py-1 !px-2.5 !min-h-[30px] text-xs ${appearanceOpen ? "l-btn-primary" : ""}`}
+                aria-expanded={appearanceOpen}
+                aria-haspopup="dialog"
+                aria-label={uiT("shell.appearanceAria")}
+                title={uiT("shell.appearanceAria")}
+                onClick={() => setAppearanceOpen((o) => !o)}
+              >
+                <SlidersHorizontal size={13} />
+                <span className="hidden sm:inline">{uiT("shell.appearanceBtn")}</span>
+              </button>
+              {appearanceOpen && (
+                <div
+                  role="dialog"
+                  aria-label={uiT("shell.appearanceAria")}
+                  className="absolute right-0 top-full mt-1.5 z-40 l-card p-3 w-64 flex flex-col gap-3"
+                  style={{ background: "var(--bg-card)", boxShadow: "var(--shadow)" }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
+                      {uiT("shell.fontLabel")}
+                    </span>
+                    <div className="l-seg flex-none" role="group" aria-label={uiT("shell.fontAria")} title={uiT("shell.fontTitle")}>
+                      {FONTS.map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          className={`l-seg-btn !px-2 !py-0.5 !min-h-[24px] text-[11px] ${font === f.id ? "l-seg-btn-active" : ""}`}
+                          aria-pressed={font === f.id}
+                          onClick={() => setFont(f.id)}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <label className="flex items-center justify-between gap-2 text-xs" style={{ color: "var(--text-muted)" }}>
+                    <span className="font-semibold">{uiT("shell.scaleLabel")}</span>
+                    <select
+                      className="l-select !py-1 !min-h-[30px] text-xs w-[84px] tnum"
+                      value={uiScale}
+                      aria-label={uiT("shell.scaleAria")}
+                      title={uiT("shell.scaleTitle")}
+                      onChange={(e) => setUiScale(Number(e.target.value))}
+                    >
+                      {SCALE_OPTIONS.map((pct) => (
+                        <option key={pct} value={pct}>
+                          {pct}%
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
             </div>
           </header>
 

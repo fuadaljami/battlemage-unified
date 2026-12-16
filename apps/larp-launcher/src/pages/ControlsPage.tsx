@@ -3,7 +3,7 @@ import { AlertTriangle, MousePointerClick } from "lucide-react";
 import { useLauncher } from "../context";
 import { errText, humanizeKey } from "../lib/format";
 import type { UiKey } from "../lib/i18n";
-import { Card, RowShell, SegmentedControl, StartControl } from "../components/ui";
+import { Card, Modal, RowShell, SegmentedControl, StartControl } from "../components/ui";
 
 type BindContext = "on-foot" | "driving" | "aircraft";
 
@@ -153,6 +153,7 @@ export default function ControlsPage() {
   const ctx = useLauncher();
   const { uiT } = ctx;
   const [capturing, setCapturing] = useState<string | null>(null);
+  const [pendingPreset, setPendingPreset] = useState<"classic" | "modern" | null>(null);
   const captureRef = useRef<string | null>(null);
   captureRef.current = capturing;
 
@@ -303,6 +304,16 @@ export default function ControlsPage() {
 
   return (
     <div className="flex flex-col gap-4">
+      <div>
+        <h2 className="text-2xl font-black">{uiT("controls.pageTitle")}</h2>
+        <p
+          className="l-card-2 px-3 py-2 text-xs leading-snug mt-2"
+          style={{ color: "var(--text-muted)" }}
+        >
+          {uiT("controls.pageGuide")}
+        </p>
+      </div>
+
       <Card title={uiT("controls.profileCardTitle")} subtitle={uiT("controls.profileCardSub")}>
         <RowShell
           id="control-profile"
@@ -318,9 +329,14 @@ export default function ControlsPage() {
             value={profile === "modern" || profile === "custom" ? profile : "classic"}
             disabled={ctx.disabled}
             ariaLabel={uiT("controls.profileAria")}
-            onChange={(v) =>
-              void ctx.applyControlsProfile(v as "classic" | "modern" | "custom")
-            }
+            onChange={(v) => {
+              const next = v as "classic" | "modern" | "custom";
+              if (profile === "custom" && (next === "classic" || next === "modern")) {
+                setPendingPreset(next);
+                return;
+              }
+              void ctx.applyControlsProfile(next);
+            }}
           />
         </RowShell>
       </Card>
@@ -483,6 +499,36 @@ export default function ControlsPage() {
           {uiT("controls.duplicateFootnote")}
         </p>
       </Card>
+
+      {pendingPreset && (
+        <Modal title={uiT("controls.presetConfirmTitle")} onClose={() => setPendingPreset(null)}>
+          <p className="text-sm leading-relaxed">
+            {uiT("controls.presetConfirmBody", {
+              preset:
+                pendingPreset === "classic"
+                  ? uiT("controls.profileClassic")
+                  : uiT("controls.profileModern"),
+            })}
+          </p>
+          <div className="flex gap-2 justify-end mt-5">
+            <button type="button" className="l-btn" onClick={() => setPendingPreset(null)}>
+              {uiT("common.cancel")}
+            </button>
+            <button
+              type="button"
+              className="l-btn l-btn-primary"
+              disabled={ctx.disabled}
+              onClick={() => {
+                const target = pendingPreset;
+                setPendingPreset(null);
+                void ctx.applyControlsProfile(target);
+              }}
+            >
+              {uiT("controls.presetConfirmBtn")}
+            </button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }
