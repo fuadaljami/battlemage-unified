@@ -1052,7 +1052,7 @@ pub fn default_start_index(s: &Start) -> usize {
 }
 
 /// The tested options' places: tab, then its sections and their keys. A
-/// key that is not an option is passed over; `*style` is the menu's style.
+/// key that is not an option is passed over.
 pub const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
@@ -1065,7 +1065,7 @@ pub const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.language", &["language"]),
             ("look.section.weather", &["weather_fix"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
+            ("look.section.menu", &["*see", "*text", "*export", "*import", "*recommend", "*restart"]),
         ],
     ),
     (

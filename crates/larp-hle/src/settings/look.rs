@@ -13,8 +13,7 @@
 //!   (`Immediately` / `Frame Reset` / `Next Launch`), Current vs Default card,
 //!   and an elevated choice picker modal when `Enter` opens selection.
 //! - Bottom footer legend: keyboard & gamepad hints (`Q / E` or `LB / RB`
-//!   switches sidebar category; `Left / Right` always adjusts the selected row;
-//!   `M` toggles the classic text panel).
+//!   switches sidebar category; `Left / Right` always adjusts the selected row).
 //!
 //! Painted on the CPU with GDI into an output-sized RGBA buffer only when
 //! state changes, then blended over SDR or HDR10 frames by `larp_gpu::overlay`.
@@ -32,7 +31,7 @@ use crate::modules::gameinput::mouse;
 
 use super::State;
 use super::menu::{
-    self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, STYLE, UP,
+    self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP,
 };
 
 /// Element currently hovered by the mouse cursor in the modern sidebar look.
@@ -68,7 +67,6 @@ pub(super) enum Item {
     /// Shared AAA quality preset (`Low` / `Medium` / `High` / `Ultra`).
     QualityPreset,
     Opt(usize),
-    Style,
     Console,
     See,
     /// The size of the F10 look's text.
@@ -122,9 +120,6 @@ fn tabs(s: &State) -> Vec<Tab> {
                     items: keys
                         .iter()
                         .filter_map(|&k| {
-                            if k == "*style" {
-                                return Some(Item::Style);
-                            }
                             if k == "*see" {
                                 return Some(Item::See);
                             }
@@ -227,7 +222,6 @@ fn item_modified(s: &State, item: Item) -> bool {
     match item {
         Item::QualityPreset => super::extra::active_quality_preset(s).is_some(),
         Item::Opt(o) => s.opts[o].env.is_none() && s.opts[o].wanted.is_some(),
-        Item::Style => menu::classic(s),
         Item::See => menu::see(s) != menu::SEE_DEFAULT,
         Item::Text => text_size(s).0 != TEXTS[0].0,
         Item::Heap => super::extra::asked().is_some(),
@@ -268,7 +262,6 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Opt(o) if s.opts[o].env.is_none() => {
             Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted)))
         }
-        Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => {
             Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0)))
         }
@@ -302,11 +295,6 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::change(s, o, menu::pick(to));
             }
         }
-        Item::Style => {
-            if (to == 1) != menu::classic(s) {
-                menu::switch_style(s);
-            }
-        }
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
@@ -335,7 +323,6 @@ fn set_to(s: &mut State, item: Item, to: usize) {
 /// - `PREV_PAGE` / `NEXT_PAGE` (`Q`/`E`, `LB`/`RB`) switch the vertical sidebar category.
 /// - `UP` / `DOWN` move rows in the active category.
 /// - `LEFT` / `RIGHT` ALWAYS step the selected row's value.
-/// - `M` (`STYLE`) switches to the classic fallback panel.
 pub(super) fn act_on(s: &mut State, act: u32) {
     let tabs = tabs(s);
     let n = tabs.len();
@@ -383,11 +370,6 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         } else if act & BACK != 0 {
             s.menu.look.choosing = None;
         }
-        return;
-    }
-
-    if act & STYLE != 0 {
-        menu::switch_style(s);
         return;
     }
 
@@ -459,11 +441,6 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     } else if !super::extra::restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
                     }
-                }
-            }
-            Some(Item::Style) => {
-                if act & RESET == 0 || menu::classic(s) {
-                    menu::switch_style(s);
                 }
             }
             Some(Item::Text) => {
@@ -1222,7 +1199,6 @@ fn view(s: &mut State) -> View {
     let tab = s.menu.look.tab.min(tabs.len().saturating_sub(1));
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
-    let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
     let preset_labels: Vec<String> = QUALITY_PRESETS.iter().map(|p| t(p.label_key).to_owned()).collect();
 
@@ -1254,20 +1230,6 @@ fn view(s: &mut State) -> View {
                         label: t("look.preset.label").to_owned(),
                         value,
                         values: preset_labels.clone(),
-                        control,
-                        dim: false,
-                        pending: false,
-                        modified,
-                    }
-                }
-                Item::Style => {
-                    let idx = usize::from(menu::classic(s));
-                    let vals = style_words.to_vec();
-                    let control = pick_control_for_choices(&vals, Some(idx), false);
-                    Line::Row {
-                        label: t("look.menu_style.label").to_owned(),
-                        value: style_words[idx].clone(),
-                        values: vals,
                         control,
                         dim: false,
                         pending: false,
@@ -1487,18 +1449,6 @@ fn view(s: &mut State) -> View {
                     vec![format!("\t{}", t("look.preset.about"))],
                 )
             }
-            Some(Item::Style) => (
-                t("look.menu_style.label").to_owned(),
-                t("look.menu_style.about").to_owned(),
-                EffectBadge { label: t("menu.when.now").to_owned(), tone: EffectTone::Now },
-                Some(style_words[usize::from(menu::classic(s))].clone()),
-                Some(style_words[0].clone()),
-                vec![
-                    (style_words[0].clone(), !menu::classic(s)),
-                    (style_words[1].clone(), menu::classic(s)),
-                ],
-                Vec::new(),
-            ),
             Some(Item::Export) => (
                 t("look.share.export.label").to_owned(),
                 larp_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
@@ -3456,7 +3406,6 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             ("←/→", "Adjust"),
             ("ENTER", "Choose"),
             ("R", "Reset Tab"),
-            ("M", "Classic"),
             ("F10", "Close"),
         ]
     };
@@ -3547,13 +3496,9 @@ mod tests {
     }
 
     #[test]
-    fn fresh_install_defaults_to_modern_sidebar_menu_and_m_toggles_classic() {
-        let mut state = fresh_state();
+    fn fresh_install_defaults_to_modern_sidebar_menu() {
+        let state = fresh_state();
         assert!(!menu::classic(&state), "fresh state must default to modern sidebar F10 menu");
-        act_on(&mut state, STYLE);
-        assert!(menu::classic(&state), "M must toggle to classic menu");
-        menu::switch_style(&mut state);
-        assert!(!menu::classic(&state), "switching style again returns to modern sidebar");
     }
 
     #[test]
@@ -3678,11 +3623,6 @@ mod tests {
             let gi = state.opts.iter().find(|o| o.def.key == "global_illumination_quality").unwrap();
             assert_ne!(gi.wanted.map(|i| gi.def.choices[i].text), Some("ultra"));
         }
-
-        // Pressing M toggles classic style cleanly.
-        assert!(!menu::classic(&state));
-        act_on(&mut state, STYLE);
-        assert!(menu::classic(&state));
     }
 
     fn row(label: &str, control: Control) -> Line {

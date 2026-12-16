@@ -221,11 +221,6 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    // A new install: the recommended settings for this PC are offered once
-    // (asked, never applied unasked).
-    if execute {
-        larp_hle::settings::recommend::offer();
-    }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if uses_native_ultrawide(res) {

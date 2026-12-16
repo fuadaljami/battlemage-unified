@@ -568,9 +568,8 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the sidebar categories of the F10 look), Space and F/R (reset row / tab),
-    // and M (toggle modern / classic F10 style).
-    const KEYS: [(u8, u32); 17] = [
+    // Q and E (the sidebar categories of the F10 look), and Space and F/R (reset row / tab).
+    const KEYS: [(u8, u32); 16] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -587,7 +586,6 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         (0x20, menu::RESET),
         (0x46, menu::RESET_ALL),
         (0x52, menu::RESET_ALL),
-        (0x4D, menu::STYLE),
     ];
     const BUTTONS: [(u32, u32); 10] = [
         (UP, menu::UP),
