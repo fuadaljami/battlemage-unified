@@ -268,9 +268,9 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
                 && !larp_game::settings::is_unused_by_title(s.opts[i].def.key)
         })
         .collect();
-    // The first page ends with the export, import, and recommend rows.
+    // The first page ends with the export and import rows.
     if page == TAB_PICTURE {
-        list.extend([EXPORT_ROW, IMPORT_ROW, RECOMMEND_ROW]);
+        list.extend([EXPORT_ROW, IMPORT_ROW]);
     }
     list
 }

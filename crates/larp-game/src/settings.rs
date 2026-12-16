@@ -1065,7 +1065,7 @@ pub const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.language", &["language"]),
             ("look.section.weather", &["weather_fix"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*see", "*text", "*export", "*import", "*recommend", "*restart"]),
+            ("look.section.menu", &["*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
     (
