@@ -1099,7 +1099,7 @@ export default function App() {
   }
 
   const runtimeReady = Boolean(resolved?.larpExe);
-  const appVersion = bootstrap?.appVersion ?? "0.3.0";
+  const appVersion = bootstrap?.appVersion ?? "0.4.0";
 
   return (
     <LauncherContext.Provider value={ctxValue}>

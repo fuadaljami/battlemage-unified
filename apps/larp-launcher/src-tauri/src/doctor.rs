@@ -2144,7 +2144,7 @@ mod tests {
         };
 
         let md = build_tester_report(&TesterReportInput {
-            app_version: "0.3.0",
+            app_version: "0.4.0",
             larp_exe: Some(&fake_larp),
             doctor: &doctor,
             settings: &settings,
