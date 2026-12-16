@@ -1546,4 +1546,142 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new("  ")), None);
         assert_eq!(named_folder(OsStr::new(r#""""#)), None);
     }
+
+    #[test]
+    fn intel_table_atomics_guard_covers_heap_raw_interlocked_sites() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PpBranch {
+            GuardThen,
+            GuardElse,
+            Other,
+        }
+
+        let replace_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("shaders")
+            .join("replace");
+        assert!(replace_dir.is_dir(), "missing {}", replace_dir.display());
+
+        let water_tile_exempt = [
+            "1aa247ed3653b616.compute.hlsl",
+            "d3c330847c597f3c.compute.hlsl",
+            "ecbdc68c0c21db6f.compute.hlsl",
+        ];
+
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&replace_dir).expect("read shaders/replace") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("hlsl") {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if water_tile_exempt.contains(&name) {
+                continue;
+            }
+
+            let src = std::fs::read_to_string(&path).expect("read hlsl");
+            let mut stack: Vec<PpBranch> = Vec::new();
+            let mut in_block_comment = false;
+            let mut in_intel_helper = false;
+            let mut helper_brace_depth: i32 = 0;
+
+            for (idx, raw_line) in src.lines().enumerate() {
+                let mut line = raw_line;
+                if in_block_comment {
+                    if let Some(end) = line.find("*/") {
+                        line = &line[end + 2..];
+                        in_block_comment = false;
+                    } else {
+                        continue;
+                    }
+                }
+                while let Some(start) = line.find("/*") {
+                    if let Some(rel_end) = line[start + 2..].find("*/") {
+                        let end = start + 2 + rel_end + 2;
+                        if end >= line.len() {
+                            line = &line[..start];
+                            break;
+                        }
+                        // Only check the slice before/after inline block comments via a simple owned string when needed.
+                        let mut stripped = String::with_capacity(line.len());
+                        stripped.push_str(&line[..start]);
+                        stripped.push_str(&line[end..]);
+                        // Re-check on stripped string below by handling inline comments cleanly:
+                        if stripped.trim_start().starts_with('#') {
+                            line = raw_line;
+                        }
+                        break;
+                    } else {
+                        line = &line[..start];
+                        in_block_comment = true;
+                        break;
+                    }
+                }
+
+                let code = line.split("//").next().unwrap_or("").trim();
+                if let Some(dir) = code.strip_prefix('#') {
+                    let dir = dir.trim_start();
+                    if let Some(rest) = dir.strip_prefix("ifdef") {
+                        let ident = rest.split_whitespace().next().unwrap_or("");
+                        stack.push(if ident == "LARP_COMMITTED_GUARD" {
+                            PpBranch::GuardThen
+                        } else {
+                            PpBranch::Other
+                        });
+                    } else if let Some(rest) = dir.strip_prefix("ifndef") {
+                        let ident = rest.split_whitespace().next().unwrap_or("");
+                        stack.push(if ident == "LARP_COMMITTED_GUARD" {
+                            PpBranch::GuardElse
+                        } else {
+                            PpBranch::Other
+                        });
+                    } else if dir.starts_with("if") {
+                        stack.push(PpBranch::Other);
+                    } else if dir.starts_with("else") {
+                        if let Some(top) = stack.last_mut() {
+                            *top = match *top {
+                                PpBranch::GuardThen => PpBranch::GuardElse,
+                                PpBranch::GuardElse => PpBranch::GuardThen,
+                                PpBranch::Other => PpBranch::Other,
+                            };
+                        }
+                    } else if dir.starts_with("endif") {
+                        stack.pop();
+                        if !stack.contains(&PpBranch::GuardThen) {
+                            in_intel_helper = false;
+                            helper_brace_depth = 0;
+                        }
+                    }
+                    continue;
+                }
+
+                if stack.contains(&PpBranch::GuardThen) && code.starts_with("void intel_table_atomic_") {
+                    in_intel_helper = true;
+                    helper_brace_depth = 0;
+                }
+                if in_intel_helper {
+                    helper_brace_depth += code.matches('{').count() as i32;
+                    helper_brace_depth -= code.matches('}').count() as i32;
+                    if helper_brace_depth <= 0 && code.contains('}') {
+                        in_intel_helper = false;
+                    }
+                    continue;
+                }
+
+                if stack.contains(&PpBranch::GuardElse) {
+                    continue;
+                }
+                if code.contains(".Interlocked") && !code.contains("rt_counts.Interlocked") {
+                    offenders.push(format!("{name}:{}: {code}", idx + 1));
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "Unguarded raw heap .Interlocked* calls found outside #else of LARP_COMMITTED_GUARD:\n{}",
+            offenders.join("\n")
+        );
+    }
 }

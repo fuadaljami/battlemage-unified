@@ -54,6 +54,8 @@ static bool _35296;
 ByteAddressBuffer table_lists : register(t252, space1);
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
 ByteAddressBuffer view_strides : register(t255, space1);
+#define LARP_HAS_VIEW_STRIDES
+#include "intel_table_atomics.hlsli"
 cbuffer _67_69 : register(b0, space0)
 {
     float4 _69_m0[2] : packoffset(c0); // user data 0 to 7
@@ -8325,7 +8327,12 @@ void comp_main()
                             {
                                 uint _33444 = asuint(asfloat(table_lists.Load<uint>((_33379 >> 2u) * 4 + 0)));
                                 uint _33458;
+#ifdef LARP_COMMITTED_GUARD
+                                uint _33458_slot = min(_33444, NULL_SLOT);
+                                intel_table_atomic_add(_33458_slot, (min(asuint(asfloat(view_shifts.Load<uint>((min((min(_33444, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 2147483584u) >> 2u) * 4 + 0, countbits(_33432), _33458);
+#else
                                 heap_RWByteAddressBuffer(min(_33444, NULL_SLOT)).InterlockedAdd((min(asuint(asfloat(view_shifts.Load<uint>((min((min(_33444, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 2147483584u) >> 2u) * 4 + 0, countbits(_33432), _33458);
+#endif
                                 _35442 = _33458;
                             }
                             _33459 = _35442;
@@ -8354,7 +8361,12 @@ void comp_main()
                                 uint _33490 = asuint(asfloat(view_shifts.Load<uint>((min((min(_33482, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                                 uint _33491 = 4u + _33490;
                                 uint _33499;
+#ifdef LARP_COMMITTED_GUARD
+                                uint _33499_slot = min(_33482, NULL_SLOT);
+                                intel_table_atomic_max(_33499_slot, (min(((_33491 < _33490) ? 4u : _33491), 2147483584u) >> 2u) * 4 + 0, _33472, _33499);
+#else
                                 heap_RWByteAddressBuffer(min(_33482, NULL_SLOT)).InterlockedMax((min(((_33491 < _33490) ? 4u : _33491), 2147483584u) >> 2u) * 4 + 0, _33472, _33499);
+#endif
                             }
                             bool _33501 = _33384 ? (!_33317) : true;
                             if (!(((1u & (_366 >> 4u)) == 1u) ? (_17688 ? (_33330 ? false : _33501) : _33501) : _33501))
@@ -8382,7 +8394,12 @@ void comp_main()
                                         uint _33535 = asuint(asfloat(view_shifts.Load<uint>((min((min(_33527, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                                         uint _33536 = 16u + _33535;
                                         uint _33544;
+#ifdef LARP_COMMITTED_GUARD
+                                        uint _33544_slot = min(_33527, NULL_SLOT);
+                                        intel_table_atomic_add(_33544_slot, (min(((_33536 < _33535) ? 16u : _33536), 2147483584u) >> 2u) * 4 + 0, countbits(_33516), _33544);
+#else
                                         heap_RWByteAddressBuffer(min(_33527, NULL_SLOT)).InterlockedAdd((min(((_33536 < _33535) ? 16u : _33536), 2147483584u) >> 2u) * 4 + 0, countbits(_33516), _33544);
+#endif
                                         _35441 = _33544;
                                     }
                                     _33545 = _35441;
