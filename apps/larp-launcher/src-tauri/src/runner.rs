@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::doctor::hidden_command;
-use crate::paths::{ResolvedPaths, validate_larp_exe};
+use crate::paths::{ResolvedPaths, resolve_paths, validate_larp_exe};
 use crate::saves::{self, SnapshotInfo, save_history_root};
 use crate::settings_io::{AllSettingsSnapshot, is_any_larp_running, load_all_settings};
 use crate::state::{LauncherState, SessionTelemetry, save_state};
@@ -287,12 +287,12 @@ impl GameRunner {
         &self,
         app: AppHandle,
         mode: LaunchMode,
-        resolved: ResolvedPaths,
         launcher_data_dir: PathBuf,
         state_lock: Arc<Mutex<LauncherState>>,
         settings_io_lock: Arc<Mutex<()>>,
     ) -> Result<GameStatusPayload, String> {
         let _io = settings_io_lock.lock().unwrap();
+        let resolved = resolve_paths(&state_lock.lock().unwrap().paths);
         if self.is_busy() {
             return Err("Cannot start game while larp.exe or shader pre-compilation is running.".to_owned());
         }
@@ -535,12 +535,13 @@ impl GameRunner {
     pub fn start_warm(
         &self,
         app: AppHandle,
-        resolved: ResolvedPaths,
         shaders_only: Option<bool>,
         jobs: Option<u32>,
+        state_lock: Arc<Mutex<LauncherState>>,
         settings_io_lock: Arc<Mutex<()>>,
     ) -> Result<WarmProgressPayload, String> {
         let _io = settings_io_lock.lock().unwrap();
+        let resolved = resolve_paths(&state_lock.lock().unwrap().paths);
         if self.is_busy() {
             return Err(
                 "Cannot pre-compile shaders while larp.exe or another pre-compilation is running."

@@ -266,6 +266,7 @@ async fn save_paths(app: State<'_, AppState>, paths: ConfiguredPaths) -> Reply<S
             )?;
         }
 
+        let _io = st.settings_io.lock().unwrap();
         let updated = {
             let mut guard = st.state.lock().unwrap();
             let prev_title_data_dir = resolve_paths(&guard.paths).title_data_dir;
@@ -275,11 +276,15 @@ async fn save_paths(app: State<'_, AppState>, paths: ConfiguredPaths) -> Reply<S
                 prev_title_data_dir.as_deref(),
                 next_title_data_dir.as_deref(),
             ) {
-                guard.active_profile = "default".to_owned();
+                guard.active_profile = next_title_data_dir
+                    .as_deref()
+                    .and_then(|d| saves::read_active_profile(Path::new(d)))
+                    .unwrap_or_else(|| "default".to_owned());
             }
             save_state(&st.data_dir, &guard)?;
             guard.clone()
         };
+        drop(_io);
         let resolved_paths = resolve_paths(&updated.paths);
         Ok(SavePathsResult {
             state: updated,
@@ -922,11 +927,9 @@ async fn start_game(
 ) -> Reply<GameStatusPayload> {
     let st = app.inner().clone();
     blocking(move || {
-        let resolved = st.resolved_paths();
         st.runner.start_game(
             app_handle,
             mode,
-            resolved,
             st.data_dir.clone(),
             st.state.clone(),
             st.settings_io.clone(),
@@ -950,7 +953,6 @@ async fn start_warm(
 ) -> Reply<WarmProgressPayload> {
     let st = app.inner().clone();
     blocking(move || {
-        let resolved = st.resolved_paths();
         let effective_jobs = jobs.filter(|&j| j > 0).or_else(|| {
             let hw = doctor::detect_hardware();
             Some(runner::recommended_warm_jobs(
@@ -960,9 +962,9 @@ async fn start_warm(
         });
         st.runner.start_warm(
             app_handle,
-            resolved,
             shaders_only,
             effective_jobs,
+            st.state.clone(),
             st.settings_io.clone(),
         )
     })
