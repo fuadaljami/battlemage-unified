@@ -69,17 +69,19 @@ export default function PlayPage() {
     presentmonExe: "",
   });
   const [validations, setValidations] = useState<Partial<Record<PathValidationKind, string>>>({});
+  const dirtyPathsRef = useRef<Partial<Record<keyof ConfiguredPaths, boolean>>>({});
 
   useEffect(() => {
     const p = ctx.state?.paths;
     const r = ctx.resolved;
-    setPaths({
-      gameDir: p?.gameDir ?? r?.gameDir ?? "",
-      larpExe: p?.larpExe ?? r?.larpExe ?? "",
-      dataDir: p?.dataDir ?? r?.dataDir ?? "",
-      cacheDir: p?.cacheDir ?? r?.cacheDir ?? "",
-      presentmonExe: r?.presentmonExe ?? p?.presentmonExe ?? "",
-    });
+    const dirty = dirtyPathsRef.current;
+    setPaths((prev) => ({
+      gameDir: dirty.gameDir ? prev.gameDir : (p?.gameDir ?? r?.gameDir ?? ""),
+      larpExe: dirty.larpExe ? prev.larpExe : (p?.larpExe ?? r?.larpExe ?? ""),
+      dataDir: dirty.dataDir ? prev.dataDir : (p?.dataDir ?? r?.dataDir ?? ""),
+      cacheDir: dirty.cacheDir ? prev.cacheDir : (p?.cacheDir ?? r?.cacheDir ?? ""),
+      presentmonExe: dirty.presentmonExe ? prev.presentmonExe : (r?.presentmonExe ?? p?.presentmonExe ?? ""),
+    }));
   }, [ctx.state, ctx.resolved]);
 
   useEffect(() => {
@@ -90,7 +92,7 @@ export default function PlayPage() {
 
   const running = ctx.running;
   const warming = ctx.warming;
-  const canWarm = !running && !warming && Boolean(ctx.resolved?.larpExe);
+  const canWarm = !running && !warming && !ctx.starting && Boolean(ctx.resolved?.larpExe);
   const telemetry = ctx.state?.telemetry;
   const manifest = ctx.resolved?.manifest;
   const title = manifest?.displayName ?? "Battlemage Unified";
@@ -135,6 +137,7 @@ export default function PlayPage() {
             filters: [{ name: uiT("play.dialogExecutable"), extensions: ["exe"] }],
           });
       if (!picked || Array.isArray(picked)) return;
+      dirtyPathsRef.current[field.key] = true;
       setPaths((p) => ({ ...p, [field.key]: picked }));
       void validate(field, picked);
     } catch (e) {
@@ -165,6 +168,7 @@ export default function PlayPage() {
     };
     try {
       await ctx.savePathsNow(clean);
+      dirtyPathsRef.current = {};
       ctx.notify(uiT("play.pathsSaved"));
     } catch (e) {
       ctx.notify(uiT("play.savePathsFailed", { error: errText(e) }));
@@ -281,7 +285,7 @@ export default function PlayPage() {
             <button
               type="button"
               className="l-btn !text-base !px-8 !py-2.5 font-black shadow-md"
-              disabled={!running && warming}
+              disabled={(!running && warming) || ctx.starting}
               style={
                 running
                   ? { background: "var(--danger)", borderColor: "var(--danger)", color: "#fff" }
@@ -300,7 +304,7 @@ export default function PlayPage() {
             <select
               className="l-select"
               value={mode}
-              disabled={running || warming}
+              disabled={running || warming || ctx.starting}
               aria-label={uiT("play.launchModeAria")}
               onChange={(e) => setMode(e.target.value as LaunchMode)}
             >
@@ -623,9 +627,10 @@ export default function PlayPage() {
                       className="l-input flex-1 min-w-0 tnum"
                       value={paths[f.key] ?? ""}
                       placeholder={ctx.resolved?.[f.key] ?? (f.key === "presentmonExe" ? uiT("play.pathPresentmonPlaceholder") : uiT("play.pathNotDetected"))}
-                      onChange={(e) =>
-                        setPaths((p) => ({ ...p, [f.key]: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        dirtyPathsRef.current[f.key] = true;
+                        setPaths((p) => ({ ...p, [f.key]: e.target.value }));
+                      }}
                       onBlur={(e) => void validate(f, e.target.value)}
                     />
                     <button

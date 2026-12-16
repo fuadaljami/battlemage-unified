@@ -79,7 +79,8 @@ export default function SdkPage() {
           ? uiT("sdk.importedDllsSkipped", { count: r.imported.length, dest: r.destDir, skipped: r.skipped.length })
           : uiT("sdk.importedDlls", { count: r.imported.length, dest: r.destDir })
       );
-      await ctx.refreshSdk();
+      const ok = await ctx.refreshSdk();
+      if (ok) await ctx.refreshRecommended();
     } catch (e) {
       ctx.notify(uiT("sdk.importFailed", { error: errText(e) }));
     }
@@ -89,11 +90,6 @@ export default function SdkPage() {
     try {
       const url = await ipc.sdkOpenOfficialPage(vendor);
       ctx.notify(uiT("sdk.officialUrl", { url }));
-      try {
-        window.open(url, "_blank", "noopener");
-      } catch {
-        /* clipboard/display above is the fallback */
-      }
     } catch (e) {
       ctx.notify(uiT("sdk.officialFailed", { error: errText(e) }));
     }
@@ -135,8 +131,13 @@ export default function SdkPage() {
           type="button"
           className="l-btn"
           onClick={async () => {
-            await ctx.refreshSdk();
-            ctx.notify(uiT("sdk.rescanned"));
+            const ok = await ctx.refreshSdk();
+            if (ok) {
+              ctx.notify(uiT("sdk.rescanned"));
+              void ctx.refreshRecommended();
+            } else {
+              ctx.notify(uiT("sdk.rescanFailed"));
+            }
           }}
         >
           <RefreshCw size={14} /> {uiT("sdk.rescanBtn")}

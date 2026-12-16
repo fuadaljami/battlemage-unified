@@ -515,7 +515,11 @@ function ToggleControlRow({
         value={on ? "1" : "0"}
         disabled={ctx.disabled}
         ariaLabel={label}
-        onChange={(v) => void ctx.setControlValue(controlKey, v)}
+        onChange={(v) =>
+          void ctx.setControlValue(controlKey, v).catch((err) => {
+            ctx.notify(uiT("controls.actionFailed", { action: label, error: errText(err) }));
+          })
+        }
       />
     </RowShell>
   );
@@ -551,7 +555,12 @@ function ScalarRow({
         onChange={(e) => setDraft(e.target.value)}
         onBlur={() => {
           if (draft !== null && draft !== (ctx.currentValue(scalarKey) ?? "")) {
-            void ctx.setControlValue(scalarKey, draft).then(() => setDraft(null));
+            void ctx
+              .setControlValue(scalarKey, draft)
+              .then(() => setDraft(null))
+              .catch((err) => {
+                ctx.notify(uiT("controls.actionFailed", { action: label, error: errText(err) }));
+              });
           }
         }}
         onKeyDown={(e) => {

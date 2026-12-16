@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
@@ -6,8 +6,9 @@ import {
   FolderOpen,
   Plus,
   RefreshCw,
+  RotateCcw,
+  ShieldAlert,
   ShieldCheck,
-  Trash2,
   Upload,
 } from "lucide-react";
 import { useLauncher } from "../context";
@@ -279,23 +280,37 @@ export function SaveSlotsPanel() {
 }
 
 const TRIGGER_LABEL_KEYS: Record<string, UiKey> = {
+  before_launch: "saves.triggerBeforeLaunch",
   "before-launch": "saves.triggerBeforeLaunch",
+  live_commit: "saves.triggerLiveCommit",
   "live-commit": "saves.triggerLiveCommit",
+  after_clean_exit: "saves.triggerAfterCleanExit",
   "after-clean-exit": "saves.triggerAfterCleanExit",
   manual: "saves.triggerManual",
+  Manual: "saves.triggerManual",
+  before_import: "saves.triggerPreImport",
   "pre-import": "saves.triggerPreImport",
+  profile_switch: "saves.triggerPreProfileSwitch",
   "pre-profile-switch": "saves.triggerPreProfileSwitch",
+  before_restore: "saves.triggerPreRestore",
   "pre-restore": "saves.triggerPreRestore",
 };
 
 const TRIGGER_LABELS_FALLBACK: Record<string, string> = {
-  "before-launch": "Before launch",
-  "live-commit": "Live commit",
-  "after-clean-exit": "After clean exit",
-  manual: "Manual",
-  "pre-import": "Pre-import backup",
-  "pre-profile-switch": "Before profile switch",
-  "pre-restore": "Before restore",
+  before_launch: "Before starting the game",
+  "before-launch": "Before starting the game",
+  live_commit: "Automatic backup",
+  "live-commit": "Automatic backup",
+  after_clean_exit: "After closing the game",
+  "after-clean-exit": "After closing the game",
+  manual: "Manual backup",
+  Manual: "Manual backup",
+  before_import: "Before importing saves",
+  "pre-import": "Before importing saves",
+  profile_switch: "Before switching profiles",
+  "pre-profile-switch": "Before switching profiles",
+  before_restore: "Before restoring saves",
+  "pre-restore": "Before restoring saves",
 };
 
 export function triggerLabel(trigger: string, uiT?: UiTranslateFn): string {
@@ -309,13 +324,21 @@ export function SnapshotsPanel() {
   const { uiT } = ctx;
   const [busyId, setBusyId] = useState<string | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<SnapshotInfo | null>(null);
-  const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
+  const [verifyMsg, setVerifyMsg] = useState<{ ok: boolean; message: string } | null>(null);
+
+  useEffect(() => {
+    setVerifyMsg(null);
+  }, [ctx.state?.activeProfile]);
 
   const manual = async () => {
     setBusyId("manual");
     try {
-      const s = await ipc.createManualSnapshot("Manual");
-      if (s) ctx.notify(uiT("saves.snapshotCreated", { id: s.id }));
+      const s = await ipc.createManualSnapshot(null);
+      if (s) {
+        ctx.notify(uiT("saves.snapshotCreated", { id: s.id }));
+      } else {
+        ctx.notify(uiT("saves.noSavesToBackup"));
+      }
       await ctx.refreshSaves();
     } catch (e) {
       ctx.notify(uiT("saves.manualSnapshotFailed", { error: errText(e) }));
@@ -328,18 +351,22 @@ export function SnapshotsPanel() {
     setBusyId(s.id);
     try {
       const r = await ipc.verifySnapshot(s.id);
-      setVerifyMsg(
-        r.ok
+      setVerifyMsg({
+        ok: r.ok,
+        message: r.ok
           ? uiT("saves.verifyOk", { id: s.id, files: r.checkedFiles })
           : uiT("saves.verifyFail", {
               id: s.id,
               missing: r.missingFiles.join(", "),
               mismatched: r.mismatchedFiles.join(", "),
               unexpected: r.unexpectedFiles.join(", "),
-            })
-      );
+            }),
+      });
     } catch (e) {
-      setVerifyMsg(uiT("saves.verifyFailed", { id: s.id, error: errText(e) }));
+      setVerifyMsg({
+        ok: false,
+        message: uiT("saves.verifyFailed", { id: s.id, error: errText(e) }),
+      });
     } finally {
       setBusyId(null);
     }
@@ -349,6 +376,7 @@ export function SnapshotsPanel() {
     if (!restoreTarget) return;
     const target = restoreTarget;
     setRestoreTarget(null);
+    setVerifyMsg(null);
     setBusyId(target.id);
     try {
       const r = await ipc.restoreSnapshot(target.id);
@@ -389,8 +417,16 @@ export function SnapshotsPanel() {
         }
       >
         {verifyMsg && (
-          <p className="text-sm mb-3 flex gap-2 items-start" style={{ color: "var(--text-muted)" }}>
-            <ShieldCheck size={16} className="flex-none mt-0.5" /> {verifyMsg}
+          <p
+            className="text-sm mb-3 flex gap-2 items-start"
+            style={{ color: verifyMsg.ok ? "var(--ok)" : "var(--danger)" }}
+          >
+            {verifyMsg.ok ? (
+              <ShieldCheck size={16} className="flex-none mt-0.5" />
+            ) : (
+              <ShieldAlert size={16} className="flex-none mt-0.5" />
+            )}
+            <span>{verifyMsg.message}</span>
           </p>
         )}
         {ctx.snapshots.length === 0 ? (
@@ -432,11 +468,11 @@ export function SnapshotsPanel() {
                   </button>
                   <button
                     type="button"
-                    className="l-btn l-btn-danger"
+                    className="l-btn"
                     disabled={ctx.disabled || busyId !== null}
                     onClick={() => setRestoreTarget(s)}
                   >
-                    <Trash2 size={14} /> {uiT("saves.restoreBtn")}
+                    <RotateCcw size={14} /> {uiT("saves.restoreBtn")}
                   </button>
                 </div>
               </li>

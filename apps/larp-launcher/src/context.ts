@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { ExtrasStatus } from "./lib/bootstrapHydration";
+import type { ExtrasStatus, SavesSection } from "./lib/bootstrapHydration";
 import type { UiLocaleTag, UiTranslateFn } from "./lib/i18n";
 import type {
   AllSettingsSnapshot,
@@ -33,6 +33,13 @@ export interface PresetModalState {
   rows: PresetDiffRow[];
 }
 
+export interface JumpRequest {
+  key: string;
+  page: PageId;
+  kind: "setting" | "start" | "control";
+  seq: number;
+}
+
 export interface LauncherContextValue {
   page: PageId;
   setPage: (p: PageId) => void;
@@ -45,6 +52,7 @@ export interface LauncherContextValue {
   running: boolean;
   warmProgress: WarmProgressPayload | null;
   warming: boolean;
+  starting: boolean;
   loading: boolean;
   extrasStatus: ExtrasStatus;
   extrasLoading: boolean;
@@ -83,6 +91,7 @@ export interface LauncherContextValue {
 
   recommendedRows: PresetDiffRow[];
   recommendedMap: Record<string, string>;
+  refreshRecommended: () => Promise<void>;
   applyRecommendedKey: (key: string) => Promise<void>;
 
   presetModal: PresetModalState | null;
@@ -93,6 +102,7 @@ export interface LauncherContextValue {
   slots: SaveSlotInfo[];
   profiles: PlayerProfileInfo[];
   snapshots: SnapshotInfo[];
+  savesErrors: Partial<Record<SavesSection, string>>;
   refreshSaves: () => Promise<void>;
   setSlots: (s: SaveSlotInfo[]) => void;
   setProfiles: (p: PlayerProfileInfo[]) => void;
@@ -101,12 +111,14 @@ export interface LauncherContextValue {
   cacheInfo: CacheInfo | null;
   refreshCache: () => Promise<void>;
   sdkScan: SdkScanResult | null;
-  refreshSdk: () => Promise<void>;
+  refreshSdk: () => Promise<boolean>;
 
   highlightKey: string | null;
+  jumpRequest: JumpRequest | null;
+  clearJumpRequest: () => void;
   jumpTo: (key: string, page: PageId, kind: "setting" | "start" | "control") => void;
 
-  startGame: (mode: LaunchMode) => Promise<void>;
+  startGame: (mode: LaunchMode) => Promise<boolean>;
   stopGame: () => Promise<void>;
   startWarm: (shadersOnly?: boolean, jobs?: number) => Promise<void>;
   stopWarm: () => Promise<void>;

@@ -264,7 +264,8 @@ export default function DoctorPage() {
             disabled={ctx.disabled}
             onClick={() =>
               void diag(uiT("doctor.diagProfileLabel"), async () => {
-                await ctx.startGame("cardTimes");
+                const ok = await ctx.startGame("cardTimes");
+                if (!ok) throw new Error("launch failed");
                 return uiT("doctor.diagProfileLaunched");
               })
             }
@@ -273,25 +274,12 @@ export default function DoctorPage() {
           </button>
           <button
             type="button"
-            className="l-btn l-btn-primary"
-            onClick={() => void copyTesterReport()}
-          >
-            <Copy size={14} /> {uiT("doctor.copyTesterReport")}
-          </button>
-          <button
-            type="button"
-            className="l-btn l-btn-primary"
-            onClick={() => void exportTesterBundle()}
-          >
-            <Package size={14} /> {uiT("doctor.exportTesterBundle")}
-          </button>
-          <button
-            type="button"
             className="l-btn"
             disabled={ctx.disabled}
             onClick={() =>
               void diag(uiT("doctor.diagDredLabel"), async () => {
-                await ctx.startGame("debugDred30s");
+                const ok = await ctx.startGame("debugDred30s");
+                if (!ok) throw new Error("launch failed");
                 return uiT("doctor.diagDredLaunched");
               })
             }
@@ -300,22 +288,8 @@ export default function DoctorPage() {
           </button>
           <button
             type="button"
-            className="l-btn l-btn-primary"
-            onClick={() => void copyTesterReport()}
-          >
-            <Copy size={14} /> {uiT("doctor.copyTesterReport")}
-          </button>
-          <button
-            type="button"
-            className="l-btn l-btn-primary"
-            onClick={() => void exportTesterBundle()}
-          >
-            <Package size={14} /> {uiT("doctor.exportTesterBundle")}
-          </button>
-          <button
-            type="button"
             className="l-btn"
-            disabled={ctx.disabled}
+            disabled={ctx.warming || ctx.starting || !ctx.resolved?.presentmonExe}
             onClick={() =>
               void diag("PresentMon", async () => {
                 const r = await ipc.startPresentmonCapture();

@@ -80,10 +80,13 @@ export function formatExtrasStatusMessage(
   return translate ? translate("hydration.checkingMany", { head, last }) : `Checking ${head} & ${last}…`;
 }
 
+export type SavesSection = "slots" | "profiles" | "snapshots";
+
 export interface SavesPartial<TSlots, TProfiles, TSnaps> {
   slots?: TSlots;
   profiles?: TProfiles;
   snapshots?: TSnaps;
+  errors?: Partial<Record<SavesSection, string>>;
 }
 
 export interface HydrationDeps<
@@ -143,7 +146,7 @@ export interface BootstrapHydrator {
   refreshRecommended: () => Promise<void>;
   refreshSaves: () => Promise<void>;
   refreshCache: () => Promise<void>;
-  refreshSdk: () => Promise<void>;
+  refreshSdk: () => Promise<boolean>;
   refreshHardware: () => Promise<void>;
   refreshAssets: () => Promise<void>;
   waitForBackground: () => Promise<void>;
@@ -204,21 +207,31 @@ export function createBootstrapHydrator<
     ]);
     if (!isProbeCurrent("saves", gen)) return;
     const partial: SavesPartial<TSlots, TProfiles, TSnaps> = {};
-    let anyOk = false;
+    const errors: Partial<Record<SavesSection, string>> = {};
+    let allOk = true;
+    const reasonText = (r: unknown): string =>
+      r instanceof Error ? r.message : typeof r === "string" ? r : String(r);
     if (s.status === "fulfilled") {
       partial.slots = s.value;
-      anyOk = true;
+    } else {
+      allOk = false;
+      errors.slots = reasonText(s.reason);
     }
     if (p.status === "fulfilled") {
       partial.profiles = p.value;
-      anyOk = true;
+    } else {
+      allOk = false;
+      errors.profiles = reasonText(p.reason);
     }
     if (sn.status === "fulfilled") {
       partial.snapshots = sn.value;
-      anyOk = true;
+    } else {
+      allOk = false;
+      errors.snapshots = reasonText(sn.reason);
     }
-    if (anyOk) callbacks.onSaves(partial);
-    callbacks.onProbeState("saves", anyOk ? "ready" : "error");
+    if (!allOk) partial.errors = errors;
+    callbacks.onSaves(partial);
+    callbacks.onProbeState("saves", allOk ? "ready" : "error");
   };
 
   const refreshCache = async (): Promise<void> => {
@@ -237,19 +250,21 @@ export function createBootstrapHydrator<
     }
   };
 
-  const refreshSdk = async (): Promise<void> => {
-    if (disposed) return;
+  const refreshSdk = async (): Promise<boolean> => {
+    if (disposed) return false;
     const gen = ++probeGen.sdk;
     callbacks.onProbeState("sdk", "loading");
     try {
       const scan = await deps.sdkScan();
-      if (!isProbeCurrent("sdk", gen)) return;
+      if (!isProbeCurrent("sdk", gen)) return false;
       callbacks.onSdk(scan);
       callbacks.onProbeState("sdk", "ready");
+      return true;
     } catch {
       if (isProbeCurrent("sdk", gen)) {
         callbacks.onProbeState("sdk", "error");
       }
+      return false;
     }
   };
 

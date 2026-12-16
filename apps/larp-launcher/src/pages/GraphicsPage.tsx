@@ -1,11 +1,11 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { save as saveDialog, open } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, CheckCircle2, Download, FolderOpen, RotateCcw, Upload, X } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type PresetId, type SettingDto, type StartDto } from "../ipc-contract";
 import { computeResReadout, errText, humanizeKey } from "../lib/format";
 import type { UiKey } from "../lib/i18n";
-import { Card, RowShell, SegmentedControl, SettingControl, StartControl, StreamBudgetControl } from "../components/ui";
+import { Card, Modal, RowShell, SegmentedControl, SettingControl, StartControl, StreamBudgetControl } from "../components/ui";
 
 const DEAD_START_KEYS = new Set(["panel_shown", "graphics_preset"]);
 
@@ -135,6 +135,9 @@ export default function GraphicsPage() {
   const [untestedTab, setUntestedTab] = useState(0);
   const [showUnused, setShowUnused] = useState(false);
   const [extrasOpen, setExtrasOpen] = useState(false);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetIncludeOther, setResetIncludeOther] = useState(false);
+  const [resetIncludeUntested, setResetIncludeUntested] = useState(false);
 
   const presets = useMemo(() => {
     const qpMap = new Map(
@@ -190,6 +193,43 @@ export default function GraphicsPage() {
     (s) => s.page === "untested" && !s.noReader
   );
   const untestedForTab = untested.filter((s) => (s.untestedTab ?? 0) === untestedTab);
+
+  useEffect(() => {
+    const req = ctx.jumpRequest;
+    if (!req || req.page !== "graphics") return;
+
+    const isExtra =
+      pictureExtras.some((s) => s.key === req.key) ||
+      startExtras.some((s) => s.key === req.key);
+    if (isExtra && !extrasOpen) {
+      setExtrasOpen(true);
+      return;
+    }
+
+    const untestedHit = untested.find((s) => s.key === req.key);
+    if (untestedHit) {
+      const targetTab = untestedHit.untestedTab ?? 0;
+      if (!untestedOpen || untestedTab !== targetTab) {
+        if (!untestedOpen) setUntestedOpen(true);
+        if (untestedTab !== targetTab) setUntestedTab(targetTab);
+        return;
+      }
+    }
+
+    const raf = window.requestAnimationFrame(() => {
+      const prefix = req.kind === "setting" ? "setting-" : req.kind === "start" ? "start-" : "control-";
+      const el =
+        document.getElementById(`${prefix}${req.key}`) ??
+        document.getElementById(`setting-${req.key}`) ??
+        document.getElementById(`start-${req.key}`) ??
+        document.getElementById(`control-${req.key}`);
+      el?.scrollIntoView({ block: "center", behavior: "auto" });
+      el?.classList.add("l-flash");
+      window.setTimeout(() => el?.classList.remove("l-flash"), 1800);
+      ctx.clearJumpRequest();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [ctx, extrasOpen, pictureExtras, startExtras, untested, untestedOpen, untestedTab]);
 
   const modifiedKeys = useMemo(() => {
     if (!ctx.schema || !ctx.snap) return new Set<string>();
@@ -310,14 +350,56 @@ export default function GraphicsPage() {
     }
   };
 
-  const resetAll = async () => {
+  const openResetModal = () => {
+    setResetIncludeOther(false);
+    setResetIncludeUntested(false);
+    setResetModalOpen(true);
+  };
+
+  const confirmResetAll = async () => {
     if (!ctx.schema) return;
     const settingsPatch: Record<string, string> = {};
-    ctx.schema.settings.forEach((s) => {
-      if (!s.noReader) settingsPatch[s.key] = "default";
+    const menuPatch: Record<string, string> = {};
+    const controlsPatch: Record<string, string> = {};
+    const layerPatch: Record<string, string> = {};
+
+    CATEGORIES.forEach((c) => {
+      (c.settings ?? []).forEach((k) => {
+        const s = settingByKey.get(k);
+        if (s && !s.noReader) settingsPatch[k] = "default";
+      });
+      (c.starts ?? []).forEach((k) => {
+        const s = startByKey.get(k);
+        if (!s) return;
+        if (s.store === "menu") menuPatch[k] = s.defaultValue;
+        else controlsPatch[k] = s.defaultValue;
+      });
+      if (c.layer) {
+        (ctx.schema?.layerKeys ?? []).forEach((k) => {
+          layerPatch[k] = "";
+        });
+      }
     });
+
+    if (resetIncludeOther) {
+      pictureExtras.forEach((s) => {
+        settingsPatch[s.key] = "default";
+      });
+      startExtras.forEach((s) => {
+        if (s.store === "menu") menuPatch[s.key] = s.defaultValue;
+        else controlsPatch[s.key] = s.defaultValue;
+      });
+    }
+
+    if (resetIncludeUntested) {
+      untested.forEach((s) => {
+        settingsPatch[s.key] = "default";
+      });
+    }
+
     try {
-      await ctx.patch({ settings: settingsPatch });
+      await ctx.patch({ settings: settingsPatch, menu: menuPatch, controls: controlsPatch, layer: layerPatch });
+      setResetModalOpen(false);
       ctx.notify(uiT("graphics.resetAllDone"));
     } catch (e) {
       ctx.notify(uiT("graphics.resetFailed", { error: errText(e) }));
@@ -354,7 +436,7 @@ export default function GraphicsPage() {
           <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void importIni()}>
             <Upload size={14} /> {uiT("graphics.importIni")}
           </button>
-          <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void resetAll()}>
+          <button type="button" className="l-btn" disabled={ctx.disabled} onClick={openResetModal}>
             <RotateCcw size={14} /> {uiT("graphics.resetAll")}
           </button>
         </div>
@@ -592,6 +674,44 @@ export default function GraphicsPage() {
           </div>
         )}
       </section>
+
+      {resetModalOpen && (
+        <Modal title={uiT("graphics.resetModalTitle")} onClose={() => setResetModalOpen(false)}>
+          <p className="text-sm leading-relaxed">{uiT("graphics.resetModalBody")}</p>
+          {(pictureExtras.length + startExtras.length > 0 || untested.length > 0) && (
+            <div className="flex flex-col gap-2 mt-4">
+              {pictureExtras.length + startExtras.length > 0 && (
+                <label className="flex items-center gap-2 text-sm cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={resetIncludeOther}
+                    onChange={(e) => setResetIncludeOther(e.target.checked)}
+                  />
+                  <span>{uiT("graphics.resetIncludeOther", { count: pictureExtras.length + startExtras.length })}</span>
+                </label>
+              )}
+              {untested.length > 0 && (
+                <label className="flex items-center gap-2 text-sm cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={resetIncludeUntested}
+                    onChange={(e) => setResetIncludeUntested(e.target.checked)}
+                  />
+                  <span>{uiT("graphics.resetIncludeUntested", { count: untested.length })}</span>
+                </label>
+              )}
+            </div>
+          )}
+          <div className="flex gap-2 justify-end mt-5">
+            <button type="button" className="l-btn" onClick={() => setResetModalOpen(false)}>
+              {uiT("common.cancel")}
+            </button>
+            <button type="button" className="l-btn l-btn-danger" disabled={ctx.disabled} onClick={() => void confirmResetAll()}>
+              {uiT("graphics.resetConfirmBtn")}
+            </button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

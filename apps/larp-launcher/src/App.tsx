@@ -44,6 +44,7 @@ import brandIcon from "./assets/brand-icon.png";
 import {
   LauncherContext,
   PAGE_ORDER,
+  type JumpRequest,
   type LauncherContextValue,
   type PageId,
   type PresetModalState,
@@ -58,6 +59,7 @@ import {
   isAnyExtrasLoading,
   type BootstrapHydrator,
   type ExtrasStatus,
+  type SavesSection,
 } from "./lib/bootstrapHydration";
 import { Card, Modal } from "./components/ui";
 import PlayPage from "./pages/PlayPage";
@@ -212,19 +214,25 @@ export default function App() {
   const [slots, setSlots] = useState<SaveSlotInfo[]>([]);
   const [profiles, setProfiles] = useState<PlayerProfileInfo[]>([]);
   const [snapshots, setSnapshots] = useState<SnapshotInfo[]>([]);
+  const [savesErrors, setSavesErrors] = useState<Partial<Record<SavesSection, string>>>({});
+  const prevDataDirRef = useRef<string | null>(null);
   const [cacheInfo, setCacheInfo] = useState<CacheInfo | null>(null);
   const [sdkScan, setSdkScan] = useState<SdkScanResult | null>(null);
   const [hardware, setHardware] = useState<HardwareInfo | null>(null);
   const [recommendedRows, setRecommendedRows] = useState<PresetDiffRow[]>([]);
   const [highlightKey, setHighlightKey] = useState<string | null>(null);
+  const [jumpRequest, setJumpRequest] = useState<JumpRequest | null>(null);
+  const jumpSeqRef = useRef(0);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
 
   const running = gameStatus.running;
   const warming = Boolean(warmProgress?.running);
-  const disabled = running || warming;
+  const disabled = running || warming || starting;
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -262,6 +270,14 @@ export default function App() {
   );
 
   const applyBootstrap = useCallback((b: BootstrapPayload) => {
+    const nextDataDir = b.resolvedPaths?.dataDir ?? null;
+    if (prevDataDirRef.current !== null && prevDataDirRef.current !== nextDataDir) {
+      setSlots([]);
+      setProfiles([]);
+      setSnapshots([]);
+      setSavesErrors({});
+    }
+    prevDataDirRef.current = nextDataDir;
     setBootstrap(b);
     setGameStatus(b.gameStatus);
     const th = normalizeTheme(b.state.ui.theme);
@@ -301,6 +317,11 @@ export default function App() {
           if (partial.slots !== undefined) setSlots(partial.slots);
           if (partial.profiles !== undefined) setProfiles(partial.profiles);
           if (partial.snapshots !== undefined) setSnapshots(partial.snapshots);
+          setSavesErrors(partial.errors ?? {});
+          if (partial.errors && Object.keys(partial.errors).length > 0) {
+            const sections = Object.keys(partial.errors).join(", ");
+            notify(uiTRef.current("saves.partialLoadError", { sections }));
+          }
         },
         onCache: setCacheInfo,
         onSdk: setSdkScan,
@@ -696,16 +717,24 @@ export default function App() {
   }, [presetModal, notify, refreshRecommended, refreshBootstrap]);
 
   const startGame = useCallback(
-    async (mode: LaunchMode) => {
+    async (mode: LaunchMode): Promise<boolean> => {
+      if (startingRef.current || running || warming) return false;
+      startingRef.current = true;
+      setStarting(true);
       try {
         const s = await ipc.startGame(mode);
         setGameStatus(s);
         notify(s.message || uiTRef.current("toast.gameStarting"));
+        return true;
       } catch (e) {
         notify(uiTRef.current("toast.launchFailed", { error: errText(e) }));
+        return false;
+      } finally {
+        startingRef.current = false;
+        setStarting(false);
       }
     },
-    [notify]
+    [running, warming, notify]
   );
 
   const stopGame = useCallback(async () => {
@@ -724,6 +753,9 @@ export default function App() {
 
   const startWarm = useCallback(
     async (shadersOnly?: boolean, jobs?: number) => {
+      if (startingRef.current || running || warming) return;
+      startingRef.current = true;
+      setStarting(true);
       if (warmDismissTimer.current) {
         window.clearTimeout(warmDismissTimer.current);
         warmDismissTimer.current = null;
@@ -733,9 +765,12 @@ export default function App() {
         setWarmProgress(initial);
       } catch (e) {
         notify(uiTRef.current("toast.warmStartFailed", { error: errText(e) }));
+      } finally {
+        startingRef.current = false;
+        setStarting(false);
       }
     },
-    [notify]
+    [running, warming, notify]
   );
 
   const stopWarm = useCallback(async () => {
@@ -757,6 +792,14 @@ export default function App() {
 
   const applySavePaths = useCallback(
     (r: { state: BootstrapPayload["state"]; resolvedPaths: BootstrapPayload["resolvedPaths"] }) => {
+      const nextDataDir = r.resolvedPaths?.dataDir ?? null;
+      if (prevDataDirRef.current !== nextDataDir) {
+        setSlots([]);
+        setProfiles([]);
+        setSnapshots([]);
+        setSavesErrors({});
+      }
+      prevDataDirRef.current = nextDataDir;
       setBootstrap((b) => (b ? { ...b, state: r.state, resolvedPaths: r.resolvedPaths } : b));
       void (async () => {
         try {
@@ -779,26 +822,36 @@ export default function App() {
     [applySavePaths]
   );
 
+  const clearJumpRequest = useCallback(() => setJumpRequest(null), []);
+
   const jumpTo = useCallback(
     (key: string, targetPage: PageId, kind: "setting" | "start" | "control") => {
       setHighlightKey(key);
+      setJumpRequest({ key, page: targetPage, kind, seq: ++jumpSeqRef.current });
       setPage(targetPage);
       setSearchOpen(false);
       setSearchQuery("");
-      window.setTimeout(() => {
-        const prefix = kind === "setting" ? "setting-" : kind === "start" ? "start-" : "control-";
-        const el =
-          document.getElementById(`${prefix}${key}`) ??
-          document.getElementById(`setting-${key}`) ??
-          document.getElementById(`start-${key}`) ??
-          document.getElementById(`control-${key}`);
-        el?.scrollIntoView({ block: "center", behavior: "auto" });
-        el?.classList.add("l-flash");
-        window.setTimeout(() => el?.classList.remove("l-flash"), 1800);
-      }, 80);
     },
     []
   );
+
+  useEffect(() => {
+    if (!jumpRequest || jumpRequest.page === "graphics" || page !== jumpRequest.page) return;
+    const { key, kind } = jumpRequest;
+    const raf = window.requestAnimationFrame(() => {
+      const prefix = kind === "setting" ? "setting-" : kind === "start" ? "start-" : "control-";
+      const el =
+        document.getElementById(`${prefix}${key}`) ??
+        document.getElementById(`setting-${key}`) ??
+        document.getElementById(`start-${key}`) ??
+        document.getElementById(`control-${key}`);
+      el?.scrollIntoView({ block: "center", behavior: "auto" });
+      el?.classList.add("l-flash");
+      window.setTimeout(() => el?.classList.remove("l-flash"), 1800);
+      setJumpRequest((cur) => (cur?.seq === jumpRequest.seq ? null : cur));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [jumpRequest, page]);
 
   // Search index: 115 settings + 26 starts
   const searchResults = useMemo(() => {
@@ -918,6 +971,7 @@ export default function App() {
     running,
     warmProgress,
     warming,
+    starting,
     loading,
     extrasStatus,
     extrasLoading,
@@ -953,6 +1007,7 @@ export default function App() {
     isModified,
     recommendedRows,
     recommendedMap,
+    refreshRecommended,
     applyRecommendedKey,
     presetModal,
     openPreset,
@@ -961,6 +1016,7 @@ export default function App() {
     slots,
     profiles,
     snapshots,
+    savesErrors,
     refreshSaves,
     setSlots,
     setProfiles,
@@ -970,6 +1026,8 @@ export default function App() {
     sdkScan,
     refreshSdk,
     highlightKey,
+    jumpRequest,
+    clearJumpRequest,
     jumpTo,
     startGame,
     stopGame,
@@ -1155,7 +1213,7 @@ export default function App() {
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
           {/* Top bar: single non-wrapping row at 1160px */}
           <header
-            className="flex items-center gap-2 px-3 py-2 flex-none flex-nowrap overflow-x-auto"
+            className="flex items-center gap-2 px-3 py-2 flex-none flex-nowrap relative z-30"
             style={{ background: "var(--bg-sidebar)", borderBottom: "var(--border-width) solid var(--border)" }}
           >
             <div className="relative flex-1 min-w-[155px] max-w-[300px]">
@@ -1209,75 +1267,77 @@ export default function App() {
               )}
             </div>
 
-            <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
-              <span className="hidden xl:inline">{uiT("shell.themeLabel")}</span>
-              <select
-                className="l-select !py-1 !min-h-[30px] text-xs w-[156px]"
-                value={theme}
-                aria-label={uiT("shell.themeLabel")}
-                title={theme === "auto" && resolvedTheme.gpuName ? uiT("shell.themeAutoTitle", { gpu: resolvedTheme.gpuName }) : uiT("shell.themeLabel")}
-                onChange={(e) => setTheme(e.target.value)}
-              >
-                {THEMES.map((th) => (
-                  <option key={th.id} value={th.id}>
-                    {th.id === "auto"
-                      ? resolvedTheme.gpuName
-                        ? uiT("theme.autoWithGpu", { gpu: resolvedTheme.gpuName })
-                        : uiT(th.labelKey)
-                      : uiT(th.labelKey)}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <div className="l-seg flex-none" role="group" aria-label={uiT("shell.fontAria")} title={uiT("shell.fontTitle")}>
-              {FONTS.map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  className={`l-seg-btn !px-2 !py-0.5 !min-h-[24px] text-[11px] ${font === f.id ? "l-seg-btn-active" : ""}`}
-                  aria-pressed={font === f.id}
-                  onClick={() => setFont(f.id)}
+            <div className="flex items-center gap-2 flex-nowrap overflow-x-auto min-w-0 ml-auto">
+              <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+                <span className="hidden xl:inline">{uiT("shell.themeLabel")}</span>
+                <select
+                  className="l-select !py-1 !min-h-[30px] text-xs w-[156px]"
+                  value={theme}
+                  aria-label={uiT("shell.themeLabel")}
+                  title={theme === "auto" && resolvedTheme.gpuName ? uiT("shell.themeAutoTitle", { gpu: resolvedTheme.gpuName }) : uiT("shell.themeLabel")}
+                  onChange={(e) => setTheme(e.target.value)}
                 >
-                  {f.label}
-                </button>
-              ))}
+                  {THEMES.map((th) => (
+                    <option key={th.id} value={th.id}>
+                      {th.id === "auto"
+                        ? resolvedTheme.gpuName
+                          ? uiT("theme.autoWithGpu", { gpu: resolvedTheme.gpuName })
+                          : uiT(th.labelKey)
+                        : uiT(th.labelKey)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="l-seg flex-none" role="group" aria-label={uiT("shell.fontAria")} title={uiT("shell.fontTitle")}>
+                {FONTS.map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    className={`l-seg-btn !px-2 !py-0.5 !min-h-[24px] text-[11px] ${font === f.id ? "l-seg-btn-active" : ""}`}
+                    aria-pressed={font === f.id}
+                    onClick={() => setFont(f.id)}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+                <span>{uiT("shell.scaleLabel")}</span>
+                <select
+                  className="l-select !py-1 !min-h-[30px] text-xs w-[76px] tnum"
+                  value={uiScale}
+                  aria-label={uiT("shell.scaleAria")}
+                  title={uiT("shell.scaleTitle")}
+                  onChange={(e) => setUiScale(Number(e.target.value))}
+                >
+                  {SCALE_OPTIONS.map((pct) => (
+                    <option key={pct} value={pct}>
+                      {pct}%
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+                <span className="hidden xl:inline">{uiT("shell.langLabel")}</span>
+                <select
+                  className="l-select !py-1 !min-h-[30px] text-xs w-[116px]"
+                  value={locale}
+                  aria-label={uiT("shell.langAria")}
+                  title={uiT("shell.langTitle")}
+                  onChange={(e) => setLocale(e.target.value)}
+                >
+                  <option value="auto">{uiT("common.auto")}</option>
+                  {(schema?.locales ?? []).map((l) => (
+                    <option key={l.tag} value={l.tag}>
+                      {l.name} ({l.tag})
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
-
-            <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
-              <span>{uiT("shell.scaleLabel")}</span>
-              <select
-                className="l-select !py-1 !min-h-[30px] text-xs w-[76px] tnum"
-                value={uiScale}
-                aria-label={uiT("shell.scaleAria")}
-                title={uiT("shell.scaleTitle")}
-                onChange={(e) => setUiScale(Number(e.target.value))}
-              >
-                {SCALE_OPTIONS.map((pct) => (
-                  <option key={pct} value={pct}>
-                    {pct}%
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
-              <span className="hidden xl:inline">{uiT("shell.langLabel")}</span>
-              <select
-                className="l-select !py-1 !min-h-[30px] text-xs w-[116px]"
-                value={locale}
-                aria-label={uiT("shell.langAria")}
-                title={uiT("shell.langTitle")}
-                onChange={(e) => setLocale(e.target.value)}
-              >
-                <option value="auto">{uiT("common.auto")}</option>
-                {(schema?.locales ?? []).map((l) => (
-                  <option key={l.tag} value={l.tag}>
-                    {l.name} ({l.tag})
-                  </option>
-                ))}
-              </select>
-            </label>
           </header>
 
           {/* D4 read-only lock banner */}
