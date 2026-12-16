@@ -200,6 +200,35 @@ uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 20
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
+#ifdef LARP_COMMITTED_GUARD
+// Match `INTEL_TABLE_ATOMICS` (`crates/larp-shader/src/emit/lower.rs`): Intel Xe2 silently drops
+// raw `RWByteAddressBuffer` atomics on typed `R32_UINT`/`R32_SINT` buffer UAVs for bins >= 64.
+ByteAddressBuffer view_strides : register(t255, space1);
+RWBuffer<uint> heap_uav_uint(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
+RWBuffer<int> heap_uav_int(uint i) { RWBuffer<int> r = ResourceDescriptorHeap[i]; return r; }
+void intel_table_atomic_add(uint slot, uint shift, uint byte_off, uint addend, out uint prev)
+{
+    uint off = shifted_by(shift, byte_off);
+    uint word = view_strides.Load<uint>(min(slot, 2097151u) * 4);
+    if ((word & 0x80000000u) != 0u && (word & 0x3fffffffu) == 4u)
+    {
+        if ((word & 0x40000000u) != 0u)
+        {
+            int p;
+            InterlockedAdd(heap_uav_int(slot)[off >> 2u], asint(addend), p);
+            prev = asuint(p);
+        }
+        else
+        {
+            InterlockedAdd(heap_uav_uint(slot)[off >> 2u], addend, prev);
+        }
+    }
+    else
+    {
+        heap_uav_raw(slot).InterlockedAdd(off, addend, prev);
+    }
+}
+#endif
 
 cbuffer _65_67 : register(b0, space0)
 {
@@ -12025,9 +12054,14 @@ void comp_main()
                     uint _29492;
                     uint tl_171_352 = _50.Load<uint>(((((_171 + 352u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_171_352 = min(tl_171_352, NULL_SLOT);
+#ifdef LARP_COMMITTED_GUARD
+                    uint sh_171_352 = view_shifts.Load<uint>(min(s_171_352, 2097151u) * 4);
+                    intel_table_atomic_add(s_171_352, sh_171_352, (min((_29462 * 4u), 2147483584u) >> 2u) * 4 + 0, _29469, _29492);
+#else
                     RWByteAddressBuffer h_uav_raw_171_352 = heap_uav_raw(s_171_352);
                     uint sh_171_352 = view_shifts.Load<uint>(min(s_171_352, 2097151u) * 4);
                     h_uav_raw_171_352.InterlockedAdd(shifted_by(sh_171_352, (min((_29462 * 4u), 2147483584u) >> 2u) * 4 + 0), _29469, _29492);
+#endif
                 }
             }
             _29460 = 1u ^ uint(_29464);
@@ -12069,9 +12103,14 @@ void comp_main()
                     uint _29542;
                     uint tl_171_480 = _50.Load<uint>(((((_171 + 480u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_171_480 = min(tl_171_480, NULL_SLOT);
+#ifdef LARP_COMMITTED_GUARD
+                    uint sh_171_480 = view_shifts.Load<uint>(min(s_171_480, 2097151u) * 4);
+                    intel_table_atomic_add(s_171_480, sh_171_480, (min((_29512 * 4u), 2147483584u) >> 2u) * 4 + 0, _29519, _29542);
+#else
                     RWByteAddressBuffer h_uav_raw_171_480 = heap_uav_raw(s_171_480);
                     uint sh_171_480 = view_shifts.Load<uint>(min(s_171_480, 2097151u) * 4);
                     h_uav_raw_171_480.InterlockedAdd(shifted_by(sh_171_480, (min((_29512 * 4u), 2147483584u) >> 2u) * 4 + 0), _29519, _29542);
+#endif
                 }
             }
             _29510 = 1u ^ uint(_29514);
