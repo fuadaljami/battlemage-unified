@@ -47,6 +47,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::make::{Stage, blob_state, stage};
 use windows::Win32::Graphics::Direct3D12::*;
 
 #[cfg(test)]
@@ -177,8 +178,14 @@ impl Store {
         Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<[u8]>>> {
+        let _lock = stage(Stage::PendingLock);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+        let _lookup = stage(Stage::Lookup);
+        if self.lock_pending().contains_key(name) {
             return true;
         }
         self.entries.as_ref().is_some_and(|dir| {
@@ -556,9 +563,15 @@ pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
 /// [`in_play`]: with its blob or compiled without one, and the time in the
 /// driver's creation call.
 fn note_in_play(from_blob: bool, driver: Duration) {
-    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
-        return;
+    if IN_PLAY_NOW.with(std::cell::Cell::get) {
+        count_creation(from_blob, driver);
+    } else {
+        super::make::worker_creation(from_blob, driver);
     }
+}
+
+// A worker's successful creation is consumed once by its first overlapping waiter.
+pub(super) fn count_creation(from_blob: bool, driver: Duration) {
     let counts = if from_blob {
         &COUNTS.in_play_from_blob
     } else {
@@ -579,7 +592,9 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+    let _lookup = stage(Stage::Lookup);
+    if let Some(blob) = store.lock_pending().get(name) {
+        blob_state("pending", None);
         return Found::Blob(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
@@ -590,11 +605,18 @@ fn read(store: &Store, name: &str) -> Found {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
+            let verify = stage(Stage::Verify);
             let whole = bytes.len() > HEADER
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            drop(verify);
+            if whole {
+                blob_state("disk", None);
+                Found::Blob(Arc::from(&bytes[HEADER..]))
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -651,7 +673,7 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
-    /// Creation by a title thread that waited for it ([`in_play`]): with its
+    /// Creation a title thread waited for, including workers: with its
     /// blob, and compiled without one.
     in_play_from_blob: Timed,
     in_play_compiled: Timed,
@@ -741,6 +763,7 @@ fn pipeline_in<T>(
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
+                let _cached = stage(Stage::Cached);
                 let _call = call("load", name);
                 create(Some(&blob))
             };
@@ -761,6 +784,7 @@ fn pipeline_in<T>(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    blob_state("refused", Some(e.code().0));
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -780,16 +804,19 @@ fn pipeline_in<T>(
             }
         }
         Found::Absent => {
+            blob_state("absent", None);
             COUNTS.absent.fetch_add(1, Relaxed);
             ("no blob".to_owned(), false)
         }
         Found::Damaged => {
+            blob_state("damaged", None);
             COUNTS.damaged.fetch_add(1, Relaxed);
             ("its blob damaged".to_owned(), true)
         }
     };
     let created = Instant::now();
     let pso = {
+        let _uncached = stage(Stage::Uncached);
         let _call = call("make", name);
         create(None)?
     };
@@ -805,6 +832,7 @@ fn pipeline_in<T>(
         )
     });
     let Some(store) = store else { return Ok(pso) };
+    let _persist = stage(Stage::Persist);
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     let blob = cached_blob(&pso);
@@ -822,6 +850,27 @@ fn pipeline_in<T>(
         }
     }
     Ok(pso)
+}
+
+#[cfg(test)]
+pub(super) fn simulate_creation(refuse: bool, delay: Duration) {
+    let store = Store::new(Path::new(""), Scope::NativeWindows(None), 1024);
+    keep(&store, "test", Arc::from([1u8]), false);
+    pipeline_in(
+        Some(&store),
+        "test",
+        "graphics",
+        |blob| {
+            std::thread::sleep(delay);
+            if refuse && blob.is_some() {
+                Err(windows::Win32::Foundation::E_FAIL.into())
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(Arc::from([2u8])),
+    )
+    .unwrap();
 }
 
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
@@ -848,7 +897,7 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = store.lock_pending();
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);

@@ -40,6 +40,210 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// Exclusive intervals on the maker thread. Nested stages (notably a quad
+/// translation initializing its base shader) suspend their parent.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(usize)]
+pub(super) enum Stage {
+    Other,
+    TranslateWait,
+    TranslateInit,
+    Desc,
+    Root,
+    PendingLock,
+    Lookup,
+    Verify,
+    Cached,
+    Uncached,
+    Persist,
+}
+
+use Stage::*;
+
+#[derive(Default)]
+struct Trace {
+    // Microseconds since maker start, low four bits reserved for stage.
+    // Overflow stays in the residual, never charged to a later stage.
+    ends: [u32; 32],
+    len: usize,
+    blob: Option<&'static str>,
+    refusal: Option<i32>,
+    creation: Option<(bool, Duration)>,
+}
+
+struct Recording {
+    start: Instant,
+    current: Stage,
+    trace: Trace,
+}
+
+thread_local! {
+    static RECORDING: std::cell::RefCell<Option<Recording>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Recording {
+    fn switch(&mut self, next: Stage) -> Stage {
+        let old = self.current;
+        if old != next {
+            self.close_interval();
+            self.current = next;
+        }
+        old
+    }
+
+    fn close_interval(&mut self) {
+        let t = &mut self.trace;
+        if t.len < t.ends.len() {
+            let us = self.start.elapsed().as_micros().min((u32::MAX >> 4) as u128) as u32;
+            if us > t.len.checked_sub(1).map_or(0, |i| t.ends[i] >> 4) {
+                t.ends[t.len] = (us << 4) | self.current as u32;
+                t.len += 1;
+            }
+        }
+    }
+}
+
+// get_or_init chose this thread. Reclassify the entire miss, including
+// OnceLock bookkeeping, before any nested translation can start.
+pub(super) fn translation_initializer() {
+    RECORDING.with_borrow_mut(|r| {
+        if let Some(r) = r {
+            r.current = TranslateInit;
+        }
+    });
+}
+
+pub(super) struct StageGuard(Option<Stage>);
+
+pub(super) fn stage(next: Stage) -> StageGuard {
+    StageGuard(RECORDING.with_borrow_mut(|r| r.as_mut().map(|r| r.switch(next))))
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0 {
+            RECORDING.with_borrow_mut(|r| {
+                if let Some(r) = r {
+                    r.switch(previous);
+                }
+            });
+        }
+    }
+}
+
+pub(super) fn blob_state(state: &'static str, refusal: Option<i32>) {
+    RECORDING.with_borrow_mut(|r| {
+        if let Some(r) = r {
+            r.trace.blob = Some(state);
+            r.trace.refusal = refusal;
+        }
+    });
+}
+
+pub(super) fn worker_creation(cached: bool, driver: Duration) {
+    RECORDING.with_borrow_mut(|r| {
+        if let Some(r) = r {
+            r.trace.creation = Some((cached, driver));
+        }
+    });
+}
+
+/// One slot per pipeline. Only queue transitions, publication and slow
+/// consumers touch it. A released warmup never publishes into its successor.
+#[derive(Default)]
+struct Attempt {
+    queued: Option<Instant>,
+    start: Option<Instant>,
+    worker: Option<usize>,
+    thread: u32,
+    id: u64,
+    boosted: Option<Instant>,
+    published: Option<Instant>,
+    budget_waited: bool,
+    trace: Trace,
+}
+
+impl Attempt {
+    fn begin(&mut self, worker: Option<usize>) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self = Self {
+            queued: self.queued,
+            budget_waited: self.budget_waited,
+            start: Some(Instant::now()),
+            worker,
+            thread: crate::host::thread_id(),
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            ..Self::default()
+        };
+    }
+
+    fn take_worker_creation(&mut self, since: Instant) -> Option<(bool, Duration)> {
+        let Some(published) = self.published else {
+            // A frame-budget waiter may leave before the worker even pops.
+            self.budget_waited = true;
+            return None;
+        };
+        if self.worker.is_some() && since < published {
+            self.trace.creation.take()
+        } else {
+            None
+        }
+    }
+
+    // Only the intersection with this wait contributes to its breakdown.
+    // Queue age and time to priority boost are independent context fields.
+    fn stages(&self, since: Instant, end: Instant) -> [u64; Persist as usize + 1] {
+        let start = self.start.unwrap_or(since);
+        let mut us = [0u64; Persist as usize + 1];
+        let mut prev = start;
+        for &entry in &self.trace.ends[..self.trace.len] {
+            let until = start + Duration::from_micros((entry >> 4) as u64);
+            us[(entry & 15) as usize] += until.min(end).duration_since(prev.max(since)).as_micros() as u64;
+            prev = until;
+        }
+        us
+    }
+
+    fn report(&self, p: &Pending, frame: u64, here: bool, since: Instant, end: Instant) {
+        let start = self.start.unwrap_or(since);
+        let published = self.published.unwrap_or(end);
+        let total = end.duration_since(since);
+        let queue = start.duration_since(self.queued.unwrap_or(start));
+        let blocked_queue = start.min(end).duration_since(since.max(self.queued.unwrap_or(start)));
+        let wake = end.duration_since(published.max(since));
+        let us = self.stages(since, end);
+        let covered = blocked_queue + wake + Duration::from_micros(us.iter().sum());
+        let kind = if p.base.is_some() {
+            "quad"
+        } else if p.computes() {
+            "compute"
+        } else if p.shaders.iter().any(|s| s.stage == "mesh") {
+            "mesh"
+        } else {
+            "graphics"
+        };
+        tracing::info!(
+            frame, pso = %p.key(), wait_us = total.as_micros() as u64,
+            attempt_id = self.id, maker_kind = if self.worker.is_some() { "worker" } else { "title_claimant" },
+            worker_or_thread_id = self.worker.unwrap_or(self.thread as usize),
+            pipeline_kind = kind, made_by_this_thread = here,
+            boosted = self.boosted.is_some(),
+            boost_wait_us = self.boosted.map(|b| b.min(end).duration_since(since).as_micros() as u64),
+            blob_state = self.trace.blob.unwrap_or("absent"),
+            refusal_hresult = self.trace.refusal.map(|hr| format!("0x{:08X}", hr as u32)),
+            queue_wait_us = queue.as_micros() as u64, blocked_queue_us = blocked_queue.as_micros() as u64,
+            translate_wait_us = us[TranslateWait as usize], translate_init_us = us[TranslateInit as usize],
+            desc_and_samplers_us = us[Desc as usize], root_sig_us = us[Root as usize],
+            pending_lock_us = us[PendingLock as usize], blob_lookup_read_us = us[Lookup as usize],
+            blob_verify_us = us[Verify as usize], driver_create_cached_us = us[Cached as usize],
+            driver_create_uncached_us = us[Uncached as usize], persist_get_blob_us = us[Persist as usize],
+            publish_wakeup_us = wake.as_micros() as u64, maker_other_us = us[Other as usize],
+            unattributed_or_sched_ms = total.saturating_sub(covered).as_secs_f64() * 1000.,
+            "pipeline: blocking PSO wait"
+        );
+    }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -49,6 +253,7 @@ pub(crate) struct Pending {
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
+    attempt: Mutex<Attempt>,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
@@ -82,7 +287,50 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+struct Restore(Option<Recording>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        RECORDING.set(self.0.take());
+    }
+}
+
 impl Pending {
+    fn record(&self) -> Restore {
+        let start = self.attempt().start.unwrap_or_else(Instant::now);
+        Restore(RECORDING.replace(Some(Recording {
+            start,
+            current: Other,
+            trace: Trace::default(),
+        })))
+    }
+
+    fn attempt(&self) -> std::sync::MutexGuard<'_, Attempt> {
+        self.attempt.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn count_worker(&self, since: Instant) {
+        if let Some((cached, driver)) = self.attempt().take_worker_creation(since) {
+            super::blobs::count_creation(cached, driver);
+        }
+    }
+
+    fn publish(&self, made: Option<HostPipeline>) {
+        let mut attempt = self.attempt();
+        if let Some(mut r) = RECORDING.take() {
+            r.close_interval();
+            attempt.trace = r.trace;
+        }
+        attempt.published = Some(Instant::now());
+        let _ = self.made.set(made);
+        if attempt.budget_waited
+            && attempt.worker.is_some()
+            && let Some((cached, driver)) = attempt.trace.creation.take()
+        {
+            super::blobs::count_creation(cached, driver);
+        }
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let described = graphics.as_deref().map(GraphicsState::describe);
         Self::new_described(shaders, graphics, described.as_deref().unwrap_or(""))
@@ -99,6 +347,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
+            attempt: Mutex::default(),
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
@@ -120,6 +369,7 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
+            attempt: Mutex::default(),
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
@@ -155,6 +405,7 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        let _restore = self.record();
         if self.made.get().is_some() {
             return;
         }
@@ -164,7 +415,7 @@ impl Pending {
         if is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)");
-            let _ = self.made.set(None);
+            self.publish(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -172,7 +423,7 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
+            self.publish(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -294,7 +545,7 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            self.publish(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             // On an Intel card under Windows the pipeline nobody took goes once the
@@ -1269,6 +1520,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    if !here {
+        p.count_worker(started);
+    }
+    if waited >= LONG_WAIT {
+        p.attempt().report(p, frame, here, started, started + waited);
+    }
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1498,6 +1755,7 @@ fn claim(p: &Pending) -> bool {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    p.attempt().begin(None);
     true
 }
 
@@ -1633,6 +1891,7 @@ fn until_made(p: &Pending, left: Duration) {
         }
         let _ = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
     }
+    p.count_worker(started);
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
@@ -2315,6 +2574,11 @@ impl Queue {
         if prev >= priority {
             return None;
         }
+        if prev == NOT_QUEUED {
+            let mut attempt = p.attempt();
+            attempt.queued = Some(Instant::now());
+            attempt.budget_waited = false;
+        }
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -2346,6 +2610,7 @@ impl Queue {
             }
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.attempt().begin(Some(worker));
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
     }
@@ -2396,6 +2661,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+            p.attempt().begin(None);
             p.make();
         }
         return;
@@ -2780,6 +3046,7 @@ fn boost_maker(p: &Pending) {
             }
     });
     if raised {
+        p.attempt().boosted = Some(Instant::now());
         BOOSTS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -2932,6 +3199,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             // A draw asked for it before this worker took it: raised from the
             // start, and set back after it ([`after_made`]).
             if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
+                p.attempt().boosted = Some(Instant::now());
                 BOOSTS.fetch_add(1, Ordering::Relaxed);
             }
             // Below the title's own threads (loading, recording), but not
@@ -3522,7 +3790,7 @@ fn lost(slot: usize) {
             let _ = writeln!(f, "{line}");
         }
     }
-    let _ = p.made.set(None);
+    p.publish(None);
     std::sync::atomic::fence(Ordering::SeqCst);
     {
         let (lock, done) = &DONE;
@@ -3910,6 +4178,142 @@ mod tests {
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    fn test_worker(refuse: bool) -> (Arc<Pending>, Instant) {
+        let p = pending("vertex", "timed");
+        let mut queue = Queue::new();
+        queue.push(&p, QUEUED);
+        let since = Instant::now();
+        let worker = queue.pop(3).unwrap();
+        std::thread::spawn(move || {
+            let _restore = worker.record();
+            let delay = if refuse { Duration::from_millis(2) } else { LONG_WAIT + Duration::from_millis(10) };
+            super::super::blobs::simulate_creation(refuse, delay);
+            worker.publish(None);
+        })
+        .join()
+        .unwrap();
+        (p, since)
+    }
+
+    #[test]
+    fn worker_creation_reaches_the_blocked_title_thread() {
+        let (p, since) = test_worker(false);
+        let mut a = p.attempt();
+        assert_eq!(a.worker, Some(3));
+        assert_eq!(a.trace.blob, Some("pending"));
+        assert_eq!(a.take_worker_creation(Instant::now()), None);
+        let (cached, driver) = a.take_worker_creation(since).unwrap();
+        assert!(cached && !driver.is_zero());
+        let published = a.published.unwrap();
+        let us = a.stages(since, published);
+        assert!(published.duration_since(since) >= LONG_WAIT);
+        assert!(us[Cached as usize] >= LONG_WAIT.as_micros() as u64);
+        let elapsed = published.duration_since(a.start.unwrap()).as_micros();
+        assert!(u128::from(us.iter().sum::<u64>()) * 100 >= elapsed * 95);
+        let late = published - Duration::from_millis(100);
+        assert!(a.stages(late, published).iter().sum::<u64>() <= 100_000);
+        assert_eq!(a.stages(published, Instant::now()).iter().sum::<u64>(), 0);
+    }
+
+    #[test]
+    fn claimant_records_title_thread_and_keeps_its_own_stages() {
+        let p = pending("vertex", "claim");
+        Queue::new().push(&p, REQUESTED);
+        let since = Instant::now();
+        assert!(claim(&p));
+        super::super::blobs::in_play(|| {
+            let _restore = p.record();
+            {
+                let _desc = stage(Desc);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            p.publish(None);
+        });
+        let mut a = p.attempt();
+        assert_eq!(a.worker, None);
+        assert_eq!(a.thread, crate::host::thread_id());
+        assert!(a.stages(since, Instant::now())[Desc as usize] > 0);
+        assert!(a.take_worker_creation(since).is_none());
+    }
+
+    #[test]
+    fn translation_wait_and_initialization_are_exclusive() {
+        let cell = OnceLock::new();
+        let init = pending("vertex", "init");
+        let wait = pending("vertex", "wait");
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                init.attempt().begin(Some(0));
+                let _restore = init.record();
+                super::super::timed(&cell, || {
+                    tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                    None
+                });
+                init.publish(None);
+            });
+            rx.recv().unwrap();
+            wait.attempt().begin(Some(1));
+            let _restore = wait.record();
+            super::super::timed(&cell, || panic!("already initializing"));
+            wait.publish(None);
+        });
+        let times = |p: &Pending| {
+            let a = p.attempt();
+            a.stages(a.start.unwrap(), a.published.unwrap())
+        };
+        assert!(times(&init)[TranslateInit as usize] > 0);
+        assert_eq!(times(&init)[TranslateWait as usize], 0);
+        assert!(times(&wait)[TranslateWait as usize] > 0);
+        assert_eq!(times(&wait)[TranslateInit as usize], 0);
+    }
+
+    #[test]
+    fn cached_refusal_preserves_hresult_and_both_driver_calls() {
+        let (p, since) = test_worker(true);
+        let mut a = p.attempt();
+        let us = a.stages(since, Instant::now());
+        assert_eq!(a.trace.blob, Some("refused"));
+        assert_eq!(a.trace.refusal, Some(windows::Win32::Foundation::E_FAIL.0));
+        assert!(us[Cached as usize] > 0 && us[Uncached as usize] > 0);
+        assert!(!a.take_worker_creation(since).unwrap().0);
+    }
+
+    #[test]
+    fn released_pipeline_gets_a_fresh_attempt() {
+        let p = pending("vertex", "released");
+        let mut queue = Queue::new();
+        queue.push(&p, QUEUED);
+        queue.pop(1).unwrap();
+        let first = p.attempt().id;
+        p.attempt().boosted = Some(Instant::now());
+        assert!(p.release_if_unasked(false));
+        queue.push(&p, REQUESTED);
+        queue.pop(2).unwrap();
+        let a = p.attempt();
+        assert!(a.id > first);
+        assert!(a.boosted.is_none());
+        assert_eq!(a.worker, Some(2));
+    }
+
+    #[test]
+    fn overlapping_waiters_consume_one_creation_and_share_the_trace() {
+        let (p, since) = test_worker(false);
+        let take = || {
+            let mut a = p.attempt();
+            assert!(a.stages(since, Instant::now())[Cached as usize] > 0);
+            (a.id, a.take_worker_creation(since).is_some())
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(take);
+            let first = take();
+            let second = other.join().unwrap();
+            assert_eq!(first.0, second.0);
+            assert_ne!(first.1, second.1);
+        });
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {

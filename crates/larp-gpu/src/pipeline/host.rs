@@ -711,6 +711,7 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        let _desc = super::make::stage(super::make::Stage::Desc);
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -915,6 +916,7 @@ impl HostPipeline {
         } else {
             denied_stages(&visible)
         };
+        let root_time = super::make::stage(super::make::Stage::Root);
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
@@ -922,6 +924,7 @@ impl HostPipeline {
                 return None;
             }
         };
+        drop(root_time);
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {

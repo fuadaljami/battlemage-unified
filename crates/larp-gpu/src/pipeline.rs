@@ -332,9 +332,11 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
         return t.as_ref();
     }
     let began = std::time::Instant::now();
+    let _wait = make::stage(make::Stage::TranslateWait);
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
+        make::translation_initializer();
         init()
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
