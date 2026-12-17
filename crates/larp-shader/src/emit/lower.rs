@@ -41,7 +41,7 @@ pub(super) use int_image_load_tests::{
     dxil_binops, dxil_entry_binops, dxil_raw_buffer_loads, dxil_selects,
 };
 #[cfg(all(test, windows))]
-pub(super) use int_image_load_tests::{dxil_call_tail, dxil_wave_tag};
+pub(super) use int_image_load_tests::{dxil_call_tail, dxil_has_op, dxil_wave_tag};
 
 type Why = &'static str;
 
@@ -117,6 +117,8 @@ pub(crate) struct Parts<'a> {
 }
 
 enum Stop {
+    /// Flat IDs were speculative. Rebuild the original console-wave program.
+    ConsoleWave,
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
     /// Branches a stripped form left out (by block) with a meeting of the group behind
@@ -132,12 +134,16 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
+    let mut retry_console = false;
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
+        let mut lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
+        lower.wide_skip &= !retry_console;
+        match lower.run() {
             Ok(l) => return Ok(l),
+            Err(Stop::ConsoleWave) => retry_console = true,
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -677,6 +683,8 @@ struct Lower<'a> {
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n.
     console_lanes: bool,
+    /// Try flat IDs, retaining console votes until the emitted store guards are proven.
+    wide_skip: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
@@ -2611,15 +2619,17 @@ pub const INTEL_BARRIER_GROUP: u32 = 16384;
 pub const INTEL_LEGACY_MUL_CONST: u32 = 32768;
 /// Request 16 lanes only for unpinned, width-independent compute programs.
 pub const INTEL_WAVE16_AGNOSTIC: u32 = 65536;
+/// Split a wave32 group only when every observable vote decision is width independent.
+pub const INTEL_WAVE16_WIDE_SKIP: u32 = 131072;
 
-fn xe2_forms(intel: bool, wine: bool, min_wave: u32) -> u32 {
+pub(super) fn xe2_forms(intel: bool, wine: bool, min_wave: u32) -> u32 {
     if !cfg!(windows) || !intel || wine {
         return 0;
     }
     let mut forms = INTEL_SIZE_UNIFORM | INTEL_BARRIER_GROUP | INTEL_LEGACY_MUL_CONST;
     // Zero means the capability probe did not succeed.
     if (1..=16).contains(&min_wave) {
-        forms |= INTEL_WAVE16_AGNOSTIC;
+        forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
     }
     forms
 }
@@ -3510,6 +3520,7 @@ impl<'a> Lower<'a> {
             s.coherent_views = true;
         }
         let mut console_lanes = false;
+        let mut wide_skip = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
@@ -3547,12 +3558,24 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
-            }) || lane_constant_masks(x.st)
-                // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+            }) || lane_constant_masks(x.st);
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
+            if !x.st.wide.is_empty() {
+                wide_skip = !console_lanes && wave == 32 && one_wave
+                    && x.native.stage == HwStage::Cs && cs.lds_bytes() == 0
+                    && group != 0 && group % 16 == 0 && cs.threads[0] % 16 == 0
+                    && intel_forms() & INTEL_WAVE16_WIDE_SKIP != 0
+                    && !LANE_PAIRS.get() && x.st.left.is_empty()
+                    && !insts().any(|i| {
+                        let n = i.name();
+                        n.contains("barrier") || n.contains("atomic") || n.starts_with("ds_")
+                            || n.starts_with("v_permlane") || n.starts_with("v_readfirstlane")
+                    });
+                // The branch still asks the wave, even with flat IDs.
+                console_lanes = true;
+            }
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
@@ -3822,6 +3845,7 @@ impl<'a> Lower<'a> {
             first_reads: Vec::new(),
             src0: None,
             console_lanes,
+            wide_skip,
             split_lds,
             lds_meet,
             lds_left,
@@ -4747,7 +4771,15 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
-        if intel_forms() & INTEL_WAVE16_AGNOSTIC != 0 && self.wave16_agnostic() {
+        if self.wide_skip {
+            if self.s.wave_size != Some(32) || self.s.lds_dwords != 0 || self.split_lds
+                || self.intra_wave_lds || self.exchange.is_some() || self.halves.is_some()
+                || self.gone_slot.is_some()
+            {
+                return Err(Stop::ConsoleWave);
+            }
+            self.s.wave_size = Some(16);
+        } else if intel_forms() & INTEL_WAVE16_AGNOSTIC != 0 && self.wave16_agnostic() {
             self.s.wave_size = Some(16);
         }
         let wave_size = self.s.wave_size;
@@ -4759,7 +4791,8 @@ impl<'a> Lower<'a> {
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            self.s.finish_checked(self.wide_skip.then_some(self.x.st.wide.len()))
+                .ok_or(Stop::ConsoleWave)?
         };
         Ok(Lowered {
             #[cfg(all(test, windows))]
@@ -7555,9 +7588,10 @@ impl<'a> Lower<'a> {
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
         let i32t = self.s.t.i32;
-        if !self.console_lanes {
-            // The group is declared as one row (`Shader::host_threads`): the
-            // thread's place in the console's group is its flat index's.
+        if !self.console_lanes || self.wide_skip {
+            // Recover the original coordinates from the flat group index.
+            // A wide-skip group can span two host waves, so masking the
+            // first lane's ID with -32 would repeat IDs 0..15.
             let f = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
             return Val::I32(match c {
@@ -18400,6 +18434,17 @@ mod int_image_load_tests {
         out
     }
 
+    #[cfg(windows)]
+    pub(in crate::emit) fn dxil_has_op(dxil: &[u8], prefix: &[u8]) -> bool {
+        let mut found = false;
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(14) && code == 1 && ops.len() > prefix.len() {
+                found |= ops[1..].iter().zip(prefix).all(|(&c, &b)| c == u64::from(b));
+            }
+        });
+        found
+    }
+
     #[test]
     fn interp_p2_f16_op_sel_writes_the_high_half_and_keeps_the_low() {
         // op_sel[3] of `v_interp_p2_f16` puts the f16 result in the destination's high
@@ -18659,7 +18704,8 @@ mod intel_form_tests {
             assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base } else { 0 });
         }
         for min in [8, 16] {
-            assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base | INTEL_WAVE16_AGNOSTIC } else { 0 });
+            let wave16 = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
+            assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base | wave16 } else { 0 });
         }
     }
 

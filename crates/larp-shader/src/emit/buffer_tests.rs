@@ -190,14 +190,14 @@ mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, |_| {})
+        build_cs_full(body, heap, [1, 1, 1], false, false, None, None, |_| {})
     }
 
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, |_| {})
+        build_cs_full(body, heap, threads, wave64, emitted, None, None, |_| {})
     }
 
     fn build_cs_with_table_entry(
@@ -206,7 +206,7 @@ mod gpu {
         extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_view, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_view, None, check)
     }
 
     fn build_cs_full(
@@ -216,6 +216,7 @@ mod gpu {
         wave64: bool,
         emitted: bool,
         extra_view: Option<(u32, ResourceType)>,
+        wide_entry_lds: Option<u32>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
@@ -259,7 +260,7 @@ mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+                rsrc2: 5 << 1 | wide_entry_lds.unwrap_or(0) << 15, // 5 user SGPRs: s0..s4
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -282,7 +283,11 @@ mod gpu {
             });
         }
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
+        let st = if wide_entry_lds.is_some() {
+            structure::structure_wide(&p, &[0].into())
+        } else {
+            structure::structure(&p)
+        }.expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let io = io::raise(&p, &native).expect("io::raise");
         if emitted {
@@ -1279,6 +1284,75 @@ mod gpu {
         assert_eq!(wave(on, t, &first(0)), None);
         assert_eq!(wave(on, t, &first(1)), Some(16));
     }
+
+    #[test]
+    fn xe2_wave16_vcc_vote_requires_a_guarded_store() {
+        let _guard = IntelFormsGuard::set(Some(lower::INTEL_WAVE16_WIDE_SKIP));
+        let wave = |body: &[u32]| {
+            let shader = build_cs_full(body, false, [32, 1, 1], false, false, None, Some(0), |_| {});
+            lower::dxil_wave_tag(&shader.dxil)
+        };
+        // Only lane 16 votes yes. With full EXEC, a split would suppress
+        // stores by lanes 0..15 when the lower half skips the store.
+        assert_eq!(wave(&[v_cmp_eq_v0(16), 0xBF86_0002]), Some(32));
+        // Restrict EXEC to the work lanes, then vote on a uniform flag.
+        // The two paths supply different values to the store after the join.
+        let guarded = [
+            v_cmp_eq_v0(16), s_and_saveexec_vcc(20),
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0x856A_807E, // s_cselect_b32 vcc_lo, exec_lo, 0
+            0xBF87_0001, // s_cbranch_vccnz +1
+            vop1(1, 0, sgpr(1)),
+        ];
+        assert_eq!(wave(&guarded), Some(16));
+    }
+
+    #[test]
+    fn xe2_wave16_wide_skip() {
+        let on = lower::INTEL_WAVE16_WIDE_SKIP;
+        let t = [32, 1, 1];
+        let build = |forms, threads, lds, prefix: &[u32], escape| {
+            let _guard = IntelFormsGuard::set(Some(forms));
+            let mut body = prefix.to_vec();
+            body.extend([s_mov_b32(22, 128), v_cmp_eq_v0(16), s_and_saveexec_vcc(20)]);
+            if escape {
+                // Only the upper half writes s22, but both halves use it after EXEC is restored.
+                body.extend([s_cbranch_execz(1), s_mov_b32(22, 129), s_or_exec(20), vop1(1, 0, sgpr(22))]);
+            } else {
+                // Skip the helper's two-dword store when EXEC is empty.
+                body.push(s_cbranch_execz(2));
+            }
+            build_cs_full(&body, false, threads, false, false, None, Some(lds), |_| {}).dxil
+        };
+        let base = build(0, t, 0, &[], false);
+        let flat = build(on, t, 0, &[], false);
+        let has = lower::dxil_has_op;
+        assert_eq!(lower::dxil_wave_tag(&base), Some(32));
+        assert_eq!(lower::dxil_wave_tag(&flat), Some(16));
+        assert!(has(&flat, b"dx.op.flattenedThreadIdInGroup"));
+        assert!(has(&flat, b"dx.op.waveAllTrue"));
+        for op in [b"dx.op.waveGetLaneIndex".as_slice(), b"dx.op.waveReadLaneFirst"] {
+            assert!(has(&base, op));
+            assert!(!has(&flat, op));
+        }
+        for forms in [lower::xe2_forms(false, false, 16), lower::xe2_forms(true, true, 16)] {
+            assert!(base == build(forms, t, 0, &[], false));
+        }
+        let unsafe_vote = build(on, t, 0, &[], true);
+        assert_eq!(lower::dxil_wave_tag(&unsafe_vote), Some(32));
+        assert!(unsafe_vote == build(0, t, 0, &[], true));
+        for (threads, lds, prefix) in [
+            ([8, 4, 1], 0, &[][..]),
+            ([24, 1, 1], 0, &[]),
+            (t, 1, &[]),
+            (t, 0, &[S_BARRIER]),
+            (t, 0, &[0xD765_0000, 193 | 128 << 9]), // v_mbcnt
+            (t, 0, &[0xD760_0016, 256 | 128 << 9]), // v_readlane
+        ] {
+            assert_eq!(lower::dxil_wave_tag(&build(on, threads, lds, prefix, false)), Some(32));
+        }
+    }
+
     /// SOP1 `s_and_saveexec_b64 s[sdst:sdst+1], vcc`.
     const fn s_and_saveexec_vcc64(sdst: u32) -> u32 {
         0xBE80_0000 | sdst << 16 | 0x24 << 8 | VCC_LO

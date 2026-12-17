@@ -721,7 +721,7 @@ mod tests {
         use larp_shader::emit::*;
         let key = |forms, min| translation_settings_for_wave(0, None, forms, false, min);
         assert_eq!(key(0, 16), key(0, 32));
-        for bit in [INTEL_SIZE_UNIFORM, INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_WAVE16_AGNOSTIC] {
+        for bit in [INTEL_SIZE_UNIFORM, INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_WAVE16_AGNOSTIC, INTEL_WAVE16_WIDE_SKIP] {
             assert_ne!(key(bit - 1, 16), key(bit | (bit - 1), 16));
             assert_ne!(key(bit, 8), key(bit, 16));
         }

@@ -324,6 +324,228 @@ impl Module {
         reads.next().is_none()
     }
 
+    /// Model a pure loop by its last iteration with arbitrary phis. Require
+    /// disjoint, single-entry intervals. The caller rejects votes and writes
+    /// anywhere in an interval and ignores the edges back to its entry.
+    fn vote_loops(&self, order: &[usize], preds: &[Vec<usize>]) -> Option<Vec<bool>> {
+        let mut pos = vec![usize::MAX; self.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            pos[b] = n;
+        }
+        let mut looping = vec![false; self.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            for &p in preds[b].iter().filter(|&&p| pos[p] >= n) {
+                for &q in &order[n..=pos[p]] {
+                    if looping[q] || q != b && preds[q].iter().any(|&r| pos[r] < n) {
+                        return None;
+                    }
+                    looping[q] = true;
+                }
+            }
+        }
+        Some(looping)
+    }
+
+    /// Bound the depth of the decision diagrams. Ignore comparisons used
+    /// only in arithmetic (e.g. the zero checks for legacy multiplication).
+    fn branch_bits(&self, order: &[usize]) -> Option<Vec<bool>> {
+        let i1 = self.ty_i1?;
+        let mut needed = vec![false; self.insts.len()];
+        let mut pending = Vec::new();
+        for &b in order {
+            if let Some(Term::CondBr(v, ..)) = self.blocks[b].term {
+                pending.push(v);
+            }
+        }
+        let mut budget = 768usize;
+        while let Some(x) = pending.pop() {
+            let V::Inst(i) = x else { continue };
+            let inst = &self.insts[i as usize];
+            if inst.ty == i1 && !std::mem::replace(&mut needed[i as usize], true) {
+                budget = budget.checked_sub(1)?;
+                for_each_operand(&inst.op, |v| pending.push(v));
+            }
+        }
+
+        Some(needed)
+    }
+
+    fn read_only_buffer(&self, handle: V) -> Option<()> {
+        let V::Inst(h) = handle else { return None };
+        let Op::Call(a, props) = &self.insts[h as usize].op else { return None };
+        let V::Const(k) = *props.get(2)? else { return None };
+        let Const::Aggregate(words) = &self.consts[k as usize].1 else { return None };
+        let kind = self.int_value(V::Const(*words.first()?))?;
+        (self.funcs[*a as usize].name == "dx.op.annotateHandle" && kind & 0x1000 == 0).then_some(())
+    }
+
+    /// At a lane's first differing vote it must contribute the neutral bit
+    /// (false for any, true for all), and another lane must be able to supply
+    /// the opposite bit. Prove they cannot coexist if the former can still store.
+    /// Give every vote an arbitrary outcome, covering *both* paths and any
+    /// descriptor or scalar they pass through phis to later stores.
+    pub(super) fn prove_wide_skips(&self, expected: usize) -> Option<()> {
+        use crate::ir::Value;
+        use crate::structure::{Atom, Bool, Bools};
+        const FALSE: Bool = Bool::FALSE;
+        const TRUE: Bool = Bool::TRUE;
+
+        let (order, preds, _) = self.analyze();
+        let looping = self.vote_loops(&order, &preds)?;
+        let needed = self.branch_bits(&order)?;
+        let mut d = Bools::new();
+        let mut reach = vec![FALSE; self.blocks.len()];
+        let mut edge = FxHashMap::default();
+        let mut bits = FxHashMap::<V, Bool>::default();
+        let mut uniform = vec![false; self.insts.len()];
+        let mut compares = FxHashMap::default();
+        let mut votes = FxHashMap::default();
+        let mut stores = vec![false; self.blocks.len()];
+        reach[0] = TRUE;
+        let mut seen = vec![false; self.blocks.len()];
+        for &b in &order {
+            seen[b] = true;
+            let block = &self.blocks[b];
+            let here = reach[b];
+            for &id in block.phis.iter().chain(&block.body) {
+                let v = V::Inst(id);
+                let inst = &self.insts[id as usize];
+                let alike = |x| match x {
+                    V::Const(i) => !matches!(self.consts[i as usize].1, Const::Undef),
+                    V::Inst(i) => uniform[i as usize],
+                    _ => false,
+                };
+                let mut same = true;
+                let mut uses_vote = false;
+                for_each_operand(&inst.op, |x| {
+                    uses_vote |= votes.contains_key(&x);
+                    same &= alike(x);
+                });
+                if uses_vote {
+                    return None;
+                }
+                let bit = |x: V| match x {
+                    V::Const(_) => Some(if self.int_value(x)? == 0 { FALSE } else { TRUE }),
+                    _ => bits.get(&x).copied(),
+                };
+                match &inst.op {
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        match name {
+                            "dx.op.waveAllTrue" | "dx.op.waveAnyTrue" => {
+                                if looping[b] || !matches!(block.term, Some(Term::CondBr(c, ..)) if c == v) {
+                                    return None;
+                                }
+                                let cond = bit(*args.get(1)?)?;
+                                let active = if name == "dx.op.waveAnyTrue" { cond } else { d.not(cond) };
+                                votes.insert(v, (b, active));
+                                same = false;
+                            }
+                            "dx.op.rawBufferStore.i32" if !looping[b] => stores[b] = true,
+                            "dx.op.groupId.i32" | "dx.op.cbufferLoadLegacy.i32"
+                            | "dx.op.createHandleFromBinding" | "dx.op.createHandleFromHeap"
+                            | "dx.op.annotateHandle" | "dx.op.binary.i32" => {}
+                            "dx.op.rawBufferLoad.f32" | "dx.op.bufferLoad.f32" => {
+                                self.read_only_buffer(*args.get(1)?)?;
+                                // Typed and raw SRVs have an unused (undef) element
+                                // offset. Only their handle and index select data.
+                                same = alike(args[1]) && alike(*args.get(2)?)
+                                    && matches!(args.get(3), Some(V::Const(i)) if matches!(self.consts[*i as usize].1, Const::Undef));
+                            }
+                            "dx.op.flattenedThreadIdInGroup.i32" | "dx.op.tertiary.i32"
+                            | "dx.op.unary.f32" | "dx.op.binary.f32" | "dx.op.tertiary.f32"
+                            | "dx.op.legacyF16ToF32" | "dx.op.getDimensions"
+                            | "dx.op.sampleLevel.f32" | "dx.op.textureGather.f32" => same = false,
+                            _ => return None,
+                        }
+                    }
+                    Op::Phi(_) => same = false,
+                    Op::Bin(..) => same &= matches!(self.types[inst.ty.0 as usize], TypeDef::Int(_)),
+                    Op::Cmp(op, ..) => same &= *op >= pred::EQ,
+                    Op::Cast(op, _) => same &= *op == Cast::Bitcast,
+                    Op::Select(..) | Op::Extract(..) => {}
+                    _ => return None,
+                }
+                uniform[id as usize] = same;
+                if !needed[id as usize] {
+                    continue;
+                }
+                let value = match &inst.op {
+                    Op::Bin(Bin::And, a, b) => d.and(bit(*a)?, bit(*b)?),
+                    Op::Bin(Bin::Or, a, b) => d.or(bit(*a)?, bit(*b)?),
+                    Op::Bin(Bin::Xor, a, b) => d.xor(bit(*a)?, bit(*b)?),
+                    Op::Select(c, t, f) => d.ite(bit(*c)?, bit(*t)?, bit(*f)?),
+                    Op::Phi(args) if !looping[b] => {
+                        let mut result = FALSE;
+                        for &(x, p) in args {
+                            let part = d.and(*edge.get(&(p, b))?, bit(x)?);
+                            result = d.or(result, part);
+                        }
+                        result
+                    }
+                    // Repeated tests of the very same scalar (including across
+                    // different phi edges) are the same bit in every invocation.
+                    Op::Cmp(op, a, b) if same => *compares.entry((*op, *a, *b))
+                        .or_insert_with(|| d.atom(Atom::Uniform(Value(id)), 0)),
+                    _ => d.atom(Atom::Lane(Value(id)), 1),
+                };
+                bits.insert(v, value);
+            }
+            match block.term? {
+                Term::Br(t) => {
+                    edge.insert((b, t), here);
+                    if !seen[t] {
+                        reach[t] = d.or(reach[t], here);
+                    }
+                }
+                Term::CondBr(c, t, f) => {
+                    if t == f || votes.get(&c).is_some_and(|&(site, _)| site != b) {
+                        return None;
+                    }
+                    let test = *bits.get(&c)?;
+                    let yes = d.and(here, test);
+                    let no = d.xor(here, yes);
+                    edge.insert((b, t), yes);
+                    edge.insert((b, f), no);
+                    if !seen[t] {
+                        reach[t] = d.or(reach[t], yes);
+                    }
+                    if !seen[f] {
+                        reach[f] = d.or(reach[f], no);
+                    }
+                }
+                Term::Ret => {}
+            }
+        }
+        if votes.len() != expected || expected == 0 {
+            return None;
+        }
+        let mut later = FALSE;
+        for &b in order.iter().rev() {
+            let block = &self.blocks[b];
+            if let Some(Term::CondBr(v, ..)) = block.term
+                && let Some(&(_, active)) = votes.get(&v)
+            {
+                let contributes = d.and(reach[b], active);
+                // Existentially eliminate the *other* lane's varying inputs
+                // (including arbitrary vote outcomes), retaining shared flags.
+                let possible = d.forget_where(contributes, &|varying| varying != 0);
+                if d.meet(&[(possible, true), (reach[b], true), (active, false), (later, true)]) {
+                    return None;
+                }
+            }
+            if stores[b] {
+                later = d.or(later, reach[b]);
+            }
+            // A mandatory join without phis carries no path-dependent SSA
+            // state from before it. There are no UAV reads or other effects.
+            if !looping[b] && reach[b] == TRUE && block.phis.is_empty() {
+                later = FALSE;
+            }
+        }
+        (!d.overflowed()).then_some(())
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

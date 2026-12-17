@@ -192,7 +192,7 @@ fn memo_slot(f: Bool, g: Bool, h: Bool, len: usize) -> usize {
 }
 
 impl Bools {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Bools {
             nodes: vec![
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
@@ -296,7 +296,7 @@ impl Bools {
         vars
     }
 
-    fn atom(&mut self, atom: Atom, born: usize) -> Bool {
+    pub(crate) fn atom(&mut self, atom: Atom, born: usize) -> Bool {
         let v = *self.ids.entry(atom).or_insert_with(|| {
             self.atoms.push(atom);
             self.born.push(born);
@@ -417,7 +417,7 @@ impl Bools {
         }
     }
 
-    fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
+    pub(crate) fn ite(&mut self, mut f: Bool, mut g: Bool, mut h: Bool) -> Bool {
         if f == g {
             g = Bool::TRUE;
         }
