@@ -153,9 +153,10 @@ fn shows(strip: Arc<PaintedStrip>) -> super::Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hostmem::Pool;
     use crate::overlay::perf::{PanelInput, PanelOpts, VramInfo, compute_ring_stats};
 
-    fn sample_input(fg_each: u32, over_target: bool) -> PanelInput {
+    pub(super) fn sample_input(fg_each: u32, over_target: bool) -> PanelInput {
         let mut times = vec![16.5f32; 60];
         times[25] = 42.0; // Hitch spike
         PanelInput {
@@ -164,6 +165,7 @@ mod tests {
             shown_fps: (fg_each > 1).then_some(60.0 * f64::from(fg_each)),
             fg_each,
             fg_backend: if fg_each > 1 { "XeSS" } else { "" },
+            fg_proxy: fg_each > 1,
             times,
             stats: compute_ring_stats(vec![16.7; 120]),
             dropped: 2,
@@ -178,9 +180,9 @@ mod tests {
                 shared_used: 1 << 30,
                 shared_budget: 8 << 30,
                 pools: vec![
-                    ("textures", 4 << 30, [255, 146, 72]),
-                    ("streamed", 2 << 30, [86, 156, 255]),
-                    ("geometry", 512 << 20, [184, 124, 255]),
+                    (Pool::Textures, 4 << 30, [255, 146, 72]),
+                    (Pool::Streamed, 2 << 30, [86, 156, 255]),
+                    (Pool::Geometry, 512 << 20, [184, 124, 255]),
                 ],
                 heaps_free: 512 << 20,
                 named_total: (6 << 30) + (1024 << 20),
@@ -320,5 +322,87 @@ mod tests {
             output: (1920, 1080),
         };
         assert!(!try_submit_to(&to, frame), "disconnected receiver must request respawn");
+    }
+
+    #[test]
+    fn compact_layouts_fit_across_resolutions_toggles_and_reflow_dev_when_vram_off() {
+        let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+        let vram_off = PanelOpts { small_detail: true, graph: true, vram: false, fg: true };
+        let all_off = PanelOpts { small_detail: false, graph: false, vram: false, fg: false };
+
+        for output in [
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (2560, 1080),
+            (3440, 1440),
+            (3840, 2160),
+        ] {
+            for mode in [Size::Minimal, Size::Bar, Size::Normal, Size::Dev] {
+                for opts in [all_on, vram_off, all_off] {
+                    let frame = HudFrame {
+                        mode,
+                        opts,
+                        input: sample_input(2, true),
+                        output,
+                    };
+                    let strip = render_strip(&frame)
+                        .unwrap_or_else(|| panic!("render_strip failed for {mode:?} {opts:?} at {output:?}"));
+                    assert!(
+                        strip.width <= output.0 && strip.height <= output.1,
+                        "{mode:?} overflowed {output:?}: {}x{}",
+                        strip.width,
+                        strip.height
+                    );
+                }
+            }
+        }
+
+        // At 1080p, Dev with panel_vram=off drops memory column (576 vs 960).
+        let dev_on = render_strip(&HudFrame {
+            mode: Size::Dev,
+            opts: all_on,
+            input: sample_input(2, false),
+            output: (1920, 1080),
+        })
+        .unwrap();
+        let dev_no_vram = render_strip(&HudFrame {
+            mode: Size::Dev,
+            opts: vram_off,
+            input: sample_input(2, false),
+            output: (1920, 1080),
+        })
+        .unwrap();
+        assert!(dev_no_vram.width < dev_on.width, "panel_vram=off must drop Dev memory column");
+        assert!(dev_on.width <= 965);
+        assert!(dev_no_vram.width <= 580);
+
+        // At 1080p, Standard height <= 126, Minimal <= 26, Bar <= 28.
+        let std_strip = render_strip(&HudFrame {
+            mode: Size::Normal,
+            opts: all_on,
+            input: sample_input(2, true),
+            output: (1920, 1080),
+        })
+        .unwrap();
+        assert!(std_strip.width <= 290 && std_strip.height <= 126, "Standard got {}x{}", std_strip.width, std_strip.height);
+
+        let min_strip = render_strip(&HudFrame {
+            mode: Size::Minimal,
+            opts: all_on,
+            input: sample_input(2, false),
+            output: (1920, 1080),
+        })
+        .unwrap();
+        assert!(min_strip.height <= 26, "Minimal height got {}", min_strip.height);
+
+        let bar_strip = render_strip(&HudFrame {
+            mode: Size::Bar,
+            opts: all_on,
+            input: sample_input(2, true),
+            output: (1920, 1080),
+        })
+        .unwrap();
+        assert!(bar_strip.height <= 28, "Bar height got {}", bar_strip.height);
     }
 }

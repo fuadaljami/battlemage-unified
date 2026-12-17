@@ -346,6 +346,7 @@ impl Canvas {
     /// Smooth filled-area frame-time graph with translucent accent gradient fill, anti-aliased
     /// top stroke, and crimson spikes for hitches.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_area_graph(
         &mut self,
         x: f32,
@@ -353,6 +354,7 @@ impl Canvas {
         w: f32,
         h: f32,
         samples: &[f32],
+        hitch_threshold_ms: Option<f32>,
         accent: [u8; 3],
         hitch_color: [u8; 3],
         compact: bool,
@@ -384,7 +386,9 @@ impl Canvas {
         sorted.sort_unstable_by(f32::total_cmp);
         let median = sorted[sorted.len() / 2];
         let max_ms = *sorted.last().unwrap_or(&33.3);
-        let hitch_thresh = (1.5 * median).max(25.0);
+        let hitch_thresh = hitch_threshold_ms
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or_else(|| (1.5 * median).max(25.0));
         // Scale ceiling smoothly so normal 60/120fps stays legible while spikes still pop.
         let top_ms = max_ms.max(33.3).min(200.0);
 
@@ -487,8 +491,11 @@ impl Canvas {
                 self.fill_rect(tx, y, 1.0, h, [8, 12, 20], 0.55);
             }
         }
-        if let Some(mark) = target_mark {
-            let mx = x + w * mark.clamp(0.02, 0.98);
+        if let Some(mark) = target_mark
+            && mark > 0.0
+            && mark < 1.0
+        {
+            let mx = (x + w * mark).clamp(x + 0.75, x + w - 0.75);
             self.fill_rect(mx - 0.75, y - 1.5, 1.5, h + 3.0, [248, 250, 252], 0.92);
         }
     }
@@ -509,14 +516,19 @@ impl Canvas {
         let r = h * 0.5;
         self.fill_rounded_rect(x, y, w, h, r, [255, 255, 255], 0.10);
         let (cx, cy, hx, hy) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
-        let mut cursor = x;
+        let mut acc_frac = 0.0f64;
         for &(frac, col) in parts {
-            let seg_w = w * frac.max(0.0);
-            if seg_w < 0.5 {
+            let f = f64::from(frac.max(0.0));
+            if f <= 0.0 {
                 continue;
             }
-            let x_end = (cursor + seg_w).min(x + w);
-            let ix0 = (cursor.floor() as i32).max(0);
+            let x_start = x + w * acc_frac as f32;
+            acc_frac = (acc_frac + f).min(1.0);
+            let x_end = (x + w * acc_frac as f32).min(x + w);
+            if x_end <= x_start {
+                continue;
+            }
+            let ix0 = (x_start.floor() as i32).max(0);
             let ix1 = (x_end.ceil() as i32).min(self.w as i32);
             let iy0 = (y.floor() as i32).max(0);
             let iy1 = ((y + h).ceil() as i32).min(self.h as i32);
@@ -524,7 +536,7 @@ impl Canvas {
                 let sy = py as f32 + 0.5;
                 for px in ix0..ix1 {
                     let sx = px as f32 + 0.5;
-                    let seg_cov = (x_end.min(px as f32 + 1.0) - cursor.max(px as f32)).clamp(0.0, 1.0);
+                    let seg_cov = (x_end.min(px as f32 + 1.0) - x_start.max(px as f32)).clamp(0.0, 1.0);
                     if seg_cov <= 0.0 {
                         continue;
                     }
@@ -535,13 +547,15 @@ impl Canvas {
                     }
                 }
             }
-            cursor = x_end;
-            if cursor >= x + w {
+            if acc_frac >= 1.0 {
                 break;
             }
         }
-        if let Some(mark) = budget_mark {
-            let mx = x + w * mark.clamp(0.02, 0.98);
+        if let Some(mark) = budget_mark
+            && mark > 0.0
+            && mark < 1.0
+        {
+            let mx = (x + w * mark).clamp(x + 0.75, x + w - 0.75);
             self.fill_rect(mx - 0.75, y - 1.5, 1.5, h + 3.0, [248, 250, 252], 0.90);
         }
     }
@@ -943,5 +957,35 @@ mod tests {
         assert!(w_mono > 0.0);
         assert!(w_cjk > 0.0);
         assert!(c.px.chunks_exact(4).any(|p| p[3] > 180));
+    }
+
+    #[test]
+    fn stacked_bar_accumulates_tiny_segments_and_places_interior_ticks_only() {
+        // 200 tiny segments of 0.004 each = 0.80 total -> must advance and paint pixels near 80%.
+        let mut c = Canvas::new(100, 16);
+        let parts = vec![(0.004f32, [200, 100, 50]); 200];
+        c.draw_stacked_bar(0.0, 4.0, 100.0, 8.0, &parts, Some(1.0));
+        // Pixel at x=75, y=8 should have painted segment color (not skipped!).
+        let idx75 = (8 * 100 + 75) * 4;
+        assert!(c.px[idx75] > 50, "tiny segments must accumulate to x=75");
+        // budget_mark == 1.0 is non-interior, so no tick at x=98..100 outside bar height.
+        let idx_tick_above = (2 * 100 + 99) * 4;
+        assert_eq!(c.px[idx_tick_above + 3], 0, "100% mark must not clamp/draw at 98%");
+
+        // Interior mark at 0.50 must draw tick above bar at x=50.
+        let mut c2 = Canvas::new(100, 16);
+        c2.draw_stacked_bar(0.0, 4.0, 100.0, 8.0, &parts, Some(0.5));
+        let idx_mid_above = (3 * 100 + 50) * 4;
+        assert!(c2.px[idx_mid_above + 3] > 0, "interior 50% mark must draw at x=50");
+    }
+
+    #[test]
+    fn area_graph_uses_passed_ring_hitch_threshold() {
+        let mut c = Canvas::new(120, 32);
+        let samples = vec![30.0f32; 120];
+        // Passed ring threshold is 25 ms -> 30 ms must color as hitch (red).
+        c.draw_area_graph(0.0, 0.0, 120.0, 32.0, &samples, Some(25.0), [0, 200, 255], [244, 63, 94], false);
+        let has_hitch_red = c.px.chunks_exact(4).any(|p| p[0] > 100 && p[2] < 100 && p[3] > 50);
+        assert!(has_hitch_red, "passed 25 ms ring threshold must color 30 ms frames as hitches");
     }
 }

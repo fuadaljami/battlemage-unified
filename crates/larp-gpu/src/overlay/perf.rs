@@ -303,6 +303,29 @@ pub(crate) struct RingStats {
     pub(crate) held_30_pct: Option<f64>,
     pub(crate) held_60_pct: Option<f64>,
     pub(crate) hitches: usize,
+    pub(crate) hitch_threshold_ms: Option<f64>,
+}
+
+impl RingStats {
+    pub(crate) fn window_seconds(&self) -> u32 {
+        if self.count == 0 || self.window_ms <= 0.0 {
+            0
+        } else {
+            (self.window_ms / 1000.0).round().max(1.0) as u32
+        }
+    }
+
+    pub(crate) fn low_1_ms(&self) -> Option<f32> {
+        self.lows.map(|l| l[0])
+    }
+
+    pub(crate) fn low_01_ms(&self) -> Option<f32> {
+        (self.count >= 1000).then(|| self.lows.map(|l| l[1])).flatten()
+    }
+
+    pub(crate) fn worst_ms(&self) -> Option<f32> {
+        self.lows.map(|l| l[2])
+    }
 }
 
 /// Pure telemetry aggregator scanning `newest_first` frame times (ms) up to 60 s
@@ -352,14 +375,15 @@ pub(crate) fn compute_ring_stats(newest_first: impl IntoIterator<Item = f32>) ->
     } else {
         (None, None)
     };
-    let hitches = if count > 0 {
+    let (hitches, hitch_threshold_ms) = if count > 0 {
         let mut sorted = samples;
         sorted.sort_unstable_by(f32::total_cmp);
         let median = f64::from(sorted[sorted.len() / 2]);
         let threshold = (1.5 * median).max(25.0);
-        sorted.iter().filter(|&&ms| f64::from(ms) > threshold).count()
+        let count_hitches = sorted.iter().filter(|&&ms| f64::from(ms) > threshold).count();
+        (count_hitches, Some(threshold))
     } else {
-        0
+        (0, None)
     };
 
     RingStats {
@@ -371,6 +395,7 @@ pub(crate) fn compute_ring_stats(newest_first: impl IntoIterator<Item = f32>) ->
         held_30_pct,
         held_60_pct,
         hitches,
+        hitch_threshold_ms,
     }
 }
 
@@ -493,6 +518,67 @@ mod ring_tests {
         assert_eq!(Size::parse("full"), Size::Dev);
         assert_eq!(Size::parse("detailed"), Size::Dev);
     }
+
+    #[test]
+    fn zero_one_percent_low_waits_for_1000_samples_while_one_percent_starts_at_100() {
+        let s99 = compute_ring_stats(vec![16.0; 99]);
+        assert_eq!(s99.low_1_ms(), None);
+        assert_eq!(s99.low_01_ms(), None);
+        assert_eq!(s99.worst_ms(), None);
+
+        let s100 = compute_ring_stats(vec![16.0; 100]);
+        assert!(s100.low_1_ms().is_some());
+        assert_eq!(s100.low_01_ms(), None);
+        assert!(s100.worst_ms().is_some());
+
+        let s999 = compute_ring_stats(vec![16.0; 999]);
+        assert!(s999.low_1_ms().is_some());
+        assert_eq!(s999.low_01_ms(), None);
+
+        let s1000 = compute_ring_stats(vec![16.0; 1000]);
+        assert!(s1000.low_1_ms().is_some());
+        assert!(s1000.low_01_ms().is_some());
+    }
+
+    #[test]
+    fn ring_stats_exposes_hitch_threshold_and_window_seconds() {
+        let empty = compute_ring_stats(std::iter::empty());
+        assert_eq!(empty.hitch_threshold_ms, None);
+        assert_eq!(empty.window_seconds(), 0);
+
+        let mut samples = vec![10.0f32; 99];
+        samples.push(30.0);
+        let stats = compute_ring_stats(samples);
+        assert_eq!(stats.hitch_threshold_ms, Some(25.0));
+        assert_eq!(stats.hitches, 1);
+        assert_eq!(stats.window_seconds(), 1);
+
+        let full = compute_ring_stats(vec![100.0f32; 600]);
+        assert_eq!(full.window_seconds(), 60);
+    }
+
+    #[test]
+    fn compute_shown_fps_distinguishes_proxy_and_present_rate_and_warmup() {
+        use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
+
+        let mut q = VecDeque::new();
+        assert_eq!(sampler::compute_shown_fps(false, 2, Some(60.0), &q), None);
+
+        let t0 = Instant::now();
+        q.push_back((t0, 100));
+        // Single sample (warm-up / post-backend-transition): must return None (dash).
+        assert_eq!(sampler::compute_shown_fps(false, 2, Some(60.0), &q), None);
+
+        q.push_back((t0 + Duration::from_secs(1), 218));
+        let rate = sampler::compute_shown_fps(false, 2, Some(60.0), &q).unwrap();
+        assert!((rate - 118.0).abs() < 1e-6);
+
+        // Proxy uses title_fps * fg_each; None during warm-up if title_fps is None.
+        assert_eq!(sampler::compute_shown_fps(true, 2, None, &q), None);
+        assert_eq!(sampler::compute_shown_fps(true, 2, Some(60.0), &q), Some(120.0));
+        assert_eq!(sampler::compute_shown_fps(true, 1, Some(60.0), &q), None);
+    }
 }
 
 mod sampler {
@@ -509,8 +595,6 @@ mod sampler {
     const GRAPH_SAMPLES: usize = 120;
     /// How often the HUD repaints during steady play (250 ms = 4 Hz).
     const REFRESH: Duration = Duration::from_millis(250);
-    /// The frames the rate and the time are of: the last second's.
-    const RATE_OVER_MS: f32 = 1000.0;
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
@@ -544,7 +628,7 @@ mod sampler {
         pub(crate) over_target: bool,
         pub(crate) shared_used: u64,
         pub(crate) shared_budget: u64,
-        pub(crate) pools: Vec<(&'static str, u64, [u8; 3])>,
+        pub(crate) pools: Vec<(Pool, u64, [u8; 3])>,
         pub(crate) heaps_free: u64,
         pub(crate) named_total: u64,
     }
@@ -557,6 +641,7 @@ mod sampler {
         pub(crate) shown_fps: Option<f64>,
         pub(crate) fg_each: u32,
         pub(crate) fg_backend: &'static str,
+        pub(crate) fg_proxy: bool,
         pub(crate) times: Vec<f32>,
         pub(crate) stats: RingStats,
         pub(crate) dropped: u64,
@@ -583,6 +668,8 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// Last observed FG state `(fg_each, fg_backend, proxy_presents)` to suppress stale windows.
+        last_fg: (u32, &'static str, bool),
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -623,6 +710,7 @@ mod sampler {
                 times,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                last_fg: (0, "", false),
             });
         }
         let s = held.as_mut().expect("made above");
@@ -644,12 +732,20 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
+        let fg_state = {
+            let (each, backend, _, proxy) = super::generation();
+            (each, backend, proxy)
+        };
+        if s.last_fg != fg_state {
+            s.presents.clear();
+            s.last_fg = fg_state;
+        }
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
         let opts = PanelOpts::live();
-        let input = s.snapshot(live_size, opts);
+        let input = s.snapshot(live_size, opts, fg_state);
         painted::submit(HudFrame {
             mode: live_size,
             opts,
@@ -677,39 +773,40 @@ mod sampler {
         }
     }
 
-    impl Sampler {
-        fn snapshot(&self, mode: Size, opts: PanelOpts) -> PanelInput {
-            let stats = super::ring_stats();
-            let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
-                if sum >= RATE_OVER_MS {
-                    break;
+    pub(super) fn compute_shown_fps(
+        proxy_presents: bool,
+        fg_each: u32,
+        title_fps: Option<f64>,
+        presents: &VecDeque<(Instant, u64)>,
+    ) -> Option<f64> {
+        if fg_each <= 1 {
+            return None;
+        }
+        if proxy_presents {
+            title_fps.map(|fps| fps * f64::from(fg_each))
+        } else {
+            match (presents.front(), presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 => {
+                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
                 }
-                (n, sum) = (n + 1, sum + ms);
+                _ => None,
             }
-            let title_fps = if n > 0 && sum > 0.0 {
-                Some(f64::from(n) * 1000.0 / f64::from(sum))
-            } else {
-                stats.fps_1s
-            };
-            let title_ms = if n > 0 && sum > 0.0 {
-                Some(f64::from(sum) / f64::from(n))
-            } else {
-                stats.frame_ms_1s
-            };
-            let (fg_each, fg_backend, _, proxy_presents) = super::generation();
-            let shown_fps = if proxy_presents {
-                (fg_each > 1).then(|| title_fps.map(|fps| fps * f64::from(fg_each))).flatten()
-            } else {
-                match (self.presents.front(), self.presents.back()) {
-                    (Some(&(t0, c0)), Some(&(t1, c1))) if fg_each > 0 && t1 > t0 => {
-                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
-                    }
-                    _ => None,
-                }
-            };
+        }
+    }
+
+    impl Sampler {
+        fn snapshot(
+            &self,
+            mode: Size,
+            opts: PanelOpts,
+            (fg_each, fg_backend, fg_proxy): (u32, &'static str, bool),
+        ) -> PanelInput {
+            let stats = super::ring_stats();
+            let title_fps = stats.fps_1s;
+            let title_ms = stats.frame_ms_1s;
+            let shown_fps = compute_shown_fps(fg_proxy, fg_each, title_fps, &self.presents);
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            let need_vram = mode != Size::Minimal && (opts.vram || mode == Size::Dev);
+            let need_vram = mode != Size::Minimal && opts.vram;
             let vram = if need_vram {
                 crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| {
                     let figures = crate::cardmem::figures();
@@ -720,7 +817,7 @@ mod sampler {
                         let pools = a
                             .largest(Place::Card)
                             .into_iter()
-                            .map(|(p, bytes)| (p.name(), bytes, colour(p)))
+                            .map(|(p, bytes)| (p, bytes, colour(p)))
                             .collect();
                         (pools, a.free[Place::Card as usize], a.total(Place::Card))
                     } else {
@@ -748,11 +845,12 @@ mod sampler {
                 shown_fps,
                 fg_each,
                 fg_backend,
+                fg_proxy,
                 times: if need_graph { self.times.iter().copied().collect() } else { Vec::new() },
                 stats,
                 dropped: if mode == Size::Dev { crate::draw::dropped_now() } else { 0 },
-                gpu_busy: (!busy.is_nan()).then_some(busy),
-                copied_mb: (!copied.is_nan()).then_some(copied),
+                gpu_busy: (opts.vram && !busy.is_nan()).then_some(busy),
+                copied_mb: (opts.vram && !copied.is_nan()).then_some(copied),
                 commit_bytes: if mode == Size::Dev { crate::host::private_bytes() } else { 0 },
                 vram,
                 pipelines: if mode == Size::Dev { crate::pipeline::host_counts() } else { [0; 4] },

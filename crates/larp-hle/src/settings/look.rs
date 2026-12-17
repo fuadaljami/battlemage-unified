@@ -1720,8 +1720,12 @@ fn view(s: &mut State) -> View {
     let (fps, vram) = larp_gpu::overlay::perf::live_summary();
     let telemetry_fps = fps.map(|f| format!("{:.0} FPS", f.round()));
     let telemetry_vram = vram.map(|(used, budget)| {
-        let gib = (1u64 << 30) as f64;
-        format!("{:.1}/{:.1} GB", used as f64 / gib, budget as f64 / gib)
+        if budget == 0 {
+            "DXGI --".to_owned()
+        } else {
+            let gib = (1u64 << 30) as f64;
+            format!("DXGI {:.1}/{:.1} GiB", used as f64 / gib, budget as f64 / gib)
+        }
     });
     let console_pill = console_short(crate::console::current() == crate::console::Console::SeriesS).to_owned();
 

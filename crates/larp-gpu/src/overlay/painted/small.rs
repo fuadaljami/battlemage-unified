@@ -7,8 +7,9 @@ use super::super::panels;
 use super::super::perf::{PanelInput, PanelOpts};
 use super::canvas::{Align, Canvas, Face};
 use super::paint::{
-    O_AMBER, O_DIM, O_FG, O_HITCH, O_LABEL, O_WHITE, fg_chip_text, gb, glass_alpha,
-    paint_glass_backdrop, stripe_alpha, ui_scale,
+    O_FG, O_HITCH, O_LABEL, O_WHITE, dxgi_ratio_label, fg_chip_text, fg_output_text,
+    glass_alpha, paint_glass_backdrop, stripe_alpha, ui_scale, vram_pressure,
+    vram_pressure_badge, vram_pressure_color,
 };
 
 struct Token {
@@ -21,7 +22,7 @@ struct Token {
 }
 
 /// Paints the `Minimal` obsidian glass pill:
-/// bold colored `FPS` (`(Shown)` when FG active) · `XX.X ms` · `1% XX` (gated by `panel_small_detail`).
+/// bold colored `FPS`, optional FG output (`~120` / `P 118/s`), `XX.X ms`, optional `1% XX`.
 pub(super) fn paint_minimal(opts: PanelOpts, input: &PanelInput, output: (u32, u32)) -> Canvas {
     let theme = panels::colour();
     let opacity = panels::opacity();
@@ -37,86 +38,70 @@ pub(super) fn paint_minimal(opts: PanelOpts, input: &PanelInput, output: (u32, u
             .title_ms
             .map_or_else(|| "--.-".to_owned(), |v| format!("{v:.1}"));
 
-        let mut tokens = vec![Token {
-            text: fps_str,
-            face: Face::Mono,
-            size: 16.5 * k,
-            weight: 700,
-            color: theme.accent,
-            gap_before: 0.0,
-        }];
-        if input.fg_each > 1
-            && let Some(shown) = input.shown_fps
-        {
-            tokens.push(Token {
-                text: format!("({shown:.0})"),
+        let mut tokens = vec![
+            Token {
+                text: fps_str,
                 face: Face::Mono,
-                size: 13.5 * k,
+                size: 15.0 * k,
+                weight: 700,
+                color: theme.accent,
+                gap_before: 0.0,
+            },
+            Token {
+                text: "FPS".into(),
+                face: Face::Ui,
+                size: 11.0 * k,
+                weight: 600,
+                color: O_LABEL,
+                gap_before: 3.5 * k,
+            },
+        ];
+        if let Some(fg_out) = fg_output_text(opts, input) {
+            tokens.push(Token {
+                text: fg_out,
+                face: Face::Mono,
+                size: 12.0 * k,
                 weight: 600,
                 color: O_FG,
-                gap_before: 4.0 * k,
+                gap_before: 6.0 * k,
             });
         }
         tokens.push(Token {
-            text: "FPS".into(),
-            face: Face::Ui,
-            size: 11.5 * k,
-            weight: 600,
-            color: O_LABEL,
-            gap_before: 4.5 * k,
-        });
-        tokens.push(Token {
-            text: "·".into(),
-            face: Face::Ui,
-            size: 13.0 * k,
-            weight: 600,
-            color: O_DIM,
-            gap_before: 8.0 * k,
-        });
-        tokens.push(Token {
             text: ms_str,
             face: Face::Mono,
-            size: 14.5 * k,
+            size: 12.0 * k,
             weight: 600,
             color: O_WHITE,
-            gap_before: 8.0 * k,
+            gap_before: 6.0 * k,
         });
         tokens.push(Token {
             text: "ms".into(),
             face: Face::Ui,
-            size: 11.5 * k,
+            size: 11.0 * k,
             weight: 400,
             color: O_LABEL,
-            gap_before: 3.5 * k,
+            gap_before: 2.5 * k,
         });
         if opts.small_detail {
             let low1_str = input
                 .stats
-                .lows
-                .map_or_else(|| "--".to_owned(), |[one, _, _]| format!("{:.0}", 1000.0 / one.max(0.001)));
-            tokens.push(Token {
-                text: "·".into(),
-                face: Face::Ui,
-                size: 13.0 * k,
-                weight: 600,
-                color: O_DIM,
-                gap_before: 8.0 * k,
-            });
+                .low_1_ms()
+                .map_or_else(|| "--".to_owned(), |one| format!("{:.0}", 1000.0 / one.max(0.001)));
             tokens.push(Token {
                 text: "1%".into(),
                 face: Face::Ui,
-                size: 11.5 * k,
+                size: 11.0 * k,
                 weight: 600,
                 color: O_LABEL,
-                gap_before: 8.0 * k,
+                gap_before: 6.0 * k,
             });
             tokens.push(Token {
                 text: low1_str,
                 face: Face::Mono,
-                size: 14.5 * k,
+                size: 12.0 * k,
                 weight: 600,
                 color: O_WHITE,
-                gap_before: 4.5 * k,
+                gap_before: 3.5 * k,
             });
         }
         tokens
@@ -130,8 +115,8 @@ pub(super) fn paint_minimal(opts: PanelOpts, input: &PanelInput, output: (u32, u
             content_w += t.gap_before + d.0;
             dims.push(d);
         }
-        let pad_l = 15.0 * k;
-        let pad_r = 14.0 * k;
+        let pad_l = 10.0 * k;
+        let pad_r = 7.0 * k;
         (pad_l + content_w + pad_r, dims)
     };
 
@@ -144,10 +129,10 @@ pub(super) fn paint_minimal(opts: PanelOpts, input: &PanelInput, output: (u32, u
     }
 
     let w = total_w.ceil().min(output.0.max(1) as f32) as u32;
-    let h = (34.0 * k).ceil().max(20.0) as u32;
+    let h = (26.0 * k).ceil().max(18.0) as u32;
     let wf = w as f32;
     let hf = h as f32;
-    let radius = (8.0 * k).min(hf * 0.45);
+    let radius = (7.0 * k).min(hf * 0.45);
 
     let mut c = Canvas::new(w, h);
     paint_glass_backdrop(&mut c, wf, hf, radius, theme, opacity);
@@ -156,7 +141,7 @@ pub(super) fn paint_minimal(opts: PanelOpts, input: &PanelInput, output: (u32, u
         c.fill_left_accent_stripe(0.0, 0.0, wf, hf, radius, (3.0 * k).max(2.5), theme.accent, stripe_a);
     }
 
-    let mut x = 15.0 * k;
+    let mut x = 10.0 * k;
     for (t, &(_tw, th)) in tokens.iter().zip(&dims) {
         x += t.gap_before;
         let y = (hf - th) * 0.5;
@@ -180,7 +165,7 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
     let strong_shadow = glass_alpha(opacity) <= 0.0;
     let max_w = (output.0 as f32 * 0.92).max(260.0);
 
-    let build_items = |k: f32, spark_w: f32, compact_fg: bool| -> Vec<Vec<BarItem>> {
+    let build_items = |k: f32, spark_w: f32| -> Vec<Vec<BarItem>> {
         let fps_str = input
             .title_fps
             .map_or_else(|| "--".to_owned(), |v| format!("{v:.0}"));
@@ -189,40 +174,40 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             .map_or_else(|| "--.-".to_owned(), |v| format!("{v:.1}"));
         let low1_str = input
             .stats
-            .lows
-            .map_or_else(|| "--".to_owned(), |[one, _, _]| format!("{:.0}", 1000.0 / one.max(0.001)));
+            .low_1_ms()
+            .map_or_else(|| "--".to_owned(), |one| format!("{:.0}", 1000.0 / one.max(0.001)));
 
         let mut sections: Vec<Vec<BarItem>> = Vec::new();
 
-        // Section 1: [Accent Dot] FPS (Shown) FPS
-        let mut fps_tokens = vec![Token {
-            text: fps_str,
-            face: Face::Mono,
-            size: 15.5 * k,
-            weight: 700,
-            color: theme.accent,
-            gap_before: 0.0,
-        }];
-        if input.fg_each > 1
-            && let Some(shown) = input.shown_fps
-        {
-            fps_tokens.push(Token {
-                text: format!("({shown:.0})"),
+        // Section 1: [Accent Dot] FPS FPS [~120 | P 118/s]
+        let mut fps_tokens = vec![
+            Token {
+                text: fps_str,
                 face: Face::Mono,
-                size: 13.0 * k,
+                size: 14.0 * k,
+                weight: 700,
+                color: theme.accent,
+                gap_before: 0.0,
+            },
+            Token {
+                text: "FPS".into(),
+                face: Face::Ui,
+                size: 11.0 * k,
+                weight: 600,
+                color: O_LABEL,
+                gap_before: 3.5 * k,
+            },
+        ];
+        if let Some(fg_out) = fg_output_text(opts, input) {
+            fps_tokens.push(Token {
+                text: fg_out,
+                face: Face::Mono,
+                size: 12.0 * k,
                 weight: 600,
                 color: O_FG,
-                gap_before: 4.0 * k,
+                gap_before: 5.0 * k,
             });
         }
-        fps_tokens.push(Token {
-            text: "FPS".into(),
-            face: Face::Ui,
-            size: 11.0 * k,
-            weight: 600,
-            color: O_LABEL,
-            gap_before: 4.0 * k,
-        });
         sections.push(vec![BarItem::Dot, BarItem::Tokens(fps_tokens)]);
 
         // Section 2: 1% XX
@@ -238,10 +223,10 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             Token {
                 text: low1_str,
                 face: Face::Mono,
-                size: 14.0 * k,
+                size: 12.0 * k,
                 weight: 600,
                 color: O_WHITE,
-                gap_before: 4.5 * k,
+                gap_before: 3.5 * k,
             },
         ])]);
 
@@ -250,7 +235,7 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             Token {
                 text: ms_str,
                 face: Face::Mono,
-                size: 14.0 * k,
+                size: 12.0 * k,
                 weight: 600,
                 color: O_WHITE,
                 gap_before: 0.0,
@@ -261,7 +246,7 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
                 size: 11.0 * k,
                 weight: 400,
                 color: O_LABEL,
-                gap_before: 3.5 * k,
+                gap_before: 3.0 * k,
             },
         ])]);
 
@@ -270,13 +255,13 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             sections.push(vec![BarItem::Sparkline { width: spark_w * k }]);
         }
 
-        // Section 5: GPU XX% (gated by panel_vram)
+        // Section 5: Queue busy XX% (gated by panel_vram; omitted when unknown)
         if opts.vram
             && let Some(busy) = input.gpu_busy
         {
             sections.push(vec![BarItem::Tokens(vec![
                 Token {
-                    text: "GPU".into(),
+                    text: larp_core::i18n::text("perf.queue_busy").into(),
                     face: Face::Ui,
                     size: 11.0 * k,
                     weight: 600,
@@ -286,28 +271,22 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
                 Token {
                     text: format!("{busy:.0}%"),
                     face: Face::Mono,
-                    size: 14.0 * k,
+                    size: 12.0 * k,
                     weight: 600,
                     color: O_WHITE,
-                    gap_before: 4.5 * k,
+                    gap_before: 4.0 * k,
                 },
             ])]);
         }
 
-        // Section 6: VRAM X.X/XX.X GB [amber badge if over target] (gated by panel_vram)
+        // Section 6: DXGI X.X/Y.Y GiB [inline pressure badge] (gated by panel_vram)
         if opts.vram
             && let Some(vram) = &input.vram
         {
-            let vram_color = if vram.used > vram.budget {
-                O_HITCH
-            } else if vram.over_target {
-                O_AMBER
-            } else {
-                O_WHITE
-            };
+            let pressure = vram_pressure(Some(vram));
             let mut vram_section = vec![BarItem::Tokens(vec![
                 Token {
-                    text: "VRAM".into(),
+                    text: "DXGI".into(),
                     face: Face::Ui,
                     size: 11.0 * k,
                     weight: 600,
@@ -315,28 +294,26 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
                     gap_before: 0.0,
                 },
                 Token {
-                    text: format!("{:.1}/{:.1} GB", gb(vram.used), gb(vram.budget)),
+                    text: dxgi_ratio_label(vram.used, vram.budget),
                     face: Face::Mono,
-                    size: 13.5 * k,
+                    size: 12.0 * k,
                     weight: 600,
-                    color: vram_color,
-                    gap_before: 4.5 * k,
+                    color: vram_pressure_color(pressure),
+                    gap_before: 4.0 * k,
                 },
             ])];
-            if vram.over_target {
+            if let Some((badge_text, badge_col)) = vram_pressure_badge(pressure) {
                 vram_section.push(BarItem::Badge {
-                    text: "OVER".into(),
-                    bg: O_AMBER,
-                    fg: O_AMBER,
+                    text: badge_text.into(),
+                    bg: badge_col,
+                    fg: badge_col,
                 });
             }
             sections.push(vram_section);
         }
 
-        // Section 7: FG status chip (gated by panel_fg)
-        if opts.fg
-            && let Some(fg_text) = fg_chip_text(input.fg_each, input.fg_backend, compact_fg)
-        {
+        // Section 7: FG generator badge (gated by panel_fg)
+        if let Some(fg_text) = fg_chip_text(opts, input.fg_each, input.fg_backend) {
             sections.push(vec![BarItem::Badge {
                 text: fg_text,
                 bg: O_FG,
@@ -348,8 +325,8 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
     };
 
     let measure_sections = |sections: &[Vec<BarItem>], k: f32| -> f32 {
-        let pad_x = 14.0 * k;
-        let sep_gap = 10.0 * k;
+        let pad_x = 8.0 * k;
+        let sep_gap = 6.0 * k;
         let mut total = pad_x * 2.0;
         for (si, sec) in sections.iter().enumerate() {
             if si > 0 {
@@ -357,10 +334,10 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
             }
             for (ii, item) in sec.iter().enumerate() {
                 if ii > 0 {
-                    total += 6.0 * k;
+                    total += 5.0 * k;
                 }
                 match item {
-                    BarItem::Dot => total += 8.0 * k,
+                    BarItem::Dot => total += 7.0 * k,
                     BarItem::Tokens(toks) => {
                         for t in toks {
                             total += t.gap_before + Canvas::measure(t.face, t.size, t.weight, &t.text).0;
@@ -369,7 +346,7 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
                     BarItem::Sparkline { width } => total += *width,
                     BarItem::Badge { text, .. } => {
                         let tw = Canvas::measure(Face::Ui, 10.5 * k, 700, text).0;
-                        total += tw + 12.0 * k;
+                        total += tw + 10.0 * k;
                     }
                 }
             }
@@ -377,35 +354,28 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         total
     };
 
-    // Progressive width-aware fitting: full sparkline -> compact sparkline -> no sparkline -> scale down.
+    // Progressive width-aware fitting: drop sparkline first if tight, then scale down.
     let mut k = ui_scale(output.1);
-    let mut spark_w = 76.0f32;
-    let mut compact_fg = false;
-    let mut sections = build_items(k, spark_w, compact_fg);
+    let mut spark_w = 56.0f32;
+    let mut sections = build_items(k, spark_w);
     let mut total_w = measure_sections(&sections, k);
 
-    if total_w > max_w {
-        compact_fg = true;
-        spark_w = 48.0;
-        sections = build_items(k, spark_w, compact_fg);
-        total_w = measure_sections(&sections, k);
-    }
     if total_w > max_w && opts.graph {
         spark_w = 0.0;
-        sections = build_items(k, spark_w, compact_fg);
+        sections = build_items(k, spark_w);
         total_w = measure_sections(&sections, k);
     }
     if total_w > max_w {
         k *= (max_w / total_w).clamp(0.45, 1.0);
-        sections = build_items(k, spark_w, compact_fg);
+        sections = build_items(k, spark_w);
         total_w = measure_sections(&sections, k);
     }
 
     let w = total_w.ceil().min(output.0.max(1) as f32) as u32;
-    let h = (34.0 * k).ceil().max(22.0) as u32;
+    let h = (28.0 * k).ceil().max(20.0) as u32;
     let wf = w as f32;
     let hf = h as f32;
-    let radius = (8.5 * k).min(hf * 0.48);
+    let radius = (7.5 * k).min(hf * 0.48);
 
     let mut c = Canvas::new(w, h);
     paint_glass_backdrop(&mut c, wf, hf, radius, theme, opacity);
@@ -414,8 +384,9 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         c.fill_top_accent_bar(0.0, 0.0, wf, hf, radius, (1.5 * k).max(1.0), theme.accent, sa * 0.72);
     }
 
-    let sep_gap = 10.0 * k;
-    let mut x = 14.0 * k;
+    let sep_gap = 6.0 * k;
+    let mut x = 8.0 * k;
+    let hitch_thresh = input.stats.hitch_threshold_ms.map(|t| t as f32);
     for (si, sec) in sections.iter().enumerate() {
         if si > 0 {
             x += sep_gap;
@@ -425,13 +396,13 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         }
         for (ii, item) in sec.iter().enumerate() {
             if ii > 0 {
-                x += 6.0 * k;
+                x += 5.0 * k;
             }
             match item {
                 BarItem::Dot => {
-                    let r = (3.4 * k).max(2.0);
+                    let r = (3.0 * k).max(2.0);
                     c.fill_circle(x + r, hf * 0.5, r, theme.accent, 0.96);
-                    x += 8.0 * k;
+                    x += 7.0 * k;
                 }
                 BarItem::Tokens(toks) => {
                     for t in toks {
@@ -453,23 +424,23 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
                     }
                 }
                 BarItem::Sparkline { width } => {
-                    let sh = (hf - 10.0 * k).max(10.0);
+                    let sh = (16.0 * k).min(hf - 8.0 * k).max(10.0);
                     let sy = (hf - sh) * 0.5;
-                    c.draw_area_graph(x, sy, *width, sh, &input.times, theme.accent, O_HITCH, true);
+                    c.draw_area_graph(x, sy, *width, sh, &input.times, hitch_thresh, theme.accent, O_HITCH, true);
                     x += *width;
                 }
                 BarItem::Badge { text, bg, fg } => {
                     let font_sz = 10.5 * k;
                     let (tw, th) = Canvas::measure(Face::Ui, font_sz, 700, text);
-                    let bw = tw + 12.0 * k;
-                    let bh = (th + 5.0 * k).min(hf - 8.0 * k).max(th + 2.0);
+                    let bw = tw + 10.0 * k;
+                    let bh = (th + 4.0 * k).min(hf - 6.0 * k).max(th + 2.0);
                     let by = (hf - bh) * 0.5;
                     let br = bh * 0.45;
                     c.fill_rounded_rect(x, by, bw, bh, br, *bg, 0.20);
                     c.stroke_rounded_rect(x, by, bw, bh, br, 1.0, *bg, 0.55);
                     c.text(
                         Face::Ui,
-                        x + 6.0 * k,
+                        x + 5.0 * k,
                         by + (bh - th) * 0.5,
                         font_sz,
                         700,
