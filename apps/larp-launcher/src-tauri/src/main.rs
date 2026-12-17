@@ -32,7 +32,7 @@ use saves::{
     SnapshotVerifyResult, save_history_root,
 };
 use schema::SchemaBundle;
-use sdk::{HashCache, SdkImportResult, SdkScanResult, SdkVendor};
+use sdk::{HashCache, SdkImportResult, SdkOfficialLink, SdkScanResult, SdkVendor};
 use settings_io::{AllSettingsSnapshot, PresetDiffRow, PresetId, SettingsPatch};
 use state::{ConfiguredPaths, LaunchPrefs, LauncherState, UiPrefs, launcher_data_dir, load_state, save_state};
 
@@ -338,19 +338,7 @@ async fn validate_path_input(
                     resolved.cache_dir.as_deref().map(Path::new),
                 )
             }
-            PathValidationKind::GameDir => {
-                let p = Path::new(trimmed);
-                if !p.is_dir() {
-                    Err("Game folder does not exist.".to_owned())
-                } else {
-                    let (manifest, _, _) = paths::parse_microsoft_game_config(p);
-                    if manifest.title_id.is_none() {
-                        Err("MicrosoftGame.config with <TitleId> not found in this folder — pick the ...\\Game\\ subfolder (not the outer parent folder).".to_owned())
-                    } else {
-                        Ok(())
-                    }
-                }
-            }
+            PathValidationKind::GameDir => paths::validate_game_dir(Path::new(trimmed)).map(|_| ()),
             PathValidationKind::CacheDir => {
                 if trimmed.is_empty() {
                     Err("Cache folder cannot be empty.".to_owned())
@@ -910,7 +898,7 @@ async fn sdk_import_folder(
 }
 
 #[tauri::command]
-async fn sdk_open_official_page(vendor: SdkVendor) -> Reply<String> {
+async fn sdk_open_official_page(vendor: SdkOfficialLink) -> Reply<String> {
     blocking(move || sdk::sdk_open_official_page(vendor)).await
 }
 
@@ -1116,7 +1104,13 @@ fn main() {
             let webview_dir = data_dir.join("webview2");
             fs::create_dir_all(&webview_dir)?;
 
-            let (loaded_state, startup_notice) = load_state(&data_dir);
+            let (mut loaded_state, startup_notice) = load_state(&data_dir);
+            if loaded_state.schema_version < state::CURRENT_SCHEMA_VERSION {
+                let hw = doctor::detect_hardware();
+                if state::migrate_legacy_state(&mut loaded_state, hw.is_uma, hw.vram_mb) {
+                    let _ = save_state(&data_dir, &loaded_state);
+                }
+            }
             let startup_theme = loaded_state.ui.theme.clone();
             app.manage(AppState {
                 data_dir,

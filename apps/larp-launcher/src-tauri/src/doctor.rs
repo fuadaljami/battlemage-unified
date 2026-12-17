@@ -1135,6 +1135,22 @@ pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
         });
     }
 
+    // 8. Game executable check when game_dir is configured
+    if resolved.game_dir.is_some()
+        && !resolved
+            .game_exe
+            .as_deref()
+            .is_some_and(|p| Path::new(p).is_file())
+    {
+        checks.push(DoctorCheck {
+            id: "game_exe".to_owned(),
+            title: "Game Executable".to_owned(),
+            severity: DoctorSeverity::Problem,
+            detail: "Game executable not found. Select the ...\\Game\\ subfolder containing MicrosoftGame.config and the game executable, not the outer parent folder.".to_owned(),
+            action: None,
+        });
+    }
+
     DoctorReport {
         hardware: hw,
         dev_mode_enabled: dev_mode,
@@ -1210,13 +1226,32 @@ fn is_same_or_nested_dir(parent: &Path, child: &Path) -> bool {
     }
 }
 
-pub fn collect_cache_info(
+fn normalize_pipeline_override(raw: &str) -> Option<PathBuf> {
+    let cleaned = crate::paths::strip_outer_quotes(raw.trim());
+    if cleaned.is_empty() {
+        return None;
+    }
+    if matches!(
+        cleaned.to_ascii_lowercase().as_str(),
+        "default" | "auto" | "off" | "none"
+    ) {
+        return None;
+    }
+    Some(PathBuf::from(cleaned))
+}
+
+pub fn collect_cache_info_with_env(
     cache_dir: Option<&Path>,
     pipeline_cache_dir: Option<&Path>,
+    env_pipeline_cache_dir: Option<&str>,
 ) -> CacheInfo {
-    let explicit_pipe = pipeline_cache_dir
-        .filter(|p| !p.to_string_lossy().trim().is_empty())
-        .map(Path::to_path_buf);
+    let explicit_pipe = env_pipeline_cache_dir
+        .and_then(normalize_pipeline_override)
+        .or_else(|| {
+            pipeline_cache_dir
+                .and_then(|p| p.to_str())
+                .and_then(normalize_pipeline_override)
+        });
 
     let effective_pipe = explicit_pipe.or_else(|| {
         let candidate = cache_dir?.join("pipelines");
@@ -1250,6 +1285,14 @@ pub fn collect_cache_info(
         pipeline_cache,
         total_bytes,
     }
+}
+
+pub fn collect_cache_info(
+    cache_dir: Option<&Path>,
+    pipeline_cache_dir: Option<&Path>,
+) -> CacheInfo {
+    let env_val = std::env::var("LARP_PIPELINE_CACHE_DIR").ok();
+    collect_cache_info_with_env(cache_dir, pipeline_cache_dir, env_val.as_deref())
 }
 
 /// Opens a backend-validated folder using `explorer.exe` with an argument array.
@@ -1603,7 +1646,7 @@ pub fn build_tester_report(input: &TesterReportInput<'_>) -> String {
     let _ = writeln!(md, "### Build");
     let _ = writeln!(
         md,
-        "- **Launcher:** Battlemage Unified v0.3 (`v{}`)",
+        "- **Launcher:** Battlemage Unified (`v{}`)",
         input.app_version
     );
     let _ = writeln!(md, "- **larp.exe:** {larp_meta}\n");
@@ -1982,13 +2025,38 @@ mod tests {
         assert_eq!(nested_info.cache.as_ref().unwrap().total_bytes, 500);
         assert_eq!(nested_info.total_bytes, 500);
 
-        // Empty/whitespace override behaves identically to unset.
-        let empty_override = collect_cache_info(Some(&cache_dir), Some(Path::new("   ")));
-        assert_eq!(empty_override.total_bytes, 500);
-        assert_eq!(
-            empty_override.pipeline_cache.as_ref().unwrap().total_bytes,
-            400
+        // Empty/whitespace or sentinel overrides ("default", "auto", "off", "none") behave identically to unset.
+        for sentinel in ["   ", "default", "DEFAULT", "auto", "off", "none"] {
+            let sentinel_info = collect_cache_info_with_env(
+                Some(&cache_dir),
+                Some(Path::new(sentinel)),
+                None,
+            );
+            assert_eq!(sentinel_info.total_bytes, 500, "sentinel={sentinel}");
+            assert_eq!(
+                sentinel_info.pipeline_cache.as_ref().unwrap().total_bytes,
+                400,
+                "sentinel={sentinel}"
+            );
+        }
+
+        // LARP_PIPELINE_CACHE_DIR overrides setting when non-empty and non-sentinel,
+        // and falls back when sentinel.
+        let env_custom = collect_cache_info_with_env(
+            Some(&cache_dir),
+            Some(Path::new("default")),
+            Some(&custom_pipes.to_string_lossy()),
         );
+        assert_eq!(env_custom.pipeline_cache.as_ref().unwrap().total_bytes, 300);
+        assert_eq!(env_custom.total_bytes, 800);
+
+        let env_sentinel = collect_cache_info_with_env(
+            Some(&cache_dir),
+            Some(Path::new("default")),
+            Some("auto"),
+        );
+        assert_eq!(env_sentinel.pipeline_cache.as_ref().unwrap().total_bytes, 400);
+        assert_eq!(env_sentinel.total_bytes, 500);
 
         // Explicit nested pipeline_cache_dir also avoids double-counting.
         let explicit_nested = collect_cache_info(Some(&cache_dir), Some(&nested_pipes));
@@ -2371,5 +2439,48 @@ mod tests {
             ),
             Some("2026-12-15T00:00:00Z ERROR: nvapi64.dll missing".to_owned())
         );
+    }
+
+    #[test]
+    fn tester_report_uses_current_launcher_version_without_v03() {
+        let input = TesterReportInput {
+            app_version: "0.4.0",
+            larp_exe: None,
+            doctor: &DoctorReport {
+                hardware: HardwareInfo {
+                    gpu_name: Some("Mock GPU".to_owned()),
+                    vendor: GpuVendor::Intel,
+                    vendor_id: 0x8086,
+                    device_id: 0xE20B,
+                    vram_mb: 12288,
+                    is_uma: false,
+                    local_budget_mb: 0,
+                    driver_version: "32.0.101.9175".to_owned(),
+                    rebar_status: "Enabled".to_owned(),
+                    logical_cores: 16,
+                    total_ram_mb: 32768,
+                    commit_limit_mb: 65536,
+                    os_version: "Windows 11".to_owned(),
+                },
+                dev_mode_enabled: Some(true),
+                power_plan_name: "Balanced".to_owned(),
+                power_plan_guid: None,
+                proxy_dlls_found: Vec::new(),
+                checks: Vec::new(),
+            },
+            settings: &crate::settings_io::AllSettingsSnapshot::default(),
+            launch: &crate::state::LaunchPrefs::default(),
+            telemetry: &crate::state::SessionTelemetry::default(),
+            cache: &CacheInfo {
+                cache: None,
+                pipeline_cache: None,
+                total_bytes: 0,
+            },
+            xess_sr_installed: false,
+            xess_fg_installed: false,
+        };
+        let report = build_tester_report(&input);
+        assert!(report.contains("- **Launcher:** Battlemage Unified (`v0.4.0`)"));
+        assert!(!report.contains("Battlemage Unified v0.3"));
     }
 }

@@ -545,7 +545,21 @@ fn find_case_insensitive(dir: &Path, target: &str) -> Option<PathBuf> {
         })
 }
 
-fn resolve_game_executable(game_dir: &Path, manifest: &TitleManifest) -> Option<PathBuf> {
+pub fn validate_game_dir(game_dir: &Path) -> Result<PathBuf, String> {
+    if !game_dir.is_dir() {
+        return Err("Game folder does not exist.".to_owned());
+    }
+    let (manifest, _, _) = parse_microsoft_game_config(game_dir);
+    if manifest.title_id.is_none() {
+        return Err("MicrosoftGame.config with <TitleId> not found in this folder — pick the ...\\Game\\ subfolder (not the outer parent folder).".to_owned());
+    }
+    match resolve_game_executable(game_dir, &manifest) {
+        Some(exe) if exe.is_file() => Ok(exe),
+        _ => Err("Game executable not found. Select the ...\\Game\\ subfolder containing MicrosoftGame.config and the game executable, not the outer parent folder.".to_owned()),
+    }
+}
+
+pub fn resolve_game_executable(game_dir: &Path, manifest: &TitleManifest) -> Option<PathBuf> {
     if let Some(rel) = &manifest.executable
         && let Some(p) = safe_join_inside(game_dir, rel)
         && is_plain_file(&p)
@@ -965,6 +979,34 @@ mod tests {
             res_rt.shadowed,
             vec![bin_ini.clone(), ext_title_ini.clone(), bare_data_ini]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_game_dir_requires_existing_game_executable() {
+        let dir = temp_dir("game-exe-check");
+        let outer = dir.join("Outer");
+        let game = outer.join("Game");
+        fs::create_dir_all(&game).unwrap();
+
+        // Outer folder without MicrosoftGame.config fails.
+        let err_outer = validate_game_dir(&outer).unwrap_err();
+        assert!(err_outer.contains("MicrosoftGame.config"));
+
+        // Game folder with MicrosoftGame.config (<TitleId>) but missing executable fails.
+        fs::write(
+            game.join("MicrosoftGame.config"),
+            r#"<Game><TitleId>7952987A</TitleId><ExecutableList><Executable Name="MissingGame.exe"/></ExecutableList></Game>"#,
+        )
+        .unwrap();
+        let err_missing_exe = validate_game_dir(&game).unwrap_err();
+        assert!(err_missing_exe.contains("Game executable not found"));
+
+        // Adding the executable makes it succeed.
+        let exe = game.join("MissingGame.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        assert_eq!(validate_game_dir(&game).unwrap(), exe);
 
         let _ = fs::remove_dir_all(&dir);
     }

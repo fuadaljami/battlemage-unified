@@ -2203,6 +2203,13 @@ mod tests {
             "Recommended on UMA must not clear stream_budget back to auto"
         );
 
+        // Even when XeSS-FG DLLs are installed, UMA Recommended never enables FG 4x/3x.
+        let patch_with_fg = compute_preset_patch(PresetId::Recommended, &uma, true, true);
+        assert_eq!(
+            patch_with_fg.settings.get("frame_generation").map(String::as_str),
+            Some("off")
+        );
+
         // Even if D3D12 UMA probe failed, a 128 MB iGPU on a 16 GB system is still treated as UMA.
         let mut uma_fallback = mock_hw(GpuVendor::Intel, 128);
         uma_fallback.is_uma = false;

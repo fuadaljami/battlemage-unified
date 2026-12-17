@@ -470,7 +470,17 @@ export default function PlayPage() {
               </p>
               <div className="flex items-start justify-between gap-3 text-sm">
                 <div className="min-w-0">
-                  <span className="font-medium block">{uiT("play.streamBudgetLabel")}</span>
+                  <span className="font-medium flex items-center gap-2 flex-wrap">
+                    {uiT("play.streamBudgetLabel")}
+                    {ctx.state?.launch.streamBudgetOverride != null && (
+                      <span
+                        className="l-badge !py-0 !px-1.5 text-[10px]"
+                        style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
+                      >
+                        {uiT("play.streamBudgetOverrideBadge")}
+                      </span>
+                    )}
+                  </span>
                   <span className="text-xs block" style={{ color: "var(--text-faint)" }}>
                     {ctx.state?.launch.streamBudgetOverride != null
                       ? uiT("play.streamBudgetCli", { value: ctx.state.launch.streamBudgetOverride })
@@ -495,6 +505,47 @@ export default function PlayPage() {
                   onError={(msg) => ctx.notify(msg)}
                 />
               </div>
+              {ctx.state?.launch.streamBudgetOverride != null && (() => {
+                const ov = ctx.state.launch.streamBudgetOverride;
+                const isLowDiscrete =
+                  !!ctx.hardware &&
+                  !ctx.hardware.isUma &&
+                  ctx.hardware.vramMb >= 10240 &&
+                  ov <= 34 * 100;
+                const menuVal = (ctx.snap?.menu["stream_budget"] ?? "").trim();
+                const differsFromMenu = menuVal !== "" && menuVal !== String(ov);
+                return (
+                  <div
+                    className="l-card-2 px-3 py-2 text-xs leading-snug flex items-center justify-between gap-3 flex-wrap"
+                    style={{
+                      borderColor: isLowDiscrete ? "var(--danger)" : "var(--warn)",
+                      color: "var(--text-muted)",
+                    }}
+                    role="alert"
+                  >
+                    <span className="flex-1 min-w-[200px]">
+                      {isLowDiscrete ? (
+                        <strong style={{ color: "var(--danger)" }}>
+                          {uiT("play.streamBudgetLowDiscreteWarn", { value: ov })}
+                        </strong>
+                      ) : (
+                        <>
+                          {uiT("play.streamBudgetOverrideNote", { value: ov })}
+                          {differsFromMenu && ` ${uiT("play.streamBudgetDiffersNote", { menuValue: menuVal })}`}
+                        </>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className="l-btn !min-h-[26px] !py-1 flex-none"
+                      disabled={ctx.disabled}
+                      onClick={() => void setLaunch({ streamBudgetOverride: null })}
+                    >
+                      {uiT("play.resetToAutoBtn")}
+                    </button>
+                  </div>
+                );
+              })()}
               <div className="flex items-center justify-between gap-3 text-sm">
                 <div className="min-w-0">
                   <span className="font-medium block">{uiT("play.skipIntroLabel")}</span>
@@ -648,14 +699,18 @@ export default function PlayPage() {
                       <FolderOpen size={15} />
                     </button>
                   </div>
-                  {validations[f.kind] && (
+                  {validations[f.kind] ? (
                     <p
                       className="text-xs mt-1"
                       style={{ color: validations[f.kind]?.startsWith("✓") ? "var(--ok)" : "var(--danger)" }}
                     >
                       {validations[f.kind]}
                     </p>
-                  )}
+                  ) : f.key === "gameDir" && ctx.resolved?.gameDir && !ctx.resolved?.gameExe && !dirtyPathsRef.current.gameDir ? (
+                    <p className="text-xs mt-1" style={{ color: "var(--danger)" }}>
+                      ✗ {uiT("play.gameExeMissingHint")}
+                    </p>
+                  ) : null}
                   {f.key === "gameDir" && ctx.resolved?.gameExe && (
                     <p className="text-xs mt-1 tnum break-all" style={{ color: "var(--text-muted)" }}>
                       {uiT("play.executableLabel", { path: ctx.resolved.gameExe })}

@@ -469,6 +469,7 @@ export type OpenFolderKind =
   | "dlss";
 
 export type SdkVendor = "intelXess" | "amdFsr" | "nvidiaDlss";
+export type SdkOfficialLink = SdkVendor | "nvidiaStreamline";
 
 export interface SdkDllInfo {
   name: string;
@@ -596,7 +597,7 @@ export const ipc = {
   sdkScan: () => invoke<SdkScanResult>("sdk_scan"),
   sdkImportFolder: (vendor: SdkVendor, sourceDir: string) =>
     invoke<SdkImportResult>("sdk_import_folder", { vendor, sourceDir }),
-  sdkOpenOfficialPage: (vendor: SdkVendor) =>
+  sdkOpenOfficialPage: (vendor: SdkOfficialLink) =>
     invoke<string>("sdk_open_official_page", { vendor }),
 
   // Runner & Diagnostics

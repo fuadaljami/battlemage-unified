@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, Copy, ExternalLink, Flame, FolderOpen, Info, RefreshCw, Upload, XCircle } from "lucide-react";
 import { useLauncher } from "../context";
-import { ipc, type OpenFolderKind, type SdkScanResult, type SdkVendor } from "../ipc-contract";
+import { ipc, type OpenFolderKind, type SdkOfficialLink, type SdkScanResult, type SdkVendor } from "../ipc-contract";
 import { errText, fmtBytes } from "../lib/format";
 import type { UiKey, UiTranslateFn } from "../lib/i18n";
 import { Card } from "../components/ui";
@@ -86,7 +86,7 @@ export default function SdkPage() {
     }
   };
 
-  const openOfficial = async (vendor: SdkVendor) => {
+  const openOfficial = async (vendor: SdkOfficialLink) => {
     try {
       const url = await ipc.sdkOpenOfficialPage(vendor);
       ctx.notify(uiT("sdk.officialUrl", { url }));
@@ -178,9 +178,19 @@ export default function SdkPage() {
                 <button type="button" className="l-btn" onClick={() => void openOfficial(v.id)}>
                   <ExternalLink size={14} /> {uiT("sdk.openOfficialPage")}
                 </button>
+                {v.id === "nvidiaDlss" && (
+                  <button type="button" className="l-btn" onClick={() => void openOfficial("nvidiaStreamline")}>
+                    <ExternalLink size={14} /> {uiT("sdk.openStreamlinePage")}
+                  </button>
+                )}
               </>
             }
           >
+            {v.id === "nvidiaDlss" && (
+              <p className="l-card-2 px-3 py-2 text-xs leading-snug mb-3" style={{ color: "var(--text-muted)" }}>
+                {uiT("sdk.streamlineGuide")}
+              </p>
+            )}
             {!ctx.sdkScan ? (
               ctx.extrasStatus.sdk === "error" ? (
                 <p className="text-sm" style={{ color: "var(--text-muted)" }}>

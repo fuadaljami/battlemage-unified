@@ -116,9 +116,17 @@ pub struct SessionTelemetry {
     pub last_session_fps: Option<f64>,
 }
 
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+fn default_legacy_schema_version() -> u32 {
+    0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LauncherState {
+    #[serde(default = "default_legacy_schema_version")]
+    pub schema_version: u32,
     pub paths: ConfiguredPaths,
     pub ui: UiPrefs,
     pub launch: LaunchPrefs,
@@ -129,6 +137,7 @@ pub struct LauncherState {
 impl Default for LauncherState {
     fn default() -> Self {
         Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
             paths: ConfiguredPaths::default(),
             ui: UiPrefs::default(),
             launch: LaunchPrefs::default(),
@@ -136,6 +145,19 @@ impl Default for LauncherState {
             telemetry: SessionTelemetry::default(),
         }
     }
+}
+
+/// One-time migration for legacy v0.3 `stream_budget_override: Some(3400)` on discrete >=10 GiB GPUs.
+/// Intentional non-3400 overrides (e.g. `4096` or `3000`) and UMA / <10 GiB GPUs are never cleared.
+pub fn migrate_legacy_state(state: &mut LauncherState, is_uma: bool, vram_mb: u64) -> bool {
+    if state.schema_version >= CURRENT_SCHEMA_VERSION {
+        return false;
+    }
+    if !is_uma && vram_mb >= 10 * 1024 && state.launch.stream_budget_override == Some(3400) {
+        state.launch.stream_budget_override = None;
+    }
+    state.schema_version = CURRENT_SCHEMA_VERSION;
+    true
 }
 
 /// Returns `%LOCALAPPDATA%\larp-launcher` (falling back to temp dir only if env is absent).
@@ -328,6 +350,58 @@ mod tests {
         assert_eq!(normalize_theme("daylight"), "daylight");
         assert_eq!(normalize_font("geist"), "geist");
         assert_eq!(clamp_ui_scale(f64::NAN), 1.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_3400_stream_budget_migrates_only_once_on_discrete_10gb_plus_gpus() {
+        let dir = temp_dir("migrate-3400");
+        let legacy_json = r#"{
+            "launch": {
+                "streamBudgetOverride": 3400
+            }
+        }"#;
+        atomic_write(&state_file_path(&dir), legacy_json.as_bytes()).unwrap();
+        let (mut loaded, _) = load_state(&dir);
+        assert_eq!(loaded.schema_version, 0);
+        assert_eq!(loaded.launch.stream_budget_override, Some(3400));
+
+        // Discrete 12 GiB B580 clears legacy Some(3400) and bumps schema_version.
+        assert!(migrate_legacy_state(&mut loaded, false, 12_288));
+        assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(loaded.launch.stream_budget_override, None);
+
+        // Subsequent runs do not re-run migration even if user explicitly sets 3400 again.
+        loaded.launch.stream_budget_override = Some(3400);
+        assert!(!migrate_legacy_state(&mut loaded, false, 12_288));
+        assert_eq!(loaded.launch.stream_budget_override, Some(3400));
+
+        // Intentional non-3400 override is never cleared during migration.
+        let mut custom = LauncherState {
+            schema_version: 0,
+            ..LauncherState::default()
+        };
+        custom.launch.stream_budget_override = Some(4096);
+        assert!(migrate_legacy_state(&mut custom, false, 12_288));
+        assert_eq!(custom.launch.stream_budget_override, Some(4096));
+
+        // UMA or <10 GiB GPUs keep Some(3400) during migration.
+        let mut small_gpu = LauncherState {
+            schema_version: 0,
+            ..LauncherState::default()
+        };
+        small_gpu.launch.stream_budget_override = Some(3400);
+        assert!(migrate_legacy_state(&mut small_gpu, false, 8_192));
+        assert_eq!(small_gpu.launch.stream_budget_override, Some(3400));
+
+        let mut uma_gpu = LauncherState {
+            schema_version: 0,
+            ..LauncherState::default()
+        };
+        uma_gpu.launch.stream_budget_override = Some(3400);
+        assert!(migrate_legacy_state(&mut uma_gpu, true, 16_384));
+        assert_eq!(uma_gpu.launch.stream_budget_override, Some(3400));
 
         let _ = fs::remove_dir_all(&dir);
     }

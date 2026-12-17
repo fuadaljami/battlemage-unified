@@ -559,6 +559,37 @@ export default function GraphicsPage() {
               if (!s || s.noReader) return null;
               return <SettingControl key={k} setting={s} />;
             })}
+            {c.id === "upscaler" && (() => {
+              const fgMode = ctx.currentValue("frame_generation");
+              const um = ctx.currentValue("upscaler_mode");
+              const showUmaFgWarn = !!ctx.hardware?.isUma && (fgMode === "3x" || fgMode === "4x");
+              const showNativeFgWarn = um === "native" && (fgMode === "2x" || fgMode === "3x" || fgMode === "4x");
+              if (!showUmaFgWarn && !showNativeFgWarn) return null;
+              return (
+                <div className="flex flex-col gap-2 mt-3">
+                  {showUmaFgWarn && (
+                    <p
+                      className="l-card-2 px-3 py-2 text-xs leading-snug flex items-start gap-2"
+                      style={{ borderColor: "var(--warn)", color: "var(--warn)" }}
+                      role="alert"
+                    >
+                      <AlertTriangle size={14} className="flex-none mt-0.5" />
+                      <span>{uiT("graphics.umaFgHighWarn")}</span>
+                    </p>
+                  )}
+                  {showNativeFgWarn && (
+                    <p
+                      className="l-card-2 px-3 py-2 text-xs leading-snug flex items-start gap-2"
+                      style={{ borderColor: "var(--warn)", color: "var(--warn)" }}
+                      role="alert"
+                    >
+                      <AlertTriangle size={14} className="flex-none mt-0.5" />
+                      <span>{uiT("graphics.nativeFgWarn")}</span>
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
             {(c.starts ?? []).map((k) => {
               const st = startByKey.get(k);
               if (!st) return null;

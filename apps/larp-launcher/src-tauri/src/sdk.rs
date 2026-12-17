@@ -22,15 +22,27 @@ pub enum SdkVendor {
     NvidiaDlss,
 }
 
-impl SdkVendor {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SdkOfficialLink {
+    IntelXess,
+    AmdFsr,
+    NvidiaDlss,
+    NvidiaStreamline,
+}
+
+impl SdkOfficialLink {
     pub fn official_url(self) -> &'static str {
         match self {
             Self::IntelXess => "https://github.com/intel/xess/releases",
             Self::AmdFsr => "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases",
             Self::NvidiaDlss => "https://github.com/NVIDIA/DLSS/releases",
+            Self::NvidiaStreamline => "https://github.com/NVIDIA-RTX/Streamline/releases",
         }
     }
+}
 
+impl SdkVendor {
     pub fn target_subdir(self) -> &'static str {
         match self {
             Self::IntelXess => "xess",
@@ -49,7 +61,15 @@ impl SdkVendor {
                 "amd_fidelityfx_upscaler_dx12.dll",
                 "amd_fidelityfx_framegeneration_dx12.dll",
             ],
-            Self::NvidiaDlss => &["nvngx_dlss.dll", "nvngx_dlssg.dll", "sl.interposer.dll"],
+            Self::NvidiaDlss => &[
+                "nvngx_dlss.dll",
+                "nvngx_dlssg.dll",
+                "sl.interposer.dll",
+                "sl.common.dll",
+                "sl.dlss_g.dll",
+                "sl.reflex.dll",
+                "sl.pcl.dll",
+            ],
         }
     }
 }
@@ -149,13 +169,7 @@ pub fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn search_dirs_for_vendor(vendor: SdkVendor, exe_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let env_name = match vendor {
-        SdkVendor::IntelXess => "LARP_XESS_PATH",
-        SdkVendor::AmdFsr => "LARP_FSR_PATH",
-        SdkVendor::NvidiaDlss => "LARP_DLSS_PATH",
-    };
+fn push_env_dir(dirs: &mut Vec<PathBuf>, env_name: &str) {
     if let Ok(raw) = std::env::var(env_name) {
         let cleaned = strip_outer_quotes(&raw);
         if !cleaned.is_empty() {
@@ -167,6 +181,18 @@ fn search_dirs_for_vendor(vendor: SdkVendor, exe_dir: Option<&Path>) -> Vec<Path
             } else {
                 dirs.push(p);
             }
+        }
+    }
+}
+
+fn search_dirs_for_vendor(vendor: SdkVendor, exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    match vendor {
+        SdkVendor::IntelXess => push_env_dir(&mut dirs, "LARP_XESS_PATH"),
+        SdkVendor::AmdFsr => push_env_dir(&mut dirs, "LARP_FSR_PATH"),
+        SdkVendor::NvidiaDlss => {
+            push_env_dir(&mut dirs, "LARP_STREAMLINE_DIR");
+            push_env_dir(&mut dirs, "LARP_DLSS_PATH");
         }
     }
     if let Some(base) = exe_dir {
@@ -202,6 +228,10 @@ pub fn sdk_scan(larp_exe: Option<&Path>, cache: &HashCache) -> SdkScanResult {
         (SdkVendor::NvidiaDlss, "nvngx_dlss.dll"),
         (SdkVendor::NvidiaDlss, "nvngx_dlssg.dll"),
         (SdkVendor::NvidiaDlss, "sl.interposer.dll"),
+        (SdkVendor::NvidiaDlss, "sl.common.dll"),
+        (SdkVendor::NvidiaDlss, "sl.dlss_g.dll"),
+        (SdkVendor::NvidiaDlss, "sl.reflex.dll"),
+        (SdkVendor::NvidiaDlss, "sl.pcl.dll"),
     ];
 
     let mut dlls = Vec::with_capacity(specs.len());
@@ -247,7 +277,20 @@ pub fn sdk_scan(larp_exe: Option<&Path>, cache: &HashCache) -> SdkScanResult {
     let xess_fg_ready = has("libxess_fg.dll") && has("libxell.dll");
     let fsr_ready = has("amd_fidelityfx_loader_dx12.dll") || has("amd_fidelityfx_dx12.dll");
     let dlss_sr_ready = has("nvngx_dlss.dll");
-    let dlss_fg_ready = has("nvngx_dlssg.dll") || has("sl.interposer.dll");
+    let streamline_ready = dlls
+        .iter()
+        .find(|d| d.name == "sl.interposer.dll" && d.found)
+        .and_then(|d| d.path.as_deref())
+        .and_then(|p| Path::new(p).parent())
+        .is_some_and(|dir| {
+            ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"]
+                .iter()
+                .all(|plugin| {
+                    fs::symlink_metadata(dir.join(plugin))
+                        .is_ok_and(|m| m.is_file() && !is_reparse_point(&m))
+                })
+        });
+    let dlss_fg_ready = has("nvngx_dlssg.dll") || streamline_ready;
 
     SdkScanResult {
         dlls,
@@ -259,9 +302,9 @@ pub fn sdk_scan(larp_exe: Option<&Path>, cache: &HashCache) -> SdkScanResult {
     }
 }
 
-/// Opens the hardcoded official HTTPS download page for `vendor` via `ShellExecuteW`.
-pub fn sdk_open_official_page(vendor: SdkVendor) -> Result<String, String> {
-    let url = vendor.official_url();
+/// Opens the hardcoded official HTTPS download page for `link` via `ShellExecuteW`.
+pub fn sdk_open_official_page(link: SdkOfficialLink) -> Result<String, String> {
+    let url = link.official_url();
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -678,6 +721,67 @@ mod tests {
         // Refuses writing inside game_dir
         let bad_exe = game.join("larp.exe");
         assert!(sdk_import_folder(SdkVendor::IntelXess, &src, &bad_exe, Some(&game)).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nvidia_whitelist_includes_streamline_plugins_and_official_url() {
+        for name in [
+            "nvngx_dlss.dll",
+            "nvngx_dlssg.dll",
+            "sl.interposer.dll",
+            "sl.common.dll",
+            "sl.dlss_g.dll",
+            "sl.reflex.dll",
+            "sl.pcl.dll",
+        ] {
+            assert_eq!(
+                is_whitelisted_sdk_dll(SdkVendor::NvidiaDlss, &name.to_ascii_uppercase()),
+                Some(name)
+            );
+        }
+        assert_eq!(
+            SdkOfficialLink::NvidiaStreamline.official_url(),
+            "https://github.com/NVIDIA-RTX/Streamline/releases"
+        );
+    }
+
+    #[test]
+    fn dlss_fg_ready_requires_all_four_streamline_plugins_in_same_folder() {
+        let root = temp_dir("streamline-fg");
+        let bin = root.join("bin");
+        let streamline = bin.join("streamline");
+        let dlss = bin.join("dlss");
+        fs::create_dir_all(&streamline).unwrap();
+        fs::create_dir_all(&dlss).unwrap();
+        let larp_exe = bin.join("larp.exe");
+        fs::write(&larp_exe, b"stub").unwrap();
+        let cache = HashCache::default();
+
+        // 1. Only sl.interposer.dll without plugins -> dlss_fg_ready = false.
+        fs::write(streamline.join("sl.interposer.dll"), b"interposer").unwrap();
+        let scan1 = sdk_scan(Some(&larp_exe), &cache);
+        assert!(!scan1.dlss_fg_ready);
+
+        // 2. Put 4 plugins in dlss/ while sl.interposer.dll is in streamline/ -> still false (different folders).
+        for p in ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"] {
+            fs::write(dlss.join(p), b"plugin").unwrap();
+        }
+        let scan2 = sdk_scan(Some(&larp_exe), &cache);
+        assert!(!scan2.dlss_fg_ready);
+
+        // 3. Put 3 of 4 plugins in streamline/ -> still false.
+        for p in ["sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll"] {
+            fs::write(streamline.join(p), b"plugin").unwrap();
+        }
+        let scan3 = sdk_scan(Some(&larp_exe), &cache);
+        assert!(!scan3.dlss_fg_ready);
+
+        // 4. Add 4th plugin (sl.pcl.dll) into streamline/ -> dlss_fg_ready = true.
+        fs::write(streamline.join("sl.pcl.dll"), b"plugin").unwrap();
+        let scan4 = sdk_scan(Some(&larp_exe), &cache);
+        assert!(scan4.dlss_fg_ready);
 
         let _ = fs::remove_dir_all(&root);
     }
