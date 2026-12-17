@@ -342,12 +342,325 @@ pub(super) fn restore_performance_preset(s: &mut State) {
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
 }
 
-pub(super) fn toggle_performance_preset(s: &mut State) {
-    if performance_backup_available(s) {
-        restore_performance_preset(s);
-    } else {
-        apply_performance_preset(s);
+pub(super) fn apply_graphics_preset(s: &mut State, to: usize) {
+    match to {
+        0 => apply_recommended_preset(s),
+        1 => apply_performance_preset(s),
+        _ => restore_performance_preset(s),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecVramTier {
+    Vram6Gb,
+    Vram8GbOrUnknown,
+    High,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RecommendedPlan {
+    pub(super) settings: Vec<(&'static str, &'static str)>,
+    pub(super) console: &'static str,
+    pub(super) clear_stream_budget: bool,
+}
+
+fn is_uma_adapter(hw: &larp_gpu::hwinfo::Hardware, local_budget_mb: u64) -> bool {
+    hw.vram_mb > 0
+        && hw.vram_mb < 1024
+        && (local_budget_mb > hw.vram_mb.saturating_mul(2) || hw.ram_gb >= 8)
+}
+
+fn effective_vram_mb(hw: &larp_gpu::hwinfo::Hardware, local_budget_mb: u64) -> u64 {
+    if is_uma_adapter(hw, local_budget_mb) {
+        if local_budget_mb > 0 {
+            local_budget_mb
+        } else if hw.ram_gb > 0 {
+            hw.ram_gb.saturating_mul(1024) / 2
+        } else {
+            0
+        }
+    } else {
+        hw.vram_mb
+    }
+}
+
+fn rec_vram_tier(hw: &larp_gpu::hwinfo::Hardware, local_budget_mb: u64) -> RecVramTier {
+    let mem_mb = effective_vram_mb(hw, local_budget_mb);
+    if mem_mb == 0 {
+        RecVramTier::Vram8GbOrUnknown
+    } else if mem_mb <= 6656 {
+        RecVramTier::Vram6Gb
+    } else if mem_mb <= 9216 {
+        RecVramTier::Vram8GbOrUnknown
+    } else {
+        RecVramTier::High
+    }
+}
+
+fn is_low_ram(hw: &larp_gpu::hwinfo::Hardware) -> bool {
+    hw.ram_gb > 0 && hw.ram_gb <= 18
+}
+
+fn safe_texture_detail(hw: &larp_gpu::hwinfo::Hardware, local_budget_mb: u64) -> &'static str {
+    let base = match rec_vram_tier(hw, local_budget_mb) {
+        RecVramTier::Vram6Gb => "2 levels down",
+        RecVramTier::Vram8GbOrUnknown => "1 level down",
+        RecVramTier::High => "full",
+    };
+    if base == "full" && is_low_ram(hw) {
+        "1 level down"
+    } else {
+        base
+    }
+}
+
+fn vendor_upscaler(vendor: larp_gpu::hwinfo::Vendor, xess_sr_installed: bool) -> &'static str {
+    match vendor {
+        larp_gpu::hwinfo::Vendor::Intel => {
+            if xess_sr_installed {
+                "xess"
+            } else {
+                "fsr"
+            }
+        }
+        larp_gpu::hwinfo::Vendor::Nvidia => "dlss",
+        larp_gpu::hwinfo::Vendor::Amd | larp_gpu::hwinfo::Vendor::Other => "fsr",
+    }
+}
+
+fn set_plan_entry(
+    settings: &mut Vec<(&'static str, &'static str)>,
+    key: &'static str,
+    value: &'static str,
+) {
+    if let Some((_, existing)) = settings.iter_mut().find(|(k, _)| *k == key) {
+        *existing = value;
+    } else {
+        settings.push((key, value));
+    }
+}
+
+fn push_quality_tier(settings: &mut Vec<(&'static str, &'static str)>, tier_id: &str) {
+    if let Some(preset) = larp_game::settings::QUALITY_PRESETS
+        .iter()
+        .find(|p| p.id == tier_id)
+    {
+        for &(k, v) in preset.entries {
+            set_plan_entry(settings, k, v);
+        }
+    }
+}
+
+/// Computes the hardware-aware Recommended preset matching the launcher's
+/// `compute_preset_patch(PresetId::Recommended, ...)` tiers.
+pub(super) fn compute_recommended_preset(
+    hw: &larp_gpu::hwinfo::Hardware,
+    local_budget_mb: u64,
+    xess_sr_installed: bool,
+    xess_fg_installed: bool,
+) -> RecommendedPlan {
+    use larp_gpu::hwinfo::Vendor;
+
+    let mut settings: Vec<(&'static str, &'static str)> = Vec::new();
+    let upscaler = vendor_upscaler(hw.vendor, xess_sr_installed);
+    let tier = rec_vram_tier(hw, local_budget_mb);
+    let tex_detail = safe_texture_detail(hw, local_budget_mb);
+    let console;
+    let clear_stream_budget;
+
+    if is_uma_adapter(hw, local_budget_mb) {
+        push_quality_tier(&mut settings, "low");
+        if hw.vendor == Vendor::Intel {
+            set_plan_entry(&mut settings, "global_illumination_quality", "medium");
+        }
+        console = "series-s";
+        clear_stream_budget = false;
+        set_plan_entry(&mut settings, "texture_detail", tex_detail);
+        set_plan_entry(&mut settings, "upscaler", upscaler);
+        set_plan_entry(&mut settings, "upscaler_mode", "balanced");
+        set_plan_entry(&mut settings, "frame_generation", "off");
+    } else if hw.vendor == Vendor::Intel && hw.vram_mb >= 9_500 {
+        push_quality_tier(&mut settings, "low");
+        for &(k, v) in &[
+            ("global_illumination_quality", "medium"),
+            ("directional_shadow_quality", "medium"),
+            ("local_shadow_quality", "medium"),
+            ("lighting_quality", "medium"),
+            ("reflection_quality", "medium"),
+            ("subsurface_scatter_quality", "medium"),
+            ("volumetrics_quality", "medium"),
+            ("volumetrics_lighting_quality", "medium"),
+            ("water_quality", "medium"),
+            ("water_lighting_quality", "medium"),
+            ("water_reflection_ssr", "on"),
+            ("hair_simulation_quality", "medium"),
+            ("shadow_soft_shadows", "medium"),
+            ("motion_blur", "off"),
+            ("water_reflection_res_x", "1024"),
+            ("water_reflection_res_y", "512"),
+        ] {
+            set_plan_entry(&mut settings, k, v);
+        }
+        console = "series-s";
+        clear_stream_budget = true;
+        set_plan_entry(&mut settings, "texture_detail", tex_detail);
+        set_plan_entry(&mut settings, "upscaler", upscaler);
+        set_plan_entry(&mut settings, "upscaler_mode", "balanced");
+        set_plan_entry(&mut settings, "upscaler_sharpening", "0.5");
+        set_plan_entry(
+            &mut settings,
+            "frame_generator",
+            if xess_fg_installed { "xess" } else { "default" },
+        );
+        set_plan_entry(
+            &mut settings,
+            "frame_generation",
+            if xess_fg_installed { "2x" } else { "off" },
+        );
+    } else if tier == RecVramTier::Vram6Gb {
+        push_quality_tier(&mut settings, "low");
+        console = "series-s";
+        clear_stream_budget = true;
+        set_plan_entry(&mut settings, "texture_detail", "2 levels down");
+        set_plan_entry(&mut settings, "upscaler", upscaler);
+        set_plan_entry(&mut settings, "upscaler_mode", "balanced");
+        set_plan_entry(&mut settings, "frame_generation", "off");
+    } else if tier == RecVramTier::Vram8GbOrUnknown {
+        push_quality_tier(&mut settings, "medium");
+        console = "series-s";
+        clear_stream_budget = true;
+        set_plan_entry(&mut settings, "texture_detail", "1 level down");
+        set_plan_entry(&mut settings, "upscaler", upscaler);
+        set_plan_entry(&mut settings, "upscaler_mode", "balanced");
+        set_plan_entry(&mut settings, "frame_generation", "off");
+    } else {
+        if hw.vram_mb >= 15_000 {
+            push_quality_tier(&mut settings, "high");
+            console = "series-x";
+        } else {
+            push_quality_tier(&mut settings, "medium");
+            console = "series-s";
+        }
+        clear_stream_budget = true;
+        set_plan_entry(&mut settings, "upscaler", upscaler);
+        set_plan_entry(&mut settings, "upscaler_mode", "quality");
+        set_plan_entry(&mut settings, "texture_detail", tex_detail);
+    }
+
+    set_plan_entry(&mut settings, "frame_rate", "60");
+    if hw.vendor == Vendor::Amd {
+        set_plan_entry(&mut settings, "antilag2", "off");
+    }
+
+    RecommendedPlan {
+        settings,
+        console,
+        clear_stream_budget,
+    }
+}
+
+pub(super) fn apply_recommended_preset_with(
+    s: &mut State,
+    hw: &larp_gpu::hwinfo::Hardware,
+    local_budget_mb: u64,
+    xess_sr_installed: bool,
+    xess_fg_installed: bool,
+) {
+    let plan = compute_recommended_preset(hw, local_budget_mb, xess_sr_installed, xess_fg_installed);
+    let mut staged: Vec<(usize, super::Pick)> = Vec::new();
+    for &(key, value) in &plan.settings {
+        let Some(index) = s.opts.iter().position(|o| o.def.key == key) else {
+            continue;
+        };
+        let opt = &s.opts[index];
+        if opt.env.is_some() {
+            continue;
+        }
+        let Some(pick) = super::parse(opt.def, value) else {
+            continue;
+        };
+        if opt.wanted == pick {
+            continue;
+        }
+        staged.push((index, pick));
+    }
+
+    for &(index, pick) in &staged {
+        let opt = &mut s.opts[index];
+        let def = opt.def;
+        opt.wanted = pick;
+        let text = pick.map_or("default", |i| def.choices[i].text);
+        s.file.set(def.key, text, def.page);
+    }
+
+    let mut queued_any = false;
+    let mut needs_restart = false;
+    for &(index, pick) in &staged {
+        let opt = &mut s.opts[index];
+        let def = opt.def;
+        match opt.when(s.live) {
+            super::When::Now | super::When::Reset if !def.target.in_block() => {
+                opt.running = pick;
+                super::ours(def.target, pick.map(|i| def.choices[i].value));
+            }
+            super::When::Now | super::When::Reset => {
+                opt.queued = Some(pick);
+                queued_any = true;
+            }
+            super::When::Start(_) => {
+                needs_restart = true;
+            }
+        }
+    }
+    if queued_any {
+        super::QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    if !staged.is_empty() {
+        let saved = match super::save(&s.path, &s.file.text()) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        };
+        println!(
+            "settings       menu: preset recommended ({} options); {saved}",
+            staged.len()
+        );
+    }
+
+    let mut changed_count = staged.len();
+    if !menu::console_fixed() && menu::value(s, "console").as_deref() != Some(plan.console) {
+        menu::set_value(s, "console", Some(plan.console));
+        changed_count += 1;
+        needs_restart = true;
+    } else if !menu::console_fixed() {
+        let running_s = crate::console::current() == crate::console::Console::SeriesS;
+        let target_s = plan.console == "series-s";
+        if running_s != target_s {
+            needs_restart = true;
+        }
+    }
+    if plan.clear_stream_budget && menu::value(s, "stream_budget").is_some() {
+        menu::set_value(s, "stream_budget", None);
+        changed_count += 1;
+        needs_restart = true;
+    }
+
+    let count_str = changed_count.to_string();
+    let note_key = if needs_restart {
+        "look.preset.recommended.applied_restart"
+    } else {
+        "look.preset.recommended.applied"
+    };
+    s.menu.note = Some(larp_core::i18n::format(note_key, &[&count_str]));
+}
+
+pub(super) fn apply_recommended_preset(s: &mut State) {
+    let (_, vram) = larp_gpu::overlay::perf::live_summary();
+    let local_budget_mb = vram.map_or(0, |(_, budget)| budget >> 20);
+    let hw = super::recommend::hardware();
+    let xess_sr_installed = larp_gpu::xess::ready() || larp_gpu::xess::prepare().is_ok();
+    let xess_fg_installed = larp_gpu::xefg::installed();
+    apply_recommended_preset_with(s, hw, local_budget_mb, xess_sr_installed, xess_fg_installed);
 }
 
 /// Returns the index into `larp_game::settings::QUALITY_PRESETS` whose non-env-locked
@@ -898,6 +1211,157 @@ mod tests {
             !path.exists(),
             "re-applying an unchanged preset must perform 0 disk writes"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recommended_preset_matches_hardware_tiers() {
+        use larp_gpu::hwinfo::{Hardware, Os, Vendor};
+
+        let mk_hw = |gpu: &str, vendor: Vendor, vram_mb: u64, ram_gb: u64| Hardware {
+            gpu: gpu.to_owned(),
+            vendor,
+            vram_mb,
+            ram_gb,
+            threads: 16,
+            os: Os::Windows11,
+            display: None,
+        };
+        let get = |plan: &RecommendedPlan, key: &str| -> Option<&str> {
+            plan.settings.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        };
+
+        let b580 = mk_hw("Intel(R) Arc(TM) B580 Graphics", Vendor::Intel, 12288, 32);
+        let b580_plan = compute_recommended_preset(&b580, 11800, true, true);
+        assert_eq!(b580_plan.console, "series-s");
+        assert!(b580_plan.clear_stream_budget);
+        assert_eq!(get(&b580_plan, "texture_detail"), Some("full"));
+        assert_eq!(get(&b580_plan, "upscaler"), Some("xess"));
+        assert_eq!(get(&b580_plan, "upscaler_mode"), Some("balanced"));
+        assert_eq!(get(&b580_plan, "upscaler_sharpening"), Some("0.5"));
+        assert_eq!(get(&b580_plan, "frame_generator"), Some("xess"));
+        assert_eq!(get(&b580_plan, "frame_generation"), Some("2x"));
+        assert_eq!(get(&b580_plan, "global_illumination_quality"), Some("medium"));
+        assert_eq!(get(&b580_plan, "water_reflection_ssr"), Some("on"));
+        assert_eq!(get(&b580_plan, "motion_blur"), Some("off"));
+
+        let b580_low_ram = mk_hw("Intel(R) Arc(TM) B580 Graphics", Vendor::Intel, 12288, 16);
+        let b580_low_ram_plan = compute_recommended_preset(&b580_low_ram, 11800, false, false);
+        assert_eq!(b580_low_ram_plan.console, "series-s");
+        assert!(b580_low_ram_plan.clear_stream_budget);
+        assert_eq!(get(&b580_low_ram_plan, "texture_detail"), Some("1 level down"));
+        assert_eq!(get(&b580_low_ram_plan, "upscaler"), Some("fsr"));
+        assert_eq!(get(&b580_low_ram_plan, "frame_generator"), Some("default"));
+        assert_eq!(get(&b580_low_ram_plan, "frame_generation"), Some("off"));
+
+        let uma = mk_hw("Intel(R) Arc(TM) 130V GPU", Vendor::Intel, 128, 16);
+        let uma_plan = compute_recommended_preset(&uma, 8300, true, true);
+        assert_eq!(uma_plan.console, "series-s");
+        assert!(!uma_plan.clear_stream_budget);
+        assert_eq!(get(&uma_plan, "frame_generation"), Some("off"));
+        assert_eq!(get(&uma_plan, "texture_detail"), Some("1 level down"));
+        assert_eq!(get(&uma_plan, "global_illumination_quality"), Some("medium"));
+
+        let rtx5060 = mk_hw("NVIDIA GeForce RTX 5060", Vendor::Nvidia, 8192, 32);
+        let rtx5060_plan = compute_recommended_preset(&rtx5060, 7800, false, false);
+        assert_eq!(rtx5060_plan.console, "series-s");
+        assert!(rtx5060_plan.clear_stream_budget);
+        assert_eq!(get(&rtx5060_plan, "texture_detail"), Some("1 level down"));
+        assert_eq!(get(&rtx5060_plan, "upscaler"), Some("dlss"));
+        assert_eq!(get(&rtx5060_plan, "upscaler_mode"), Some("balanced"));
+        assert_eq!(get(&rtx5060_plan, "frame_generation"), Some("off"));
+
+        let amd12 = mk_hw("AMD Radeon RX 7700 XT", Vendor::Amd, 12288, 32);
+        let amd12_plan = compute_recommended_preset(&amd12, 11800, false, false);
+        assert_eq!(amd12_plan.console, "series-s");
+        assert!(amd12_plan.clear_stream_budget);
+        assert_eq!(get(&amd12_plan, "texture_detail"), Some("full"));
+        assert_eq!(get(&amd12_plan, "upscaler"), Some("fsr"));
+        assert_eq!(get(&amd12_plan, "upscaler_mode"), Some("quality"));
+        assert_eq!(get(&amd12_plan, "antilag2"), Some("off"));
+
+        for plan in [&b580_plan, &b580_low_ram_plan, &uma_plan, &rtx5060_plan, &amd12_plan] {
+            assert_eq!(get(plan, "frame_rate"), Some("60"));
+            assert_ne!(get(plan, "frame_rate"), Some("30"));
+            assert_eq!(get(plan, "rt_local_shadows"), Some("low"));
+            for &(key, val) in &plan.settings {
+                assert!(
+                    !larp_game::settings::is_unused_by_title(key),
+                    "dead key {key} must not appear in Recommended preset"
+                );
+                let def = larp_game::settings::SETTINGS
+                    .iter()
+                    .find(|d| d.key == key)
+                    .unwrap_or_else(|| panic!("unknown setting key {key}"));
+                assert!(
+                    super::super::parse(def, val).is_some(),
+                    "invalid value {val} for {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apply_recommended_preset_saves_ini_and_respects_uma_stream_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-recommended-apply-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+
+        let opts: Vec<super::super::Opt> = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let mut s = State {
+            path: path.clone(),
+            file: super::super::file::File::parse(""),
+            opts,
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        };
+
+        menu::set_value(&mut s, "stream_budget", Some("4096"));
+        let uma = larp_gpu::hwinfo::Hardware {
+            gpu: "Intel(R) Arc(TM) 130V GPU".to_owned(),
+            vendor: larp_gpu::hwinfo::Vendor::Intel,
+            vram_mb: 128,
+            ram_gb: 16,
+            threads: 8,
+            os: larp_gpu::hwinfo::Os::Windows11,
+            display: None,
+        };
+        apply_recommended_preset_with(&mut s, &uma, 8300, true, true);
+        assert_eq!(menu::value(&s, "stream_budget").as_deref(), Some("4096"));
+        assert!(s.menu.note.is_some());
+
+        let b580 = larp_gpu::hwinfo::Hardware {
+            gpu: "Intel(R) Arc(TM) B580 Graphics".to_owned(),
+            vendor: larp_gpu::hwinfo::Vendor::Intel,
+            vram_mb: 12288,
+            ram_gb: 32,
+            threads: 16,
+            os: larp_gpu::hwinfo::Os::Windows11,
+            display: None,
+        };
+        apply_recommended_preset_with(&mut s, &b580, 11800, true, true);
+        assert_eq!(menu::value(&s, "stream_budget"), None);
+        assert_eq!(menu::value(&s, "console").as_deref(), Some("series-s"));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("upscaler = xess"));
+        assert!(saved.contains("frame_rate = 60"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1033,6 +1033,7 @@ pub const STARTS: &[Start] = &[
         key: "graphics_preset",
         store: Store::Menu,
         values: &[
+            ("recommended", "look.preset.recommended.label"),
             ("performance", "menu.choice.performance"),
             ("restore", "look.preset.performance.restore"),
         ],

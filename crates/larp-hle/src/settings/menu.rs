@@ -418,9 +418,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 raw_vks
                     .iter()
                     .copied()
-                    .find(|&vk| vk != 0x79 && !is_modifier(vk))
+                    .find(|&vk| vk != 0x79 && vk != 0x7B && !is_modifier(vk))
             })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
+            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79 && vk != 0x7B))
+            .or_else(|| raw_vks.iter().copied().find(|&vk| vk == 0x7B));
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
@@ -429,6 +430,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
+            } else if vk == 0x7B {
+                s.menu.note = Some(
+                    "F12 is reserved for toggling mouse capture and cannot be bound.".to_owned(),
+                );
             } else if vk == 0x2E {
                 match mouse::clear_control(meta.key) {
                     Ok(path) => {
@@ -1600,5 +1605,28 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    #[test]
+    fn f12_is_rejected_during_f10_rebind_capture() {
+        let _held = super::super::test_globals();
+        let menu = Menu {
+            open: true,
+            rebind: Some(Rebind {
+                control_idx: 0,
+                wait_release: false,
+            }),
+            ..Menu::default()
+        };
+        install(menu);
+        let consumed = input_with_state(0, 0, &[0x7B]);
+        let s = take_state();
+        assert!(consumed);
+        assert!(s.menu.rebind.is_none());
+        let note = s.menu.note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("F12"),
+            "expected F12 reservation note, got: {note:?}"
+        );
     }
 }

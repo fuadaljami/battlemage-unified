@@ -297,6 +297,9 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 s.menu.note = Some(t("look.heap.refused").to_owned());
             }
         }
+        Item::Start(i) if super::extra::STARTS[i].key == "graphics_preset" => {
+            super::extra::apply_graphics_preset(s, to);
+        }
         Item::Start(i) => {
             if super::extra::current(s, i) != to {
                 super::extra::set(s, i, to);
@@ -465,12 +468,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
-                if act & CONFIRM != 0 {
-                    super::extra::toggle_performance_preset(s);
-                } else if act & RIGHT != 0 {
-                    super::extra::apply_performance_preset(s);
-                } else if act & (RESET | LEFT) != 0 {
+                if act & RESET != 0 {
                     super::extra::restore_performance_preset(s);
+                } else if act & (LEFT | RIGHT) != 0 {
+                    let count = super::extra::STARTS[i].values.len();
+                    let now = super::extra::current(s, i);
+                    let to = if back { (now + count - 1) % count } else { (now + 1) % count };
+                    super::extra::apply_graphics_preset(s, to);
                 }
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
