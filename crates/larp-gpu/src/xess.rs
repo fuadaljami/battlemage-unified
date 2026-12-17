@@ -459,6 +459,78 @@ fn exposure_multiplier_of(pre_exposure: f32) -> f32 {
     }
 }
 
+const CONTRACT_LOG_PRE_EXPOSURE_INTERVAL: u32 = 600;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InputContractKey {
+    ctx_flags: u32,
+    has_exposure: bool,
+    input_format: i32,
+    xess_flags: u32,
+    sanitize_active: bool,
+}
+
+#[derive(Clone, Copy)]
+struct InputContract {
+    key: InputContractKey,
+    pre_exposure_bits: u32,
+    exposure_mult_bits: u32,
+}
+
+impl InputContract {
+    fn new(
+        ctx_flags: u32,
+        has_exposure: bool,
+        input_format: i32,
+        xess_flags: u32,
+        pre_exposure: f32,
+        exposure_mult: f32,
+        sanitize_active: bool,
+    ) -> Self {
+        Self {
+            key: InputContractKey {
+                ctx_flags,
+                has_exposure,
+                input_format,
+                xess_flags,
+                sanitize_active,
+            },
+            pre_exposure_bits: pre_exposure.to_bits(),
+            exposure_mult_bits: exposure_mult.to_bits(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct InputContractTracker {
+    last_logged: Option<InputContract>,
+    dispatches_since_log: u32,
+}
+
+impl InputContractTracker {
+    fn should_log(&mut self, contract: InputContract) -> bool {
+        let Some(prev) = self.last_logged else {
+            self.last_logged = Some(contract);
+            self.dispatches_since_log = 0;
+            return true;
+        };
+        if prev.key != contract.key {
+            self.last_logged = Some(contract);
+            self.dispatches_since_log = 0;
+            return true;
+        }
+        self.dispatches_since_log = self.dispatches_since_log.saturating_add(1);
+        let exp_changed = prev.pre_exposure_bits != contract.pre_exposure_bits
+            || prev.exposure_mult_bits != contract.exposure_mult_bits;
+        if exp_changed && self.dispatches_since_log >= CONTRACT_LOG_PRE_EXPOSURE_INTERVAL {
+            self.last_logged = Some(contract);
+            self.dispatches_since_log = 0;
+            return true;
+        }
+        false
+    }
+}
+
 /// Persistent `ID3D12PipelineLibrary` backing XeSS's compiled XMX kernels.
 /// D3D12 requires the initial blob buffer to outlive the library object; `lib`
 /// is declared before `_backing` so Rust drops `lib` first.
@@ -1126,6 +1198,7 @@ struct RuntimeState {
     exposure_multiplier: Option<f32>,
     had_nonzero_jitter: bool,
     sanitizer: Option<SanitizeScratch>,
+    contract_tracker: InputContractTracker,
 }
 
 /// An initialized XeSS D3D12 context. Held by `Arc` inside both [`Context`] and
@@ -1283,6 +1356,7 @@ fn make_runtime(api: &Api, output: Size2, render: Size2, flags: u32) -> Result<A
             exposure_multiplier: None,
             had_nonzero_jitter: false,
             sanitizer: None,
+            contract_tracker: InputContractTracker::default(),
         }),
         output,
         flags,
@@ -1382,6 +1456,30 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
                 let sanitized = host[COLOR]
                     .and_then(|color_tex| record_sanitize(list, &mut xess_state.sanitizer, color_tex, render));
+                // SAFETY: `host[COLOR]` is a live D3D12 texture resource when present.
+                let input_format = host[COLOR].map_or(0, |tex| unsafe { tex.GetDesc().Format.0 });
+                if xess_state.contract_tracker.should_log(InputContract::new(
+                    ctx_flags,
+                    has_exposure,
+                    input_format,
+                    flags,
+                    title.pre_exposure,
+                    exp_mul,
+                    sanitized.is_some(),
+                )) {
+                    tracing::info!(
+                        "XeSS: input contract ctx_flags={:#x} hdr={} ffx_auto_exp={} has_exposure={} input_format={} xess_flags={:#x} pre_exposure={:.6} exposure_mult={:.6} sanitize={}",
+                        ctx_flags,
+                        ctx_flags & FFX_HDR != 0,
+                        ctx_flags & FFX_AUTO_EXPOSURE != 0,
+                        has_exposure,
+                        input_format,
+                        flags,
+                        title.pre_exposure,
+                        exp_mul,
+                        sanitized.is_some(),
+                    );
+                }
                 let color_raw = sanitized.as_ref().map_or_else(|| raw(COLOR), ID3D12Resource::as_raw);
                 let params = ExecuteParams {
                     color: color_raw,
@@ -1764,5 +1862,29 @@ mod tests {
         let bytecode = crate::host::compile(SANITIZE_HLSL, s!("main"), s!("cs_5_1"))
             .expect("pre-XeSS sanitizer HLSL must compile");
         assert!(!bytecode.is_empty());
+    }
+
+    #[test]
+    fn input_contract_tracker_logs_on_init_structural_change_and_rate_limits_pre_exposure() {
+        let mut tracker = InputContractTracker::default();
+        let base = InputContract::new(FFX_HDR, false, 10, FLAG_ENABLE_AUTOEXPOSURE, 1.0, 1.0, true);
+        assert!(tracker.should_log(base), "first dispatch after init must log");
+        assert!(!tracker.should_log(base), "identical contract must not re-log");
+
+        // Pre-exposure jitter alone is rate-limited to once every 600 dispatches.
+        let jitter = InputContract::new(FFX_HDR, false, 10, FLAG_ENABLE_AUTOEXPOSURE, 1.25, 1.0, true);
+        for _ in 0..598 {
+            assert!(!tracker.should_log(jitter));
+        }
+        assert!(tracker.should_log(jitter), "600th dispatch since log must emit pre_exposure change");
+        assert!(!tracker.should_log(jitter), "steady new pre_exposure must not re-log");
+
+        // Structural changes (flags, format, has_exposure, sanitize) log immediately.
+        let fmt_changed = InputContract::new(FFX_HDR, false, 2, FLAG_ENABLE_AUTOEXPOSURE, 1.25, 1.0, true);
+        assert!(tracker.should_log(fmt_changed));
+        let sanitize_changed = InputContract::new(FFX_HDR, false, 2, FLAG_ENABLE_AUTOEXPOSURE, 1.25, 1.0, false);
+        assert!(tracker.should_log(sanitize_changed));
+        let exp_changed = InputContract::new(FFX_HDR, true, 2, FLAG_EXPOSURE_SCALE_TEXTURE, 1.25, 0.8, false);
+        assert!(tracker.should_log(exp_changed));
     }
 }

@@ -703,6 +703,28 @@ static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
+/// Diagnostic-only queued vs emitted `CopyBufferRegion` counts when `LARP_CARD_TIMES=1` (`cardzones::on()`).
+/// `[0]`: total queued entries, `[1]`: queued Heap, `[2]`: queued Object/Taken,
+/// `[3]`: emitted Heap `CopyBufferRegion`, `[4]`: emitted Object/Taken `CopyBufferRegion`,
+/// `[5]`: total emitted `CopyBufferRegion`.
+static COPY_STREAM_DIAG: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn record_copy_stream_emitted(local: &[u64; 2 * COPY_CLASSES]) {
+    let e_heap = local[2 * CopyClass::Heap as usize];
+    let e_obj_taken = local[2 * CopyClass::Object as usize] + local[2 * CopyClass::Taken as usize];
+    let e_total = e_heap + e_obj_taken + local[2 * CopyClass::Pieces as usize];
+    if e_heap != 0 {
+        COPY_STREAM_DIAG[3].fetch_add(e_heap, Ordering::Relaxed);
+    }
+    if e_obj_taken != 0 {
+        COPY_STREAM_DIAG[4].fetch_add(e_obj_taken, Ordering::Relaxed);
+    }
+    if e_total != 0 {
+        COPY_STREAM_DIAG[5].fetch_add(e_total, Ordering::Relaxed);
+    }
+}
+
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -1298,6 +1320,20 @@ pub(crate) fn copy_line(frames: f64) {
         n(skips[0]),
         n(skips[1]),
     );
+    if crate::cardzones::times() {
+        let d: [u64; 6] = std::array::from_fn(|i| COPY_STREAM_DIAG[i].swap(0, Ordering::Relaxed));
+        if d.iter().any(|&v| v != 0) {
+            tracing::info!(
+                "the copy stream per frame (LARP_CARD_TIMES): queued {:.1} entries (heap {:.1}, obj+taken {:.1}) -> emitted {:.1} CopyBufferRegion calls (heap {:.1}, obj+taken {:.1})",
+                n(d[0]),
+                n(d[1]),
+                n(d[2]),
+                n(d[5]),
+                n(d[3]),
+                n(d[4]),
+            );
+        }
+    }
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -9351,6 +9387,25 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        let card_diag = crate::cardzones::on();
+        if card_diag {
+            let mut q_heap = 0u64;
+            let mut q_obj_taken = 0u64;
+            for c in copies {
+                match c.class {
+                    CopyClass::Heap => q_heap += 1,
+                    CopyClass::Object | CopyClass::Taken => q_obj_taken += 1,
+                    CopyClass::Pieces => {}
+                }
+            }
+            COPY_STREAM_DIAG[0].fetch_add(copies.len() as u64, Ordering::Relaxed);
+            if q_heap != 0 {
+                COPY_STREAM_DIAG[1].fetch_add(q_heap, Ordering::Relaxed);
+            }
+            if q_obj_taken != 0 {
+                COPY_STREAM_DIAG[2].fetch_add(q_obj_taken, Ordering::Relaxed);
+            }
+        }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -9419,6 +9474,9 @@ impl Host {
                     }
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+                if card_diag {
+                    record_copy_stream_emitted(&local);
+                }
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
             }
@@ -9450,6 +9508,9 @@ impl Host {
                 }
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+            if card_diag {
+                record_copy_stream_emitted(&local);
+            }
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
     }

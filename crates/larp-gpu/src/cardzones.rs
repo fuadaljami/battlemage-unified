@@ -965,6 +965,15 @@ struct Gaps {
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
+    /// Per-label breakdown of gaps into `inside`, `sent`, and `unsent`.
+    after_split: std::collections::HashMap<String, AfterSplit>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AfterSplit {
+    inside: Sum,
+    sent: Sum,
+    unsent: Sum,
 }
 
 impl Sum {
@@ -991,37 +1000,54 @@ const SENT_LATE_MS: u64 = 1;
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
 fn between(queue: usize, late: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let mut landed = std::mem::take(&mut spans.spans);
+    let landed = std::mem::take(&mut spans.spans);
+    between_spans(&mut spans, landed, late)
+}
+
+fn between_spans(spans: &mut Spans, mut landed: Vec<Span>, late: u64) -> Gaps {
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
     for s in landed {
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
-            let had = if s.sent.submission != 0 && s.sent.submission == spans.submission {
-                gaps.inside.add(gap);
-                gap
-            } else if s.sent.clock == 0 {
-                gaps.unknown.add(gap);
-                0
-            } else {
-                let cut = s.sent.clock.clamp(spans.reach, s.start);
-                gaps.unsent.add(cut - spans.reach);
-                gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 7);
-                gaps.sent_behind[behind].add(s.start - cut);
-                let lead = spans.reach.saturating_sub(s.sent.clock);
-                gaps.sent_lead[behind].add(lead);
-                if lead < late {
-                    gaps.sent_late[behind].add(s.start - cut);
-                }
-                s.start - cut
-            };
+            let (inside_ticks, sent_ticks, unsent_ticks) =
+                if s.sent.submission != 0 && s.sent.submission == spans.submission {
+                    gaps.inside.add(gap);
+                    (gap, 0, 0)
+                } else if s.sent.clock == 0 {
+                    gaps.unknown.add(gap);
+                    (0, 0, 0)
+                } else {
+                    let cut = s.sent.clock.clamp(spans.reach, s.start);
+                    let unsent = cut - spans.reach;
+                    let sent = s.start - cut;
+                    gaps.unsent.add(unsent);
+                    gaps.sent.add(sent);
+                    let behind = usize::from(s.sent.behind & 7);
+                    gaps.sent_behind[behind].add(sent);
+                    let lead = spans.reach.saturating_sub(s.sent.clock);
+                    gaps.sent_lead[behind].add(lead);
+                    if lead < late {
+                        gaps.sent_late[behind].add(sent);
+                    }
+                    (0, sent, unsent)
+                };
+            let had = inside_ticks + sent_ticks;
             if had > 0 {
                 match gaps.after.get_mut(spans.last.as_ref()) {
                     Some(sum) => sum.add(had),
                     None => gaps.after.entry(spans.last.as_ref().to_owned()).or_default().add(had),
                 }
+            }
+            if inside_ticks > 0 || sent_ticks > 0 || unsent_ticks > 0 {
+                let entry = match gaps.after_split.get_mut(spans.last.as_ref()) {
+                    Some(entry) => entry,
+                    None => gaps.after_split.entry(spans.last.as_ref().to_owned()).or_default(),
+                };
+                entry.inside.add(inside_ticks);
+                entry.sent.add(sent_ticks);
+                entry.unsent.add(unsent_ticks);
             }
         }
         if s.end >= spans.reach {
@@ -1054,6 +1080,7 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    let mut after_split_lines: Vec<String> = Vec::new();
     let mut phases_all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut phase_marks_all: std::collections::HashMap<String, Vec<(f64, String)>> = Default::default();
     for queue in 0..2 {
@@ -1129,6 +1156,16 @@ pub(crate) fn report() {
             for (name, s) in after.into_iter().take(3) {
                 gap(s, format!("{BETWEEN}: a list the queue had and not begun, after {name}"));
             }
+            let mut split: Vec<(String, AfterSplit)> = gaps.after_split.into_iter().collect();
+            split.sort_by_key(|(_, s)| std::cmp::Reverse((s.inside.ticks + s.sent.ticks, s.unsent.ticks)));
+            for (name, s) in split.into_iter().take(5) {
+                after_split_lines.push(format!(
+                    "{name}: inside {:.3} / sent {:.3} / unsent {:.3}",
+                    ms(s.inside.ticks) / frames,
+                    ms(s.sent.ticks) / frames,
+                    ms(s.unsent.ticks) / frames,
+                ));
+            }
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1180,6 +1217,13 @@ pub(crate) fn report() {
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
              waits put on their queue ahead of them: {}",
             stood.join("; ")
+        );
+    }
+    if !after_split_lines.is_empty() {
+        tracing::info!(
+            "the card's gaps after labels (LARP_CARD_TIMES), per frame over {frames:.0} frames on graphics queue as \
+             inside / sent / unsent ms: {}",
+            after_split_lines.join("; ")
         );
     }
 }
@@ -1432,7 +1476,10 @@ mod owner_landed_tests {
 
 #[cfg(test)]
 mod phase_tests {
-    use super::{Mark, OUTSIDE_PHASES, QueueSums, accumulate_into, accumulate_phase_spans, format_top_work_by_phase, sum, take_sums};
+    use super::{
+        Mark, OUTSIDE_PHASES, QueueSums, Sending, Span, Spans, WAIT_COPY, accumulate_into, accumulate_phase_spans,
+        between_spans, format_top_work_by_phase, sum, take_sums,
+    };
     use std::borrow::Cow;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1627,5 +1674,71 @@ mod phase_tests {
         assert_eq!(lines[0], "phase 58 [m1 2.500, m2 1.500, m3 0.900, m4 0.700]");
         assert_eq!(lines[1], "phase 78 [draws 2.000]");
         assert!(!lines.iter().any(|l| l.starts_with("phase 6")));
+    }
+
+    #[test]
+    fn between_spans_splits_after_label_into_inside_sent_unsent() {
+        let mut state = Spans {
+            spans: Vec::new(),
+            reach: 0,
+            last: Cow::Borrowed(""),
+            submission: 0,
+        };
+        let landed = vec![
+            // Span 1: [100..200], label "present copy", sub 1
+            Span {
+                start: 100,
+                end: 200,
+                last: Cow::Borrowed("present copy"),
+                sent: Sending { submission: 1, clock: 90, behind: 0 },
+            },
+            // Span 2: [250..300], same sub 1 -> inside gap of 50 after "present copy"
+            Span {
+                start: 250,
+                end: 300,
+                last: Cow::Borrowed("draws: a"),
+                sent: Sending { submission: 1, clock: 90, behind: 0 },
+            },
+            // Span 3: [400..450], sub 2 sent at clock 330 -> unsent 30 (300..330), sent 70 (330..400) after "draws: a"
+            Span {
+                start: 400,
+                end: 450,
+                last: Cow::Borrowed("present copy"),
+                sent: Sending { submission: 2, clock: 330, behind: WAIT_COPY },
+            },
+            // Span 4: [600..650], sub 3 sent at clock 420 (clamped to 450) -> unsent 0, sent 150 after "present copy"
+            Span {
+                start: 600,
+                end: 650,
+                last: Cow::Borrowed("cs fog"),
+                sent: Sending { submission: 3, clock: 420, behind: 0 },
+            },
+        ];
+
+        let gaps = between_spans(&mut state, landed, 10);
+        assert_eq!(gaps.inside.ticks, 50);
+        assert_eq!(gaps.unsent.ticks, 30);
+        assert_eq!(gaps.sent.ticks, 70 + 150);
+
+        let present_after = gaps.after.get("present copy").copied().expect("present copy in after");
+        let present_split = gaps.after_split.get("present copy").copied().expect("present copy in after_split");
+        assert_eq!(present_split.inside.ticks, 50);
+        assert_eq!(present_split.sent.ticks, 150);
+        assert_eq!(present_split.unsent.ticks, 0);
+        assert_eq!(present_split.inside.ticks + present_split.sent.ticks, present_after.ticks);
+
+        let draws_after = gaps.after.get("draws: a").copied().expect("draws: a in after");
+        let draws_split = gaps.after_split.get("draws: a").copied().expect("draws: a in after_split");
+        assert_eq!(draws_split.inside.ticks, 0);
+        assert_eq!(draws_split.sent.ticks, 70);
+        assert_eq!(draws_split.unsent.ticks, 30);
+        assert_eq!(draws_split.inside.ticks + draws_split.sent.ticks, draws_after.ticks);
+
+        let total_inside: u64 = gaps.after_split.values().map(|s| s.inside.ticks).sum();
+        let total_sent: u64 = gaps.after_split.values().map(|s| s.sent.ticks).sum();
+        let total_unsent: u64 = gaps.after_split.values().map(|s| s.unsent.ticks).sum();
+        assert_eq!(total_inside, gaps.inside.ticks);
+        assert_eq!(total_sent, gaps.sent.ticks);
+        assert_eq!(total_unsent, gaps.unsent.ticks);
     }
 }
