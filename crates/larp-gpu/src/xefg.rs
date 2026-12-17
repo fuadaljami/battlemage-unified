@@ -950,6 +950,7 @@ struct SimInFlight {
 #[derive(Default)]
 struct MarkerFrame {
     sleep: SleepState,
+    sim_started: bool,
     completed_sim: Option<Duration>,
 }
 
@@ -1020,7 +1021,7 @@ impl MarkerCycle {
     fn simulation_start(&mut self, now: Instant) -> Option<u32> {
         // A tick during submit or Present belongs to the next id. Never
         // borrow the current sleep or replay a tick that missed its own.
-        let id = if self.submit == SubmitPhase::Idle && self.current.completed_sim.is_none() {
+        let id = if self.submit == SubmitPhase::Idle && !self.current.sim_started {
             self.id
         } else {
             self.id.checked_add(1)?
@@ -1029,11 +1030,21 @@ impl MarkerCycle {
             return None;
         }
         let frame = self.frame_mut(id)?;
-        if frame.sleep != SleepState::Completed || frame.completed_sim.is_some() {
+        if frame.sleep != SleepState::Completed || frame.sim_started {
             return None;
         }
+        frame.sim_started = true;
         self.sim_in_flight = Some(SimInFlight { id, started: now });
         Some(id)
+    }
+
+    // Still under RUNNING: a failed SDK call must never authorize submit.
+    fn cancel_simulation_start(&mut self) {
+        if let Some(sim) = self.sim_in_flight.take()
+            && let Some(frame) = self.frame_mut(sim.id)
+        {
+            frame.sim_started = false;
+        }
     }
 
     fn end_tick(&mut self, frame: FrameToken, now: Instant) -> Option<u32> {
@@ -1058,8 +1069,15 @@ impl MarkerCycle {
         if self.submit != SubmitPhase::Idle {
             return None;
         }
+        // Freeze the simulation contribution here. If the tick overlaps submit,
+        // submit accounts for everything from now through seal, even if the
+        // tick ends late or its end marker is missed.
+        self.active = match self.sim_in_flight {
+            Some(sim) if sim.id == self.id => now.saturating_duration_since(sim.started),
+            _ => self.current.completed_sim.take().unwrap_or_default(),
+        };
         self.submit = SubmitPhase::Submitting(now);
-        self.submit_marked = self.current.sleep == SleepState::Completed && self.current.completed_sim.is_some();
+        self.submit_marked = self.current.sleep == SleepState::Completed && self.current.sim_started;
         Some(self.id)
     }
 
@@ -1067,8 +1085,7 @@ impl MarkerCycle {
     fn seal(&mut self, now: Instant) -> f32 {
         match self.submit {
             SubmitPhase::Submitting(start) => {
-                let sim = self.current.completed_sim.take().unwrap_or_default();
-                self.active = sim + now.saturating_duration_since(start);
+                self.active += now.saturating_duration_since(start);
                 self.submit = SubmitPhase::Submitted;
             }
             SubmitPhase::Idle => {
@@ -1170,7 +1187,7 @@ pub fn simulation_start() -> Option<FrameToken> {
         &SIM_START_SKIPS,
         false,
         |c| c.simulation_start(Instant::now()),
-        |c| c.sim_in_flight = None,
+        MarkerCycle::cancel_simulation_start,
     )
 }
 
@@ -1199,10 +1216,12 @@ pub(crate) fn render_submit_start() {
     if let Some(mut running) = marker_lock(&RUNNING, &MARKER_BUSY) {
         if let Some(r) = running.as_mut() {
             if let Some(id) = r.cycle.render_submit_start(Instant::now()) {
-                if r.cycle.submit_marked && r.mark_id(api, id, XELL_RENDERSUBMIT_START, false) {
-                    return;
+                if r.cycle.submit_marked && !r.mark_id(api, id, XELL_RENDERSUBMIT_START, false) {
+                    r.cycle.submit_marked = false;
                 }
-                r.cycle.submit_marked = false;
+                // Unticked menu/loading frames still began a submit interval.
+                // SDK failures are counted separately by mark_id.
+                return;
             }
         }
     }
@@ -1730,6 +1749,62 @@ mod tests {
     }
 
     #[test]
+    fn xefg_pipelined_submit_during_simulation_marks_every_frame_and_counts_overlap_once() {
+        let mut c = MarkerCycle::new(10);
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let (mut sim_start_skips, mut sim_end_skips, mut submit_skips) = (0, 0, 0);
+        complete_sleep(&mut c);
+        for id in 10..18 {
+            let start = t + ms(u64::from(id - 10) * 8);
+            // After the first frame the tick starts during the previous Present.
+            let tick = c.simulation_start(start);
+            sim_start_skips += u32::from(tick.is_none());
+            assert_eq!(tick, Some(id));
+            let token = FrameToken { generation: c.generation, id };
+            if id != 10 {
+                c.advance();
+            }
+            let next = c.reserve_sleep(id + 1).unwrap();
+            assert!(c.finish_sleep(next, SUCCESS));
+
+            assert!(c.current.completed_sim.is_none());
+            assert_eq!(c.render_submit_start(start + ms(3)), Some(id));
+            submit_skips += u32::from(!c.submit_marked);
+            let end = c.end_tick(token, start + ms(5));
+            sim_end_skips += u32::from(end.is_none());
+            assert_eq!(end, Some(id));
+            // 5 ms simulation + 4 ms submit with 2 ms shared.
+            assert_eq!(c.seal(start + ms(7)), 7.0);
+            assert!(c.before_present(start + ms(7)));
+            assert!(c.submit_marked);
+        }
+        c.advance();
+        assert!(!c.current.sim_started);
+        assert_eq!((sim_start_skips, sim_end_skips, submit_skips), (0, 0, 0));
+    }
+
+    #[test]
+    fn xefg_failed_simulation_start_cannot_authorize_current_or_pipelined_submit() {
+        let t = Instant::now();
+        let mut c = MarkerCycle::new(20);
+        complete_sleep(&mut c);
+        assert_eq!(c.simulation_start(t), Some(20));
+        c.cancel_simulation_start();
+        assert_eq!(c.render_submit_start(t), Some(20));
+        assert!(!c.submit_marked);
+        let next = c.reserve_sleep(21).unwrap();
+        assert!(c.finish_sleep(next, SUCCESS));
+        assert_eq!(c.simulation_start(t), Some(21));
+        c.cancel_simulation_start();
+        assert!(c.before_present(t));
+        c.advance();
+        assert!(!c.simulation_end(21, t));
+        assert_eq!(c.render_submit_start(t), Some(21));
+        assert!(!c.submit_marked);
+    }
+
+    #[test]
     fn xefg_lookahead_requires_its_own_successful_sleep_and_keeps_failure_across_advance() {
         let t = Instant::now();
         for code in [SUCCESS, -1] {
@@ -1875,8 +1950,8 @@ mod tests {
         assert_eq!(c.simulation_start(t0 + Duration::from_millis(1)), None);
         // Simulate missed simulation_end(10), followed by submit/present/advance.
         assert_eq!(c.render_submit_start(t0 + Duration::from_millis(2)), Some(10));
-        assert!(!c.submit_marked);
-        assert_eq!(c.seal(t0 + Duration::from_millis(4)), 2.0);
+        assert!(c.submit_marked);
+        assert_eq!(c.seal(t0 + Duration::from_millis(4)), 4.0);
         assert!(c.before_present(t0 + Duration::from_millis(4)));
         c.advance();
         assert!(!c.submit_marked);
@@ -1889,6 +1964,7 @@ mod tests {
 
         // 2. Non-ticked loading/menu frame still records submit_dur > 0 in seal() with submit_marked == false.
         let mut loading = MarkerCycle::new(50);
+        complete_sleep(&mut loading);
         assert_eq!(loading.render_submit_start(t0 + Duration::from_millis(10)), Some(50));
         assert!(!loading.submit_marked);
         let frame_ms = loading.seal(t0 + Duration::from_millis(13));
