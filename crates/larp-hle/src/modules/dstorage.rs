@@ -1360,9 +1360,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
+            Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1563,6 +1561,32 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Reads `request.source`'s file for `source_size` bytes at `offset`.
+///
+/// The range is checked against the file's length first: a request past the
+/// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
+/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
+fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+    let size = request.source_size as usize;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+    if request
+        .offset
+        .checked_add(u64::from(request.source_size))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(END_OF_FILE);
+    }
+    let mut bytes = alloc_zeroed(size)?;
+    read_into(request, &mut bytes)?;
+    Ok(bytes)
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
@@ -1573,15 +1597,49 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = alloc_zeroed(size)?;
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Cow::Owned(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
     stats::timed(Phase::Read, || read_from(request, out))
+}
+
+const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+const READ_RETRY_MAX: u32 = 2;
+const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Reads `out` from `base_offset` using `read_at`, retrying up to
+/// [`READ_RETRY_MAX`] times on transient Win32 `ERROR_NO_SYSTEM_RESOURCES`
+/// (`1450`) with a short sleep and resuming at `base_offset + done`.
+fn read_all_with_retry<F>(
+    base_offset: u64,
+    out: &mut [u8],
+    mut read_at: F,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<(), HRESULT>
+where
+    F: FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+{
+    let mut done = 0;
+    let mut retries = 0;
+    while done < out.len() {
+        let offset = checked_read_offset(base_offset, done)?;
+        match read_at(&mut out[done..], offset) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => {
+                done += n;
+                retries = 0;
+            }
+            Err(error) if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES) && retries < READ_RETRY_MAX => {
+                retries += 1;
+                sleep(READ_RETRY_DELAY);
+            }
+            Err(error) => return Err(from_win32(&error)),
+        }
+    }
+    Ok(())
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1595,21 +1653,12 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        let offset = match checked_read_offset(request.offset, done) {
-            Ok(offset) => offset,
-            Err(hr) => break Err(hr),
-        };
-        match file.seek_read(&mut out[done..], offset) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let read = read_all_with_retry(
+        request.offset,
+        out,
+        |buf, offset| file.seek_read(buf, offset),
+        std::thread::sleep,
+    );
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
@@ -2673,5 +2722,94 @@ mod queue_tests {
             .decompress(&compressed[split_at..], &mut scratch, zlib_rs::InflateFlush::NoFlush)
             .unwrap();
         assert_eq!(s2_scratch, zlib_rs::Status::StreamEnd);
+    }
+
+    /// A file read whose range runs past the file's end fails with
+    /// `END_OF_FILE` before the request's size is allocated.
+    #[test]
+    fn a_past_eof_file_read_fails_without_allocating_source_size() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-eof-{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let state = File {
+            file: std::fs::File::open(&path).unwrap(),
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(true),
+            id: None,
+        };
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: u32::MAX,
+            source: file.cast_const(),
+            offset: 2,
+            source_size: u32::MAX,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
+        assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
+        // A range that fits is still read, and its bytes still come back.
+        let in_range = Request { offset: 1, source_size: 4, ..request };
+        assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn read_all_with_retry_recovers_from_transient_1450_and_fails_after_max() {
+        let mut out = [0u8; 6];
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let res = read_all_with_retry(
+            10,
+            &mut out,
+            |buf, offset| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(offset, 10);
+                        buf[..2].copy_from_slice(b"ab");
+                        Ok(2)
+                    }
+                    2 | 3 => {
+                        assert_eq!(offset, 12);
+                        Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES))
+                    }
+                    4 => {
+                        assert_eq!(offset, 12);
+                        buf[..4].copy_from_slice(b"cdef");
+                        Ok(4)
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(&out, b"abcdef");
+        assert_eq!(sleeps, vec![READ_RETRY_DELAY, READ_RETRY_DELAY]);
+
+        // Exceeding READ_RETRY_MAX fails with the mapped Win32 HRESULT.
+        let mut fail_out = [0u8; 4];
+        let mut fail_calls = 0;
+        let mut fail_sleeps = 0;
+        let err = read_all_with_retry(
+            0,
+            &mut fail_out,
+            |_, _| {
+                fail_calls += 1;
+                Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES))
+            },
+            |_| fail_sleeps += 1,
+        );
+        assert_eq!(fail_calls, READ_RETRY_MAX + 1);
+        assert_eq!(fail_sleeps, READ_RETRY_MAX);
+        assert_eq!(
+            err,
+            Err(from_win32(&std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)))
+        );
     }
 }

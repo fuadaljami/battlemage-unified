@@ -246,9 +246,58 @@ struct Chunk {
     data: *const u64,
 }
 
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        // SAFETY: `back` was mapped persistently in `chunk()` and is no
+        // longer referenced by any in-flight command list when dropped.
+        unsafe { self.back.Unmap(0, None) };
+    }
+}
+
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping
 // read once the list has run.
 unsafe impl Send for Chunk {}
+
+const CHUNK_POOL_CAP: usize = 32;
+
+/// Pool of recycled occlusion query chunks, capped at [`CHUNK_POOL_CAP`].
+/// Pops under the lock and leaves D3D12 allocation and `Drop`/`Unmap`
+/// strictly outside the lock.
+struct ChunkPool<T = Chunk>(std::sync::Mutex<Vec<T>>);
+
+impl<T> ChunkPool<T> {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    fn acquire(&self, make: impl FnOnce() -> Option<T>) -> Option<T> {
+        let pooled = {
+            let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop()
+        };
+        pooled.or_else(make)
+    }
+
+    fn recycle(&self, items: &mut Vec<T>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut evicted = Vec::new();
+        {
+            let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            for item in items.drain(..) {
+                if pool.len() < CHUNK_POOL_CAP {
+                    pool.push(item);
+                } else {
+                    evicted.push(item);
+                }
+            }
+        }
+        drop(evicted);
+    }
+}
+
+static CHUNK_POOL: ChunkPool = ChunkPool::new();
 
 /// A title query open on a host list.
 pub(crate) struct Open {
@@ -318,7 +367,7 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            match CHUNK_POOL.acquire(chunk) {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -608,15 +657,21 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
 }
 
-/// `list` is reset: its slots are free, the answers it held let go.
+/// `list` is reset: its slots are free, the answers it held let go, and
+/// its landed query chunks are recycled into [`CHUNK_POOL`].
 pub(crate) fn reset(list: &crate::host::HostList) {
-    let mut q = list.queries().state();
-    q.used = 0;
-    q.segment = None;
-    q.open.clear();
-    q.held.clear();
-    list.queries().touched.store(false, Ordering::Relaxed);
-    list.queries().open.store(false, Ordering::Relaxed);
+    let mut recycled = Vec::new();
+    {
+        let mut q = list.queries().state();
+        q.used = 0;
+        q.segment = None;
+        q.open.clear();
+        q.held.clear();
+        std::mem::swap(&mut recycled, &mut q.chunks);
+        list.queries().touched.store(false, Ordering::Relaxed);
+        list.queries().open.store(false, Ordering::Relaxed);
+    }
+    CHUNK_POOL.recycle(&mut recycled);
 }
 
 // The counters (diagnostics builds).
@@ -764,5 +819,71 @@ mod close_tests {
         assert!(open.is_empty());
         assert_eq!(open.as_ptr(), allocation);
         assert_eq!(open.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod chunk_pool_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{CHUNK_POOL_CAP, ChunkPool};
+
+    struct TrackedChunk {
+        id: usize,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedChunk {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn chunk_pool_reuses_caps_at_32_and_runs_drop_on_eviction_and_teardown() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let pool = ChunkPool::new();
+
+        // Empty pool invokes `make`.
+        let mut made = 0;
+        let first = pool
+            .acquire(|| {
+                made += 1;
+                Some(TrackedChunk { id: 100, drops: drops.clone() })
+            })
+            .unwrap();
+        assert_eq!(made, 1);
+        assert_eq!(first.id, 100);
+
+        // Recycle and re-acquire: `make` is not called.
+        let mut batch = vec![first];
+        pool.recycle(&mut batch);
+        assert!(batch.is_empty());
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        let reused = pool
+            .acquire(|| {
+                made += 1;
+                Some(TrackedChunk { id: 999, drops: drops.clone() })
+            })
+            .unwrap();
+        assert_eq!(made, 1);
+        assert_eq!(reused.id, 100);
+        drop(reused);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        // Recycling more than CHUNK_POOL_CAP evicts and drops the excess.
+        let total = CHUNK_POOL_CAP + 5;
+        let mut overflow: Vec<_> = (0..total)
+            .map(|id| TrackedChunk { id, drops: drops.clone() })
+            .collect();
+        pool.recycle(&mut overflow);
+        assert!(overflow.is_empty());
+        assert_eq!(drops.load(Ordering::Relaxed), 1 + 5);
+
+        // Dropping the pool tears down all remaining pooled chunks.
+        drop(pool);
+        assert_eq!(drops.load(Ordering::Relaxed), 1 + total);
     }
 }
