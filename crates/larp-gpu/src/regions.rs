@@ -886,6 +886,20 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+/// Exclude GPU-owned bytes from a mirror refresh. Keep the common miss
+/// allocation-free and release the index before doing any copying.
+#[inline]
+pub(crate) fn skip_taken(from: usize, to: usize, skip: &mut Vec<(usize, usize)>) {
+    if touches_taken(from, to - from) {
+        let owned = owned_map();
+        skip.extend(
+            meeting(&owned.map, from, to)
+                .filter(|r| r.2 == Owner::Taken)
+                .map(|(a, b, _)| (a.max(from), b.min(to))),
+        );
+    }
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
@@ -1611,8 +1625,8 @@ pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
 
 /// A window of title memory outside buffers, `[start, start + bytes)` for
 /// an ask of `[at, at + len)` made at `asker`, lies partly over a taken
-/// buffer: it is mirrored as any window, so on the card it shows title
-/// memory's bytes there and not what the GPU wrote into the buffer.
+/// buffer: mirror refreshes leave a hole there. Only the buffer's own
+/// copy holds what the GPU wrote.
 /// Counted with [`REFUSED`]. Harmless while no ask reads those bytes (an
 /// ask inside the buffer gets the buffer's copy, and a view through the
 /// window reads only its own range), so said only at the debug level; an
