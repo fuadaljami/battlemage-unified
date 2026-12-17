@@ -10,8 +10,10 @@ type BindContext = "on-foot" | "driving" | "aircraft";
 interface BindingAction {
   /** Canonical controls.ini key read/written by `crates/larp-hle/src/modules/gameinput/mouse.rs`. */
   key: string;
-  /** Optional Darner/pad aliases accepted by `mouse.rs::build_bindings` (checked before `key`). */
+  /** Optional aliases accepted by `mouse.rs::build_bindings` (for display/tooltip). */
   aliases?: string[];
+  /** Exact lookup priority order in `mouse.rs::build_bindings`. */
+  readOrder: string[];
   labelKey: UiKey;
   padButton: string;
   context: BindContext;
@@ -40,53 +42,156 @@ const CONTEXT_META: Record<BindContext, { titleKey: UiKey; subtitleKey: UiKey }>
  * (`push_bind(&["a", "sprint"], A)`, `push_bind(&["x", "jump"], X)`, `push_bind(&["ls", "crouch"], LS)`).
  */
 const BINDINGS: BindingAction[] = [
-  { key: "move_up", aliases: ["moveup"], labelKey: "controls.bind.move_up", padButton: "LS Up", context: "on-foot", modernDef: "W", classicDef: "W" },
-  { key: "move_down", aliases: ["movedown"], labelKey: "controls.bind.move_down", padButton: "LS Down", context: "on-foot", modernDef: "S", classicDef: "S" },
-  { key: "move_left", aliases: ["moveleft"], labelKey: "controls.bind.move_left", padButton: "LS Left", context: "on-foot", modernDef: "A", classicDef: "A" },
-  { key: "move_right", aliases: ["moveright"], labelKey: "controls.bind.move_right", padButton: "LS Right", context: "on-foot", modernDef: "D", classicDef: "D" },
-  { key: "sprint", aliases: ["a"], labelKey: "controls.bind.sprint", padButton: "Xbox A", context: "on-foot", modernDef: "Shift", classicDef: "Space" },
-  { key: "jump", aliases: ["x"], labelKey: "controls.bind.jump", padButton: "Xbox X", context: "on-foot", modernDef: "Space", classicDef: "B" },
-  { key: "reload", aliases: ["b"], labelKey: "controls.bind.reload", padButton: "Xbox B", context: "on-foot", modernDef: "R", classicDef: "Ctrl" },
-  { key: "enter_vehicle", aliases: ["y"], labelKey: "controls.bind.enter_vehicle", padButton: "Xbox Y", context: "on-foot", modernDef: "F", classicDef: "F, E" },
-  { key: "interact", labelKey: "controls.bind.interact", padButton: "D-pad Right", context: "on-foot", modernDef: "E", classicDef: "none" },
-  { key: "weapon_wheel", aliases: ["lb"], labelKey: "controls.bind.weapon_wheel", padButton: "Xbox LB", context: "on-foot", modernDef: "Tab", classicDef: "Tab" },
-  { key: "cover", aliases: ["rb"], labelKey: "controls.bind.cover", padButton: "Xbox RB", context: "on-foot", modernDef: "Q", classicDef: "Q, Mouse3" },
-  { key: "crouch", aliases: ["ls"], labelKey: "controls.bind.crouch", padButton: "Xbox LS", context: "on-foot", modernDef: "Ctrl", classicDef: "Shift" },
-  { key: "look_behind", aliases: ["rs"], labelKey: "controls.bind.look_behind", padButton: "Xbox RS", context: "on-foot", modernDef: "C", classicDef: "C" },
-  { key: "focus", labelKey: "controls.bind.focus", padButton: "LS + RS", context: "on-foot", modernDef: "CapsLock", classicDef: "CapsLock" },
-  { key: "menu", aliases: ["start"], labelKey: "controls.bind.menu", padButton: "Start", context: "on-foot", modernDef: "Esc", classicDef: "Esc" },
-  { key: "view", aliases: ["back", "select"], labelKey: "controls.bind.view", padButton: "Back", context: "on-foot", modernDef: "V", classicDef: "V, M" },
-  { key: "dpad_up", aliases: ["dpadup"], labelKey: "controls.bind.dpad_up", padButton: "D-pad Up", context: "on-foot", modernDef: "Up", classicDef: "Up, T" },
-  { key: "dpad_down", aliases: ["dpaddown"], labelKey: "controls.bind.dpad_down", padButton: "D-pad Down", context: "on-foot", modernDef: "Down", classicDef: "Down" },
-  { key: "dpad_left", aliases: ["dpadleft"], labelKey: "controls.bind.dpad_left", padButton: "D-pad Left", context: "on-foot", modernDef: "Left", classicDef: "Left" },
-  { key: "dpad_right", aliases: ["dpadright"], labelKey: "controls.bind.dpad_right", padButton: "D-pad Right", context: "on-foot", modernDef: "Right", classicDef: "Right" },
-  { key: "shoot_key", aliases: ["rt"], labelKey: "controls.bind.shoot_key", padButton: "Xbox RT", context: "on-foot", modernDef: "X", classicDef: "X" },
-  { key: "aim_key", aliases: ["lt"], labelKey: "controls.bind.aim_key", padButton: "Xbox LT", context: "on-foot", modernDef: "Z", classicDef: "Z" },
-  { key: "walk", labelKey: "controls.bind.walk", padButton: "Slow walk", context: "on-foot", modernDef: "none", classicDef: "G" },
-  { key: "handbrake", labelKey: "controls.bind.handbrake", padButton: "Vehicle A", context: "driving", modernDef: "Space", classicDef: "Space" },
-  { key: "horn", labelKey: "controls.bind.horn", padButton: "Vehicle LS", context: "driving", modernDef: "none", classicDef: "G" },
-  { key: "radio_wheel", labelKey: "controls.bind.radio_wheel", padButton: "Vehicle D-pad Left", context: "driving", modernDef: "none", classicDef: "Q" },
-  { key: "headlights", labelKey: "controls.bind.headlights", padButton: "Vehicle X", context: "driving", modernDef: "none", classicDef: "H" },
-  { key: "flight_fire", aliases: ["flightfire"], labelKey: "controls.bind.flight_fire", padButton: "Pilot RB", context: "aircraft", modernDef: "none", classicDef: "Space, Num0" },
-  { key: "flight_gear", aliases: ["flightgear"], labelKey: "controls.bind.flight_gear", padButton: "Pilot LS", context: "aircraft", modernDef: "none", classicDef: "G" },
+  { key: "move_up", aliases: ["moveup"], readOrder: ["moveup", "move_up"], labelKey: "controls.bind.move_up", padButton: "LS Up", context: "on-foot", modernDef: "W", classicDef: "W" },
+  { key: "move_down", aliases: ["movedown"], readOrder: ["movedown", "move_down"], labelKey: "controls.bind.move_down", padButton: "LS Down", context: "on-foot", modernDef: "S", classicDef: "S" },
+  { key: "move_left", aliases: ["moveleft"], readOrder: ["moveleft", "move_left"], labelKey: "controls.bind.move_left", padButton: "LS Left", context: "on-foot", modernDef: "A", classicDef: "A" },
+  { key: "move_right", aliases: ["moveright"], readOrder: ["moveright", "move_right"], labelKey: "controls.bind.move_right", padButton: "LS Right", context: "on-foot", modernDef: "D", classicDef: "D" },
+  { key: "sprint", aliases: ["a"], readOrder: ["a", "sprint"], labelKey: "controls.bind.sprint", padButton: "Xbox A", context: "on-foot", modernDef: "Shift", classicDef: "Space" },
+  { key: "jump", aliases: ["x"], readOrder: ["x", "jump"], labelKey: "controls.bind.jump", padButton: "Xbox X", context: "on-foot", modernDef: "Space", classicDef: "B" },
+  { key: "reload", aliases: ["b"], readOrder: ["b", "reload"], labelKey: "controls.bind.reload", padButton: "Xbox B", context: "on-foot", modernDef: "R", classicDef: "Ctrl" },
+  { key: "enter_vehicle", aliases: ["y"], readOrder: ["y", "enter_vehicle"], labelKey: "controls.bind.enter_vehicle", padButton: "Xbox Y", context: "on-foot", modernDef: "F", classicDef: "F, E" },
+  { key: "interact", readOrder: ["interact"], labelKey: "controls.bind.interact", padButton: "D-pad Right", context: "on-foot", modernDef: "E", classicDef: "none" },
+  { key: "weapon_wheel", aliases: ["lb"], readOrder: ["lb", "weapon_wheel"], labelKey: "controls.bind.weapon_wheel", padButton: "Xbox LB", context: "on-foot", modernDef: "Tab", classicDef: "Tab" },
+  { key: "cover", aliases: ["rb"], readOrder: ["rb", "cover"], labelKey: "controls.bind.cover", padButton: "Xbox RB", context: "on-foot", modernDef: "Q", classicDef: "Q, Mouse3" },
+  { key: "crouch", aliases: ["ls"], readOrder: ["ls", "crouch"], labelKey: "controls.bind.crouch", padButton: "Xbox LS", context: "on-foot", modernDef: "Ctrl", classicDef: "Shift" },
+  { key: "look_behind", aliases: ["rs"], readOrder: ["rs", "look_behind"], labelKey: "controls.bind.look_behind", padButton: "Xbox RS", context: "on-foot", modernDef: "C", classicDef: "C" },
+  { key: "focus", readOrder: ["focus"], labelKey: "controls.bind.focus", padButton: "LS + RS", context: "on-foot", modernDef: "CapsLock", classicDef: "CapsLock" },
+  { key: "menu", aliases: ["start"], readOrder: ["menu", "start"], labelKey: "controls.bind.menu", padButton: "Start", context: "on-foot", modernDef: "Esc", classicDef: "Esc" },
+  { key: "view", aliases: ["back", "select"], readOrder: ["view", "back", "select"], labelKey: "controls.bind.view", padButton: "Back", context: "on-foot", modernDef: "V", classicDef: "V, M" },
+  { key: "dpad_up", aliases: ["dpadup"], readOrder: ["dpadup", "dpad_up"], labelKey: "controls.bind.dpad_up", padButton: "D-pad Up", context: "on-foot", modernDef: "Up", classicDef: "Up, T" },
+  { key: "dpad_down", aliases: ["dpaddown"], readOrder: ["dpaddown", "dpad_down"], labelKey: "controls.bind.dpad_down", padButton: "D-pad Down", context: "on-foot", modernDef: "Down", classicDef: "Down" },
+  { key: "dpad_left", aliases: ["dpadleft"], readOrder: ["dpadleft", "dpad_left"], labelKey: "controls.bind.dpad_left", padButton: "D-pad Left", context: "on-foot", modernDef: "Left", classicDef: "Left" },
+  { key: "dpad_right", aliases: ["dpadright"], readOrder: ["dpadright", "dpad_right"], labelKey: "controls.bind.dpad_right", padButton: "D-pad Right", context: "on-foot", modernDef: "Right", classicDef: "Right" },
+  { key: "shoot_key", aliases: ["rt"], readOrder: ["rt", "shoot_key"], labelKey: "controls.bind.shoot_key", padButton: "Xbox RT", context: "on-foot", modernDef: "X", classicDef: "X" },
+  { key: "aim_key", aliases: ["lt"], readOrder: ["lt", "aim_key"], labelKey: "controls.bind.aim_key", padButton: "Xbox LT", context: "on-foot", modernDef: "Z", classicDef: "Z" },
+  { key: "walk", readOrder: ["walk"], labelKey: "controls.bind.walk", padButton: "Slow walk", context: "on-foot", modernDef: "none", classicDef: "G" },
+  { key: "handbrake", readOrder: ["handbrake"], labelKey: "controls.bind.handbrake", padButton: "Vehicle A", context: "driving", modernDef: "Space", classicDef: "Space" },
+  { key: "horn", readOrder: ["horn"], labelKey: "controls.bind.horn", padButton: "Vehicle LS", context: "driving", modernDef: "none", classicDef: "G" },
+  { key: "radio_wheel", readOrder: ["radio_wheel"], labelKey: "controls.bind.radio_wheel", padButton: "Vehicle D-pad Left", context: "driving", modernDef: "none", classicDef: "Q" },
+  { key: "headlights", readOrder: ["headlights"], labelKey: "controls.bind.headlights", padButton: "Vehicle X", context: "driving", modernDef: "none", classicDef: "H" },
+  { key: "flight_fire", aliases: ["flightfire"], readOrder: ["flight_fire", "flightfire"], labelKey: "controls.bind.flight_fire", padButton: "Pilot RB", context: "aircraft", modernDef: "none", classicDef: "Space, Num0" },
+  { key: "flight_gear", aliases: ["flightgear"], readOrder: ["flight_gear", "flightgear"], labelKey: "controls.bind.flight_gear", padButton: "Pilot LS", context: "aircraft", modernDef: "none", classicDef: "G" },
 ];
 
 const RESERVED_ENGINE_HOTKEY_KEYS: Record<string, UiKey> = {
   F7: "controls.reservedF7",
   F9: "controls.reservedF9",
   F10: "controls.reservedF10",
+  F12: "controls.reservedF12",
 };
 
-const NUMERIC_SCALARS: { key: string; labelKey: UiKey; hintKey: UiKey }[] = [
-  { key: "ads_sensitivity", labelKey: "controls.adsSensLabel", hintKey: "controls.adsSensHint" },
-  { key: "walk_scale", labelKey: "controls.walkScaleLabel", hintKey: "controls.walkScaleHint" },
-  { key: "stick_drag_range", labelKey: "controls.stickDragLabel", hintKey: "controls.stickDragHint" },
+/** DOM `MouseEvent.button` (0=LMB, 1=Middle, 2=RMB, 3=X1, 4=X2) -> `mouse.rs` tokens. */
+const DOM_MOUSE_BUTTONS = ["Mouse1", "Mouse3", "Mouse2", "Mouse4", "Mouse5"] as const;
+
+const NUMERIC_SCALARS: {
+  key: string;
+  labelKey: UiKey;
+  hintKey: UiKey;
+  min: number;
+  max: number;
+  def: number;
+}[] = [
+  { key: "ads_sensitivity", labelKey: "controls.adsSensLabel", hintKey: "controls.adsSensHint", min: 0.1, max: 2.0, def: 1.0 },
+  { key: "walk_scale", labelKey: "controls.walkScaleLabel", hintKey: "controls.walkScaleHint", min: 0.1, max: 0.95, def: 0.4 },
+  { key: "stick_drag_range", labelKey: "controls.stickDragLabel", hintKey: "controls.stickDragHint", min: 50, max: 5000, def: 400 },
 ];
+
+const TOKEN_SYNONYMS: Record<string, string> = {
+  lmb: "mouse1",
+  leftmouse: "mouse1",
+  rmb: "mouse2",
+  rightmouse: "mouse2",
+  mmb: "mouse3",
+  xbutton1: "mouse4",
+  xbutton2: "mouse5",
+  spacebar: "space",
+  control: "ctrl",
+  menu: "alt",
+  return: "enter",
+  escape: "esc",
+  back: "backspace",
+  arrow_up: "up",
+  arrow_down: "down",
+  arrow_left: "left",
+  arrow_right: "right",
+  caps: "capslock",
+  ins: "insert",
+  del: "delete",
+  pgup: "pageup",
+  pgdn: "pagedown",
+  numpad0: "num0",
+  numpad1: "num1",
+  numpad2: "num2",
+  numpad3: "num3",
+  numpad4: "num4",
+  numpad5: "num5",
+  numpad6: "num6",
+  numpad7: "num7",
+  numpad8: "num8",
+  numpad9: "num9",
+  numpadmultiply: "nummultiply",
+  "num*": "nummultiply",
+  numpadadd: "numadd",
+  numplus: "numadd",
+  "num+": "numadd",
+  numpadsubtract: "numsubtract",
+  numminus: "numsubtract",
+  "num-": "numsubtract",
+  numpaddecimal: "num.",
+  numdecimal: "num.",
+  numpaddivide: "numdivide",
+  "num/": "numdivide",
+  "-": "minus",
+  plus: "equals",
+  "=": "equals",
+  ",": "comma",
+  dot: "period",
+  ".": "period",
+  "/": "slash",
+  ";": "semicolon",
+  lbracket: "[",
+  rbracket: "]",
+  "\\": "backslash",
+  tilde: "grave",
+  "`": "grave",
+  "'": "quote",
+};
+
+const VALID_NAMED_TOKENS = new Set([
+  "mouse1", "mouse2", "mouse3", "mouse4", "mouse5",
+  "space", "shift", "lshift", "left_shift", "leftshift", "rshift", "right_shift", "rightshift",
+  "ctrl", "lctrl", "lcontrol", "left_ctrl", "leftctrl", "rctrl", "rcontrol", "right_ctrl", "rightctrl",
+  "alt", "lalt", "lmenu", "left_alt", "leftalt", "ralt", "rmenu", "right_alt", "rightalt",
+  "tab", "enter", "esc", "backspace", "up", "down", "left", "right",
+  "capslock", "insert", "delete", "home", "end", "pageup", "pagedown",
+  "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+  "num0", "num1", "num2", "num3", "num4", "num5", "num6", "num7", "num8", "num9",
+  "nummultiply", "numadd", "numsubtract", "num.", "numdivide",
+  "minus", "equals", "comma", "period", "slash", "semicolon", "[", "]", "backslash", "grave", "quote",
+  ...Object.keys(TOKEN_SYNONYMS),
+]);
+
+function normalizeToken(raw: string): string | null {
+  const s = raw.trim().toLowerCase();
+  if (!s) return null;
+  if (/^[a-z0-9]$/.test(s)) return s;
+  if (/^0x[0-9a-f]{1,2}$/.test(s)) return s;
+  if (!VALID_NAMED_TOKENS.has(s)) return null;
+  return TOKEN_SYNONYMS[s] ?? s;
+}
+
+function isValidBindingEntry(raw: string | undefined): boolean {
+  if (raw === undefined) return false;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (trimmed === "none" || trimmed === "unbound") return true;
+  return trimmed.split(",").some((part) => normalizeToken(part) !== null);
+}
 
 function codeToBinding(e: KeyboardEvent): string | null {
   const code = e.code;
-  if (code.startsWith("Key")) return code.slice(3);
-  if (code.startsWith("Digit")) return code.slice(5);
+  if (code.startsWith("Key") && /^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (code.startsWith("Digit") && /^Digit[0-9]$/.test(code)) return code.slice(5);
   if (code.startsWith("Numpad")) {
     const rest = code.slice(6);
     if (/^\d$/.test(rest)) return `Num${rest}`;
@@ -96,7 +201,7 @@ function codeToBinding(e: KeyboardEvent): string | null {
     if (rest === "Divide") return "NumDivide";
     if (rest === "Decimal") return "Num.";
     if (rest === "Enter") return "Enter";
-    return rest;
+    return null;
   }
   const map: Record<string, string> = {
     Space: "Space",
@@ -133,26 +238,30 @@ function codeToBinding(e: KeyboardEvent): string | null {
     Quote: "Quote",
   };
   if (map[code]) return map[code];
-  if (code.startsWith("F") && /^F\d{1,2}$/.test(code)) return code;
-  return e.key && e.key.length === 1 ? e.key.toUpperCase() : null;
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+  if (e.key && /^[A-Za-z0-9]$/.test(e.key)) return e.key.toUpperCase();
+  return null;
 }
 
 function splitTokens(raw: string): string[] {
-  return raw
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter((s) => s.length > 0 && s !== "none" && s !== "unbound");
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const norm = normalizeToken(part);
+    if (norm && !out.includes(norm)) out.push(norm);
+  }
+  return out;
 }
 
 function isBoolOn(val: string | undefined): boolean {
   const s = (val ?? "0").trim().toLowerCase();
-  return s === "1" || s === "true" || s === "on" || s === "yes";
+  return s === "1" || s === "true" || s === "on";
 }
 
 export default function ControlsPage() {
   const ctx = useLauncher();
   const { uiT } = ctx;
   const [capturing, setCapturing] = useState<string | null>(null);
+  const [captureError, setCaptureError] = useState<string | null>(null);
   const [pendingPreset, setPendingPreset] = useState<"classic" | "modern" | null>(null);
   const captureRef = useRef<string | null>(null);
   captureRef.current = capturing;
@@ -170,49 +279,90 @@ export default function ControlsPage() {
     "haptics_gain",
   ];
 
-  const profile = (ctx.currentValue("profile") ?? "classic").trim().toLowerCase();
+  const rawProfile = (ctx.currentValue("profile") ?? "").trim().toLowerCase();
+  const profile: "classic" | "modern" | "custom" =
+    ctx.snap?.controlsEffectiveProfile ??
+    (rawProfile === "modern" || rawProfile === "default"
+      ? "modern"
+      : rawProfile === "custom"
+        ? "custom"
+        : "classic");
   const isClassic = profile === "classic";
+  const effectiveKeyboardDriving =
+    ctx.snap?.controlsEffectiveKeyboardDriving ??
+    (ctx.currentValue("keyboard_driving") !== undefined
+      ? isBoolOn(ctx.currentValue("keyboard_driving"))
+      : isClassic);
 
   const readBinding = (b: BindingAction): { value: string; writeKey: string; def: string } => {
     const def = isClassic ? b.classicDef : b.modernDef;
     const controls = ctx.snap?.controls;
     if (controls) {
-      // Match `mouse.rs::build_bindings` lookup order: aliases first, then canonical key.
-      for (const alias of b.aliases ?? []) {
-        if (controls[alias] !== undefined) {
-          return { value: controls[alias], writeKey: alias, def };
+      // Match `mouse.rs::build_bindings` lookup order with token validation,
+      // while always writing back to the canonical key `b.key`.
+      for (const name of b.readOrder) {
+        const candidate = controls[name];
+        if (isValidBindingEntry(candidate)) {
+          return { value: candidate, writeKey: b.key, def };
         }
-      }
-      if (controls[b.key] !== undefined) {
-        return { value: controls[b.key], writeKey: b.key, def };
       }
     }
     return { value: def, writeKey: b.key, def };
   };
 
-  /** Duplicate-key detection strictly scoped per gameplay context (`on-foot`, `driving`, `aircraft`). */
+  /** Duplicate-key detection scoped per gameplay context with normalized token synonyms and fixed/hidden runtime owners. */
   const duplicateConflicts = useMemo(() => {
     const conflicts = new Map<string, string[]>();
     const contexts: BindContext[] = ["on-foot", "driving", "aircraft"];
 
+    const readRaw = (b: BindingAction): string => {
+      const controls = ctx.snap?.controls;
+      if (controls) {
+        for (const name of b.readOrder) {
+          const candidate = controls[name];
+          if (isValidBindingEntry(candidate)) return candidate;
+        }
+      }
+      return isClassic ? b.classicDef : b.modernDef;
+    };
+
+    const hiddenOwners = (context: BindContext): { key: string; label: string; raw: string }[] => {
+      if (context !== "on-foot") return [];
+      const controls = ctx.snap?.controls;
+      const list: { key: string; label: string; raw: string }[] = [
+        { key: "__fixed_1", label: uiT("controls.bind.dpad_up"), raw: "1" },
+        { key: "__fixed_2", label: uiT("controls.bind.dpad_down"), raw: "2" },
+        { key: "__fixed_3", label: uiT("controls.bind.dpad_left"), raw: "3" },
+        { key: "__fixed_4", label: uiT("controls.bind.dpad_right"), raw: "4" },
+      ];
+      const leftDrag = controls?.["left_stick_drag"];
+      const leftDragRaw = isValidBindingEntry(leftDrag) ? leftDrag! : isClassic ? "Mouse4" : "none";
+      if (splitTokens(leftDragRaw).length > 0) {
+        list.push({ key: "__left_stick_drag", label: uiT("controls.hiddenLeftDrag"), raw: leftDragRaw });
+      }
+      const rightDrag = controls?.["right_stick_drag"];
+      const rightDragRaw = isValidBindingEntry(rightDrag) ? rightDrag! : isClassic ? "R, Mouse5" : "none";
+      if (splitTokens(rightDragRaw).length > 0) {
+        list.push({ key: "__right_stick_drag", label: uiT("controls.hiddenRightDrag"), raw: rightDragRaw });
+      }
+      return list;
+    };
+
     for (const context of contexts) {
-      const tokenOwners = new Map<string, BindingAction[]>();
+      const tokenOwners = new Map<string, { key: string; label: string }[]>();
       for (const b of BINDINGS) {
         if (b.context !== context) continue;
-        const raw = (() => {
-          const controls = ctx.snap?.controls;
-          if (controls) {
-            for (const alias of b.aliases ?? []) {
-              if (controls[alias] !== undefined) return controls[alias];
-            }
-            if (controls[b.key] !== undefined) return controls[b.key];
-          }
-          return isClassic ? b.classicDef : b.modernDef;
-        })();
-
-        for (const tok of splitTokens(raw)) {
+        const lbl = uiT(b.labelKey);
+        for (const tok of splitTokens(readRaw(b))) {
           const list = tokenOwners.get(tok) ?? [];
-          list.push(b);
+          list.push({ key: b.key, label: lbl });
+          tokenOwners.set(tok, list);
+        }
+      }
+      for (const hidden of hiddenOwners(context)) {
+        for (const tok of splitTokens(hidden.raw)) {
+          const list = tokenOwners.get(tok) ?? [];
+          list.push({ key: hidden.key, label: hidden.label });
           tokenOwners.set(tok, list);
         }
       }
@@ -220,7 +370,8 @@ export default function ControlsPage() {
       for (const owners of tokenOwners.values()) {
         if (owners.length < 2) continue;
         for (const owner of owners) {
-          const others = owners.filter((o) => o.key !== owner.key).map((o) => uiT(o.labelKey));
+          if (owner.key.startsWith("__")) continue;
+          const others = owners.filter((o) => o.key !== owner.key).map((o) => o.label);
           const prev = conflicts.get(owner.key) ?? [];
           for (const lbl of others) {
             if (!prev.includes(lbl)) prev.push(lbl);
@@ -233,62 +384,94 @@ export default function ControlsPage() {
   }, [ctx.snap, isClassic, uiT]);
 
   const bindControlKey = (writeKey: string, value: string, actionLabel = uiT("controls.actionBind")) => {
+    setCaptureError(null);
     void ctx
       .patch({ controls: { [writeKey]: value, profile: "custom" } })
       .catch((err) => ctx.notify(uiT("controls.actionFailed", { action: actionLabel, error: errText(err) })));
   };
 
   useEffect(() => {
-    if (!capturing) return;
+    if (!capturing) {
+      setCaptureError(null);
+      return;
+    }
     const targetBinding = BINDINGS.find((b) => b.key === capturing);
-    const writeKey = targetBinding ? readBinding(targetBinding).writeKey : capturing;
+    const writeKey = targetBinding ? targetBinding.key : capturing;
 
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
       const key = captureRef.current;
-      setCapturing(null);
       if (!key) return;
-      if (e.key === "Escape") return;
+      if (e.key === "Escape") {
+        setCapturing(null);
+        setCaptureError(null);
+        return;
+      }
       if (e.key === "Backspace" || e.key === "Delete") {
+        setCapturing(null);
         bindControlKey(writeKey, "none", uiT("controls.actionClear"));
         return;
       }
       const name = codeToBinding(e);
-      if (name) {
-        const reservedKey = RESERVED_ENGINE_HOTKEY_KEYS[name.toUpperCase()];
-        if (reservedKey) {
-          ctx.notify(
-            uiT("controls.reservedHotkey", { key: name.toUpperCase(), reason: uiT(reservedKey) })
-          );
-          return;
-        }
-        bindControlKey(writeKey, name, uiT("controls.actionBind"));
+      if (!name) {
+        setCaptureError(uiT("controls.unsupportedKey", { key: e.key || e.code }));
+        return;
       }
+      const reservedKey = RESERVED_ENGINE_HOTKEY_KEYS[name.toUpperCase()];
+      if (reservedKey) {
+        setCaptureError(
+          uiT("controls.reservedHotkey", { key: name.toUpperCase(), reason: uiT(reservedKey) })
+        );
+        return;
+      }
+      setCapturing(null);
+      bindControlKey(writeKey, name, uiT("controls.actionBind"));
     };
     const onMouse = (e: MouseEvent) => {
       if (!captureRef.current) return;
-      // Allow clicking explicit quick-action buttons (Bind Esc / Bind Backspace) without capturing Mouse1.
+      // Allow clicking explicit quick-action buttons (Bind Esc / Backspace / Delete) without capturing Mouse1.
       if ((e.target as HTMLElement | null)?.closest?.("[data-capture-action]")) {
         return;
       }
       e.preventDefault();
       e.stopPropagation();
       const key = captureRef.current;
-      setCapturing(null);
       if (!key) return;
-      if (e.button >= 0 && e.button <= 4) {
-        bindControlKey(writeKey, `Mouse${e.button + 1}`, uiT("controls.actionBind"));
+      const mapped = e.button >= 0 && e.button < DOM_MOUSE_BUTTONS.length ? DOM_MOUSE_BUTTONS[e.button] : null;
+      if (mapped) {
+        setCapturing(null);
+        bindControlKey(writeKey, mapped, uiT("controls.actionBind"));
       }
+    };
+    const suppressMouseAux = (e: MouseEvent) => {
+      if (!captureRef.current) return;
+      if ((e.target as HTMLElement | null)?.closest?.("[data-capture-action]")) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    const onBlur = () => {
+      setCapturing(null);
+      setCaptureError(null);
     };
     const t = window.setTimeout(() => {
       window.addEventListener("keydown", onKey, true);
       window.addEventListener("mousedown", onMouse, true);
+      window.addEventListener("mouseup", suppressMouseAux, true);
+      window.addEventListener("auxclick", suppressMouseAux, true);
+      window.addEventListener("contextmenu", suppressMouseAux, true);
+      window.addEventListener("blur", onBlur);
     }, 0);
     return () => {
       window.clearTimeout(t);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("mousedown", onMouse, true);
+      window.removeEventListener("mouseup", suppressMouseAux, true);
+      window.removeEventListener("auxclick", suppressMouseAux, true);
+      window.removeEventListener("contextmenu", suppressMouseAux, true);
+      window.removeEventListener("blur", onBlur);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [capturing, ctx]);
@@ -326,7 +509,7 @@ export default function ControlsPage() {
               { value: "modern", label: uiT("controls.profileModern") },
               { value: "custom", label: uiT("controls.profileCustom") },
             ]}
-            value={profile === "modern" || profile === "custom" ? profile : "classic"}
+            value={profile}
             disabled={ctx.disabled}
             ariaLabel={uiT("controls.profileAria")}
             onChange={(v) => {
@@ -339,6 +522,24 @@ export default function ControlsPage() {
             }}
           />
         </RowShell>
+        <p className="text-xs mt-2" style={{ color: "var(--text-muted)" }}>
+          {uiT("controls.presetDiffSummary")}
+        </p>
+        {ctx.resolved?.controlsIni && (
+          <div className="text-[11px] mt-1.5 tnum break-all" style={{ color: "var(--text-faint)" }}>
+            {uiT("controls.activeFilePath", { path: ctx.resolved.controlsIni })}
+          </div>
+        )}
+        {(ctx.resolved?.controlsShadowed?.length ?? 0) > 0 && (
+          <div className="text-xs flex items-start gap-1.5 mt-1.5" style={{ color: "var(--warn)" }}>
+            <AlertTriangle size={13} className="flex-none mt-0.5" />
+            <span>
+              {uiT("controls.shadowedFilesWarn", {
+                paths: ctx.resolved!.controlsShadowed!.join(", "),
+              })}
+            </span>
+          </div>
+        )}
       </Card>
 
       <Card title={uiT("controls.mouseDrivingTitle")} subtitle={uiT("controls.mouseDrivingSub")}>
@@ -348,6 +549,7 @@ export default function ControlsPage() {
         })}
         <ToggleControlRow
           controlKey="keyboard_driving"
+          effectiveValue={effectiveKeyboardDriving}
           label={uiT("controls.keyboardDrivingLabel")}
           about={uiT("controls.keyboardDrivingAbout")}
         />
@@ -362,7 +564,15 @@ export default function ControlsPage() {
           about={uiT("controls.flightMouseAbout")}
         />
         {NUMERIC_SCALARS.map((s) => (
-          <ScalarRow key={s.key} scalarKey={s.key} label={uiT(s.labelKey)} hint={uiT(s.hintKey)} />
+          <ScalarRow
+            key={s.key}
+            scalarKey={s.key}
+            label={uiT(s.labelKey)}
+            hint={uiT(s.hintKey)}
+            min={s.min}
+            max={s.max}
+            def={s.def}
+          />
         ))}
       </Card>
 
@@ -384,6 +594,15 @@ export default function ControlsPage() {
           ) : undefined
         }
       >
+        {captureError && (
+          <div
+            className="text-xs flex items-center gap-1.5 mb-3 px-2.5 py-1.5 rounded border"
+            style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
+          >
+            <AlertTriangle size={13} className="flex-none" />
+            <span>{captureError}</span>
+          </div>
+        )}
         {(["on-foot", "driving", "aircraft"] as BindContext[]).map((context) => {
           const items = BINDINGS.filter((b) => b.context === context);
           const meta = CONTEXT_META[context];
@@ -423,7 +642,7 @@ export default function ControlsPage() {
                         {conflictLabels && conflictLabels.length > 0 && (
                           <div className="text-xs flex items-center gap-1 mt-0.5" style={{ color: "var(--warn)" }}>
                             <AlertTriangle size={12} className="flex-none" />
-                            <span>{uiT("controls.duplicateWarn", { context: contextTitle, other: conflictLabels[0] })}</span>
+                            <span>{uiT("controls.duplicateWarn", { context: contextTitle, other: conflictLabels.join(", ") })}</span>
                           </div>
                         )}
                       </div>
@@ -455,6 +674,19 @@ export default function ControlsPage() {
                               }}
                             >
                               {uiT("controls.bindBackspace")}
+                            </button>
+                            <button
+                              type="button"
+                              data-capture-action="1"
+                              className="l-btn !px-2 !min-h-[28px] text-xs"
+                              disabled={ctx.disabled}
+                              title={uiT("controls.bindDeleteTip")}
+                              onClick={() => {
+                                setCapturing(null);
+                                bindControlKey(writeKey, "DELETE", uiT("controls.actionBind"));
+                              }}
+                            >
+                              {uiT("controls.bindDelete")}
                             </button>
                           </>
                         )}
@@ -498,6 +730,9 @@ export default function ControlsPage() {
         <p className="text-xs mt-3" style={{ color: "var(--text-muted)" }}>
           {uiT("controls.duplicateFootnote")}
         </p>
+        <p className="text-xs mt-1.5" style={{ color: "var(--text-faint)" }}>
+          {uiT("controls.conditionalHotkeysNote")}
+        </p>
       </Card>
 
       {pendingPreset && (
@@ -535,22 +770,25 @@ export default function ControlsPage() {
 
 function ToggleControlRow({
   controlKey,
+  effectiveValue,
   label,
   about,
 }: {
   controlKey: string;
+  effectiveValue?: boolean;
   label: string;
   about: string;
 }) {
   const ctx = useLauncher();
   const { uiT } = ctx;
-  const on = isBoolOn(ctx.currentValue(controlKey));
+  const raw = ctx.currentValue(controlKey);
+  const on = raw !== undefined ? isBoolOn(raw) : (effectiveValue ?? false);
   return (
     <RowShell
       id={`control-${controlKey}`}
       label={label}
       about={about}
-      modified={on}
+      modified={raw !== undefined}
       highlight={ctx.highlightKey === controlKey}
     >
       <SegmentedControl
@@ -575,44 +813,96 @@ function ScalarRow({
   scalarKey,
   label,
   hint,
+  min,
+  max,
+  def,
 }: {
   scalarKey: string;
   label: string;
   hint: string;
+  min: number;
+  max: number;
+  def: number;
 }) {
   const ctx = useLauncher();
   const { uiT } = ctx;
   const [draft, setDraft] = useState<string | null>(null);
-  const value = draft ?? ctx.currentValue(scalarKey) ?? "";
+  const [error, setError] = useState<string | null>(null);
+  const storedRaw = ctx.currentValue(scalarKey);
+  const value = draft ?? storedRaw ?? "";
+
+  const parsedStored = storedRaw !== undefined ? Number(storedRaw.trim()) : NaN;
+  const clampedNote =
+    storedRaw !== undefined && Number.isFinite(parsedStored) && (parsedStored < min || parsedStored > max)
+      ? uiT("controls.scalarClampedHint", {
+          val: String(Math.min(max, Math.max(min, parsedStored))),
+        })
+      : null;
+
+  const commit = () => {
+    if (draft === null) return;
+    const trimmed = draft.trim();
+    if (trimmed === (storedRaw ?? "")) {
+      setDraft(null);
+      setError(null);
+      return;
+    }
+    if (trimmed === "") {
+      setError(null);
+      void ctx
+        .setControlValue(scalarKey, "")
+        .then(() => setDraft(null))
+        .catch((err) => {
+          ctx.notify(uiT("controls.actionFailed", { action: label, error: errText(err) }));
+        });
+      return;
+    }
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) {
+      setError(uiT("controls.scalarInvalid", { min: String(min), max: String(max) }));
+      return;
+    }
+    const clamped = Math.min(max, Math.max(min, num));
+    const normalized = String(clamped);
+    setError(null);
+    void ctx
+      .setControlValue(scalarKey, normalized)
+      .then(() => setDraft(null))
+      .catch((err) => {
+        ctx.notify(uiT("controls.actionFailed", { action: label, error: errText(err) }));
+      });
+  };
+
   return (
     <RowShell
       id={`control-${scalarKey}`}
       label={label}
-      about={hint}
-      modified={ctx.currentValue(scalarKey) !== undefined}
+      about={clampedNote ? `${hint} (${clampedNote})` : hint}
+      modified={storedRaw !== undefined}
       highlight={ctx.highlightKey === scalarKey}
     >
-      <input
-        className="l-input min-w-[130px] tnum"
-        value={value}
-        placeholder={uiT("common.defaultParen")}
-        disabled={ctx.disabled}
-        aria-label={label}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => {
-          if (draft !== null && draft !== (ctx.currentValue(scalarKey) ?? "")) {
-            void ctx
-              .setControlValue(scalarKey, draft)
-              .then(() => setDraft(null))
-              .catch((err) => {
-                ctx.notify(uiT("controls.actionFailed", { action: label, error: errText(err) }));
-              });
-          }
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-        }}
-      />
+      <div className="flex flex-col items-end gap-1">
+        <input
+          className="l-input min-w-[130px] tnum"
+          value={value}
+          placeholder={`${def}`}
+          disabled={ctx.disabled}
+          aria-label={label}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            if (error) setError(null);
+          }}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+          }}
+        />
+        {error && (
+          <span className="text-[11px]" style={{ color: "var(--warn)" }}>
+            {error}
+          </span>
+        )}
+      </div>
     </RowShell>
   );
 }

@@ -489,6 +489,10 @@ pub struct AllSettingsSnapshot {
     pub settings_exists: bool,
     pub menu_exists: bool,
     pub controls_exists: bool,
+    #[serde(default)]
+    pub controls_effective_profile: String,
+    #[serde(default)]
+    pub controls_effective_keyboard_driving: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -548,6 +552,11 @@ pub fn load_all_settings(
         let doc = IniDocument::parse_plain(&text);
         snap.controls = doc.to_controls_map();
     }
+
+    let eff_profile = resolve_controls_profile(&snap.controls);
+    snap.controls_effective_profile = eff_profile.to_owned();
+    snap.controls_effective_keyboard_driving =
+        resolve_controls_keyboard_driving(&snap.controls, eff_profile);
 
     Ok(snap)
 }
@@ -613,11 +622,426 @@ pub fn validate_stream_budget(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(parsed.to_string()))
 }
 
+/// Parses a single `controls.ini` key/mouse token matching `mouse.rs::parse_vk`.
+pub fn parse_controls_vk(name: &str) -> Option<u8> {
+    let s = name.trim().to_ascii_uppercase();
+    if s.len() == 1 {
+        let b = s.as_bytes()[0];
+        if b.is_ascii_alphanumeric() {
+            return Some(b);
+        }
+    }
+    if let Some(hex) = s.strip_prefix("0X")
+        && let Ok(v) = u8::from_str_radix(hex, 16)
+    {
+        return Some(v);
+    }
+    match s.as_str() {
+        "MOUSE1" | "LMB" | "LEFTMOUSE" => Some(0x01),
+        "MOUSE2" | "RMB" | "RIGHTMOUSE" => Some(0x02),
+        "MOUSE3" | "MMB" => Some(0x04),
+        "MOUSE4" | "XBUTTON1" => Some(0x05),
+        "MOUSE5" | "XBUTTON2" => Some(0x06),
+        "SPACE" | "SPACEBAR" => Some(0x20),
+        "SHIFT" => Some(0x10),
+        "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
+        "RSHIFT" | "RIGHT_SHIFT" | "RIGHTSHIFT" => Some(0xA1),
+        "CTRL" | "CONTROL" => Some(0x11),
+        "LCTRL" | "LCONTROL" | "LEFT_CTRL" | "LEFTCTRL" => Some(0xA2),
+        "RCTRL" | "RCONTROL" | "RIGHT_CTRL" | "RIGHTCTRL" => Some(0xA3),
+        "ALT" | "MENU" => Some(0x12),
+        "LALT" | "LMENU" | "LEFT_ALT" | "LEFTALT" => Some(0xA4),
+        "RALT" | "RMENU" | "RIGHT_ALT" | "RIGHTALT" => Some(0xA5),
+        "TAB" => Some(0x09),
+        "ENTER" | "RETURN" => Some(0x0D),
+        "ESC" | "ESCAPE" => Some(0x1B),
+        "BACKSPACE" | "BACK" => Some(0x08),
+        "UP" | "ARROW_UP" => Some(0x26),
+        "DOWN" | "ARROW_DOWN" => Some(0x28),
+        "LEFT" | "ARROW_LEFT" => Some(0x25),
+        "RIGHT" | "ARROW_RIGHT" => Some(0x27),
+        "CAPSLOCK" | "CAPS" => Some(0x14),
+        "INSERT" | "INS" => Some(0x2D),
+        "DELETE" | "DEL" => Some(0x2E),
+        "HOME" => Some(0x24),
+        "END" => Some(0x23),
+        "PAGEUP" | "PGUP" => Some(0x21),
+        "PAGEDOWN" | "PGDN" => Some(0x22),
+        "F1" => Some(0x70),
+        "F2" => Some(0x71),
+        "F3" => Some(0x72),
+        "F4" => Some(0x73),
+        "F5" => Some(0x74),
+        "F6" => Some(0x75),
+        "F7" => Some(0x76),
+        "F8" => Some(0x77),
+        "F9" => Some(0x78),
+        "F10" => Some(0x79),
+        "F11" => Some(0x7A),
+        "F12" => Some(0x7B),
+        "NUM0" | "NUMPAD0" => Some(0x60),
+        "NUM1" | "NUMPAD1" => Some(0x61),
+        "NUM2" | "NUMPAD2" => Some(0x62),
+        "NUM3" | "NUMPAD3" => Some(0x63),
+        "NUM4" | "NUMPAD4" => Some(0x64),
+        "NUM5" | "NUMPAD5" => Some(0x65),
+        "NUM6" | "NUMPAD6" => Some(0x66),
+        "NUM7" | "NUMPAD7" => Some(0x67),
+        "NUM8" | "NUMPAD8" => Some(0x68),
+        "NUM9" | "NUMPAD9" => Some(0x69),
+        "NUMMULTIPLY" | "NUMPADMULTIPLY" | "NUM*" => Some(0x6A),
+        "NUMADD" | "NUMPADADD" | "NUMPLUS" | "NUM+" => Some(0x6B),
+        "NUMSUBTRACT" | "NUMPADSUBTRACT" | "NUMMINUS" | "NUM-" => Some(0x6D),
+        "NUMDECIMAL" | "NUMPADDECIMAL" | "NUM." => Some(0x6E),
+        "NUMDIVIDE" | "NUMPADDIVIDE" | "NUM/" => Some(0x6F),
+        "MINUS" | "-" => Some(0xBD),
+        "EQUALS" | "PLUS" | "=" => Some(0xBB),
+        "COMMA" | "," => Some(0xBC),
+        "PERIOD" | "DOT" | "." => Some(0xBE),
+        "SLASH" | "/" => Some(0xBF),
+        "SEMICOLON" | ";" => Some(0xBA),
+        "LBRACKET" | "[" => Some(0xDB),
+        "RBRACKET" | "]" => Some(0xDD),
+        "BACKSLASH" | "\\" => Some(0xDC),
+        "GRAVE" | "TILDE" | "`" => Some(0xC0),
+        "QUOTE" | "'" => Some(0xDE),
+        _ => None,
+    }
+}
+
+/// Parses a comma-separated binding value into VKs; returns `Some(vec![])` for explicit
+/// `none`/`unbound`, or `None` if empty or all tokens are invalid (falls through in runtime).
+pub fn parse_controls_binding_tokens(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+        return Some(Vec::new());
+    }
+    let mut vks = Vec::new();
+    for part in trimmed.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(vk) = parse_controls_vk(tok)
+            && !vks.contains(&vk)
+        {
+            vks.push(vk);
+        }
+    }
+    if vks.is_empty() { None } else { Some(vks) }
+}
+
+/// `(canonical_key, runtime_read_priority_order)` matching `mouse.rs::build_bindings`.
+const CONTROLS_ALIAS_GROUPS: &[(&str, &[&str])] = &[
+    ("move_up", &["moveup", "move_up"]),
+    ("move_down", &["movedown", "move_down"]),
+    ("move_left", &["moveleft", "move_left"]),
+    ("move_right", &["moveright", "move_right"]),
+    ("sprint", &["a", "sprint"]),
+    ("jump", &["x", "jump"]),
+    ("reload", &["b", "reload"]),
+    ("enter_vehicle", &["y", "enter_vehicle"]),
+    ("interact", &["interact"]),
+    ("weapon_wheel", &["lb", "weapon_wheel"]),
+    ("cover", &["rb", "cover"]),
+    ("crouch", &["ls", "crouch"]),
+    ("look_behind", &["rs", "look_behind"]),
+    ("focus", &["focus"]),
+    ("menu", &["menu", "start"]),
+    ("view", &["view", "back", "select"]),
+    ("dpad_up", &["dpadup", "dpad_up"]),
+    ("dpad_down", &["dpaddown", "dpad_down"]),
+    ("dpad_left", &["dpadleft", "dpad_left"]),
+    ("dpad_right", &["dpadright", "dpad_right"]),
+    ("shoot_key", &["rt", "shoot_key"]),
+    ("aim_key", &["lt", "aim_key"]),
+    ("walk", &["walk"]),
+    ("handbrake", &["handbrake"]),
+    ("horn", &["horn"]),
+    ("radio_wheel", &["radio_wheel"]),
+    ("headlights", &["headlights"]),
+    ("right_stick_mouse", &["rightstickmouse", "right_stick_mouse"]),
+    ("right_stick_up", &["rightstickup", "right_stick_up"]),
+    ("right_stick_down", &["rightstickdown", "right_stick_down"]),
+    ("right_stick_left", &["rightstickleft", "right_stick_left"]),
+    ("right_stick_right", &["rightstickright", "right_stick_right"]),
+    ("left_stick_drag", &["left_stick_drag"]),
+    ("right_stick_drag", &["right_stick_drag"]),
+    ("flight_throttle_up", &["flight_throttle_up", "flightthrottleup"]),
+    ("flight_throttle_down", &["flight_throttle_down", "flightthrottledown"]),
+    ("flight_yaw_left", &["flight_yaw_left", "flightyawleft"]),
+    ("flight_yaw_right", &["flight_yaw_right", "flightyawright"]),
+    ("flight_pitch_down", &["flight_pitch_down", "flightpitchdown"]),
+    ("flight_pitch_up", &["flight_pitch_up", "flightpitchup"]),
+    ("flight_roll_left", &["flight_roll_left", "flightrollleft"]),
+    ("flight_roll_right", &["flight_roll_right", "flightrollright"]),
+    ("flight_fire", &["flight_fire", "flightfire"]),
+    ("flight_gear", &["flight_gear", "flightgear"]),
+    ("confirm", &["confirm"]),
+    ("cancel", &["cancel"]),
+    ("pause", &["pause"]),
+    ("map", &["map"]),
+    ("melee", &["melee"]),
+];
+
+fn canonical_controls_binding_group(key: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let lower = key.trim().to_ascii_lowercase();
+    CONTROLS_ALIAS_GROUPS
+        .iter()
+        .copied()
+        .find(|&(canon, spellings)| canon == lower || spellings.contains(&lower.as_str()))
+}
+
+fn read_controls_binding_tokens(
+    controls: &BTreeMap<String, String>,
+    read_order: &[&str],
+) -> Option<Vec<u8>> {
+    for &name in read_order {
+        if let Some(raw) = controls.get(name)
+            && let Some(tokens) = parse_controls_binding_tokens(raw)
+        {
+            return Some(tokens);
+        }
+    }
+    None
+}
+
+fn has_controls_binding(controls: &BTreeMap<String, String>, canon: &str) -> bool {
+    let Some((_, spellings)) = canonical_controls_binding_group(canon) else {
+        return controls.contains_key(canon);
+    };
+    spellings
+        .iter()
+        .any(|s| controls.get(*s).is_some_and(|v| parse_controls_binding_tokens(v).is_some()))
+}
+
+fn modern_default_tokens(canon: &str) -> Vec<u8> {
+    let raw = match canon {
+        "move_up" => "W",
+        "move_down" => "S",
+        "move_left" => "A",
+        "move_right" => "D",
+        "sprint" => "SHIFT",
+        "jump" => "SPACE",
+        "reload" => "R",
+        "enter_vehicle" => "F",
+        "interact" => "E",
+        "weapon_wheel" => "TAB",
+        "cover" => "Q",
+        "crouch" => "CTRL",
+        "look_behind" => "C",
+        "focus" => "CAPSLOCK",
+        "menu" => "ESC",
+        "view" => "V",
+        "dpad_up" => "UP",
+        "dpad_down" => "DOWN",
+        "dpad_left" => "LEFT",
+        "dpad_right" => "RIGHT",
+        "shoot_key" => "X",
+        "aim_key" => "Z",
+        "handbrake" => "SPACE",
+        "right_stick_mouse" => "ALT",
+        "right_stick_up" => "I",
+        "right_stick_down" => "K",
+        "right_stick_left" => "J",
+        "right_stick_right" => "L",
+        "confirm" => "ENTER",
+        "cancel" => "BACKSPACE",
+        "pause" => "P",
+        "map" => "M",
+        _ => "none",
+    };
+    parse_controls_binding_tokens(raw).unwrap_or_default()
+}
+
+const CLASSIC_PRESET_ADDITIONS: &[&str] = &[
+    "left_stick_drag",
+    "right_stick_drag",
+    "flight_throttle_up",
+    "flight_throttle_down",
+    "flight_yaw_left",
+    "flight_yaw_right",
+    "flight_pitch_down",
+    "flight_pitch_up",
+    "flight_roll_left",
+    "flight_roll_right",
+    "flight_fire",
+    "flight_gear",
+];
+
+fn matches_classic_layout(controls: &BTreeMap<String, String>) -> bool {
+    for &(canon, read_order) in CONTROLS_ALIAS_GROUPS {
+        let preset_val = CLASSIC_CONTROLS_PRESET
+            .iter()
+            .find(|&&(k, _)| k == canon)
+            .map(|&(_, v)| v);
+        let expected = match preset_val {
+            Some(v) => parse_controls_binding_tokens(v).unwrap_or_default(),
+            None => modern_default_tokens(canon),
+        };
+        let actual = match read_controls_binding_tokens(controls, read_order) {
+            Some(v) => v,
+            None => {
+                if CLASSIC_PRESET_ADDITIONS.contains(&canon) {
+                    expected.clone()
+                } else {
+                    modern_default_tokens(canon)
+                }
+            }
+        };
+        if actual != expected {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_modern_layout(controls: &BTreeMap<String, String>) -> bool {
+    for &(canon, read_order) in CONTROLS_ALIAS_GROUPS {
+        if let Some(actual) = read_controls_binding_tokens(controls, read_order)
+            && actual != modern_default_tokens(canon)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolves the effective runtime profile (`classic`, `modern`, or `custom`) matching
+/// `mouse.rs::infer_profile` (`profile = default` => `modern`, edited keys without explicit
+/// `classic` => `custom`, empty or non-binding-only => `classic`).
+pub fn resolve_controls_profile(controls: &BTreeMap<String, String>) -> &'static str {
+    let no_bindings = !CONTROLS_BINDING_KEY_NAMES
+        .iter()
+        .any(|k| controls.contains_key(*k));
+    let raw_profile = controls
+        .get("profile")
+        .map(|v| v.trim().to_ascii_lowercase());
+    match raw_profile.as_deref() {
+        Some("classic") | None if no_bindings || matches_classic_layout(controls) => "classic",
+        Some("modern") | Some("default") | None if matches_modern_layout(controls) => "modern",
+        _ => "custom",
+    }
+}
+
+/// Resolves the effective runtime `keyboard_driving` flag (`true` for Classic when omitted,
+/// `false` for Modern/Custom when omitted; only `1`/`true`/`on` are truthy).
+pub fn resolve_controls_keyboard_driving(
+    controls: &BTreeMap<String, String>,
+    effective_profile: &str,
+) -> bool {
+    match controls.get("keyboard_driving") {
+        Some(v) => {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+        }
+        None => effective_profile == "classic",
+    }
+}
+
+/// Materializes all missing Classic defaults + resolved `keyboard_driving` before switching
+/// from implicit/fresh Classic to Custom so a single-key edit never flips unrelated keys.
+pub fn materialize_classic_for_custom_edit(doc: &mut IniDocument) {
+    let pre_map = doc.to_controls_map();
+    let eff_profile = resolve_controls_profile(&pre_map);
+    if eff_profile != "classic" {
+        return;
+    }
+    let eff_kd = resolve_controls_keyboard_driving(&pre_map, eff_profile);
+    for &(k, v) in CLASSIC_CONTROLS_PRESET {
+        if !has_controls_binding(&pre_map, k) {
+            doc.set_controls(k, v);
+        }
+    }
+    if !pre_map.contains_key("keyboard_driving") {
+        doc.set_controls("keyboard_driving", if eff_kd { "1" } else { "0" });
+    }
+}
+
+fn format_controls_scalar(v: f32) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    s.to_owned()
+}
+
+fn validate_and_normalize_controls_scalar(key: &str, raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match key {
+        "keyboard_driving" | "lmb_melee" | "flight_mouse" | "invert_y" | "wheel_invert" => {
+            if trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+            {
+                Ok(Some("1".to_owned()))
+            } else if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                Ok(Some("0".to_owned()))
+            } else {
+                Err(format!(
+                    "Invalid boolean value '{trimmed}' for {key} (expected 1 or 0)."
+                ))
+            }
+        }
+        "sensitivity" => {
+            let v = trimmed
+                .parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| format!("Invalid sensitivity '{trimmed}' (expected a number >= 0.01)."))?;
+            Ok(Some(format_controls_scalar(v.max(0.01))))
+        }
+        "ads_sensitivity" => {
+            let v = trimmed
+                .parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| format!("Invalid ads_sensitivity '{trimmed}' (expected 0.1 - 2.0)."))?;
+            Ok(Some(format_controls_scalar(v.clamp(0.1, 2.0))))
+        }
+        "walk_scale" => {
+            let v = trimmed
+                .parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| format!("Invalid walk_scale '{trimmed}' (expected 0.1 - 0.95)."))?;
+            Ok(Some(format_controls_scalar(v.clamp(0.1, 0.95))))
+        }
+        "stick_drag_range" => {
+            let v = trimmed
+                .parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| format!("Invalid stick_drag_range '{trimmed}' (expected 50 - 5000)."))?;
+            Ok(Some(format_controls_scalar(v.clamp(50.0, 5000.0))))
+        }
+        "vehicle_auto_center" => {
+            if trimmed == "1" || trimmed == "0" {
+                Ok(Some(trimmed.to_owned()))
+            } else if trimmed.eq_ignore_ascii_case("auto") {
+                Ok(Some("auto".to_owned()))
+            } else {
+                Err(format!(
+                    "Invalid vehicle_auto_center '{trimmed}' (expected 1, auto, or 0)."
+                ))
+            }
+        }
+        _ => Ok(Some(trimmed.to_owned())),
+    }
+}
+
 /// Applies `profile` (`classic`, `modern`, `custom`) to a `controls.ini` document identically to
 /// `crates/larp-hle/src/modules/gameinput/mouse.rs::apply_profile_to`:
 /// - `classic`: strips all binding keys, writes `CLASSIC_CONTROLS_PRESET`, sets `profile = classic`
 /// - `modern`: strips all binding keys (built-in Modern defaults), sets `profile = modern`
-/// - `custom`: updates only `profile = custom`
+/// - `custom`: materializes any implicit Classic defaults first, then updates `profile = custom`
 /// Non-binding scalars (`sensitivity`, `invert_y`, `enabled`, etc.) are always preserved.
 pub fn apply_controls_profile_to_doc(
     doc: &mut IniDocument,
@@ -639,6 +1063,7 @@ pub fn apply_controls_profile_to_doc(
             Ok("modern")
         }
         "custom" => {
+            materialize_classic_for_custom_edit(doc);
             doc.set_controls("profile", "custom");
             Ok("custom")
         }
@@ -773,10 +1198,17 @@ pub fn save_settings_patch(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("profile"))
             .map(|(_, v)| v.trim().to_ascii_lowercase());
+        let edits_binding = patch
+            .controls
+            .keys()
+            .any(|k| canonical_controls_binding_group(k).is_some());
         if let Some(ref prof) = profile_req
             && !prof.is_empty()
         {
             apply_controls_profile_to_doc(&mut doc, prof)?;
+        } else if edits_binding {
+            materialize_classic_for_custom_edit(&mut doc);
+            doc.set_controls("profile", "custom");
         }
         for (k, v) in &patch.controls {
             if k.eq_ignore_ascii_case("profile")
@@ -784,10 +1216,27 @@ pub fn save_settings_patch(
             {
                 continue;
             }
-            if v.trim().is_empty() {
-                doc.remove_controls_keys(&[k.as_str()]);
+            if let Some((canon, all_spellings)) = canonical_controls_binding_group(k) {
+                let trimmed = v.trim();
+                let losing: Vec<&str> = all_spellings
+                    .iter()
+                    .copied()
+                    .filter(|&s| s != canon)
+                    .collect();
+                if !losing.is_empty() {
+                    doc.remove_controls_keys(&losing);
+                }
+                if trimmed.is_empty() {
+                    doc.remove_controls_keys(&[canon]);
+                } else {
+                    doc.set_controls(canon, trimmed);
+                }
             } else {
-                doc.set_controls(k, v.trim());
+                let lower_k = k.trim().to_ascii_lowercase();
+                match validate_and_normalize_controls_scalar(&lower_k, v)? {
+                    Some(normalized) => doc.set_controls(&lower_k, &normalized),
+                    None => doc.remove_controls_keys(&[k.as_str()]),
+                }
             }
         }
         staged.push((path, doc.to_text()));
@@ -1888,5 +2337,110 @@ mod tests {
             hits.is_empty(),
             "stale 3400 MiB B580 guidance must not remain in apps/larp-launcher/src/: {hits:?}"
         );
+    }
+
+    #[test]
+    fn first_edit_on_fresh_or_implicit_classic_materializes_classic_and_keyboard_driving() {
+        let dir = temp_dir("classic_mat");
+        let controls_path = dir.join("controls.ini");
+        // Fresh/implicit Classic with only sensitivity set and no bindings/keyboard_driving.
+        fs::write(&controls_path, "sensitivity = 1.5\n# keep comment\nunknown_opt = xyz\n").unwrap();
+
+        let initial = load_all_settings(None, None, Some(&controls_path)).unwrap();
+        assert_eq!(initial.controls_effective_profile, "classic");
+        assert!(initial.controls_effective_keyboard_driving);
+
+        let mut patch = SettingsPatch::default();
+        patch.controls.insert("view".to_owned(), "N".to_owned());
+        patch.controls.insert("profile".to_owned(), "custom".to_owned());
+
+        let after = save_settings_patch(None, None, Some(&controls_path), &patch, false).unwrap();
+        assert_eq!(after.controls.get("profile").map(String::as_str), Some("custom"));
+        assert_eq!(after.controls.get("view").map(String::as_str), Some("N"));
+        assert_eq!(after.controls.get("sprint").map(String::as_str), Some("SPACE"));
+        assert_eq!(after.controls.get("crouch").map(String::as_str), Some("SHIFT"));
+        assert_eq!(after.controls.get("enter_vehicle").map(String::as_str), Some("F, E"));
+        assert_eq!(after.controls.get("keyboard_driving").map(String::as_str), Some("1"));
+        assert_eq!(after.controls.get("sensitivity").map(String::as_str), Some("1.5"));
+        assert_eq!(after.controls.get("unknown_opt").map(String::as_str), Some("xyz"));
+        assert!(after.controls_effective_keyboard_driving);
+        assert_eq!(after.controls_effective_profile, "custom");
+
+        let raw = fs::read_to_string(&controls_path).unwrap();
+        assert!(raw.contains("# keep comment"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_write_removes_losing_spellings_and_reads_runtime_priority() {
+        let dir = temp_dir("alias_write");
+        let controls_path = dir.join("controls.ini");
+        fs::write(
+            &controls_path,
+            "profile = custom\nmenu = Esc ; keep menu comment\nstart = N\nview = V\nback = B\nselect = S\nflight_fire = Space\nflightfire = F\nflight_gear = G\nflightgear = H\n",
+        )
+        .unwrap();
+
+        let mut patch = SettingsPatch::default();
+        patch.controls.insert("start".to_owned(), "K".to_owned());
+        patch.controls.insert("select".to_owned(), "none".to_owned());
+        patch.controls.insert("flightfire".to_owned(), "Num0".to_owned());
+        patch.controls.insert("flightgear".to_owned(), "J".to_owned());
+
+        let snap = save_settings_patch(None, None, Some(&controls_path), &patch, false).unwrap();
+        assert_eq!(snap.controls.get("menu").map(String::as_str), Some("K"));
+        assert!(!snap.controls.contains_key("start"));
+        assert_eq!(snap.controls.get("view").map(String::as_str), Some("none"));
+        assert!(!snap.controls.contains_key("back"));
+        assert!(!snap.controls.contains_key("select"));
+        assert_eq!(snap.controls.get("flight_fire").map(String::as_str), Some("Num0"));
+        assert!(!snap.controls.contains_key("flightfire"));
+        assert_eq!(snap.controls.get("flight_gear").map(String::as_str), Some("J"));
+        assert!(!snap.controls.contains_key("flightgear"));
+
+        let raw = fs::read_to_string(&controls_path).unwrap();
+        assert!(raw.contains("; keep menu comment"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scalar_clamping_bool_normalization_and_effective_profile_inference() {
+        let dir = temp_dir("scalar_clamp");
+        let controls_path = dir.join("controls.ini");
+
+        // profile = default => modern, bare sprint=N => custom
+        let mut map_default = BTreeMap::new();
+        map_default.insert("profile".to_owned(), "default".to_owned());
+        assert_eq!(resolve_controls_profile(&map_default), "modern");
+        assert!(!resolve_controls_keyboard_driving(&map_default, "modern"));
+
+        let mut map_bare_edit = BTreeMap::new();
+        map_bare_edit.insert("sprint".to_owned(), "N".to_owned());
+        assert_eq!(resolve_controls_profile(&map_bare_edit), "custom");
+
+        // Scalar clamping and 0/1 bool normalization (rejecting "yes")
+        let mut bad_bool = SettingsPatch::default();
+        bad_bool.controls.insert("keyboard_driving".to_owned(), "yes".to_owned());
+        assert!(save_settings_patch(None, None, Some(&controls_path), &bad_bool, false).is_err());
+
+        let mut patch = SettingsPatch::default();
+        patch.controls.insert("sensitivity".to_owned(), "0.001".to_owned());
+        patch.controls.insert("ads_sensitivity".to_owned(), "9".to_owned());
+        patch.controls.insert("walk_scale".to_owned(), "0.02".to_owned());
+        patch.controls.insert("stick_drag_range".to_owned(), "99999".to_owned());
+        patch.controls.insert("keyboard_driving".to_owned(), "true".to_owned());
+        patch.controls.insert("lmb_melee".to_owned(), "off".to_owned());
+
+        let snap = save_settings_patch(None, None, Some(&controls_path), &patch, false).unwrap();
+        assert_eq!(snap.controls.get("sensitivity").map(String::as_str), Some("0.01"));
+        assert_eq!(snap.controls.get("ads_sensitivity").map(String::as_str), Some("2"));
+        assert_eq!(snap.controls.get("walk_scale").map(String::as_str), Some("0.1"));
+        assert_eq!(snap.controls.get("stick_drag_range").map(String::as_str), Some("5000"));
+        assert_eq!(snap.controls.get("keyboard_driving").map(String::as_str), Some("1"));
+        assert_eq!(snap.controls.get("lmb_melee").map(String::as_str), Some("0"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

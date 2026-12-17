@@ -43,6 +43,8 @@ pub struct ResolvedPaths {
     pub settings_ini: Option<String>,
     pub menu_style_ini: Option<String>,
     pub controls_ini: Option<String>,
+    #[serde(default)]
+    pub controls_shadowed: Vec<String>,
     pub saves_dir: Option<String>,
     pub logs_dir: Option<String>,
     pub manifest: TitleManifest,
@@ -182,11 +184,12 @@ pub fn resolve_paths(saved: &ConfiguredPaths) -> ResolvedPaths {
     let settings_ini = title_data_dir.as_ref().map(|d| d.join("settings.ini"));
     let menu_style_ini = title_data_dir.as_ref().map(|d| d.join("menu_style.ini"));
     let saves_dir = title_data_dir.as_ref().map(|d| d.join("saves"));
-    let controls_ini = resolve_controls_ini_path(
+    let controls_res = resolve_controls_ini(
         larp_root.as_deref(),
         larp_exe.as_deref().and_then(Path::parent),
         data_dir.as_deref(),
         title_data_dir.as_deref(),
+        title_id.as_deref(),
     );
     let logs_dir = larp_root
         .as_ref()
@@ -205,7 +208,8 @@ pub fn resolve_paths(saved: &ConfiguredPaths) -> ResolvedPaths {
         title_data_dir: title_data_dir.map(path_to_string),
         settings_ini: settings_ini.map(path_to_string),
         menu_style_ini: menu_style_ini.map(path_to_string),
-        controls_ini: controls_ini.map(path_to_string),
+        controls_ini: controls_res.active.map(path_to_string),
+        controls_shadowed: controls_res.shadowed.into_iter().map(path_to_string).collect(),
         saves_dir: saves_dir.map(path_to_string),
         logs_dir: logs_dir.map(path_to_string),
         manifest,
@@ -304,28 +308,71 @@ fn discover_larp_exe(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Option<PathB
     candidates.into_iter().find(|p| p.is_file())
 }
 
-pub fn resolve_controls_ini_path(
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlsIniResolution {
+    pub active: Option<PathBuf>,
+    pub shadowed: Vec<PathBuf>,
+}
+
+/// Resolves `controls.ini` in the exact runtime search order
+/// (`mouse.rs` / `ziplogs.rs`: `<root>\controls.ini`, `<root>\data\<title_id>\controls.ini`,
+/// `<bin>\controls.ini`, external `<title_data_dir>\controls.ini`).
+/// Never selects or writes bare `<data_dir>\controls.ini`, and reports any shadowed or
+/// orphan `controls.ini` files found at lower-priority/ignored locations.
+pub fn resolve_controls_ini(
     larp_root: Option<&Path>,
     bin_dir: Option<&Path>,
     data_dir: Option<&Path>,
     title_data_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    let ordered: Vec<PathBuf> = [
-        larp_root.map(|d| d.join("controls.ini")),
-        title_data_dir.map(|d| d.join("controls.ini")),
-        bin_dir.map(|d| d.join("controls.ini")),
-        data_dir.map(|d| d.join("controls.ini")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    title_id: Option<&str>,
+) -> ControlsIniResolution {
+    let tid = title_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("7952987A");
 
-    if let Some(existing) = ordered.iter().find(|p| p.is_file()) {
-        return Some(existing.clone());
+    let raw_candidates: [Option<PathBuf>; 4] = [
+        larp_root.map(|d| d.join("controls.ini")),
+        larp_root.map(|d| d.join("data").join(tid).join("controls.ini")),
+        bin_dir.map(|d| d.join("controls.ini")),
+        title_data_dir.map(|d| d.join("controls.ini")),
+    ];
+
+    let mut ordered: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut seen: Vec<String> = Vec::with_capacity(4);
+    for cand in raw_candidates.into_iter().flatten() {
+        let key = normalize_for_compare(&cand);
+        if !seen.contains(&key) {
+            seen.push(key);
+            ordered.push(cand);
+        }
     }
-    larp_root
-        .map(|d| d.join("controls.ini"))
-        .or_else(|| data_dir.map(|d| d.join("controls.ini")))
+
+    let mut existing: Vec<PathBuf> = ordered.iter().filter(|p| p.is_file()).cloned().collect();
+    let mut shadowed = Vec::new();
+    let active = if !existing.is_empty() {
+        let winner = existing.remove(0);
+        shadowed.extend(existing);
+        Some(winner)
+    } else {
+        larp_root
+            .map(|d| d.join("controls.ini"))
+            .or_else(|| bin_dir.map(|d| d.join("controls.ini")))
+    };
+
+    if let Some(bare_data) = data_dir.map(|d| d.join("controls.ini"))
+        && bare_data.is_file()
+    {
+        let bare_key = normalize_for_compare(&bare_data);
+        let active_matches = active
+            .as_ref()
+            .is_some_and(|a| normalize_for_compare(a) == bare_key);
+        if !active_matches && !shadowed.iter().any(|p| normalize_for_compare(p) == bare_key) {
+            shadowed.push(bare_data);
+        }
+    }
+
+    ControlsIniResolution { active, shadowed }
 }
 
 fn path_to_string(p: PathBuf) -> String {
@@ -847,6 +894,76 @@ mod tests {
         assert_eq!(
             resolved.presentmon_exe.as_deref(),
             Some(custom_pm.to_string_lossy().as_ref())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn controls_ini_resolution_matches_runtime_order_ignores_bare_data_and_flags_shadowed() {
+        let dir = temp_dir("controls_res");
+        let root = dir.join("root");
+        let bin = root.join("bin");
+        let root_title = root.join("data").join("7952987A");
+        let ext_data = dir.join("ext_data");
+        let ext_title = ext_data.join("7952987A");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&root_title).unwrap();
+        fs::create_dir_all(&ext_title).unwrap();
+
+        // Bare data\controls.ini must NEVER be selected as active when no valid runtime location exists.
+        let bare_data_ini = ext_data.join("controls.ini");
+        fs::write(&bare_data_ini, "profile = modern\n").unwrap();
+        let res_bare = resolve_controls_ini(
+            Some(&root),
+            Some(&bin),
+            Some(&ext_data),
+            Some(&ext_title),
+            Some("7952987A"),
+        );
+        assert_eq!(res_bare.active, Some(root.join("controls.ini")));
+        assert_eq!(res_bare.shadowed, vec![bare_data_ini.clone()]);
+
+        // External title dir wins when nothing higher exists, and bare_data_ini is still flagged.
+        let ext_title_ini = ext_title.join("controls.ini");
+        fs::write(&ext_title_ini, "profile = classic\n").unwrap();
+        let res_ext = resolve_controls_ini(
+            Some(&root),
+            Some(&bin),
+            Some(&ext_data),
+            Some(&ext_title),
+            Some("7952987A"),
+        );
+        assert_eq!(res_ext.active, Some(ext_title_ini.clone()));
+        assert_eq!(res_ext.shadowed, vec![bare_data_ini.clone()]);
+
+        // bin\controls.ini beats external title_data_dir (matching mouse.rs).
+        let bin_ini = bin.join("controls.ini");
+        fs::write(&bin_ini, "profile = classic\n").unwrap();
+        let res_bin = resolve_controls_ini(
+            Some(&root),
+            Some(&bin),
+            Some(&ext_data),
+            Some(&ext_title),
+            Some("7952987A"),
+        );
+        assert_eq!(res_bin.active, Some(bin_ini.clone()));
+        assert_eq!(res_bin.shadowed, vec![ext_title_ini.clone(), bare_data_ini.clone()]);
+
+        // root\data\7952987A\controls.ini beats bin\controls.ini.
+        let root_title_ini = root_title.join("controls.ini");
+        fs::write(&root_title_ini, "profile = classic\n").unwrap();
+        let res_rt = resolve_controls_ini(
+            Some(&root),
+            Some(&bin),
+            Some(&ext_data),
+            Some(&ext_title),
+            Some("7952987A"),
+        );
+        assert_eq!(res_rt.active, Some(root_title_ini.clone()));
+        assert_eq!(
+            res_rt.shadowed,
+            vec![bin_ini.clone(), ext_title_ini.clone(), bare_data_ini]
         );
 
         let _ = fs::remove_dir_all(&dir);

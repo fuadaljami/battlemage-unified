@@ -245,6 +245,7 @@ export interface ResolvedPaths {
   settingsIni: string | null;
   menuStyleIni: string | null;
   controlsIni: string | null;
+  controlsShadowed?: string[];
   savesDir: string | null;
   logsDir: string | null;
   manifest: TitleManifest;
@@ -289,6 +290,8 @@ export interface AllSettingsSnapshot {
   settingsExists: boolean;
   menuExists: boolean;
   controlsExists: boolean;
+  controlsEffectiveProfile?: "classic" | "modern" | "custom";
+  controlsEffectiveKeyboardDriving?: boolean;
 }
 
 export interface SettingsPatch {
