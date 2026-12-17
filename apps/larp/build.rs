@@ -6,7 +6,8 @@
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source, any include (`*.hlsli`, `*.h`
-//! under `shaders/`), or the compiler; and a `.views` or `.interface` file
+//! under `shaders/`, with `matmul.hlsli` private to its three users), or
+//! the compiler; and a `.views` or `.interface` file
 //! beside a source of the same name is copied beside the output. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build.
@@ -15,7 +16,8 @@
 //! newest of the Windows Kits, else `dxc` on the path: the file `PATH` (with
 //! `PATHEXT` on Windows) gives for it, as for a bare name in `DXC`
 //! (`build_support/dxc_path.rs`). Flags: `-O3` (dxc's
-//! default, stated); validation on, which also writes the container's hash
+//! default, stated); `-enable-16bit-types` only for the audited MatMul trio;
+//! validation on, which also writes the container's hash
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
 //! `-Qstrip_debug` defensively ensures no debug container section is emitted
@@ -107,8 +109,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 /// Walks `dir` for the shaders' inputs: a rerun line for every file the
 /// compile reads (sources, includes, and the `.views`/`.interface` copies),
-/// and the newest include's modification time, since every `.hlsl` output
-/// depends on any include.
+/// and the newest shared include's modification time.
 fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -123,10 +124,18 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
             continue;
         }
         println!("cargo:rerun-if-changed={}", path.display());
-        if matches!(kind, "hlsli" | "h") {
+        // This private include is tracked only for the three users below.
+        if matches!(kind, "hlsli" | "h") && !path.ends_with("replace/matmul.hlsli") {
             *newest = (*newest).max(modified(&path));
         }
     }
+}
+
+fn native_matmul(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("e4576c6eca0f8ce3.compute.hlsl" | "0709e8356abd9082.compute.hlsl" | "f8425d3c03df62a0.compute.hlsl")
+    )
 }
 
 /// The compiler: a file's path wherever one can be told, so that it is
@@ -178,6 +187,9 @@ fn compile(
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    if native_matmul(from) {
+        command.arg("-enable-16bit-types");
+    }
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -298,6 +310,14 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // A flag-only edit must regenerate both heap sizes, even when
+        // the shader inputs themselves have not changed.
+        let from = if native_matmul(path) {
+            let shared = modified(&sources.join("matmul.hlsli")).expect("missing MatMul include");
+            from.max(modified(Path::new("build.rs"))).max(Some(shared))
+        } else {
+            from
+        };
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });

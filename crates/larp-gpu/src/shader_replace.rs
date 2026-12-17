@@ -1050,6 +1050,146 @@ fn initialized_nvidia_shadow_info<T>(
     }
 }
 
+// BLAKE3 of the validated, stripped cs_6_6 containers, portable then
+// wide. A different build must pass the hardware oracle before adding
+// its identity here. A filename or a sidecar alone grants no exception.
+const MATMUL: [(&str, [&str; 2]); 3] = [
+    ("e4576c6eca0f8ce3", [
+        "00b08c654b4a7079e08a5e711975d157fd4cd18f339aabbf85d494b9da72b420",
+        "27ef9e7c98bf5d1026423e62defbc1867bd6ddb80c4b7017b42342ac7c8cecc3",
+    ]),
+    ("0709e8356abd9082", [
+        "292b4035e9245bd6bd269719c93669794dd804365a2ed45ab4f04bbc6cc794cd",
+        "f686a020b6b310d11b8f2532fe47440d16ba6ae63b9132b991b15b9bd9e5ab99",
+    ]),
+    ("f8425d3c03df62a0", [
+        "8d3c30cba30670dd5f1390a92b05e9c5841fa492d82106a10289d0f3a5cfd498",
+        "0ece46c8ab6213932eae5a8f1fda9cc4b23466aeb51fda9cb54c450fc63d54e2",
+    ]),
+];
+
+fn matmul_format(hash: &str) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if hash == MATMUL[0].0 { DXGI_FORMAT_R16_UINT } else { DXGI_FORMAT_R16G16B16A16_UINT }
+}
+
+fn typed_matmul_supported(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, hash: &str) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: matmul_format(hash), ..Default::default() };
+    // SAFETY: the query writes only to the live format support structure.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        ).is_ok()
+            && support.Support1.contains(D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
+            && support.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+    }
+}
+
+// Work on the prospective host only. Declining must leave the translation intact.
+fn replacement_halves<'a>(
+    host: &mut HostShader,
+    hash: &str,
+    stage: &str,
+    digest: impl FnOnce() -> &'a str,
+    wide: bool,
+    no_sidecars: bool,
+    supported: impl FnOnce() -> bool,
+) -> Result<(), &'static str> {
+    if let Some((_, builds)) = MATMUL.iter().find(|(guest, _)| *guest == hash) {
+        if stage != "compute" || host.stage != HwStage::Cs || !no_sidecars
+            || builds[usize::from(wide)] != digest()
+            || !host.user_data.iter().any(|u| u.index == 4 && u.slot == 0 && u.root == RootType::Table && u.dword == 0)
+            || !host.root_srvs.contains(&252)
+            || host.half_views != [(0, 0), (0, 8), (0, 16)]
+        {
+            return Err("unverified MatMul variant or binding contract");
+        }
+        if !supported() {
+            return Err("native 16-bit operations or typed UAV access unavailable");
+        }
+    } else {
+        host.half_views.clear();
+    }
+    host.half_accesses = 0;
+    Ok(())
+}
+
+#[cfg(test)]
+fn matmul_host() -> HostShader {
+    HostShader {
+        stage: HwStage::Cs,
+        dxil: vec![],
+        user_data: vec![UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 }],
+        root_srvs: vec![252],
+        root_cbvs: vec![],
+        root_uavs: vec![],
+        root_indexed_views: vec![],
+        samplers: vec![],
+        static_samplers: vec![],
+        half_views: vec![(0, 0), (0, 8), (0, 16)],
+        half_accesses: 16,
+        lds_meetings: [9, 15],
+        constant_reads: vec![(0, 24, 32, 0)],
+        slot_views: vec![(0, 0), (0, 1), (0, 2)],
+    }
+}
+
+#[test]
+fn only_audited_matmul_keeps_unsigned_twins() {
+    for (hash, builds) in MATMUL {
+        for wide in [false, true] {
+            let mut host = matmul_host();
+            let digest = builds[usize::from(wide)];
+            replacement_halves(&mut host, hash, "compute", || digest, wide, true, || true).unwrap();
+            assert_eq!(host.half_views, matmul_host().half_views);
+            assert_eq!(host.half_accesses, 0);
+        }
+    }
+    let mut other = matmul_host();
+    replacement_halves(&mut other, "0000000000000000", "compute", || unreachable!(), false, true, || unreachable!()).unwrap();
+    assert!(other.half_views.is_empty());
+    assert_eq!(other.half_accesses, 0);
+}
+
+#[test]
+fn mismatched_matmul_keeps_translation() {
+    let (hash, [digest, wide]) = MATMUL[0];
+    let reject = |mut host: HostShader, stage: &str, id: &str, clean, supported| {
+        let places = host.half_views.clone();
+        assert!(replacement_halves(&mut host, hash, stage, || id, false, clean, || supported).is_err());
+        assert_eq!(host.half_views, places);
+        assert_eq!(host.half_accesses, 16);
+    };
+    reject(matmul_host(), "pixel", digest, true, true);
+    reject(matmul_host(), "compute", digest, true, false);
+    reject(matmul_host(), "compute", digest, false, true);
+    for bad in ["custom", wide, MATMUL[1].1[0]] {
+        reject(matmul_host(), "compute", bad, true, true);
+    }
+    let mutations: [fn(&mut HostShader); 9] = [
+        |h| h.stage = HwStage::Ps,
+        |h| h.user_data[0].index = 3,
+        |h| h.user_data[0].slot = 1,
+        |h| h.user_data[0].root = RootType::Constants,
+        |h| h.user_data[0].dword = 1,
+        |h| h.root_srvs.clear(),
+        |h| h.half_views.clear(),
+        |h| h.half_views.push((0, 24)),
+        |h| h.half_views.swap(1, 2),
+    ];
+    for change in mutations {
+        let mut host = matmul_host();
+        change(&mut host);
+        reject(host, "compute", digest, true, true);
+    }
+}
+
+#[cfg(test)]
+mod matmul_parity;
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1114,7 +1254,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1143,12 +1283,20 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
+    // Other replacements need this only when the info log is enabled.
+    let digest = std::cell::LazyCell::new(|| blake3::hash(&file.bytes).to_hex());
+    if let Err(why) = replacement_halves(
+        &mut with, hash, stage, || digest.as_str(), larp_shader::emit::view_heap_limit() == (1 << 21) - 1,
+        file.views.is_empty() && !file.heap && file.interface.is_none() && !file.digest_set,
+        || crate::host::host_native_16bit() && crate::host::host_if_initialized()
+            .is_some_and(|h| typed_matmul_supported(&h.device, hash)),
+    ) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(hash, stage, file = %file.path.display(), "shader replacement refused: {why}; the translation is used");
+        return None;
+    }
     *host = with;
     host.dxil = file.bytes.clone();
-    // The replacement's own code says how it reads its views: no place is
-    // shown an unsigned twin for it (`crate::halves`).
-    host.half_views.clear();
-    host.half_accesses = 0;
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
     // (`larp_shader::emit::BYTES_IN_HEAP`).
@@ -1175,7 +1323,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         stage,
         file = %file.path.display(),
         size = file.bytes.len(),
-        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
+        blake3 = %&digest[..16],
         vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
@@ -1223,6 +1371,10 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
+    // An interface cannot authenticate the translator's half-view plan.
+    if MATMUL.iter().any(|(guest, _)| *guest == hash) {
+        return None;
+    }
     let file = file(hash, stage)?;
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
