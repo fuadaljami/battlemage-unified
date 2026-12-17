@@ -2212,7 +2212,7 @@ mod tests {
         };
 
         let md = build_tester_report(&TesterReportInput {
-            app_version: "0.4.0",
+            app_version: "0.5.0",
             larp_exe: Some(&fake_larp),
             doctor: &doctor,
             settings: &settings,
@@ -2444,7 +2444,7 @@ mod tests {
     #[test]
     fn tester_report_uses_current_launcher_version_without_v03() {
         let input = TesterReportInput {
-            app_version: "0.4.0",
+            app_version: "0.5.0",
             larp_exe: None,
             doctor: &DoctorReport {
                 hardware: HardwareInfo {
@@ -2480,7 +2480,7 @@ mod tests {
             xess_fg_installed: false,
         };
         let report = build_tester_report(&input);
-        assert!(report.contains("- **Launcher:** Battlemage Unified (`v0.4.0`)"));
+        assert!(report.contains("- **Launcher:** Battlemage Unified (`v0.5.0`)"));
         assert!(!report.contains("Battlemage Unified v0.3"));
     }
 }
