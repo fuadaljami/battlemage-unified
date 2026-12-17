@@ -912,10 +912,10 @@ fn frame_render_time_ms(elapsed_ms: f32) -> f32 {
     }
 }
 
-// Only the presenter can claim a sleep, in present order. One slot suffices:
-// all future candidates (including N+1 and N+2) are implicitly Unclaimed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Only the presenter can claim a sleep, in increasing id order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SleepState {
+    #[default]
     Unclaimed,
     InFlight,
     Completed,
@@ -947,12 +947,18 @@ struct SimInFlight {
     started: Instant,
 }
 
+#[derive(Default)]
+struct MarkerFrame {
+    sleep: SleepState,
+    completed_sim: Option<Duration>,
+}
+
 struct MarkerCycle {
     id: u32,
     generation: u64,
-    sleep: SleepState,
+    current: MarkerFrame,
+    next: MarkerFrame,
     sim_in_flight: Option<SimInFlight>,
-    completed_sim: Option<Duration>,
     submit: SubmitPhase,
     submit_marked: bool,
     active: Duration,
@@ -963,47 +969,71 @@ impl MarkerCycle {
         Self {
             id,
             generation: NEXT_GENERATION.fetch_add(1, Relaxed),
-            sleep: SleepState::Unclaimed,
+            current: MarkerFrame::default(),
+            next: MarkerFrame::default(),
             sim_in_flight: None,
-            completed_sim: None,
             submit: SubmitPhase::Idle,
             submit_marked: false,
             active: Duration::ZERO,
         }
     }
 
-    fn token(&self) -> FrameToken {
-        FrameToken { generation: self.generation, id: self.id }
+    // After Present(N-1), prepare N and N+1 before submit(N) can overlap
+    // simulation(N+1). N normally carries its sleep from the previous window.
+    // Prime both only on startup/reset. Never look across a generation wrap.
+    fn sleep_window(&self) -> std::ops::RangeInclusive<u32> {
+        self.id..=self.id.saturating_add(1)
     }
 
-    fn reserve_sleep(&mut self) -> Option<FrameToken> {
-        if self.sleep != SleepState::Unclaimed {
+    fn frame_mut(&mut self, id: u32) -> Option<&mut MarkerFrame> {
+        if id == self.id {
+            Some(&mut self.current)
+        } else if self.id.checked_add(1) == Some(id) {
+            Some(&mut self.next)
+        } else {
+            None
+        }
+    }
+
+    fn reserve_sleep(&mut self, id: u32) -> Option<FrameToken> {
+        if id != self.id && matches!(self.current.sleep, SleepState::Unclaimed | SleepState::InFlight) {
             return None;
         }
-        self.sleep = SleepState::InFlight;
-        Some(self.token())
+        let frame = self.frame_mut(id)?;
+        if frame.sleep != SleepState::Unclaimed {
+            return None;
+        }
+        frame.sleep = SleepState::InFlight;
+        Some(FrameToken { generation: self.generation, id })
     }
 
     fn finish_sleep(&mut self, token: FrameToken, code: i32) -> bool {
-        if token != self.token() || self.sleep != SleepState::InFlight {
+        let generation = self.generation;
+        let Some(frame) = self.frame_mut(token.id) else { return false };
+        if token.generation != generation || frame.sleep != SleepState::InFlight {
             return false;
         }
-        self.sleep = if code == SUCCESS { SleepState::Completed } else { SleepState::Failed };
+        frame.sleep = if code == SUCCESS { SleepState::Completed } else { SleepState::Failed };
         true
     }
 
     fn simulation_start(&mut self, now: Instant) -> Option<u32> {
-        // Once submit or simulation has consumed this id, the tick is lookahead.
-        // Never queue a skipped start for replay when the presenter catches up.
-        if self.submit != SubmitPhase::Idle
-            || self.completed_sim.is_some()
-            || self.sim_in_flight.is_some_and(|f| f.id == self.id)
-            || self.sleep != SleepState::Completed
-        {
+        // A tick during submit or Present belongs to the next id. Never
+        // borrow the current sleep or replay a tick that missed its own.
+        let id = if self.submit == SubmitPhase::Idle && self.current.completed_sim.is_none() {
+            self.id
+        } else {
+            self.id.checked_add(1)?
+        };
+        if self.sim_in_flight.is_some_and(|f| f.id >= self.id) {
             return None;
         }
-        self.sim_in_flight = Some(SimInFlight { id: self.id, started: now });
-        Some(self.id)
+        let frame = self.frame_mut(id)?;
+        if frame.sleep != SleepState::Completed || frame.completed_sim.is_some() {
+            return None;
+        }
+        self.sim_in_flight = Some(SimInFlight { id, started: now });
+        Some(id)
     }
 
     fn end_tick(&mut self, frame: FrameToken, now: Instant) -> Option<u32> {
@@ -1016,9 +1046,10 @@ impl MarkerCycle {
             return false;
         }
         self.sim_in_flight = None;
-        // An overtaken tick may close its own marker, never credit the new id.
-        if id == self.id {
-            self.completed_sim = Some(now.saturating_duration_since(in_flight.started));
+        // A pipelined tick may finish on either side of advance(). An
+        // overtaken tick may close its own marker, never credit the new id.
+        if let Some(frame) = self.frame_mut(id) {
+            frame.completed_sim = Some(now.saturating_duration_since(in_flight.started));
         }
         true
     }
@@ -1028,7 +1059,7 @@ impl MarkerCycle {
             return None;
         }
         self.submit = SubmitPhase::Submitting(now);
-        self.submit_marked = self.sleep == SleepState::Completed && self.completed_sim.is_some();
+        self.submit_marked = self.current.sleep == SleepState::Completed && self.current.completed_sim.is_some();
         Some(self.id)
     }
 
@@ -1036,12 +1067,12 @@ impl MarkerCycle {
     fn seal(&mut self, now: Instant) -> f32 {
         match self.submit {
             SubmitPhase::Submitting(start) => {
-                let sim = self.completed_sim.take().unwrap_or_default();
+                let sim = self.current.completed_sim.take().unwrap_or_default();
                 self.active = sim + now.saturating_duration_since(start);
                 self.submit = SubmitPhase::Submitted;
             }
             SubmitPhase::Idle => {
-                self.active = self.completed_sim.take().unwrap_or_default();
+                self.active = self.current.completed_sim.take().unwrap_or_default();
                 self.submit = SubmitPhase::Closed;
             }
             SubmitPhase::Submitted | SubmitPhase::Presenting | SubmitPhase::Closed => {}
@@ -1059,21 +1090,21 @@ impl MarkerCycle {
     }
 
     fn advance(&mut self) {
-        let next = self.next_unused_id();
+        let next = self.id.wrapping_add(1);
         if next == 0 {
             *self = Self::new(next);
             return;
         }
         self.id = next;
-        self.sleep = SleepState::Unclaimed;
-        self.completed_sim = None;
+        self.current = std::mem::take(&mut self.next);
         self.submit = SubmitPhase::Idle;
         self.submit_marked = false;
         self.active = Duration::ZERO;
     }
 
     fn next_unused_id(&self) -> u32 {
-        self.id.wrapping_add(1)
+        // Resize and recreation discard both slots, including failed waits.
+        self.id.wrapping_add(if self.next.sleep == SleepState::Unclaimed { 1 } else { 2 })
     }
 
     fn reset_for_resize(&mut self) {
@@ -1150,7 +1181,11 @@ pub fn simulation_end(frame: Option<FrameToken>) {
             &SIM_END_SKIPS,
             false,
             |c| c.end_tick(frame, Instant::now()),
-            |c| c.completed_sim = None,
+            |c| {
+                if let Some(slot) = c.frame_mut(frame.id) {
+                    slot.completed_sim = None;
+                }
+            },
         );
     }
 }
@@ -1198,7 +1233,7 @@ pub(crate) fn tag(
     let id = r.cycle.id;
     let frame_ms = r.cycle.seal(Instant::now());
     tracing::trace!(id, frame_ms, "XeLL active frame");
-    let mut running = sleep(api, &presenter, running);
+    let mut running = sleep(api, &presenter, running, id);
     let r = running.as_mut().expect("presenter pins the running context");
     let want = asked();
     if want == 0 {
@@ -1328,9 +1363,10 @@ fn sleep(
     api: &Api,
     _presenter: &MutexGuard<'_, u32>,
     mut running: MutexGuard<'static, Option<Running>>,
+    id: u32,
 ) -> MutexGuard<'static, Option<Running>> {
     let r = running.as_mut().expect("live presenter");
-    let Some(token) = r.cycle.reserve_sleep() else { return running };
+    let Some(token) = r.cycle.reserve_sleep(id) else { return running };
     let xell = r.xell;
     drop(running);
     let (code, ms) = {
@@ -1385,7 +1421,7 @@ pub(crate) fn before_present() {
 }
 
 /// Right after `Present`: record honest `framesPresented`, advance frame id, and run XeLL sleep
-/// for the next frame.
+/// through the next simulation that can overlap submit.
 pub(crate) fn after_present() {
     let presenter = presenter();
     let mut running = held();
@@ -1411,7 +1447,9 @@ pub(crate) fn after_present() {
         tracing::info!(shown = actual, "XeSS frame generation: generating");
     }
     r.cycle.advance();
-    drop(sleep(api, &presenter, running));
+    for id in r.cycle.sleep_window() {
+        running = sleep(api, &presenter, running, id);
+    }
 }
 
 #[cfg(test)]
@@ -1634,8 +1672,115 @@ mod tests {
     }
 
     fn complete_sleep(c: &mut MarkerCycle) {
-        let owner = c.reserve_sleep().unwrap();
+        let owner = c.reserve_sleep(c.id).unwrap();
         assert!(c.finish_sleep(owner, SUCCESS));
+    }
+
+    #[test]
+    fn xefg_pipelined_ticks_recover_from_missing_sim_and_cover_eight_consecutive_presents() {
+        let mut c = MarkerCycle::new(99);
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut slept = Vec::new();
+        let (mut sim_start_skips, mut submit_skips) = (0, 0);
+        // Model after_present, including the two initial waits and one per frame thereafter.
+        c.advance();
+        for id in 100..=108 {
+            let now = t + ms(u64::from(id - 100) * 20);
+            for candidate in c.sleep_window() {
+                if let Some(owner) = c.reserve_sleep(candidate) {
+                    assert!(c.finish_sleep(owner, SUCCESS));
+                    slept.push(owner.id);
+                }
+            }
+            assert_eq!(slept, (100..=id + 1).collect::<Vec<_>>());
+            assert_eq!(c.render_submit_start(now), Some(id));
+            if id == 100 {
+                // Loading frame with no tick. This used to lock out all later frames.
+                assert!(!c.submit_marked);
+            } else {
+                submit_skips += u32::from(!c.submit_marked);
+            }
+
+            // Alternate between starting during submit and during Present.
+            let during_present = id % 2 == 1;
+            if during_present {
+                assert!(c.before_present(now + ms(4)));
+            }
+            let start = now + ms(if during_present { 5 } else { 1 });
+            let tick = c.simulation_start(start);
+            sim_start_skips += u32::from(tick.is_none());
+            assert_eq!(tick, Some(id + 1));
+            let token = FrameToken { id: tick.unwrap(), generation: c.generation };
+            assert_eq!(c.simulation_start(start), None);
+            if !during_present {
+                assert_eq!(c.end_tick(token, start + ms(2)), Some(id + 1));
+                assert_eq!(c.simulation_start(start + ms(3)), None);
+                assert!(c.before_present(now + ms(4)));
+            }
+            assert_eq!(c.seal(now + ms(6)), if id == 100 { 4.0 } else { 6.0 });
+            assert!(c.submit == SubmitPhase::Presenting);
+            assert_eq!(c.submit_marked, id != 100);
+            c.advance();
+            if during_present {
+                assert_eq!(c.end_tick(token, start + ms(2)), Some(id + 1));
+            }
+        }
+        assert_eq!((sim_start_skips, submit_skips), (0, 0));
+    }
+
+    #[test]
+    fn xefg_lookahead_requires_its_own_successful_sleep_and_keeps_failure_across_advance() {
+        let t = Instant::now();
+        for code in [SUCCESS, -1] {
+            let mut c = MarkerCycle::new(7);
+            assert_eq!(c.reserve_sleep(8), None);
+            complete_sleep(&mut c);
+            let next = c.reserve_sleep(8).unwrap();
+            assert_eq!(c.reserve_sleep(9), None);
+            assert_eq!(c.render_submit_start(t), Some(7));
+            assert!(!c.submit_marked);
+            assert_eq!(c.simulation_start(t), None);
+            assert_eq!(c.end_tick(next, t), None);
+            assert!(c.finish_sleep(next, code));
+            assert_eq!(c.simulation_start(t), (code == SUCCESS).then_some(8));
+            assert_eq!(c.end_tick(next, t), (code == SUCCESS).then_some(8));
+            assert!(c.before_present(t));
+            c.advance();
+            assert_eq!(c.reserve_sleep(8), None);
+            assert_eq!(c.render_submit_start(t), Some(8));
+            assert_eq!(c.submit_marked, code == SUCCESS);
+            assert!(c.before_present(t));
+            assert_eq!(c.submit_marked, code == SUCCESS);
+        }
+    }
+
+    #[test]
+    fn xefg_resize_and_destroy_retire_lookahead_and_invalidate_outstanding_tokens() {
+        let now = Instant::now();
+        for resize in [true, false] {
+            let mut c = MarkerCycle::new(40);
+            complete_sleep(&mut c);
+            let old = c.reserve_sleep(41).unwrap();
+            assert!(c.finish_sleep(old, SUCCESS));
+            assert_eq!(c.render_submit_start(now), Some(40));
+            assert_eq!(c.simulation_start(now), Some(41));
+            if resize {
+                c.reset_for_resize();
+            } else {
+                // destroy saves next_unused_id in PRESENTER for swap_chain.
+                c = MarkerCycle::new(c.next_unused_id());
+            }
+            assert_eq!(c.id, 42);
+            assert_ne!(c.generation, old.generation);
+            assert_eq!(c.simulation_start(now), None);
+            let current = c.reserve_sleep(42).unwrap();
+            assert!(!c.finish_sleep(old, SUCCESS));
+            assert!(c.finish_sleep(current, SUCCESS));
+            assert_eq!(c.simulation_start(now), Some(42));
+            assert_eq!(c.end_tick(old, now), None);
+            assert_eq!(c.end_tick(current, now), Some(42));
+        }
     }
 
     #[test]
@@ -1644,12 +1789,12 @@ mod tests {
         let t = Instant::now();
         c.advance();
         assert_eq!(c.simulation_start(t), None);
-        let owner = c.reserve_sleep().unwrap();
-        assert_eq!(c.sleep, SleepState::InFlight);
-        assert_eq!(c.reserve_sleep(), None);
+        let owner = c.reserve_sleep(c.id).unwrap();
+        assert_eq!(c.current.sleep, SleepState::InFlight);
+        assert_eq!(c.reserve_sleep(c.id), None);
         assert_eq!(c.simulation_start(t), None);
         assert!(c.finish_sleep(owner, SUCCESS));
-        assert_eq!(c.reserve_sleep(), None);
+        assert_eq!(c.reserve_sleep(c.id), None);
         assert!(!c.simulation_end(42, t));
         assert_eq!(c.simulation_start(t), Some(42));
     }
@@ -1658,11 +1803,11 @@ mod tests {
     fn xefg_sleep_failure_suppresses_markers_until_advance() {
         let mut c = MarkerCycle::new(5);
         let t = Instant::now();
-        let owner = c.reserve_sleep().unwrap();
+        let owner = c.reserve_sleep(c.id).unwrap();
         assert!(c.finish_sleep(owner, -1));
-        assert_eq!(c.sleep, SleepState::Failed);
+        assert_eq!(c.current.sleep, SleepState::Failed);
         assert!(!c.finish_sleep(owner, SUCCESS));
-        assert_eq!(c.reserve_sleep(), None);
+        assert_eq!(c.reserve_sleep(c.id), None);
         assert_eq!(c.simulation_start(t), None);
         assert!(!c.simulation_end(5, t));
         assert_eq!(c.render_submit_start(t), Some(5));
@@ -1688,9 +1833,9 @@ mod tests {
     #[test]
     fn xefg_stale_sleep_cannot_complete_after_resize_wrap_or_recreation() {
         let mut c = MarkerCycle::new(u32::MAX - 1);
-        let old = c.reserve_sleep().unwrap();
+        let old = c.reserve_sleep(c.id).unwrap();
         c.reset_for_resize();
-        let last = c.reserve_sleep().unwrap();
+        let last = c.reserve_sleep(c.id).unwrap();
         assert!(!c.finish_sleep(old, SUCCESS));
         assert!(c.finish_sleep(last, SUCCESS));
         assert_eq!(c.simulation_start(Instant::now()), Some(u32::MAX));
@@ -1698,9 +1843,9 @@ mod tests {
         assert_eq!(c.id, 0);
         assert_ne!(c.generation, last.generation);
         assert!(!c.simulation_end(u32::MAX, Instant::now()));
-        let stale = c.reserve_sleep().unwrap();
+        let stale = c.reserve_sleep(c.id).unwrap();
         let mut replacement = MarkerCycle::new(0);
-        let current = replacement.reserve_sleep().unwrap();
+        let current = replacement.reserve_sleep(replacement.id).unwrap();
         assert!(!replacement.finish_sleep(stale, SUCCESS));
         assert!(replacement.finish_sleep(current, SUCCESS));
         let now = Instant::now();
