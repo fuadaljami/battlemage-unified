@@ -56,9 +56,22 @@ export default function PlayPage() {
   const [mode, setMode] = useState<LaunchMode>("normal");
   const [warmSpeed, setWarmSpeed] = useState<WarmSpeedId>("auto");
   const [bannerDismissed, setBannerDismissed] = useState(false);
+  const pathsReady = Boolean(ctx.resolved?.larpExe && ctx.resolved?.gameDir && ctx.resolved?.gameExe);
+  const [pathsOpen, setPathsOpen] = useState<boolean>(!pathsReady);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const logRef = useRef<HTMLDivElement>(null);
+  const prevPathsReadyRef = useRef<boolean>(pathsReady);
+
+  useEffect(() => {
+    if (prevPathsReadyRef.current !== pathsReady) {
+      prevPathsReadyRef.current = pathsReady;
+      setPathsOpen(!pathsReady);
+    }
+  }, [pathsReady]);
+
+  const activeModeOption = LAUNCH_MODES.find((m) => m.id === mode);
 
   // Local editable copy populated from configured overrides OR active auto-resolved paths.
   const [paths, setPaths] = useState<ConfiguredPaths>({
@@ -311,22 +324,14 @@ export default function PlayPage() {
               {running ? <Square size={18} /> : <Play size={18} />}
               {running ? uiT("play.stopBtn") : uiT("play.playBtn", { profile: consoleIsSeriesS ? "Series S" : "Series X" })}
             </button>
-            <select
-              className="l-select"
-              value={mode}
-              disabled={running || warming || ctx.starting}
-              aria-label={uiT("play.launchModeAria")}
-              onChange={(e) => setMode(e.target.value as LaunchMode)}
-            >
-              {LAUNCH_MODES.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {uiT(m.labelKey)}
-                </option>
-              ))}
-            </select>
-            <button type="button" className="l-btn" onClick={() => void measure()}>
-              <Activity size={15} /> {uiT("play.measureBtn")}
-            </button>
+            {mode !== "normal" && activeModeOption && (
+              <span
+                className="l-badge text-xs"
+                style={{ color: "var(--warn)", borderColor: "var(--warn)", background: "rgba(5,8,14,0.58)" }}
+              >
+                {uiT(activeModeOption.labelKey)}
+              </span>
+            )}
             <button
               type="button"
               className="l-btn"
@@ -342,12 +347,6 @@ export default function PlayPage() {
             >
               <Flame size={15} /> {uiT("warm.btnLabel")}
             </button>
-            <WarmSpeedSelect
-              value={warmSpeed}
-              onChange={setWarmSpeed}
-              disabled={!canWarm}
-              hardware={ctx.hardware}
-            />
           </div>
           <p className="text-xs text-slate-300">
             {running
@@ -396,58 +395,235 @@ export default function PlayPage() {
         </div>
       )}
 
-      {/* Summary strip */}
-      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
-        <div className="l-card p-3">
-          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statPlayTime")}</div>
-          <div className="text-xl font-bold tnum mt-1">{fmtPlaytime(telemetry?.totalPlaySecs ?? 0)}</div>
-          <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>{uiT("play.statLaunches", { count: telemetry?.launches ?? 0 })}</div>
-        </div>
-        <div className="l-card p-3">
-          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statLastPlayed")}</div>
-          <div className="text-[15px] font-bold tnum mt-1">{fmtEpoch(telemetry?.lastPlayedEpoch, ctx.resolvedLocale)}</div>
-          <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
-            {telemetry?.lastSessionFps != null
-              ? uiT("play.statLastSessionFps", { fps: telemetry.lastSessionFps.toFixed(0) })
-              : uiT("play.statNoFps")}
+      {/* Compact 1-card Saves & Backups summary */}
+      <Card
+        title={
+          <span className="flex items-center gap-2">
+            <History size={16} /> {uiT("play.savesCardTitle")}
+          </span>
+        }
+        subtitle={uiT("play.savesCardSub")}
+        right={
+          <button
+            type="button"
+            className="l-btn l-btn-primary !min-h-[30px]"
+            onClick={() => ctx.setPage("saves")}
+          >
+            {uiT("play.openSavesBtn")} <ArrowRight size={14} />
+          </button>
+        }
+      >
+        <div className="grid grid-cols-3 gap-3">
+          <div className="l-card-2 p-3">
+            <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
+              {uiT("play.activeProfile")}
+            </div>
+            <div className="font-bold text-sm mt-1 truncate">
+              {ctx.state?.activeProfile ?? "default"}
+            </div>
+            <div className="text-xs tnum mt-0.5" style={{ color: "var(--text-muted)" }}>
+              {ctx.extrasStatus.saves === "loading" && ctx.profiles.length === 0
+                ? uiT("play.scanningProfiles")
+                : (ctx.profiles.length || 1) === 1
+                  ? uiT("play.profileCountOne")
+                  : uiT("play.profileCount", { count: ctx.profiles.length || 1 })}
+            </div>
+          </div>
+          <div className="l-card-2 p-3">
+            <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
+              {uiT("play.saveSlots")}
+            </div>
+            {ctx.extrasStatus.saves === "loading" && ctx.slots.length === 0 ? (
+              <>
+                <span className="l-skeleton h-4 w-10 mt-1.5" aria-hidden="true" />
+                <div className="text-xs truncate mt-1" style={{ color: "var(--text-muted)" }}>
+                  {uiT("play.scanningSaves")}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="font-bold text-sm tnum mt-1">{ctx.slots.length}</div>
+                <div className="text-xs truncate mt-0.5" style={{ color: "var(--text-muted)" }} title={latestSlot?.displayName ?? ""}>
+                  {latestSlot ? fmtEpoch(latestSlot.modifiedEpoch, ctx.resolvedLocale) : uiT("play.noSavesFound")}
+                </div>
+              </>
+            )}
+          </div>
+          <div className="l-card-2 p-3">
+            <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
+              {uiT("play.snapshots")}
+            </div>
+            {ctx.extrasStatus.saves === "loading" && ctx.snapshots.length === 0 ? (
+              <>
+                <span className="l-skeleton h-4 w-16 mt-1.5" aria-hidden="true" />
+                <div className="text-xs truncate mt-1" style={{ color: "var(--text-muted)" }}>
+                  {uiT("play.scanningBackups")}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="font-bold text-sm tnum mt-1">
+                  {ctx.snapshots.length}
+                  {totalSnapshotBytes > 0 ? ` · ${fmtBytes(totalSnapshotBytes)}` : ""}
+                </div>
+                <div className="text-xs tnum truncate mt-0.5" style={{ color: "var(--text-muted)" }}>
+                  {latestSnapshot ? fmtEpoch(latestSnapshot.createdEpoch, ctx.resolvedLocale) : uiT("play.noBackupsYet")}
+                </div>
+              </>
+            )}
           </div>
         </div>
-        <div className="l-card p-3">
-          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statConsoleProfile")}</div>
-          <div className="text-xl font-bold mt-1">{consoleIsSeriesS ? "Series S" : "Series X"}</div>
-          <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>{consoleLabel}</div>
-        </div>
-        <div className="l-card p-3">
-          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statCacheShaders")}</div>
-          {!ctx.cacheInfo && ctx.extrasStatus.cache === "loading" ? (
-            <>
-              <span className="l-skeleton h-6 w-24 mt-1.5" aria-hidden="true" />
-              <div className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
-                {uiT("play.scanningCache")}
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="text-xl font-bold tnum mt-1">
-                {ctx.cacheInfo ? fmtBytes(ctx.cacheInfo.totalBytes) : "—"}
-              </div>
-              <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
-                {ctx.cacheInfo?.pipelineCache?.exists
-                  ? uiT("play.pipelineSummary", {
-                      size: fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes),
-                      count: ctx.cacheInfo.pipelineCache.fileCount,
-                    })
-                  : uiT("play.noPipelineCache")}
-              </div>
-            </>
-          )}
-        </div>
-      </div>
+      </Card>
 
-      {/* Main 2-column Bento grid */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
-        <div className="flex flex-col gap-4">
-          <Card title={uiT("play.launchOptionsTitle")} subtitle={uiT("play.launchOptionsSub")}>
+      {/* A. Folders & Paths (auto-collapsed when ready, auto-expanded when setup needed) */}
+      <section className="l-card">
+        <button
+          type="button"
+          className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left"
+          onClick={() => setPathsOpen((o) => !o)}
+          aria-expanded={pathsOpen}
+        >
+          <span className="flex items-center gap-2 font-bold text-sm min-w-0">
+            {pathsOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+            <span>{uiT("play.pathsTitle")}</span>
+            <span className="flex items-center gap-1.5 font-normal text-xs truncate" style={{ color: "var(--text-muted)" }}>
+              <span className={`l-dot ${pathsReady ? "l-dot-ok" : "l-dot-warn"}`} />
+              {uiT(pathsReady ? "play.pathsReadySummary" : "play.pathsIncompleteSummary")}
+            </span>
+          </span>
+        </button>
+        {pathsOpen && (
+          <div className="px-4 pb-4 pt-1 flex flex-col gap-3 border-t" style={{ borderColor: "var(--border)" }}>
+            <div className="flex items-center justify-between gap-3 flex-wrap pt-2">
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                {uiT("play.pathsSub")}
+              </p>
+              <button type="button" className="l-btn l-btn-primary" onClick={() => void savePaths()}>
+                {uiT("play.savePathsBtn")}
+              </button>
+            </div>
+            <div className="flex flex-col gap-2.5">
+              {PATH_FIELDS.map((f) => {
+                const isAuto = isFieldAuto(f.key);
+                const fieldLabel = uiT(f.labelKey);
+                return (
+                  <div key={f.key}>
+                    <label className="text-xs font-semibold flex items-center gap-1.5 flex-wrap mb-1" htmlFor={`path-${f.key}`}>
+                      <span>{fieldLabel}</span>
+                      {isAuto && (
+                        <span
+                          className="l-badge !py-0 !px-1.5 text-[10px]"
+                          style={{ color: "var(--accent-2)", borderColor: "var(--border-strong)", background: "var(--accent-soft)" }}
+                          title={uiT("play.pathAutoTip")}
+                        >
+                          {uiT("common.auto")}
+                        </span>
+                      )}
+                      <span className="font-normal" style={{ color: "var(--text-faint)" }}>
+                        {uiT(f.hintKey)}
+                      </span>
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        id={`path-${f.key}`}
+                        className="l-input flex-1 min-w-0 tnum"
+                        value={paths[f.key] ?? ""}
+                        placeholder={ctx.resolved?.[f.key] ?? (f.key === "presentmonExe" ? uiT("play.pathPresentmonPlaceholder") : uiT("play.pathNotDetected"))}
+                        onChange={(e) => {
+                          dirtyPathsRef.current[f.key] = true;
+                          setPaths((p) => ({ ...p, [f.key]: e.target.value }));
+                        }}
+                        onBlur={(e) => void validate(f, e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="l-btn flex-none"
+                        onClick={() => void pick(f)}
+                        aria-label={uiT("play.browseAria", { label: fieldLabel })}
+                      >
+                        <FolderOpen size={15} />
+                      </button>
+                    </div>
+                    {validations[f.kind] ? (
+                      <p
+                        className="text-xs mt-1"
+                        style={{ color: validations[f.kind]?.startsWith("✓") ? "var(--ok)" : "var(--danger)" }}
+                      >
+                        {validations[f.kind]}
+                      </p>
+                    ) : f.key === "gameDir" && ctx.resolved?.gameDir && !ctx.resolved?.gameExe && !dirtyPathsRef.current.gameDir ? (
+                      <p className="text-xs mt-1" style={{ color: "var(--danger)" }}>
+                        ✗ {uiT("play.gameExeMissingHint")}
+                      </p>
+                    ) : null}
+                    {f.key === "gameDir" && ctx.resolved?.gameExe && (
+                      <p className="text-xs mt-1 tnum break-all" style={{ color: "var(--text-muted)" }}>
+                        {uiT("play.executableLabel", { path: ctx.resolved.gameExe })}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* B. Launch Options & Stats (collapsed by default) */}
+      <section className="l-card">
+        <button
+          type="button"
+          className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left"
+          onClick={() => setAdvancedOpen((o) => !o)}
+          aria-expanded={advancedOpen}
+        >
+          <span className="flex items-center gap-2 font-bold text-sm min-w-0">
+            {advancedOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+            <span>{uiT("play.advancedTitle")}</span>
+            <span className="font-normal text-xs truncate tnum" style={{ color: "var(--text-muted)" }}>
+              {consoleIsSeriesS ? "Series S" : "Series X"}
+              {mode !== "normal" && activeModeOption ? ` · ${uiT(activeModeOption.labelKey)}` : ""}
+              {` · ${uiT("play.statLaunches", { count: telemetry?.launches ?? 0 })}`}
+            </span>
+          </span>
+        </button>
+        {advancedOpen && (
+          <div className="px-4 pb-4 pt-3 flex flex-col gap-4 border-t" style={{ borderColor: "var(--border)" }}>
+            <div className="flex items-center gap-3 flex-wrap">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>
+                  {uiT("play.launchModeLabel")}
+                </span>
+                <select
+                  className="l-select"
+                  value={mode}
+                  disabled={running || warming || ctx.starting}
+                  aria-label={uiT("play.launchModeAria")}
+                  onChange={(e) => setMode(e.target.value as LaunchMode)}
+                >
+                  {LAUNCH_MODES.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {uiT(m.labelKey)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>
+                  {uiT("play.warmSpeedLabel")}
+                </span>
+                <WarmSpeedSelect
+                  value={warmSpeed}
+                  onChange={setWarmSpeed}
+                  disabled={!canWarm}
+                  hardware={ctx.hardware}
+                />
+              </div>
+              <button type="button" className="l-btn" onClick={() => void measure()}>
+                <Activity size={15} /> {uiT("play.measureBtn")}
+              </button>
+            </div>
+
             <div className="flex flex-col gap-3">
               <div className="flex items-start justify-between gap-3 text-sm">
                 <div className="min-w-0">
@@ -575,181 +751,75 @@ export default function PlayPage() {
                 />
               </div>
             </div>
-          </Card>
 
-          {/* Compact 1-card Saves & Backups summary */}
-          <Card
-            title={
-              <span className="flex items-center gap-2">
-                <History size={16} /> {uiT("play.savesCardTitle")}
-              </span>
-            }
-            subtitle={uiT("play.savesCardSub")}
-            right={
-              <button
-                type="button"
-                className="l-btn l-btn-primary !min-h-[30px]"
-                onClick={() => ctx.setPage("saves")}
-              >
-                {uiT("play.openSavesBtn")} <ArrowRight size={14} />
-              </button>
-            }
-          >
-            <div className="grid grid-cols-3 gap-3">
+            {/* Session telemetry stat tiles */}
+            <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
               <div className="l-card-2 p-3">
-                <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
-                  {uiT("play.activeProfile")}
-                </div>
-                <div className="font-bold text-sm mt-1 truncate">
-                  {ctx.state?.activeProfile ?? "default"}
-                </div>
-                <div className="text-xs tnum mt-0.5" style={{ color: "var(--text-muted)" }}>
-                  {ctx.extrasStatus.saves === "loading" && ctx.profiles.length === 0
-                    ? uiT("play.scanningProfiles")
-                    : (ctx.profiles.length || 1) === 1
-                      ? uiT("play.profileCountOne")
-                      : uiT("play.profileCount", { count: ctx.profiles.length || 1 })}
+                <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statPlayTime")}</div>
+                <div className="text-xl font-bold tnum mt-1">{fmtPlaytime(telemetry?.totalPlaySecs ?? 0)}</div>
+                <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>{uiT("play.statLaunches", { count: telemetry?.launches ?? 0 })}</div>
+              </div>
+              <div className="l-card-2 p-3">
+                <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statLastPlayed")}</div>
+                <div className="text-[15px] font-bold tnum mt-1">{fmtEpoch(telemetry?.lastPlayedEpoch, ctx.resolvedLocale)}</div>
+                <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
+                  {telemetry?.lastSessionFps != null
+                    ? uiT("play.statLastSessionFps", { fps: telemetry.lastSessionFps.toFixed(0) })
+                    : uiT("play.statNoFps")}
                 </div>
               </div>
               <div className="l-card-2 p-3">
-                <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
-                  {uiT("play.saveSlots")}
-                </div>
-                {ctx.extrasStatus.saves === "loading" && ctx.slots.length === 0 ? (
+                <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statConsoleProfile")}</div>
+                <div className="text-xl font-bold mt-1">{consoleIsSeriesS ? "Series S" : "Series X"}</div>
+                <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>{consoleLabel}</div>
+              </div>
+              <div className="l-card-2 p-3">
+                <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>{uiT("play.statCacheShaders")}</div>
+                {!ctx.cacheInfo && ctx.extrasStatus.cache === "loading" ? (
                   <>
-                    <span className="l-skeleton h-4 w-10 mt-1.5" aria-hidden="true" />
-                    <div className="text-xs truncate mt-1" style={{ color: "var(--text-muted)" }}>
-                      {uiT("play.scanningSaves")}
+                    <span className="l-skeleton h-6 w-24 mt-1.5" aria-hidden="true" />
+                    <div className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
+                      {uiT("play.scanningCache")}
                     </div>
                   </>
                 ) : (
                   <>
-                    <div className="font-bold text-sm tnum mt-1">{ctx.slots.length}</div>
-                    <div className="text-xs truncate mt-0.5" style={{ color: "var(--text-muted)" }} title={latestSlot?.displayName ?? ""}>
-                      {latestSlot ? fmtEpoch(latestSlot.modifiedEpoch, ctx.resolvedLocale) : uiT("play.noSavesFound")}
+                    <div className="text-xl font-bold tnum mt-1">
+                      {ctx.cacheInfo ? fmtBytes(ctx.cacheInfo.totalBytes) : "—"}
                     </div>
-                  </>
-                )}
-              </div>
-              <div className="l-card-2 p-3">
-                <div className="text-[11px] uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>
-                  {uiT("play.snapshots")}
-                </div>
-                {ctx.extrasStatus.saves === "loading" && ctx.snapshots.length === 0 ? (
-                  <>
-                    <span className="l-skeleton h-4 w-16 mt-1.5" aria-hidden="true" />
-                    <div className="text-xs truncate mt-1" style={{ color: "var(--text-muted)" }}>
-                      {uiT("play.scanningBackups")}
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="font-bold text-sm tnum mt-1">
-                      {ctx.snapshots.length}
-                      {totalSnapshotBytes > 0 ? ` · ${fmtBytes(totalSnapshotBytes)}` : ""}
-                    </div>
-                    <div className="text-xs tnum truncate mt-0.5" style={{ color: "var(--text-muted)" }}>
-                      {latestSnapshot ? fmtEpoch(latestSnapshot.createdEpoch, ctx.resolvedLocale) : uiT("play.noBackupsYet")}
+                    <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
+                      {ctx.cacheInfo?.pipelineCache?.exists
+                        ? uiT("play.pipelineSummary", {
+                            size: fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes),
+                            count: ctx.cacheInfo.pipelineCache.fileCount,
+                          })
+                        : uiT("play.noPipelineCache")}
                     </div>
                   </>
                 )}
               </div>
             </div>
-          </Card>
-        </div>
-
-        <Card
-          title={uiT("play.pathsTitle")}
-          subtitle={uiT("play.pathsSub")}
-          right={
-            <button type="button" className="l-btn l-btn-primary" onClick={() => void savePaths()}>
-              {uiT("play.savePathsBtn")}
-            </button>
-          }
-        >
-          <div className="flex flex-col gap-2.5">
-            {PATH_FIELDS.map((f) => {
-              const isAuto = isFieldAuto(f.key);
-              const fieldLabel = uiT(f.labelKey);
-              return (
-                <div key={f.key}>
-                  <label className="text-xs font-semibold flex items-center gap-1.5 flex-wrap mb-1" htmlFor={`path-${f.key}`}>
-                    <span>{fieldLabel}</span>
-                    {isAuto && (
-                      <span
-                        className="l-badge !py-0 !px-1.5 text-[10px]"
-                        style={{ color: "var(--accent-2)", borderColor: "var(--border-strong)", background: "var(--accent-soft)" }}
-                        title={uiT("play.pathAutoTip")}
-                      >
-                        {uiT("common.auto")}
-                      </span>
-                    )}
-                    <span className="font-normal" style={{ color: "var(--text-faint)" }}>
-                      {uiT(f.hintKey)}
-                    </span>
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      id={`path-${f.key}`}
-                      className="l-input flex-1 min-w-0 tnum"
-                      value={paths[f.key] ?? ""}
-                      placeholder={ctx.resolved?.[f.key] ?? (f.key === "presentmonExe" ? uiT("play.pathPresentmonPlaceholder") : uiT("play.pathNotDetected"))}
-                      onChange={(e) => {
-                        dirtyPathsRef.current[f.key] = true;
-                        setPaths((p) => ({ ...p, [f.key]: e.target.value }));
-                      }}
-                      onBlur={(e) => void validate(f, e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="l-btn flex-none"
-                      onClick={() => void pick(f)}
-                      aria-label={uiT("play.browseAria", { label: fieldLabel })}
-                    >
-                      <FolderOpen size={15} />
-                    </button>
-                  </div>
-                  {validations[f.kind] ? (
-                    <p
-                      className="text-xs mt-1"
-                      style={{ color: validations[f.kind]?.startsWith("✓") ? "var(--ok)" : "var(--danger)" }}
-                    >
-                      {validations[f.kind]}
-                    </p>
-                  ) : f.key === "gameDir" && ctx.resolved?.gameDir && !ctx.resolved?.gameExe && !dirtyPathsRef.current.gameDir ? (
-                    <p className="text-xs mt-1" style={{ color: "var(--danger)" }}>
-                      ✗ {uiT("play.gameExeMissingHint")}
-                    </p>
-                  ) : null}
-                  {f.key === "gameDir" && ctx.resolved?.gameExe && (
-                    <p className="text-xs mt-1 tnum break-all" style={{ color: "var(--text-muted)" }}>
-                      {uiT("play.executableLabel", { path: ctx.resolved.gameExe })}
-                    </p>
-                  )}
-                </div>
-              );
-            })}
           </div>
-        </Card>
-      </div>
+        )}
+      </section>
 
-      {/* Live log drawer */}
+      {/* C. Live log drawer */}
       <section className="l-card">
-        <button
-          type="button"
-          className="w-full flex items-center justify-between px-4 py-3 font-bold text-sm"
-          onClick={() => setLogOpen((o) => !o)}
-          aria-expanded={logOpen}
-        >
-          <span className="flex items-center gap-2">
+        <div className="flex items-center justify-between gap-3 px-4 py-3">
+          <button
+            type="button"
+            className="flex items-center gap-2 font-bold text-sm text-left"
+            onClick={() => setLogOpen((o) => !o)}
+            aria-expanded={logOpen}
+          >
             {logOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
             {uiT("play.liveLog")}
             <span className="tnum font-normal text-xs" style={{ color: "var(--text-muted)" }}>
               {uiT("play.logLines", { count: ctx.logs.length })}
             </span>
-          </span>
+          </button>
           {logOpen && (
-            <span className="flex items-center gap-3" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center gap-3">
               <label className="flex items-center gap-1.5 text-xs font-normal cursor-pointer">
                 <input
                   type="checkbox"
@@ -758,20 +828,16 @@ export default function PlayPage() {
                 />
                 {uiT("play.autoScroll")}
               </label>
-              <span
-                role="button"
-                tabIndex={0}
+              <button
+                type="button"
                 className="l-btn !min-h-[26px] !py-1"
                 onClick={() => ctx.clearLogs()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") ctx.clearLogs();
-                }}
               >
                 <Trash2 size={13} /> {uiT("common.clear")}
-              </span>
-            </span>
+              </button>
+            </div>
           )}
-        </button>
+        </div>
         {logOpen && (
           <div
             ref={logRef}
