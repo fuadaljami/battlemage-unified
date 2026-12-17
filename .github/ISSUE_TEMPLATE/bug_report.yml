@@ -17,6 +17,7 @@ body:
       options:
         - Windows (NVIDIA) [Stable]
         - Windows (AMD Radeon) [Test]
+        - Windows (Intel Arc) [Test]
         - Linux / SteamOS / Proton
         - Built from source
     validations:

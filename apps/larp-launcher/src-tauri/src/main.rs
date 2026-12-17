@@ -772,6 +772,7 @@ async fn import_saves_folder(
 async fn export_saves_zip(app: State<'_, AppState>, dest_zip: String) -> Reply<ExportSavesResult> {
     let st = app.inner().clone();
     blocking(move || {
+        settings_io::ensure_write_unlocked(st.runner.is_busy())?;
         let resolved = st.resolved_paths();
         let saves_dir = resolved
             .saves_dir
@@ -882,6 +883,7 @@ async fn sdk_import_folder(
 ) -> Reply<SdkImportResult> {
     let st = app.inner().clone();
     blocking(move || {
+        settings_io::ensure_write_unlocked(st.runner.is_busy())?;
         let resolved = st.resolved_paths();
         let larp_exe = resolved
             .larp_exe

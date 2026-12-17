@@ -27,6 +27,7 @@ body:
         - All platforms
         - Windows (NVIDIA)
         - Windows (AMD)
+        - Windows (Intel Arc)
         - Linux / Proton / SteamOS
     validations:
       required: true

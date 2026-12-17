@@ -390,6 +390,11 @@ export default function ControlsPage() {
       .catch((err) => ctx.notify(uiT("controls.actionFailed", { action: actionLabel, error: errText(err) })));
   };
 
+  const bindControlKeyRef = useRef(bindControlKey);
+  bindControlKeyRef.current = bindControlKey;
+  const uiTRef = useRef(uiT);
+  uiTRef.current = uiT;
+
   useEffect(() => {
     if (!capturing) {
       setCaptureError(null);
@@ -410,23 +415,26 @@ export default function ControlsPage() {
       }
       if (e.key === "Backspace" || e.key === "Delete") {
         setCapturing(null);
-        bindControlKey(writeKey, "none", uiT("controls.actionClear"));
+        bindControlKeyRef.current(writeKey, "none", uiTRef.current("controls.actionClear"));
         return;
       }
       const name = codeToBinding(e);
       if (!name) {
-        setCaptureError(uiT("controls.unsupportedKey", { key: e.key || e.code }));
+        setCaptureError(uiTRef.current("controls.unsupportedKey", { key: e.key || e.code }));
         return;
       }
       const reservedKey = RESERVED_ENGINE_HOTKEY_KEYS[name.toUpperCase()];
       if (reservedKey) {
         setCaptureError(
-          uiT("controls.reservedHotkey", { key: name.toUpperCase(), reason: uiT(reservedKey) })
+          uiTRef.current("controls.reservedHotkey", {
+            key: name.toUpperCase(),
+            reason: uiTRef.current(reservedKey),
+          })
         );
         return;
       }
       setCapturing(null);
-      bindControlKey(writeKey, name, uiT("controls.actionBind"));
+      bindControlKeyRef.current(writeKey, name, uiTRef.current("controls.actionBind"));
     };
     const onMouse = (e: MouseEvent) => {
       if (!captureRef.current) return;
@@ -441,7 +449,7 @@ export default function ControlsPage() {
       const mapped = e.button >= 0 && e.button < DOM_MOUSE_BUTTONS.length ? DOM_MOUSE_BUTTONS[e.button] : null;
       if (mapped) {
         setCapturing(null);
-        bindControlKey(writeKey, mapped, uiT("controls.actionBind"));
+        bindControlKeyRef.current(writeKey, mapped, uiTRef.current("controls.actionBind"));
       }
     };
     const suppressMouseAux = (e: MouseEvent) => {
@@ -473,8 +481,7 @@ export default function ControlsPage() {
       window.removeEventListener("contextmenu", suppressMouseAux, true);
       window.removeEventListener("blur", onBlur);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [capturing, ctx]);
+  }, [capturing]);
 
   const scalarStarts = ["sensitivity", "invert_y", "wheel_invert", "vehicle_auto_center"].filter((k) => startByKey(k));
 
@@ -782,13 +789,14 @@ function ToggleControlRow({
   const ctx = useLauncher();
   const { uiT } = ctx;
   const raw = ctx.currentValue(controlKey);
-  const on = raw !== undefined ? isBoolOn(raw) : (effectiveValue ?? false);
+  const defaultOn = effectiveValue ?? false;
+  const on = raw !== undefined ? isBoolOn(raw) : defaultOn;
   return (
     <RowShell
       id={`control-${controlKey}`}
       label={label}
       about={about}
-      modified={raw !== undefined}
+      modified={raw !== undefined && isBoolOn(raw) !== defaultOn}
       highlight={ctx.highlightKey === controlKey}
     >
       <SegmentedControl
@@ -878,7 +886,7 @@ function ScalarRow({
       id={`control-${scalarKey}`}
       label={label}
       about={clampedNote ? `${hint} (${clampedNote})` : hint}
-      modified={storedRaw !== undefined}
+      modified={storedRaw !== undefined && (!Number.isFinite(parsedStored) || parsedStored !== def)}
       highlight={ctx.highlightKey === scalarKey}
     >
       <div className="flex flex-col items-end gap-1">

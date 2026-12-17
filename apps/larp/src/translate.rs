@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::Result;
 use larp_shader::emit::host::{self, Host};
@@ -227,6 +227,8 @@ pub fn run(
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             let named = AtomicUsize::new(0);
+            let validator_err_reported = AtomicBool::new(false);
+            let host_err_reported = AtomicBool::new(false);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
@@ -239,12 +241,36 @@ pub fn run(
                             ..Tally::default()
                         };
                         let mut checks = Checks {
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
+                            validator: if validate {
+                                match Validator::load(dll.as_deref()) {
+                                    Ok(v) => Some(v),
+                                    Err(e) => {
+                                        if !validator_err_reported.swap(true, Ordering::Relaxed) {
+                                            eprintln!(
+                                                "warning: worker failed to load DXIL validator: {e}"
+                                            );
+                                        }
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            },
+                            host: if pipelines {
+                                match Host::new() {
+                                    Ok(h) => Some((h, host::stub_ps())),
+                                    Err(e) => {
+                                        if !host_err_reported.swap(true, Ordering::Relaxed) {
+                                            eprintln!(
+                                                "warning: worker failed to initialize D3D12 host: {e}"
+                                            );
+                                        }
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            },
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);

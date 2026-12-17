@@ -34,9 +34,8 @@ pub fn run(
     }
 
     let title_dir = title_dir(exe);
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    // A missing manifest leaves id 0 and no storage quota, but I/O/permission errors must surface.
+    let manifest = read_optional_manifest(&title_dir.join("MicrosoftGame.config"))?;
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
     let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
@@ -981,7 +980,13 @@ mod prompt_style_tests {
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = title_dir(exe);
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let manifest = match read_optional_manifest(&title_dir.join("MicrosoftGame.config")) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("larp: {e:#}");
+            return (stream, card);
+        }
+    };
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
@@ -1195,6 +1200,36 @@ mod title_dir_tests {
         assert_eq!(title_dir(Path::new(r"sub\game.exe")), Path::new("sub"));
         assert_eq!(title_dir(Path::new(r"D:\titles\game.exe")), Path::new(r"D:\titles"));
         assert_eq!(title_dir(Path::new(r"D:\game.exe")), Path::new(r"D:\"));
+    }
+}
+
+fn read_optional_manifest(path: &Path) -> anyhow::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
+    }
+}
+
+#[cfg(test)]
+mod manifest_read_tests {
+    use super::read_optional_manifest;
+
+    #[test]
+    fn missing_manifest_is_empty_and_other_io_errors_fail() {
+        let missing = std::env::temp_dir().join(format!(
+            "larp-missing-manifest-{}.config",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(read_optional_manifest(&missing).unwrap(), "");
+
+        // Reading an existing directory as a file produces a non-NotFound I/O error.
+        let dir = std::env::temp_dir().join(format!("larp-manifest-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let res = read_optional_manifest(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err());
     }
 }
 

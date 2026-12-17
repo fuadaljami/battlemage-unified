@@ -175,13 +175,23 @@ export default function PlayPage() {
     }
   };
 
+  const launchPrefsRef = useRef(ctx.state?.launch);
+  useEffect(() => {
+    if (ctx.state?.launch) {
+      launchPrefsRef.current = ctx.state.launch;
+    }
+  }, [ctx.state?.launch]);
+
   const setLaunch = async (patch: Partial<NonNullable<typeof ctx.state>["launch"]>) => {
-    if (!ctx.state) return;
+    const current = launchPrefsRef.current ?? ctx.state?.launch;
+    if (!current) return;
+    const next = { ...current, ...patch };
+    launchPrefsRef.current = next;
     try {
-      const next = { ...ctx.state.launch, ...patch };
       await ipc.saveLaunchPrefs(next);
       await ctx.refreshBootstrap();
     } catch (e) {
+      launchPrefsRef.current = ctx.state?.launch;
       ctx.notify(uiT("play.launchOptionFailed", { error: errText(e) }));
     }
   };

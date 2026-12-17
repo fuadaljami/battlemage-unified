@@ -159,8 +159,12 @@ fn install_ctrl_handler() {
     }
     INSTALLED.call_once(|| {
         // SAFETY: valid process-lifetime console control handler.
-        unsafe {
-            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        let ok = unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+        if ok == 0 {
+            eprintln!(
+                "warning: SetConsoleCtrlHandler failed ({}); Ctrl+C may not flush warm cache cleanly",
+                std::io::Error::last_os_error()
+            );
         }
     });
 }

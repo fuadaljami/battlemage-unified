@@ -224,6 +224,8 @@ export default function App() {
   const [highlightKey, setHighlightKey] = useState<string | null>(null);
   const [jumpRequest, setJumpRequest] = useState<JumpRequest | null>(null);
   const jumpSeqRef = useRef(0);
+  const patchGenRef = useRef(0);
+  const uiPrefsRef = useRef<UiPrefs | undefined>(undefined);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const appearanceRef = useRef<HTMLDivElement>(null);
@@ -477,12 +479,13 @@ export default function App() {
         if (!payload.running && payload.stage !== "idle") {
           void refreshCache();
           if (payload.stage === "done") {
-            if (payload.message.toLowerCase().includes("no shader catalog")) {
-              notify(payload.message);
+            const cleanMsg = payload.message.replace(new RegExp("\\u001b\\[[0-9;?]*[ -/]*[@-~]", "g"), "");
+            if (cleanMsg.toLowerCase().includes("no shader catalog")) {
+              notify(cleanMsg);
             } else if (payload.elapsedMs != null) {
               notify(uiTRef.current("toast.warmDoneElapsed", { secs: (payload.elapsedMs / 1000).toFixed(1) }));
             } else {
-              notify(payload.message || uiTRef.current("toast.warmDone"));
+              notify(cleanMsg || uiTRef.current("toast.warmDone"));
             }
             warmDismissTimer.current = window.setTimeout(() => {
               setWarmProgress((cur) => (cur && !cur.running ? null : cur));
@@ -490,7 +493,8 @@ export default function App() {
           } else if (payload.stage === "cancelled") {
             notify(uiTRef.current("toast.warmCancelled"));
           } else if (payload.stage === "error") {
-            notify(uiTRef.current("toast.warmFailed", { error: payload.message }));
+            const cleanErr = payload.message.replace(new RegExp("\\u001b\\[[0-9;?]*[ -/]*[@-~]", "g"), "");
+            notify(uiTRef.current("toast.warmFailed", { error: cleanErr }));
           }
         }
       })
@@ -506,25 +510,35 @@ export default function App() {
     };
   }, [notify, refreshCache, refreshRecommended, refreshSaves]);
 
+  useEffect(() => {
+    if (state?.ui) {
+      uiPrefsRef.current = state.ui;
+    }
+  }, [state?.ui]);
+
   const persistUi = useCallback(
     async (overrides: Partial<UiPrefs>) => {
-      const current: UiPrefs = state?.ui ?? {
-        theme: "auto",
-        font: "jakarta",
-        uiScale: 1,
-        locale: "auto",
-      };
+      const current: UiPrefs = uiPrefsRef.current ??
+        state?.ui ?? {
+          theme: "auto",
+          font: "jakarta",
+          uiScale: 1,
+          locale: "auto",
+        };
       const next: UiPrefs = { ...current, ...overrides };
+      uiPrefsRef.current = next;
       try {
         const s = await ipc.saveUiPrefs(next);
+        uiPrefsRef.current = s.ui;
         setBootstrap((b) => (b ? { ...b, state: s } : b));
         return s;
       } catch (e) {
+        uiPrefsRef.current = state?.ui;
         notify(uiTRef.current("toast.savePrefsFailed", { error: errText(e) }));
         return current;
       }
     },
-    [state, notify]
+    [state?.ui, notify]
   );
 
   const setTheme = useCallback(
@@ -589,7 +603,9 @@ export default function App() {
         notify(uiTRef.current("toast.settingsLocked"));
         throw new Error("locked");
       }
+      const gen = ++patchGenRef.current;
       const next = await ipc.saveSettingsPatch(p);
+      if (gen !== patchGenRef.current) return;
       setSnap(next);
       void refreshRecommended();
     },
@@ -724,11 +740,12 @@ export default function App() {
 
   const confirmPreset = useCallback(async () => {
     if (!presetModal) return;
-    const id = presetModal.id;
+    const activeModal = presetModal;
+    const id = activeModal.id;
     try {
       const next = await ipc.applyPreset(id);
       setSnap(next);
-      setPresetModal(null);
+      setPresetModal((cur) => (cur === activeModal ? null : cur));
       notify(uiTRef.current("toast.presetApplied", { name: uiTRef.current(PRESET_TITLE_KEYS[id]) }));
       void refreshRecommended();
       void refreshBootstrap();
@@ -868,7 +885,10 @@ export default function App() {
         document.getElementById(`control-${key}`);
       el?.scrollIntoView({ block: "center", behavior: "auto" });
       el?.classList.add("l-flash");
-      window.setTimeout(() => el?.classList.remove("l-flash"), 1800);
+      window.setTimeout(() => {
+        el?.classList.remove("l-flash");
+        setHighlightKey((cur) => (cur === key ? null : cur));
+      }, 1800);
       setJumpRequest((cur) => (cur?.seq === jumpRequest.seq ? null : cur));
     });
     return () => window.cancelAnimationFrame(raf);

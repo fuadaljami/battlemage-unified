@@ -4,7 +4,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -335,12 +335,58 @@ pub(crate) fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
+const MAX_LOG_READ_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads at most `max_bytes` from `path`. When the file exceeds `max_bytes`,
+/// reads only the tail (preserving UTF-16 BOM alignment if present) and
+/// prepends a truncation marker so multi-GB logs cannot exhaust RAM.
+fn read_capped_text(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len <= max_bytes {
+        let mut bytes = Vec::with_capacity(len as usize);
+        f.read_to_end(&mut bytes).ok()?;
+        return Some(decode_text(&bytes));
+    }
+
+    let mut head = [0u8; 4];
+    let head_read = f.read(&mut head).ok()?;
+    let bom: &[u8] = match &head[..head_read] {
+        [0xFF, 0xFE, ..] => &[0xFF, 0xFE],
+        [0xFE, 0xFF, ..] => &[0xFE, 0xFF],
+        [0xEF, 0xBB, 0xBF, ..] => &[0xEF, 0xBB, 0xBF],
+        _ => &[],
+    };
+    let is_utf16 = bom.len() == 2;
+    let mut tail_len = max_bytes.min(len.saturating_sub(bom.len() as u64));
+    if is_utf16 && !tail_len.is_multiple_of(2) {
+        tail_len = tail_len.saturating_sub(1);
+    }
+    let start = len - tail_len;
+    // Ensure UTF-16 byte offset is aligned relative to the 2-byte BOM.
+    let start = if is_utf16 && !(start - 2).is_multiple_of(2) {
+        start + 1
+    } else {
+        start
+    };
+    let actual_tail = len - start;
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity(bom.len() + actual_tail as usize);
+    buf.extend_from_slice(bom);
+    f.read_to_end(&mut buf).ok()?;
+
+    let decoded = decode_text(&buf);
+    Some(format!(
+        "[truncated: file was {len} bytes, showing last {actual_tail} bytes]\n{decoded}"
+    ))
+}
+
 /// Adds the file at `path`, decoded ([`decode_text`]) and redacted
 /// ([`redact`]), to `entries` as `zip_name`; a file that cannot be
 /// read is left out.
 fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
-    if let Ok(bytes) = fs::read(path) {
-        let clean = redact(&decode_text(&bytes), own_profile());
+    if let Some(text) = read_capped_text(path, MAX_LOG_READ_BYTES) {
+        let clean = redact(&text, own_profile());
         entries.push((zip_name, clean.into_bytes()));
     }
 }
@@ -408,82 +454,129 @@ fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
 }
 
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
+    write_zip_with_writer(dest, entries, |file, data| file.write_all(data))
+}
+
+fn write_zip_with_writer<W>(
+    dest: &Path,
+    entries: &[(String, Vec<u8>)],
+    mut write_bytes: W,
+) -> Result<()>
+where
+    W: FnMut(&mut fs::File, &[u8]) -> io::Result<()>,
+{
     let sizes: Vec<(&str, usize)> = entries.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
     validate_zip_sizes(&sizes)?;
-    // create_new closes the race between choosing a free name and creating it.
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .with_context(|| format!("creating {}", dest.display()))?;
-    let mut central = Vec::new();
-    let mut offset = 0u32;
 
-    for (name, data) in entries {
-        let name_bytes = name.as_bytes();
-        let crc = crc32(data);
-        // Checked above by validate_zip_sizes: both fit in u32.
-        let size = u32::try_from(data.len()).expect("entry size validated before writing");
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive.zip");
+    let tmp = parent.join(format!(".{fname}.{}.tmp", std::process::id()));
 
-        // Local file header
-        let mut local = Vec::with_capacity(30 + name_bytes.len());
-        local.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
-        local.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        const UTF8_NAMES: u16 = 1 << 11;
-        local.extend_from_slice(&UTF8_NAMES.to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes()); // method = Store
-        local.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        local.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        local.extend_from_slice(&crc.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
-        local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        local.extend_from_slice(name_bytes);
+    let res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .with_context(|| format!("creating temp archive {}", tmp.display()))?;
+        let mut central = Vec::new();
+        let mut offset = 0u32;
 
-        f.write_all(&local)?;
-        f.write_all(data)?;
+        for (name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32(data);
+            // Checked above by validate_zip_sizes: both fit in u32.
+            let size = u32::try_from(data.len()).expect("entry size validated before writing");
 
-        // Central directory header
-        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central.extend_from_slice(&UTF8_NAMES.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes()); // method = Store
-        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        central.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
-        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        central.extend_from_slice(&offset.to_le_bytes());
-        central.extend_from_slice(name_bytes);
+            // Local file header
+            let mut local = Vec::with_capacity(30 + name_bytes.len());
+            local.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            local.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            const UTF8_NAMES: u16 = 1 << 11;
+            local.extend_from_slice(&UTF8_NAMES.to_le_bytes());
+            local.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+            local.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            local.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            local.extend_from_slice(&crc.to_le_bytes());
+            local.extend_from_slice(&size.to_le_bytes());
+            local.extend_from_slice(&size.to_le_bytes());
+            local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            local.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            local.extend_from_slice(name_bytes);
 
-        // Checked above: the running offset cannot exceed u32::MAX.
-        offset += u32::try_from(local.len() + data.len()).expect("entry size validated before writing");
+            write_bytes(&mut f, &local)?;
+            write_bytes(&mut f, data)?;
+
+            // Central directory header
+            central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            central.extend_from_slice(&UTF8_NAMES.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+            central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+
+            // Checked above: the running offset cannot exceed u32::MAX.
+            offset +=
+                u32::try_from(local.len() + data.len()).expect("entry size validated before writing");
+        }
+
+        let cd_offset = offset;
+        // Checked above by validate_zip_sizes: fits in u32.
+        let cd_size =
+            u32::try_from(central.len()).expect("central directory size validated before writing");
+        write_bytes(&mut f, &central)?;
+
+        // End of central directory record
+        // Checked above by validate_zip_sizes: fits in u16.
+        let count = u16::try_from(entries.len()).expect("entry count validated before writing");
+        write_bytes(&mut f, &0x0605_4B50u32.to_le_bytes())?;
+        write_bytes(&mut f, &0u16.to_le_bytes())?;
+        write_bytes(&mut f, &0u16.to_le_bytes())?;
+        write_bytes(&mut f, &count.to_le_bytes())?;
+        write_bytes(&mut f, &count.to_le_bytes())?;
+        write_bytes(&mut f, &cd_size.to_le_bytes())?;
+        write_bytes(&mut f, &cd_offset.to_le_bytes())?;
+        write_bytes(&mut f, &0u16.to_le_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
 
-    let cd_offset = offset;
-    // Checked above by validate_zip_sizes: fits in u32.
-    let cd_size = u32::try_from(central.len()).expect("central directory size validated before writing");
-    f.write_all(&central)?;
-
-    // End of central directory record
-    // Checked above by validate_zip_sizes: fits in u16.
-    let count = u16::try_from(entries.len()).expect("entry count validated before writing");
-    f.write_all(&0x0605_4B50u32.to_le_bytes())?;
-    f.write_all(&0u16.to_le_bytes())?;
-    f.write_all(&0u16.to_le_bytes())?;
-    f.write_all(&count.to_le_bytes())?;
-    f.write_all(&count.to_le_bytes())?;
-    f.write_all(&cd_size.to_le_bytes())?;
-    f.write_all(&cd_offset.to_le_bytes())?;
-    f.write_all(&0u16.to_le_bytes())?;
+    if dest.exists() {
+        let _ = fs::remove_file(&tmp);
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", dest.display()),
+        )
+        .into());
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("renaming {} to {}", tmp.display(), dest.display()));
+    }
     Ok(())
 }
 
@@ -1107,8 +1200,12 @@ mod place_tests {
 
 #[cfg(test)]
 mod contents_tests {
-    use super::{PIPELINE_NOTES, add_logs, add_pipeline_notes, pipeline_dirs};
+    use super::{
+        PIPELINE_NOTES, add_logs, add_pipeline_notes, pipeline_dirs, read_capped_text,
+        write_zip_with_writer,
+    };
     use std::ffi::OsStr;
+    use std::io::{self, Write};
     use std::path::{Path, PathBuf};
 
     fn scratch(name: &str) -> PathBuf {
@@ -1198,5 +1295,63 @@ mod contents_tests {
             ]
         );
         assert!(PIPELINE_NOTES.contains(&"static-samplers.txt"));
+    }
+
+    #[test]
+    fn capped_log_reader_tails_oversized_utf8_and_utf16_files() {
+        let root = scratch("capped_log");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let utf8_path = root.join("huge.log");
+        let utf8_body = format!("{}{}", "A".repeat(300), "TAIL_MARKER");
+        std::fs::write(&utf8_path, &utf8_body).unwrap();
+        let text = read_capped_text(&utf8_path, 64).unwrap();
+        assert!(text.starts_with("[truncated: file was "));
+        assert!(text.ends_with("TAIL_MARKER"));
+        assert!(!text.contains(&"A".repeat(100)));
+
+        let utf16_path = root.join("play.log");
+        let mut utf16_bytes = vec![0xFFu8, 0xFE];
+        let full = format!("{}{}", "B".repeat(200), "END16");
+        for u in full.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&utf16_path, &utf16_bytes).unwrap();
+        let text16 = read_capped_text(&utf16_path, 64).unwrap();
+        assert!(text16.starts_with("[truncated: file was "));
+        assert!(text16.ends_with("END16"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_zip_write_cleans_temp_file_and_leaves_no_partial_archive() {
+        let root = scratch("zip_temp_cleanup");
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = root.join("bundle.zip");
+        let entries = vec![("a.txt".to_owned(), b"hello".to_vec())];
+
+        let mut writes = 0usize;
+        let err = write_zip_with_writer(&dest, &entries, |file, data| {
+            writes += 1;
+            if writes == 2 {
+                return Err(io::Error::other("simulated disk full"));
+            }
+            file.write_all(data)
+        })
+        .unwrap_err();
+
+        assert!(err.to_string().contains("simulated disk full"));
+        assert!(!dest.exists(), "partial zip should not exist at dest");
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files should be cleaned up: {leftovers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

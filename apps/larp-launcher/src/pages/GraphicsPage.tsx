@@ -559,7 +559,7 @@ export default function GraphicsPage() {
               if (!s || s.noReader) return null;
               return <SettingControl key={k} setting={s} />;
             })}
-            {c.id === "upscaler" && (() => {
+            {c.id === "cat-upscaling" && (() => {
               const fgMode = ctx.currentValue("frame_generation");
               const um = ctx.currentValue("upscaler_mode");
               const showUmaFgWarn = !!ctx.hardware?.isUma && (fgMode === "3x" || fgMode === "4x");

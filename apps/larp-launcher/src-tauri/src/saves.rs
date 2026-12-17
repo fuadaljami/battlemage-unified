@@ -567,6 +567,42 @@ fn validate_snapshot_id(snapshot_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_rel_path(rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty()
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || rel.contains(':')
+        || rel.contains('\0')
+    {
+        return Err(format!("Invalid relative path in snapshot: '{rel}'"));
+    }
+    let mut out = PathBuf::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("Invalid relative path component in snapshot: '{rel}'"));
+        }
+        let seg_path = Path::new(seg);
+        let mut comps = seg_path.components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(_)), None) => out.push(seg),
+            _ => return Err(format!("Invalid relative path in snapshot: '{rel}'")),
+        }
+    }
+    if out.as_os_str().is_empty() || !out.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(format!("Invalid relative path in snapshot: '{rel}'"));
+    }
+    Ok(out)
+}
+
+fn join_under_root(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = validate_rel_path(rel)?;
+    let joined = root.join(&rel_path);
+    if !joined.starts_with(root) {
+        return Err(format!("Snapshot path escapes target root: '{rel}'"));
+    }
+    Ok(joined)
+}
+
 /// Re-hashes every file in `snapshot_id` against its `index.json`.
 pub fn verify_snapshot(
     history_root: &Path,
@@ -587,7 +623,7 @@ pub fn verify_snapshot(
 
     for entry in &index.files {
         expected_set.insert(entry.rel_path.clone());
-        let target = files_dir.join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let target = join_under_root(&files_dir, &entry.rel_path)?;
         if !plain_file(&target) {
             missing_files.push(entry.rel_path.clone());
             continue;
@@ -656,7 +692,7 @@ pub fn restore_snapshot(
     let mut non_versioned: Vec<(String, PathBuf)> = Vec::new();
 
     for entry in &index.files {
-        let src = snap_files_dir.join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let src = join_under_root(&snap_files_dir, &entry.rel_path)?;
         let parts: Vec<&str> = entry.rel_path.split('/').collect();
         if parts.len() == 5
             && let Some(ver) = version_number(parts[3])
@@ -681,22 +717,28 @@ pub fn restore_snapshot(
         }
     }
 
-    let mut restored_containers = 0usize;
-    let mut restored_files = 0usize;
-
-    // Commit each versioned container as `v<max+1>` via `v<next>.new/` -> rename `v<next>`.
+    // Stage ALL versioned containers first (`v<next>.new/`) before committing any rename.
+    let mut staged_containers: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
     for ((xuid, scid, cont), (_snap_ver, files)) in container_versions {
         let cont_dir = saves_dir.join(&xuid).join(&scid).join(&cont);
-        fs::create_dir_all(&cont_dir)
-            .map_err(|e| format!("Failed creating {}: {e}", cont_dir.display()))?;
+        if let Err(e) = fs::create_dir_all(&cont_dir) {
+            for (s, _, _) in &staged_containers {
+                let _ = fs::remove_dir_all(s);
+            }
+            return Err(format!("Failed creating {}: {e}", cont_dir.display()));
+        }
         let next_ver = highest_any_version_number(&cont_dir) + 1;
         let staging = cont_dir.join(format!("v{next_ver}.new"));
         let committed = cont_dir.join(format!("v{next_ver}"));
         if staging.exists() {
             let _ = fs::remove_dir_all(&staging);
         }
-        fs::create_dir_all(&staging)
-            .map_err(|e| format!("Failed creating staging dir {}: {e}", staging.display()))?;
+        if let Err(e) = fs::create_dir_all(&staging) {
+            for (s, _, _) in &staged_containers {
+                let _ = fs::remove_dir_all(s);
+            }
+            return Err(format!("Failed creating staging dir {}: {e}", staging.display()));
+        }
 
         let write_res = (|| -> Result<(), String> {
             for (fname, src_path) in &files {
@@ -715,24 +757,21 @@ pub fn restore_snapshot(
 
         if let Err(e) = write_res {
             let _ = fs::remove_dir_all(&staging);
+            for (s, _, _) in &staged_containers {
+                let _ = fs::remove_dir_all(s);
+            }
             return Err(e);
         }
 
-        fs::rename(&staging, &committed).map_err(|e| {
-            let _ = fs::remove_dir_all(&staging);
-            format!(
-                "Failed committing {} -> {}: {e}",
-                staging.display(),
-                committed.display()
-            )
-        })?;
-        restored_containers += 1;
-        restored_files += files.len();
+        staged_containers.push((staging, committed, files.len()));
     }
+
+    let (restored_containers, mut restored_files) =
+        commit_staged_containers_with(&staged_containers, |from, to| fs::rename(from, to))?;
 
     // Write any non-versioned legacy files atomically.
     for (rel, src) in non_versioned {
-        let dest = saves_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let dest = join_under_root(saves_dir, &rel)?;
         let bytes = fs::read(&src)
             .map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
         atomic_write(&dest, &bytes)?;
@@ -1249,7 +1288,54 @@ fn copy_plain_tree(
     Ok((files, total_bytes))
 }
 
+fn commit_staged_containers_with<F>(
+    staged_containers: &[(PathBuf, PathBuf, usize)],
+    mut rename_fn: F,
+) -> Result<(usize, usize), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let mut restored_containers = 0usize;
+    let mut restored_files = 0usize;
+    let mut committed_pairs: Vec<(&Path, &Path)> = Vec::with_capacity(staged_containers.len());
+    for (idx, (staging, committed, file_count)) in staged_containers.iter().enumerate() {
+        if let Err(e) = rename_fn(staging, committed) {
+            let mut msg = format!(
+                "Failed committing {} -> {}: {e}",
+                staging.display(),
+                committed.display()
+            );
+            for &(c_dir, s_dir) in committed_pairs.iter().rev() {
+                if let Err(rb_err) = rename_fn(c_dir, s_dir) {
+                    msg.push_str(&format!(
+                        "; rollback failed for {} -> {}: {rb_err}",
+                        c_dir.display(),
+                        s_dir.display()
+                    ));
+                } else {
+                    let _ = fs::remove_dir_all(s_dir);
+                }
+            }
+            for (s_dir, _, _) in &staged_containers[idx..] {
+                let _ = fs::remove_dir_all(s_dir);
+            }
+            return Err(msg);
+        }
+        committed_pairs.push((committed.as_path(), staging.as_path()));
+        restored_containers += 1;
+        restored_files += *file_count;
+    }
+    Ok((restored_containers, restored_files))
+}
+
 fn atomic_swap_dir(staged: &Path, live: &Path) -> Result<(), String> {
+    atomic_swap_dir_with(staged, live, |from, to| fs::rename(from, to))
+}
+
+fn atomic_swap_dir_with<F>(staged: &Path, live: &Path, mut rename_fn: F) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let parent = live
         .parent()
         .ok_or_else(|| "Live saves path has no parent.".to_owned())?;
@@ -1258,15 +1344,21 @@ fn atomic_swap_dir(staged: &Path, live: &Path) -> Result<(), String> {
 
     let had_live = live.exists();
     if had_live {
-        fs::rename(live, &displaced)
+        rename_fn(live, &displaced)
             .map_err(|e| format!("Failed moving existing saves aside: {e}"))?;
     }
 
-    if let Err(e) = fs::rename(staged, live) {
+    if let Err(e) = rename_fn(staged, live) {
         if had_live {
-            let _ = fs::rename(&displaced, live);
+            if let Err(rb_err) = rename_fn(&displaced, live) {
+                return Err(format!(
+                    "Failed swapping staged saves into place: {e}. Rollback ALSO failed: {rb_err}. Previous live saves remain at {}",
+                    displaced.display()
+                ));
+            }
+            return Err(format!("Failed swapping staged saves into place (rolled back): {e}"));
         }
-        return Err(format!("Failed swapping staged saves into place (rolled back): {e}"));
+        return Err(format!("Failed swapping staged saves into place: {e}"));
     }
 
     if had_live {
@@ -1615,6 +1707,100 @@ mod tests {
         );
         assert!(profiles.iter().any(|p| p.name == "Alice" && p.active));
         assert!(profiles.iter().any(|p| p.name == "default" && !p.active));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_rel_path_rejects_traversal_absolute_and_drive_prefixes() {
+        assert!(validate_rel_path("../evil").is_err());
+        assert!(validate_rel_path("a/../../evil").is_err());
+        assert!(validate_rel_path("/abs/path").is_err());
+        assert!(validate_rel_path("\\abs\\path").is_err());
+        assert!(validate_rel_path("C:evil").is_err());
+        assert!(validate_rel_path("C:\\evil").is_err());
+        assert!(validate_rel_path("").is_err());
+        assert!(validate_rel_path("./a").is_err());
+        assert!(validate_rel_path("a//b").is_err());
+        assert!(validate_rel_path("a\0b").is_err());
+
+        let valid = validate_rel_path("0123456789ABCDEF/0000/SARC0001/v1/1").unwrap();
+        assert_eq!(
+            valid,
+            PathBuf::from("0123456789ABCDEF")
+                .join("0000")
+                .join("SARC0001")
+                .join("v1")
+                .join("1")
+        );
+    }
+
+    #[test]
+    fn atomic_swap_dir_reports_displaced_path_when_rollback_fails() {
+        let root = temp_dir("swap_rollback_fail");
+        let live = root.join("saves");
+        let staged = root.join("staged");
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+
+        let err = atomic_swap_dir_with(&staged, &live, |from, to| {
+            if from == live {
+                fs::rename(from, to)
+            } else if from == staged {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "swap denied",
+                ))
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "rollback denied",
+                ))
+            }
+        })
+        .unwrap_err();
+
+        assert!(!err.contains("rolled back"), "unexpected claim in: {err}");
+        assert!(err.contains("swap denied"), "missing primary error: {err}");
+        assert!(err.contains("rollback denied"), "missing rollback error: {err}");
+        assert!(err.contains(".saves-prev-"), "missing displaced path: {err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_container_commit_rolls_back_earlier_containers_on_failure() {
+        let root = temp_dir("multi_cont_rollback");
+        let c1_stage = root.join("c1").join("v2.new");
+        let c1_commit = root.join("c1").join("v2");
+        let c2_stage = root.join("c2").join("v2.new");
+        let c2_commit = root.join("c2").join("v2");
+        fs::create_dir_all(&c1_stage).unwrap();
+        fs::create_dir_all(&c2_stage).unwrap();
+        fs::write(c1_stage.join("1"), b"one").unwrap();
+        fs::write(c2_stage.join("1"), b"two").unwrap();
+
+        let staged = vec![
+            (c1_stage.clone(), c1_commit.clone(), 1usize),
+            (c2_stage.clone(), c2_commit.clone(), 1usize),
+        ];
+
+        let err = commit_staged_containers_with(&staged, |from, to| {
+            if from == c2_stage {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "c2 rename denied",
+                ))
+            } else {
+                fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+
+        assert!(err.contains("c2 rename denied"), "missing error: {err}");
+        assert!(!c1_commit.exists(), "c1 commit should have been rolled back");
+        assert!(!c1_stage.exists(), "c1 staging should have been cleaned up");
+        assert!(!c2_stage.exists(), "c2 staging should have been cleaned up");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -236,7 +236,7 @@ export function SaveSlotsPanel() {
           <button type="button" className="l-btn" disabled={ctx.disabled || busy} onClick={() => void importFolder()}>
             <FolderOpen size={14} /> {uiT("saves.importFolderBtn")}
           </button>
-          <button type="button" className="l-btn" disabled={busy} onClick={() => void exportZip()}>
+          <button type="button" className="l-btn" disabled={ctx.disabled || busy} onClick={() => void exportZip()}>
             <Download size={14} /> {uiT("saves.exportZipBtn")}
           </button>
         </>

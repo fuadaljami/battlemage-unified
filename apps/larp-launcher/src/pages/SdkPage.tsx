@@ -172,7 +172,7 @@ export default function SdkPage() {
                     {uiT("sdk.scanning")}
                   </span>
                 ) : null}
-                <button type="button" className="l-btn" onClick={() => void importFolder(v.id)}>
+                <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void importFolder(v.id)}>
                   <Upload size={14} /> {uiT("sdk.importFromFolder")}
                 </button>
                 <button type="button" className="l-btn" onClick={() => void openOfficial(v.id)}>

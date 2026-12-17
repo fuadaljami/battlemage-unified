@@ -1091,6 +1091,15 @@ pub fn apply_controls_profile(
     atomic_write(controls_path, doc.to_text().as_bytes())
 }
 
+fn validate_ini_token(kind: &str, s: &str) -> Result<(), String> {
+    if s.contains('\r') || s.contains('\n') || s.contains('\0') {
+        return Err(format!(
+            "Invalid INI {kind}: CR, LF, and NUL characters are not allowed."
+        ));
+    }
+    Ok(())
+}
+
 pub fn save_settings_patch(
     settings_path: Option<&Path>,
     menu_path: Option<&Path>,
@@ -1099,6 +1108,17 @@ pub fn save_settings_patch(
     larp_running: bool,
 ) -> Result<AllSettingsSnapshot, String> {
     ensure_write_unlocked(larp_running)?;
+
+    for (k, v) in patch
+        .settings
+        .iter()
+        .chain(patch.layer.iter())
+        .chain(patch.menu.iter())
+        .chain(patch.controls.iter())
+    {
+        validate_ini_token("key", k)?;
+        validate_ini_token("value", v)?;
+    }
 
     // Phase 1: Read, validate, and stage ALL 3 INI files in memory before touching disk.
     // Any validation or path error on any file aborts before any atomic_write occurs.
@@ -2447,6 +2467,70 @@ mod tests {
         assert_eq!(snap.controls.get("stick_drag_range").map(String::as_str), Some("5000"));
         assert_eq!(snap.controls.get("keyboard_driving").map(String::as_str), Some("1"));
         assert_eq!(snap.controls.get("lmb_melee").map(String::as_str), Some("0"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ini_patch_rejects_cr_lf_and_nul_in_keys_and_values() {
+        let dir = temp_dir("ini_crlf_nul");
+        let settings_path = dir.join("settings.ini");
+        let menu_path = dir.join("menu_style.ini");
+        let controls_path = dir.join("controls.ini");
+
+        for bad in ["a\nb", "a\rb", "a\0b"] {
+            let mut p_menu_val = SettingsPatch::default();
+            p_menu_val.menu.insert("card_budget".to_owned(), bad.to_owned());
+            assert!(
+                save_settings_patch(
+                    Some(&settings_path),
+                    Some(&menu_path),
+                    Some(&controls_path),
+                    &p_menu_val,
+                    false
+                )
+                .is_err()
+            );
+
+            let mut p_menu_key = SettingsPatch::default();
+            p_menu_key.menu.insert(bad.to_owned(), "100".to_owned());
+            assert!(
+                save_settings_patch(
+                    Some(&settings_path),
+                    Some(&menu_path),
+                    Some(&controls_path),
+                    &p_menu_key,
+                    false
+                )
+                .is_err()
+            );
+
+            let mut p_ctrl_val = SettingsPatch::default();
+            p_ctrl_val.controls.insert("sprint".to_owned(), bad.to_owned());
+            assert!(
+                save_settings_patch(
+                    Some(&settings_path),
+                    Some(&menu_path),
+                    Some(&controls_path),
+                    &p_ctrl_val,
+                    false
+                )
+                .is_err()
+            );
+
+            let mut p_set_val = SettingsPatch::default();
+            p_set_val.settings.insert("language".to_owned(), bad.to_owned());
+            assert!(
+                save_settings_patch(
+                    Some(&settings_path),
+                    Some(&menu_path),
+                    Some(&controls_path),
+                    &p_set_val,
+                    false
+                )
+                .is_err()
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
