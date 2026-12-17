@@ -350,17 +350,8 @@ impl GameRunner {
 
         // 3. Env hygiene: scrub all existing `LARP_*`, set ONLY sanctioned vars + one-shot mode.
         scrub_larp_env(&mut cmd);
-        if let Some(cache) = resolved.cache_dir.as_deref() {
-            cmd.env("LARP_CACHE_DIR", cache);
-        }
-        if let Some(data) = resolved.data_dir.as_deref() {
-            cmd.env("LARP_DATA_DIR", data);
-        }
-        if let Some(root) = resolved.larp_root.as_deref() {
-            let sr = Path::new(root).join("shader-replace");
-            if sr.is_dir() {
-                cmd.env("LARP_SHADER_REPLACE", sr);
-            }
+        for (key, val) in build_shared_larp_env(&resolved, &larp_exe) {
+            cmd.env(key, val);
         }
         if let Some(exe_dir) = larp_exe.parent() {
             let fsr = exe_dir.join("fsr");
@@ -585,17 +576,8 @@ impl GameRunner {
         cmd.args(&args);
 
         scrub_larp_env(&mut cmd);
-        if let Some(cache) = resolved.cache_dir.as_deref() {
-            cmd.env("LARP_CACHE_DIR", cache);
-        }
-        if let Some(data) = resolved.data_dir.as_deref() {
-            cmd.env("LARP_DATA_DIR", data);
-        }
-        if let Some(game) = resolved.game_dir.as_deref() {
-            cmd.env("LARP_GAME_DIR", game);
-        }
-        if let Some(sr) = detect_shader_replace_dir(&larp_exe, resolved.larp_root.as_deref()) {
-            cmd.env("LARP_SHADER_REPLACE", sr);
+        for (key, val) in build_shared_larp_env(&resolved, &larp_exe) {
+            cmd.env(key, val);
         }
 
         cmd.stdout(Stdio::piped());
@@ -772,6 +754,25 @@ fn detect_shader_replace_dir(larp_exe: &Path, larp_root: Option<&str>) -> Option
         candidates.push(root_path.join("shader-replace"));
     }
     candidates.into_iter().find(|p| p.is_dir())
+}
+
+/// Builds the manifest-affecting `LARP_*` environment pairs shared by `start_game` and
+/// `start_warm` so Play and Warm always hash the exact same `warm-manifest-v1.bin` identity.
+fn build_shared_larp_env(resolved: &ResolvedPaths, larp_exe: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut vars = Vec::new();
+    if let Some(cache) = resolved.cache_dir.as_deref() {
+        vars.push(("LARP_CACHE_DIR", PathBuf::from(cache)));
+    }
+    if let Some(data) = resolved.data_dir.as_deref() {
+        vars.push(("LARP_DATA_DIR", PathBuf::from(data)));
+    }
+    if let Some(game) = resolved.game_dir.as_deref() {
+        vars.push(("LARP_GAME_DIR", PathBuf::from(game)));
+    }
+    if let Some(sr) = detect_shader_replace_dir(larp_exe, resolved.larp_root.as_deref()) {
+        vars.push(("LARP_SHADER_REPLACE", sr));
+    }
+    vars
 }
 
 fn parse_slash_pair(token: &str) -> Option<(usize, usize)> {
@@ -1809,5 +1810,37 @@ mod tests {
         assert_eq!(json, "\"debugDred30s\"");
         let back: LaunchMode = serde_json::from_str(&json).unwrap();
         assert_eq!(back, LaunchMode::DebugDred30s);
+    }
+
+    #[test]
+    fn shared_larp_env_emits_game_dir_and_bin_shader_replace() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "larp-launcher-shared-env-{}-{nanos}",
+            std::process::id()
+        ));
+        let bin_dir = root.join("bin");
+        let bin_sr = bin_dir.join("shader-replace");
+        let game_dir = root.join("game");
+        fs::create_dir_all(&bin_sr).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let larp_exe = bin_dir.join("larp.exe");
+        let resolved = ResolvedPaths {
+            larp_root: Some(root.to_string_lossy().into_owned()),
+            game_dir: Some(game_dir.to_string_lossy().into_owned()),
+            cache_dir: Some(root.join("cache").to_string_lossy().into_owned()),
+            data_dir: Some(root.join("data").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let env = build_shared_larp_env(&resolved, &larp_exe);
+        assert!(env.contains(&("LARP_GAME_DIR", game_dir)));
+        assert!(env.contains(&("LARP_SHADER_REPLACE", bin_sr)));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
