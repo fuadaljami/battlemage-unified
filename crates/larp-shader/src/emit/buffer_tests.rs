@@ -1031,6 +1031,20 @@ mod gpu {
 
         #[test]
         fn legacy_mul_bit1_matches_baseline_across_edge_cases_and_constants() {
+            check_legacy_mul(2, 0);
+        }
+
+        #[test]
+        fn xe2_legacy_mul_matches_baseline_across_edge_cases_and_constants() {
+            check_legacy_mul(0, lower::INTEL_LEGACY_MUL_CONST);
+        }
+
+        fn check_legacy_mul(bits: u32, forms: u32) {
+            let _baseline = IntelFormsGuard::set(Some(0));
+            let eval = |body: &[u32], cases: &[[u32; 4]]| {
+                let _guard = IntelFormsGuard::set(Some(forms));
+                eval_shader(bits, body, cases)
+            };
             let mut pair_cases = Vec::new();
             for &a in &EDGE_F32 {
                 for &b in &EDGE_F32 {
@@ -1039,7 +1053,7 @@ mod gpu {
             }
             let dyn_body = [vop2(0x07, 0, 2, vgpr(1))];
             let base = eval_shader(0, &dyn_body, &pair_cases);
-            let fast = eval_shader(2, &dyn_body, &pair_cases);
+            let fast = eval(&dyn_body, &pair_cases);
             for ((label_b, b_res), (label_f, f_res)) in base.iter().zip(fast.iter()) {
                 assert_eq!(label_b, label_f);
                 for (&[a, b, ..], (&g0, &g1)) in pair_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
@@ -1056,12 +1070,13 @@ mod gpu {
                 ("normal -0.5", (-0.5f32).to_bits()),
                 ("subnormal", 0x0000_0001),
                 ("zero", 0.0f32.to_bits()),
+                ("negative zero", (-0.0f32).to_bits()),
                 ("inf", f32::INFINITY.to_bits()),
                 ("qNaN", 0x7FC0_0000),
             ] {
                 let body = [vop2(0x07, 0, 1, 0xFF), cbits];
                 let base_c = eval_shader(0, &body, &single_cases);
-                let fast_c = eval_shader(2, &body, &single_cases);
+                let fast_c = eval(&body, &single_cases);
                 for ((_, b_res), (label_f, f_res)) in base_c.iter().zip(fast_c.iter()) {
                     for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
                         assert!(
@@ -1210,6 +1225,60 @@ mod gpu {
 
     /// SOPP `s_barrier`.
     const S_BARRIER: u32 = 0xBF8A_0000;
+
+    #[test]
+    fn xe2_size_query_uses_uniform_buffer_handle() {
+        // Reading the size dword of the UAV descriptor as data forces getDimensions.
+        for (forms, nonuniform) in [(0, true), (lower::INTEL_SIZE_UNIFORM, false)] {
+            let _guard = IntelFormsGuard::set(Some(forms));
+            let (shader, ops) = super::super::shader::recording(|| build_cs(&[vop1(1, 0, sgpr(10))], false));
+            let handles = lower::dxil_call_tail(&shader.dxil, b"dx.op.createHandleFromHeap", 8);
+            assert!(ops.iter().any(|op| op == "getDimensions"));
+            assert!(!handles.is_empty());
+            assert_eq!(handles.iter().any(|&(_, n)| n != 0), nonuniform, "{handles:?}");
+        }
+    }
+
+    #[test]
+    fn xe2_barriers_before_and_after_uav_store() {
+        let [lo, hi] = buffer_store_dword(1, 8, 4);
+        for (forms, first) in [(0, 11), (lower::INTEL_BARRIER_GROUP, 13)] {
+            let _guard = IntelFormsGuard::set(Some(forms));
+            let shader = build_cs_with(&[S_BARRIER, lo, hi, S_BARRIER], false, [64, 1, 1], false, false);
+            assert_eq!(lower::dxil_call_tail(&shader.dxil, b"dx.op.barrier", 6), [(80, first), (80, 11)]);
+        }
+        let _guard = IntelFormsGuard::set(Some(lower::INTEL_BARRIER_GROUP));
+        let [a, b] = buffer_atomic(0x32, 1, 2, 8, false, true);
+        // An atomic anywhere, or a store after the barrier on a loop backedge,
+        // must retain the global fence even at the first static barrier site.
+        for body in [
+            &[S_BARRIER, a, b][..],
+            &[s_mov_b32(0, 130), S_BARRIER, lo, hi, 0x8080_8100, 0xBF85_FFFB],
+        ] {
+            let shader = build_cs_with(body, false, [64, 1, 1], false, false);
+            assert_eq!(lower::dxil_call_tail(&shader.dxil, b"dx.op.barrier", 6), [(80, 11)]);
+        }
+    }
+
+    #[test]
+    fn xe2_wave16_metadata_requires_aligned_agnostic_compute() {
+        let wave = |forms, threads, body: &[u32]| {
+            let _guard = IntelFormsGuard::set(Some(forms));
+            lower::dxil_wave_tag(&build_cs_with(body, false, threads, false, false).dxil)
+        };
+        let on = lower::INTEL_WAVE16_AGNOSTIC;
+        let t = [32, 1, 1];
+        assert_eq!(wave(0, t, &[]), None);
+        assert_eq!(wave(on, t, &[]), Some(16));
+        assert_eq!(wave(on, [16, 2, 1], &[]), Some(16));
+        assert_eq!(wave(on, [8, 8, 1], &[]), None);
+        assert_eq!(wave(on, [8, 1, 1], &[]), None);
+        // v_mbcnt retains the console wave pin. v0 is thread ID, v1 a copy of s0.
+        assert_eq!(wave(on, t, &[0xD765_0000, 193 | 128 << 9]), Some(32));
+        let first = |v| [vop1(2, 22, vgpr(v)), vop1(1, 0, sgpr(22))];
+        assert_eq!(wave(on, t, &first(0)), None);
+        assert_eq!(wave(on, t, &first(1)), Some(16));
+    }
     /// SOP1 `s_and_saveexec_b64 s[sdst:sdst+1], vcc`.
     const fn s_and_saveexec_vcc64(sdst: u32) -> u32 {
         0xBE80_0000 | sdst << 16 | 0x24 << 8 | VCC_LO

@@ -3856,6 +3856,7 @@ fn create() -> windows::core::Result<Host> {
                 "host device: wave lanes"
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
+            larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

@@ -28,7 +28,7 @@
 //! bits): a branch on such a scalar counts as one at which lanes may part, so no barrier is
 //! put behind it.
 //!
-//! Only used for the programs `by_hash` names (`by_hash::ALIKE`).
+//! Used by `by_hash::ALIKE` and to prove first-lane reads independent of Wave16 grouping.
 
 use std::collections::{HashMap, HashSet};
 

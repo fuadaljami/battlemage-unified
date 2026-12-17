@@ -732,7 +732,10 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_sites_plan);
         any = true;
     }
-    if l.alike {
+    // Wave16 eligibility also consults alike::find for unpinned compute shaders.
+    if l.alike || (super::intel_forms() & super::INTEL_WAVE16_AGNOSTIC != 0
+        && program.is_some_and(|p| p.stage == crate::native::HwStage::Cs))
+    {
         push_tag!(12);
         f.bytes(scoped_alike);
         any = true;
@@ -959,6 +962,16 @@ mod tests {
         let _ = rules_digest(H, Some(&p), Rules::default(), true, Some(&mut tags));
         assert!(tags.contains(&3));
         assert!(tags.contains(&13), "LocalWaves fallback must keep tag 13");
+    }
+
+    #[test]
+    fn tag12_includes_wave16_uniformity_proof() {
+        let old = super::super::lower::TEST_INTEL_FORMS.replace(Some(super::super::INTEL_WAVE16_AGNOSTIC));
+        let p = cs_program(false, [32, 1, 1]);
+        let mut tags = Vec::new();
+        let _ = rules_digest(0xDEAD_BEEF_CAFE_0002, Some(&p), Rules::default(), false, Some(&mut tags));
+        super::super::lower::TEST_INTEL_FORMS.set(old);
+        assert!(tags.contains(&12));
     }
 
     #[test]

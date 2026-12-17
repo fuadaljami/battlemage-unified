@@ -40,6 +40,8 @@ mod keep_old;
 pub(super) use int_image_load_tests::{
     dxil_binops, dxil_entry_binops, dxil_raw_buffer_loads, dxil_selects,
 };
+#[cfg(all(test, windows))]
+pub(super) use int_image_load_tests::{dxil_call_tail, dxil_wave_tag};
 
 type Why = &'static str;
 
@@ -344,6 +346,46 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     writes_uavs: bool,
+    group_fence: bool,
+}
+
+fn writes_uav_inst(fields: &Fields, name: &str, intel_group: bool) -> bool {
+    match fields {
+        Fields::Image { .. } | Fields::Buffer { .. } => name.contains("store") || name.contains("atomic"),
+        Fields::Flat { .. } if intel_group => name.starts_with("global_") && !name.starts_with("global_load"),
+        _ => false,
+    }
+}
+
+fn between_groups_inst(inst: &Inst) -> bool {
+    let name = inst.name();
+    // Synthetic ray sites can also write diagnostic counters.
+    super::sites::Synthetic::of(&inst.machine).is_some()
+        || (matches!(inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. })
+            && name.contains("atomic"))
+        || name.contains("_inv")
+        || name.contains("wbinv")
+        || name.contains("s_dcache")
+        || name.contains("_wb")
+}
+
+fn uav_written_before(p: &Program, b: usize, i: usize) -> bool {
+    let writes = |inst: &Inst| writes_uav_inst(&inst.fields, inst.name(), true);
+    if p.blocks[b].insts[..i].iter().any(writes) {
+        return true;
+    }
+    // Do not mark b visited yet. A backedge makes even its suffix a possible prior write.
+    let mut seen = vec![false; p.blocks.len()];
+    let mut work = p.blocks[b].preds.clone();
+    while let Some(q) = work.pop() {
+        if !std::mem::replace(&mut seen[q], true) {
+            if p.blocks[q].insts.iter().any(writes) {
+                return true;
+            }
+            work.extend_from_slice(&p.blocks[q].preds);
+        }
+    }
+    false
 }
 
 /// DXIL signature element for each hardware color export. The full-width
@@ -395,6 +437,9 @@ impl<'a> Fixed<'a> {
         }
         let whole_blocks = std::cell::OnceCell::new();
         let left = crate::ir::left(p);
+        let group = intel_forms() & INTEL_BARRIER_GROUP != 0;
+        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        let writes_uavs = insts().any(|i| writes_uav_inst(&i.fields, i.name(), group));
         Fixed {
             phi_at,
             readers: Readers::of(p, x.res),
@@ -445,10 +490,8 @@ impl<'a> Fixed<'a> {
             whole_blocks,
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
-            writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                    && (i.name().contains("store") || i.name().contains("atomic"))
-            }),
+            writes_uavs,
+            group_fence: group && writes_uavs && !insts().any(between_groups_inst),
         }
     }
 
@@ -626,6 +669,9 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    group_fence: bool,
+    /// Direct first-lane calls and their guest sites, for the Wave16 uniformity check.
+    first_reads: Vec<(V, Site)>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2450,6 +2496,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
@@ -2489,9 +2536,7 @@ fn host_amd_windows_for(amd: bool, wine: bool) -> bool {
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`), for the one
-/// default that follows it: `LARP_NO_LIVE_QUADS` under Windows (`super::live_quads_host`).
-/// Nothing else of the translation reads it.
+/// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`).
 pub fn set_host_intel(on: bool) {
     HOST_IS_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2558,6 +2603,26 @@ pub const INTEL_RAW_LOAD_FUSE: u32 = 1024;
 pub const INTEL_NATIVE_F16: u32 = 2048;
 /// Prove non-wrapping raw view offsets before RAW_FUSE on native Windows Intel.
 pub const INTEL_BOUNDED_BIAS: u32 = 4096;
+/// Use the descriptor's actual uniformity for buffer size queries.
+pub const INTEL_SIZE_UNIFORM: u32 = 8192;
+/// Group-scope UAV fences before the first possible write.
+pub const INTEL_BARRIER_GROUP: u32 = 16384;
+/// Omit the zero comparison of a normal constant factor.
+pub const INTEL_LEGACY_MUL_CONST: u32 = 32768;
+/// Request 16 lanes only for unpinned, width-independent compute programs.
+pub const INTEL_WAVE16_AGNOSTIC: u32 = 65536;
+
+fn xe2_forms(intel: bool, wine: bool, min_wave: u32) -> u32 {
+    if !cfg!(windows) || !intel || wine {
+        return 0;
+    }
+    let mut forms = INTEL_SIZE_UNIFORM | INTEL_BARRIER_GROUP | INTEL_LEGACY_MUL_CONST;
+    // Zero means the capability probe did not succeed.
+    if (1..=16).contains(&min_wave) {
+        forms |= INTEL_WAVE16_AGNOSTIC;
+    }
+    forms
+}
 
 fn bounded_bias_for(intel: bool, wine: bool, wave32: bool) -> bool {
     cfg!(windows) && intel && !wine && wave32
@@ -2713,7 +2778,7 @@ pub fn intel_forms() -> u32 {
     if bounded_bias_for(intel, wine, host_uses_wave32()) {
         forms |= INTEL_BOUNDED_BIAS;
     }
-    normalize_intel_forms(forms)
+    normalize_intel_forms(forms | xe2_forms(intel, wine, host_min_wave()))
 }
 
 /// [`INTEL_RAW_LOAD_FUSE`]: enable [`super::bitcode::opt::RAW_FUSE`] to fuse consecutive
@@ -2945,6 +3010,14 @@ fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn host_min_wave() -> u32 {
+    HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 thread_local! {
@@ -3418,10 +3491,6 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
         // A compute program whose threads hand each other data through memory across its group
         // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
         // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
@@ -3430,7 +3499,7 @@ impl<'a> Lower<'a> {
         // #1119). On for AMD hosts; `LARP_COHERENT_VIEWS=0`/`1` forces it. (Ported from
         // blueoutpost/CNF-Larp-linux-amd.)
         if matches!(x.native.stage, HwStage::Cs)
-            && writes_uavs
+            && fixed.writes_uavs
             && insts().any(|i| i.name() == "s_barrier")
             && insts().any(|i| {
                 matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
@@ -3749,6 +3818,8 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs: fixed.writes_uavs,
+            group_fence: fixed.group_fence,
+            first_reads: Vec::new(),
             src0: None,
             console_lanes,
             split_lds,
@@ -4475,6 +4546,49 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
+    fn wave16_agnostic(&self) -> bool {
+        // console_lanes already covers derivatives, DPP, swizzles, permutations,
+        // mask data, lane constants and wide branches. Never undo a wave pin.
+        if self.x.native.stage != HwStage::Cs
+            || self.s.wave_size.is_some()
+            || self.console_lanes
+            // Even an unpinned group can rely on lockstep for shared memory.
+            || self.split_lds
+            || self.intra_wave_lds
+            || self.s.lds_dwords != 0
+            || self.exchange.is_some()
+            || self.halves.is_some()
+            || self.gone_slot.is_some()
+            || LANE_PAIRS.get()
+        {
+            return false;
+        }
+        // Thread IDs are already lowered. Adding the tag must not flip flat_group().
+        let Some([x, _, _]) = self.s.threads else { return false };
+        if x == 0 || x % 16 != 0 || self.cs_group_size == 0 || self.cs_group_size % 16 != 0 {
+            return false;
+        }
+        if self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name().starts_with("v_permlane"))
+            || !self.s.m.only_first_reads(self.first_reads.iter().map(|&(v, _)| v))
+        {
+            return false;
+        }
+        if self.first_reads.is_empty() {
+            return true;
+        }
+        // Waterfall reads lowered to the lane's own value have no call. For every
+        // remaining call prove the *input* alike at this site, including loop round.
+        let Some(alike) = super::alike::find(self.x.p, self.x.st, &self.x.res.waterfall.reads) else {
+            return false;
+        };
+        self.first_reads.iter().all(|&(_, (b, i))| {
+            let inst = &self.x.p.blocks[b].insts[i];
+            let Fields::Valu(v) = &inst.fields else { return false };
+            matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                if inst.read(Reg::V(reg)).is_some_and(|x| alike.holds(x, b)))
+        })
+    }
+
     fn run(mut self) -> Result<Lowered, Stop> {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
@@ -4633,6 +4747,9 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
+        if intel_forms() & INTEL_WAVE16_AGNOSTIC != 0 && self.wave16_agnostic() {
+            self.s.wave_size = Some(16);
+        }
         let wave_size = self.s.wave_size;
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
@@ -6368,11 +6485,9 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
-        // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
-        // check only the non-constant factor when one factor is a finite non-zero constant;
-        // for two dynamic operands fall through to the 2-compare baseline instead of emitting
-        // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
-        if host_float_bits() & 2 != 0 {
+        // A normal constant cannot compare equal to zero even with denormal flushing.
+        // Keep the other comparison and the +0 select, including for negative zero.
+        if host_float_bits() & 2 != 0 || intel_forms() & INTEL_LEGACY_MUL_CONST != 0 {
             let nonzero_normal = |x: V| self.s.m.float_k(x).is_some_and(|k| k.is_normal());
             let asked = if nonzero_normal(a) {
                 Some(b)
@@ -8697,7 +8812,13 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let mode = if !self.writes_uavs {
+                    1 | 8
+                } else if self.group_fence && !uav_written_before(self.x.p, b, i) {
+                    1 | 4 | 8
+                } else {
+                    1 | 2 | 8
+                };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -10747,7 +10868,7 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
         buffer: bool,
     ) -> Result<V, Why> {
-        if !buffer || self.x.res.waterfall.loads.contains(&site) {
+        if !buffer || self.x.res.waterfall.loads.contains(&site) || intel_forms() & INTEL_SIZE_UNIFORM != 0 {
             return self.handle(site, src, false, props);
         }
         let index = self.heap_index(site, first, false)?;
@@ -12920,6 +13041,9 @@ impl<'a> Lower<'a> {
                     }
                 } else {
                     let (mine, _, _) = self.first_lane(a, guard);
+                    if guard.is_none() && intel_forms() & INTEL_WAVE16_AGNOSTIC != 0 {
+                        self.first_reads.push((mine, self.cur_site));
+                    }
                     mine
                 };
                 let r = self.helper_reads_own(a, r);
@@ -18148,14 +18272,49 @@ mod int_image_load_tests {
         n
     }
 
+    /// Follow the metadata references for property 11 to its single integer operand.
+    #[cfg(windows)]
+    pub(in crate::emit) fn dxil_wave_tag(dxil: &[u8]) -> Option<u64> {
+        let mut values = Vec::new();
+        let mut md = vec![Vec::new()]; // node references are one-based
+        let mut ints = std::collections::HashMap::new();
+        dxil_records(dxil, |blk, code, ops| match (blk, code) {
+            (Some(8), 7 | 8) | (Some(11), 3 | 6 | 7) => values.push(None),
+            (Some(11), 4) => values.push(Some(ops[0] >> 1)),
+            (Some(15), 1..=3) => {
+                if code == 2 && let Some(n) = values[ops[1] as usize] {
+                    ints.insert(md.len() as u64, n);
+                }
+                md.push(if code == 3 { ops.to_vec() } else { Vec::new() });
+            }
+            _ => {}
+        });
+        for props in &md {
+            if !props.chunks_exact(2).any(|p| ints.get(&p[0]) == Some(&4)) {
+                continue;
+            }
+            for pair in props.chunks_exact(2) {
+                if ints.get(&pair[0]) == Some(&11) && let [value] = md[pair[1] as usize].as_slice() {
+                    return ints.get(value).copied();
+                }
+            }
+        }
+        None
+    }
+
     /// Every `dx.op.rawBufferLoad.*` call in the emitted DXIL function as `(mask, align)`.
     pub(in crate::emit) fn dxil_raw_buffer_loads(dxil: &[u8]) -> Vec<(u8, u32)> {
+        dxil_call_tail(dxil, b"dx.op.rawBufferLoad.", 10)
+    }
+
+    /// Last two integer arguments of matching calls (e.g. barrier opcode and mode).
+    pub(in crate::emit) fn dxil_call_tail(dxil: &[u8], prefix: &[u8], len: usize) -> Vec<(u8, u32)> {
         let mut void_ty: Option<u64> = None;
         let mut type_idx: u64 = 0;
         let mut func_ty_is_void: Vec<bool> = Vec::new();
         let mut globals_and_funcs: u64 = 0;
         let mut consts: Vec<Option<u32>> = Vec::new();
-        let mut raw_load_fns: Vec<u64> = Vec::new();
+        let mut functions: Vec<u64> = Vec::new();
         let mut inst_id: u64 = 0;
         let mut fn_started = false;
         let mut out = Vec::new();
@@ -18195,8 +18354,8 @@ mod int_image_load_tests {
                 // VALUE_SYMTAB_BLOCK: code 1 = ENTRY [val_id, name_bytes...].
                 if code == 1 && ops.len() > 1 {
                     let name: Vec<u8> = ops[1..].iter().map(|&b| b as u8).collect();
-                    if name.starts_with(b"dx.op.rawBufferLoad.") {
-                        raw_load_fns.push(ops[0]);
+                    if name.starts_with(prefix) {
+                        functions.push(ops[0]);
                     }
                 }
             }
@@ -18218,16 +18377,16 @@ mod int_image_load_tests {
                         .unwrap_or(false),
                     _ => false,
                 };
-                if code == 34 && ops.len() == 10 {
+                if code == 34 && ops.len() == len {
                     let callee = inst_id.wrapping_sub(ops[3]);
-                    if raw_load_fns.contains(&callee) {
-                        let mask_id = inst_id.wrapping_sub(ops[8]);
-                        let align_id = inst_id.wrapping_sub(ops[9]);
+                    if functions.contains(&callee) {
+                        let first = inst_id.wrapping_sub(ops[len - 2]);
+                        let second = inst_id.wrapping_sub(ops[len - 1]);
                         let lookup = |id: u64| -> Option<u32> {
                             let ci = id.checked_sub(globals_and_funcs)? as usize;
                             *consts.get(ci)?
                         };
-                        if let (Some(m), Some(a)) = (lookup(mask_id), lookup(align_id)) {
+                        if let (Some(m), Some(a)) = (lookup(first), lookup(second)) {
                             out.push((m as u8, a));
                         }
                     }
@@ -18489,6 +18648,38 @@ mod intel_form_tests {
         native_f16, native_f16_for, normalize_intel_forms, parse_lds_wave_fence, perm_ubfe,
         raw_load_fuse, ray_ordered, scalar_load_fuse, wave64_ballot_cache,
     };
+
+    #[test]
+    fn xe2_platform_gates() {
+        use super::*;
+        let base = INTEL_SIZE_UNIFORM | INTEL_BARRIER_GROUP | INTEL_LEGACY_MUL_CONST;
+        assert_eq!(xe2_forms(false, false, 16), 0);
+        assert_eq!(xe2_forms(true, true, 16), 0);
+        for min in [0, 32, 64] {
+            assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base } else { 0 });
+        }
+        for min in [8, 16] {
+            assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base | INTEL_WAVE16_AGNOSTIC } else { 0 });
+        }
+    }
+
+    #[test]
+    fn xe2_uav_write_opcodes() {
+        use crate::gfx10::{Encoding::*, Instruction};
+        for encoding in [Mimg, Mubuf, Mtbuf, Global] {
+            let mut writes = 0;
+            for opcode in 0..=255 {
+                let inst = Instruction { offset: 0, encoding, opcode, words: vec![0, 0] };
+                let Some(name) = inst.name() else { continue };
+                let fields = inst.fields(false);
+                let write = name.contains("store") || name.contains("atomic");
+                assert_eq!(super::writes_uav_inst(&fields, name, true), write, "{name}");
+                assert_eq!(super::writes_uav_inst(&fields, name, false), write && encoding != Global, "{name}");
+                writes += usize::from(write);
+            }
+            assert!(writes > 0, "{encoding:?}");
+        }
+    }
 
     #[test]
     fn bounded_bias_requires_native_windows_intel_wave32() {

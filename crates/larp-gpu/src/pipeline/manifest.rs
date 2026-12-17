@@ -529,6 +529,18 @@ fn translation_settings_for(
     intel_forms: u32,
     host_amd_windows: bool,
 ) -> [u8; 32] {
+    translation_settings_for_wave(
+        float_bits, no_live_quads, intel_forms, host_amd_windows, larp_shader::emit::host_min_wave(),
+    )
+}
+
+fn translation_settings_for_wave(
+    float_bits: u32,
+    no_live_quads: Option<&str>,
+    intel_forms: u32,
+    host_amd_windows: bool,
+    min_wave: u32,
+) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -553,6 +565,7 @@ fn translation_settings_for(
     if intel_forms != 0 {
         hash.update(b"INTEL_FORMS=");
         hash.update(&intel_forms.to_le_bytes());
+        hash.update(&min_wave.to_le_bytes());
         hash.update(&[0]);
     }
     // Windows-AMD-only translation gate, matching `shader_cache::build_for`:
@@ -701,6 +714,17 @@ mod tests {
         assert_ne!(depth, all);
         assert_ne!(off, all);
         assert_eq!(depth, translation_settings_for(0, Some("depth_only"), 0, false));
+    }
+
+    #[test]
+    fn xe2_forms_and_min_wave_scope_the_translation_identity() {
+        use larp_shader::emit::*;
+        let key = |forms, min| translation_settings_for_wave(0, None, forms, false, min);
+        assert_eq!(key(0, 16), key(0, 32));
+        for bit in [INTEL_SIZE_UNIFORM, INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_WAVE16_AGNOSTIC] {
+            assert_ne!(key(bit - 1, 16), key(bit | (bit - 1), 16));
+            assert_ne!(key(bit, 8), key(bit, 16));
+        }
     }
 
     #[test]

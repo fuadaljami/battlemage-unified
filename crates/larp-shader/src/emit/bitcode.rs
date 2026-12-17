@@ -304,6 +304,26 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Check the emitted operations too. Lowering can introduce votes, ballots, or
+    /// first-lane reads (e.g. a dynamic code address) absent from the guest opcode scan.
+    pub(super) fn only_first_reads(&self, mut reads: impl Iterator<Item = V>) -> bool {
+        let first = self.func_ids.get("dx.op.waveReadLaneFirst.i32");
+        if self.funcs.iter().any(|f| {
+            f.name.starts_with("dx.op.quad")
+                || (f.name.starts_with("dx.op.wave") && f.name != "dx.op.waveReadLaneFirst.i32")
+        }) {
+            return false;
+        }
+        if let Some(&id) = first {
+            for (i, inst) in self.insts.iter().enumerate() {
+                if matches!(inst.op, Op::Call(f, _) if f == id) && reads.next() != Some(V::Inst(i as u32)) {
+                    return false;
+                }
+            }
+        }
+        reads.next().is_none()
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);

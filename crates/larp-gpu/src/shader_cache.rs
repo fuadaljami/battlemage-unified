@@ -58,6 +58,10 @@ fn build() -> &'static [u8; 32] {
 }
 
 fn build_for(intel_forms: u32, host_amd_windows: bool) -> [u8; 32] {
+    build_for_wave(intel_forms, host_amd_windows, larp_shader::emit::host_min_wave())
+}
+
+fn build_for_wave(intel_forms: u32, host_amd_windows: bool, min_wave: u32) -> [u8; 32] {
     let limit = larp_shader::emit::loop_limit();
     if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
         tracing::info!(
@@ -121,6 +125,7 @@ fn build_for(intel_forms: u32, host_amd_windows: bool) -> [u8; 32] {
     if intel_forms != 0 {
         hash.update(b"INTEL_FORMS=");
         hash.update(&intel_forms.to_le_bytes());
+        hash.update(&min_wave.to_le_bytes());
         hash.update(&[0]);
     }
     // Windows-AMD-only translation gate (e.g. `Lower::split_join` keeping
@@ -578,6 +583,18 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[cfg(test)]
+#[test]
+fn xe2_forms_and_min_wave_scope_the_build_key() {
+    use larp_shader::emit::*;
+    let key = |forms, min| build_for_wave(forms, false, min);
+    assert_eq!(key(0, 16), key(0, 32));
+    for bit in [INTEL_SIZE_UNIFORM, INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_WAVE16_AGNOSTIC] {
+        assert_ne!(key(bit - 1, 16), key(bit | (bit - 1), 16));
+        assert_ne!(key(bit, 8), key(bit, 16));
+    }
 }
 
 #[cfg(test)]
