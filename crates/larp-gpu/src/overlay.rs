@@ -1163,7 +1163,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
+            Place::Corner => super::place_corner((f.Width, f.Height), (width, height), inset, d.centered_x),
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1204,11 +1204,7 @@ mod copy {
         let at = match place {
             Place::Corner => {
                 let margin = (14 * height).div_ceil(941);
-                if d.centered_x {
-                    super::panels::place_bar((f.Width, f.Height), (width, height), margin)
-                } else {
-                    super::panels::place((f.Width, f.Height), (width, height), margin)
-                }
+                super::place_corner((f.Width, f.Height), (width, height), margin, d.centered_x)
             }
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
@@ -1216,6 +1212,15 @@ mod copy {
             .then(|| buffer.clone())
     }
 
+}
+
+#[cfg(windows)]
+fn place_corner(size: (u32, u32), output: (u32, u32), margin: u32, centered_x: bool) -> (u32, u32) {
+    if centered_x {
+        panels::place_bar(size, output, margin)
+    } else {
+        panels::place(size, output, margin)
+    }
 }
 
 #[cfg(test)]
@@ -1281,5 +1286,12 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_and_blend_corner_placement_centers_bar_horizontally() {
+        let (x, _y) = super::place_corner((800, 34), (1920, 1080), 16, true);
+        assert_eq!(x, (1920 - 800) / 2);
     }
 }

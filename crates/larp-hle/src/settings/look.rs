@@ -507,7 +507,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some(t("look.console.cli").to_owned());
             }
             Some(Item::Console) => {
-                if act & RESET == 0 || menu::series_s(s) {
+                let target_series_s = crate::console::current() == crate::console::Console::SeriesS;
+                if act & RESET == 0 || menu::series_s(s) != target_series_s {
                     menu::switch_console(s);
                 }
             }
@@ -3877,5 +3878,36 @@ mod tests {
             ppm.extend_from_slice(&p[..3]);
         }
         std::fs::write(path, ppm).unwrap();
+    }
+
+    #[test]
+    fn console_reset_aligns_with_running_console() {
+        let mut s = fresh_state();
+        let running_s = crate::console::current() == crate::console::Console::SeriesS;
+        if menu::series_s(&s) == running_s {
+            menu::switch_console(&mut s);
+        }
+        assert_ne!(menu::series_s(&s), running_s);
+
+        // Navigate to Item::Console and trigger RESET.
+        let all_tabs = tabs(&s);
+        let mut found = false;
+        'tabs: for (tab_idx, tab) in all_tabs.iter().enumerate() {
+            if let Some(pos) = rows(tab).iter().position(|r| matches!(r, Item::Console)) {
+                if s.menu.look.row.len() <= tab_idx {
+                    s.menu.look.row.resize(all_tabs.len(), 0);
+                }
+                s.menu.look.tab = tab_idx;
+                s.menu.look.row[tab_idx] = pos;
+                found = true;
+                break 'tabs;
+            }
+        }
+        assert!(found, "Console row should be visible");
+        act_on(&mut s, RESET);
+        assert_eq!(menu::series_s(&s), running_s);
+        // Resetting again when already aligned is a no-op.
+        act_on(&mut s, RESET);
+        assert_eq!(menu::series_s(&s), running_s);
     }
 }

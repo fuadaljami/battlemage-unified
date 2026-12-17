@@ -106,7 +106,7 @@ fn current_controls_index(o: &Start) -> usize {
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
-        return usize::from(performance_backup_available(s));
+        return usize::from(performance_preset_active(s));
     }
     let o = &STARTS[i];
     if o.key == "panel_shown" {
@@ -277,6 +277,26 @@ pub(super) fn performance_backup_available(s: &State) -> bool {
     menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some("1")
 }
 
+fn performance_preset_active(s: &State) -> bool {
+    if !performance_backup_available(s) {
+        return false;
+    }
+    let mut any_checked = false;
+    for &(key, value) in PERFORMANCE_SETTINGS {
+        let Some(opt) = s.opts.iter().find(|o| o.def.key == key) else {
+            return false;
+        };
+        if opt.env.is_some() {
+            continue;
+        }
+        any_checked = true;
+        if Some(opt.wanted) != super::parse(opt.def, value) {
+            return false;
+        }
+    }
+    any_checked
+}
+
 /// Apply only the two graphics options with a documented, direct performance
 /// trade-off. Save their previous values in menu_style.ini for later restore.
 pub(super) fn apply_performance_preset(s: &mut State) {
@@ -328,6 +348,9 @@ pub(super) fn restore_performance_preset(s: &mut State) {
         .filter_map(|&(key, _)| {
             let value = menu::value(s, &performance_backup_key(key))?;
             let index = s.opts.iter().position(|o| o.def.key == key)?;
+            if s.opts[index].env.is_some() {
+                return None;
+            }
             Some((index, super::parse(s.opts[index].def, &value)?))
         })
         .collect();
@@ -1362,6 +1385,54 @@ mod tests {
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("upscaler = xess"));
         assert!(saved.contains("frame_rate = 60"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn performance_preset_current_and_restore_respect_diverged_and_env_locked_opts() {
+        let dir = std::env::temp_dir().join(format!("larp_extra_preset_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini_path = dir.join("settings.ini");
+        let mut s = State {
+            path: ini_path,
+            file: super::super::file::File::parse(""),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let preset_idx = start("graphics_preset").expect("graphics_preset row");
+        assert_eq!(current(&s, preset_idx), 0);
+
+        apply_performance_preset(&mut s);
+        assert_eq!(current(&s, preset_idx), 1);
+
+        // Diverging one Performance option (e.g. manual edit or Recommended) drops current from 1 to 0.
+        let upscaler_idx = s.opts.iter().position(|o| o.def.key == "upscaler_mode").unwrap();
+        let orig_upscaler = s.opts[upscaler_idx].wanted;
+        s.opts[upscaler_idx].wanted = None;
+        assert_eq!(current(&s, preset_idx), 0);
+
+        // Restore skips env-locked options without overwriting their wanted value.
+        s.opts[upscaler_idx].wanted = orig_upscaler;
+        s.opts[upscaler_idx].env = Some(("ultra performance".to_owned(), 0.0));
+        restore_performance_preset(&mut s);
+        assert_eq!(s.opts[upscaler_idx].wanted, orig_upscaler);
+        assert_eq!(current(&s, preset_idx), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

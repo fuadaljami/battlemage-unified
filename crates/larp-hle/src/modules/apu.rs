@@ -484,10 +484,20 @@ impl Stream {
         let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output.len() / channels;
         let flush = command.id.options & FLUSH != 0;
-        let mut give = if ready >= chunk { chunk } else if flush { ready } else { 0 };
         // Room: a deinterleaved output has its second channel at `chunk`.
         let room = output_length as usize / 4;
-        give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
+        let cap = if deinterleaved {
+            room.saturating_sub(chunk).min(chunk)
+        } else {
+            room / channels
+        };
+        let give = if flush {
+            ready.min(cap)
+        } else if ready >= chunk {
+            chunk.min(cap)
+        } else {
+            0
+        };
         // SAFETY: inside the title's output buffer of `output_length` bytes
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
@@ -1317,6 +1327,46 @@ mod tests {
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);
         assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
+    }
+
+    #[test]
+    fn flush_drains_all_ready_frames_that_fit_beyond_one_chunk() {
+        let chunk = 256usize;
+        let (handle, base) = connect(CONVERT_PCM, chunk as u32, 0);
+        let act = activate(0, 1, 1.0);
+        let r = run(handle, (&raw const act).cast());
+        assert_eq!({ r.error }, S_OK);
+
+        // Push 400 mono frames with FLUSH and output room for 512 frames (> chunk = 256).
+        let frames = 400usize;
+        let input_bytes = frames * 4;
+        let out_offset = 4096usize;
+        unsafe {
+            for i in 0..frames {
+                base.add(i * 4)
+                    .cast::<[u8; 4]>()
+                    .write_unaligned((i as f32 * 0.01).to_le_bytes());
+            }
+        }
+        let cmd = Process {
+            id: CommandId {
+                options: FLUSH,
+                ..id(CONVERT_PCM, 0)
+            },
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 0,
+            input_length: input_bytes as u32,
+            input: base,
+            output_length: (512 * 4) as u32,
+            output: unsafe { base.add(out_offset) },
+        };
+        let r = run(handle, (&raw const cmd).cast());
+        assert_eq!({ r.error }, S_OK);
+        assert!(r.frames as usize > chunk, "flush should drain more than one chunk (got {})", { r.frames });
+        assert_eq!(r.state & MORE_OUTPUT_AVAILABLE, 0);
+        let _ = XApuDisconnect(handle);
     }
 }
 

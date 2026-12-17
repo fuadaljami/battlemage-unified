@@ -43,6 +43,8 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("hud_cellphone") (Darner)
+const HUD_PHONE: u32 = 0x515f_8e76; // joaat("hud_phone") (Darner)
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -307,12 +309,15 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
-/// Whether the title shows its weapon / equipment / radio wheel
-/// (`hud_quick_select`), and no pause or shop menu.
-pub fn is_radial_wheel_active() -> bool {
+/// Returns `(base, entries, count)` for the active in-play HUD table when
+/// the title is not paused and no pause/shop menu is covering it.
+fn active_hud_table() -> Option<(usize, u64, usize)> {
+    if !cfg!(windows) {
+        return None;
+    }
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
-        return false;
+        return None;
     }
     // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
@@ -322,18 +327,39 @@ pub fn is_radial_wheel_active() -> bool {
             || *((base + SYS_PAUSE) as *const u8) != 0
             || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
         {
-            return false;
+            return None;
         }
-        if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-            {
-                return false;
-            }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+        let (entries, count) = hud_table(base)?;
+        if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+            || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+        {
+            return None;
         }
+        Some((base, entries, count))
     }
-    false
+}
+
+/// Whether the title shows its weapon / equipment / radio wheel
+/// (`hud_quick_select`), and no pause or shop menu.
+pub fn is_radial_wheel_active() -> bool {
+    let Some((base, entries, count)) = active_hud_table() else {
+        return false;
+    };
+    // SAFETY: `active_hud_table` verified `base`, `entries`, and `count`.
+    unsafe { hud_comp_visible(base, entries, count, HUD_QUICK_SELECT) }
+}
+
+/// Whether the in-game phone HUD is currently open (Darner `HUD_CELLPHONE` /
+/// `HUD_PHONE` check), so vehicle lean does not swallow Classic PC `Ctrl` (`B`).
+pub fn is_phone_open() -> bool {
+    let Some((base, entries, count)) = active_hud_table() else {
+        return false;
+    };
+    // SAFETY: `active_hud_table` verified `base`, `entries`, and `count`.
+    unsafe {
+        hud_comp_visible(base, entries, count, HUD_CELLPHONE)
+            || hud_comp_visible(base, entries, count, HUD_PHONE)
+    }
 }
 
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is

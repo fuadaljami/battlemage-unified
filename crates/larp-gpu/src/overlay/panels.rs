@@ -93,7 +93,10 @@ fn colour_slot_of(value: &str) -> u8 {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
         return AUTO;
     }
-    COLOURS.iter().position(|c| c.0 == trimmed).map_or(AUTO, |idx| idx as u8)
+    COLOURS
+        .iter()
+        .position(|c| c.0.eq_ignore_ascii_case(trimmed))
+        .map_or(AUTO, |idx| idx as u8)
 }
 
 /// Accent RGB for a named `panel_color` key (`"auto"` and removed legacy keys resolve by GPU vendor).
@@ -101,16 +104,17 @@ pub fn accent_for(key: &str) -> [u8; 3] {
     let key = key.trim();
     ACCENTS
         .iter()
-        .find(|(k, _)| *k == key)
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
         .map_or_else(|| ACCENTS[active_auto_index()].1, |(_, rgb)| *rgb)
 }
 
 fn colour_index() -> usize {
-    let mut slot = COLOUR.load(Ordering::Relaxed);
+    let mut slot = COLOUR.load(Ordering::Acquire);
     if slot == u8::MAX {
         let wanted = var("panel_color").unwrap_or_default();
-        slot = colour_slot_of(&wanted);
-        COLOUR.store(slot, Ordering::Relaxed);
+        let resolved = colour_slot_of(&wanted);
+        let _ = COLOUR.compare_exchange(u8::MAX, resolved, Ordering::AcqRel, Ordering::Acquire);
+        slot = COLOUR.load(Ordering::Acquire);
     }
     if slot == AUTO {
         active_auto_index()
@@ -180,20 +184,22 @@ pub fn shows(part: Part) -> bool {
 
 /// The corner: whether it is on the right, and whether at the bottom.
 pub fn sides() -> (bool, bool) {
-    let mut c = CORNER.load(Ordering::Relaxed);
+    let mut c = CORNER.load(Ordering::Acquire);
     if c == u8::MAX {
-        c = corner_of(&var("panel_corner").unwrap_or_default());
-        CORNER.store(c, Ordering::Relaxed);
+        let resolved = corner_of(&var("panel_corner").unwrap_or_default());
+        let _ = CORNER.compare_exchange(u8::MAX, resolved, Ordering::AcqRel, Ordering::Acquire);
+        c = CORNER.load(Ordering::Acquire);
     }
     (c & 1 != 0, c & 2 != 0)
 }
 
 /// The shade's strength behind the panels, 0 to 1.
 pub fn opacity() -> f32 {
-    let mut p = OPACITY.load(Ordering::Relaxed);
+    let mut p = OPACITY.load(Ordering::Acquire);
     if p == u8::MAX {
-        p = var("panel_opacity").map_or(50, |v| opacity_of(&v));
-        OPACITY.store(p, Ordering::Relaxed);
+        let resolved = var("panel_opacity").map_or(50, |v| opacity_of(&v));
+        let _ = OPACITY.compare_exchange(u8::MAX, resolved, Ordering::AcqRel, Ordering::Acquire);
+        p = OPACITY.load(Ordering::Acquire);
     }
     f32::from(p) / 100.0
 }
@@ -202,10 +208,11 @@ pub fn opacity() -> f32 {
 static SCALE: AtomicU8 = AtomicU8::new(u8::MAX);
 
 fn percent(at: &AtomicU8, key: &str) -> f32 {
-    let mut p = at.load(Ordering::Relaxed);
+    let mut p = at.load(Ordering::Acquire);
     if p == u8::MAX {
-        p = var(key).and_then(|v| v.trim().parse::<u32>().ok()).map_or(100, |v| v.clamp(50, 200) as u8);
-        at.store(p, Ordering::Relaxed);
+        let resolved = var(key).and_then(|v| v.trim().parse::<u32>().ok()).map_or(100, |v| v.clamp(50, 200) as u8);
+        let _ = at.compare_exchange(u8::MAX, resolved, Ordering::AcqRel, Ordering::Acquire);
+        p = at.load(Ordering::Acquire);
     }
     f32::from(p) / 100.0
 }
@@ -227,10 +234,10 @@ pub(crate) fn revision() -> u64 {
 /// False if the key is not one of theirs.
 pub fn set(key: &str, value: &str) -> bool {
     match key {
-        "panel_corner" => CORNER.store(corner_of(value), Ordering::Relaxed),
-        "panel_opacity" => OPACITY.store(opacity_of(value), Ordering::Relaxed),
-        "panel_scale" => SCALE.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(50, 200)) as u8, Ordering::Relaxed),
-        "panel_color" => COLOUR.store(colour_slot_of(value), Ordering::Relaxed),
+        "panel_corner" => CORNER.store(corner_of(value), Ordering::Release),
+        "panel_opacity" => OPACITY.store(opacity_of(value), Ordering::Release),
+        "panel_scale" => SCALE.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(50, 200)) as u8, Ordering::Release),
+        "panel_color" => COLOUR.store(colour_slot_of(value), Ordering::Release),
         _ => {
             let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
             let bit = 1u32 << part as u32;
@@ -353,5 +360,21 @@ mod tests {
             assert_eq!(y, if expect_bottom { 1080 - 34 - 16 } else { 16 }, "corner={corner}");
         }
         CORNER.store(prev, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn panel_colour_matching_is_case_insensitive_and_cas_preserves_set_value() {
+        let prev = COLOUR.load(Ordering::Acquire);
+        assert!(set("panel_color", "Cobalt"));
+        assert_eq!(colour().key, "cobalt");
+        assert_eq!(accent_for("Cobalt"), accent_for("cobalt"));
+
+        // Simulate a concurrent lazy init losing the race to an explicit `set` before `colour()`.
+        let local_scale = AtomicU8::new(u8::MAX);
+        local_scale.store(125, Ordering::Release);
+        let _ = local_scale.compare_exchange(u8::MAX, 100, Ordering::AcqRel, Ordering::Acquire);
+        assert_eq!(local_scale.load(Ordering::Acquire), 125);
+
+        COLOUR.store(prev, Ordering::Release);
     }
 }

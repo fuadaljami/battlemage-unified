@@ -137,13 +137,14 @@ pub fn toggle() {
 
 /// Shows the panel at `size` from now on (the settings menu): as F9 would after enough presses.
 pub fn set_size(size: Size) {
-    let t = toggles();
+    toggles();
     let _sampler = sampler::lock();
+    let t = TOGGLES.load(Ordering::Acquire);
     let ahead = (size as u32 + 5 - t % 5) % 5;
     if ahead == 0 {
         return;
     }
-    TOGGLES.store(t + ahead, Ordering::Release);
+    TOGGLES.fetch_add(ahead, Ordering::AcqRel);
     if size == Size::Off {
         super::hide_corner();
     }

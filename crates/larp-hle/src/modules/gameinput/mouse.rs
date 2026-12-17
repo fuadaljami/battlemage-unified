@@ -2717,10 +2717,15 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ClipCursor, GetClientRect, IsIconic, SetCursorPos,
+    };
     unsafe {
+        if IsIconic(hwnd) != 0 {
+            return;
+        }
         let mut rc = RECT::default();
-        if GetClientRect(hwnd, &mut rc) == 0 {
+        if GetClientRect(hwnd, &mut rc) == 0 || rc.right <= rc.left || rc.bottom <= rc.top {
             return;
         }
         let mut center = POINT {
@@ -3071,7 +3076,8 @@ pub fn handle_window_message(
 
     match message {
         wm::WM_SIZE | wm::WM_MOVE => {
-            if owns_capture(target) {
+            let minimized = message == wm::WM_SIZE && wparam == 1; // SIZE_MINIMIZED
+            if !minimized && owns_capture(target) {
                 os_clip_center(hwnd);
             }
             false
@@ -3132,7 +3138,10 @@ pub fn handle_window_message(
                 return false;
             }
             if !owns_capture(target) {
-                if super::maps_keys() && set_capture(hwnd, true) {
+                if MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_F10_PENDING
+                    && super::maps_keys()
+                    && set_capture(hwnd, true)
+                {
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     return true;
                 }
@@ -3365,14 +3374,22 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
-/// Whether a Windows Alt system chord (`Alt+Enter`, `Alt+Tab`, `Alt+F4`) is
-/// currently held, so those keys do not leak into gameplay bindings or stick drags.
+/// Whether a Windows Alt system chord (`Alt+Enter`, `Alt+Tab`, `Alt+F4`,
+/// `Alt+Space`, `Alt+Esc`) is currently held, so those keys do not leak into
+/// gameplay bindings or stick drags.
 fn is_alt_system_chord(keys: &[KeyState]) -> bool {
-    key_held(keys, 0x12) && (key_held(keys, 0x0D) || key_held(keys, 0x09) || key_held(keys, 0x73))
+    key_held(keys, 0x12)
+        && (key_held(keys, 0x0D)
+            || key_held(keys, 0x09)
+            || key_held(keys, 0x73)
+            || key_held(keys, 0x20)
+            || key_held(keys, 0x1B))
 }
 
 fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
-    if matches!(vk, 0x09 | 0x0D | 0x12 | 0x73 | 0xA4 | 0xA5) && is_alt_system_chord(keys) {
+    if matches!(vk, 0x09 | 0x0D | 0x12 | 0x1B | 0x20 | 0x73 | 0xA4 | 0xA5)
+        && is_alt_system_chord(keys)
+    {
         return false;
     }
     match vk {
@@ -3445,12 +3462,25 @@ fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
         .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
     driving: bool,
     cinematic: bool,
+    direct_active: bool,
+) -> u32 {
+    eval_buttons_with_phone(cfg, keys, mb, driving, cinematic, false, direct_active)
+}
+
+fn eval_buttons_with_phone(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    driving: bool,
+    cinematic: bool,
+    phone_open: bool,
     direct_active: bool,
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
@@ -3462,11 +3492,12 @@ fn eval_buttons(
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
-    // In Cinematic Camera and the title's other non-gameplay vehicle cameras
-    // (body / mod shop menus) Shift / Ctrl keep their on-foot bindings too, so
-    // Classic PC Ctrl is B (back / exit) there (#3227, #3449; from #3247 by guhttps).
+    // In Cinematic Camera, when the phone is open, and in the title's other
+    // non-gameplay vehicle cameras (body / mod shop menus) Shift / Ctrl keep
+    // their on-foot bindings too, so Classic PC Ctrl is B (back / exit) there
+    // (#3227, #3449; from #3247 by guhttps).
     let lean_key = is_lean_key;
-    let lean_active = driving && !cinematic;
+    let lean_active = driving && !cinematic && !phone_open;
     let handbrake_active = lean_active && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
@@ -3538,12 +3569,39 @@ fn eval_buttons(
     buttons
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn apply_driving_overrides(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
     radial_wheel_active: bool,
     cinematic: bool,
+    buttons: &mut u32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+    left_y: &mut f32,
+) {
+    apply_driving_overrides_with_phone(
+        cfg,
+        keys,
+        mb,
+        radial_wheel_active,
+        cinematic,
+        false,
+        buttons,
+        left_trigger,
+        right_trigger,
+        left_y,
+    );
+}
+
+fn apply_driving_overrides_with_phone(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    radial_wheel_active: bool,
+    cinematic: bool,
+    phone_open: bool,
     buttons: &mut u32,
     left_trigger: &mut f32,
     right_trigger: &mut f32,
@@ -3571,9 +3629,12 @@ fn apply_driving_overrides(
         if !radial_wheel_active && !explicit_lmb_trigger && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
-        // Lean only with the gameplay camera; in a non-gameplay one the move keys
-        // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
-        *left_y = on(0x10) - on(0x11);
+        // Lean only with the gameplay camera and no phone open; otherwise the
+        // move keys keep the left stick (menu up / down) and Shift / Ctrl
+        // keep their bindings.
+        if !phone_open {
+            *left_y = on(0x10) - on(0x11);
+        }
     }
 }
 
@@ -3868,10 +3929,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let phone_open = driving && crate::mousehook::is_phone_open();
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons_with_phone(&cfg, keys, mb, driving, cinematic, phone_open, direct_active)
     };
 
     let wheel = wheel_press();
@@ -3892,12 +3954,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
     let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
     if driving {
-        apply_driving_overrides(
+        apply_driving_overrides_with_phone(
             &cfg,
             keys,
             mb,
             wheel_open,
             cinematic,
+            phone_open,
             &mut buttons,
             &mut left_trigger,
             &mut right_trigger,
@@ -4410,8 +4473,34 @@ mod tests {
             assert_eq!(buttons, 0);
             apply_driving_overrides(&b, &[ks(vk)], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
             assert_eq!(ly, -1.0);
+            // With the phone open in a vehicle, Ctrl keeps B and does not lean.
+            let mut buttons = eval_buttons_with_phone(&b, &[ks(vk)], 0, true, false, true, false);
+            assert_eq!(buttons, B);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.25);
+            apply_driving_overrides_with_phone(
+                &b,
+                &[ks(vk)],
+                0,
+                false,
+                false,
+                true,
+                &mut buttons,
+                &mut lt,
+                &mut rt,
+                &mut ly,
+            );
+            assert_eq!(ly, 0.25, "no lean while the phone is open");
         }
         assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, true, true, false), LEFT_STICK);
+    }
+
+    #[test]
+    fn alt_space_and_alt_esc_are_filtered_as_system_chords() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        assert!(is_alt_system_chord(&[ks(0x12), ks(0x20)]));
+        assert!(is_alt_system_chord(&[ks(0x12), ks(0x1B)]));
+        assert_eq!(eval_buttons(&b, &[ks(0x12), ks(0x20)], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(0x12), ks(0x1B)], 0, false, false, false), 0);
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.

@@ -379,16 +379,29 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             plan.skipped.push((format!("{SETTINGS_SECTION}.{key}"), format!("fixed by {var} in the environment")));
             continue;
         }
-        if s.opts[i].wanted != pick && matches!(s.opts[i].when(s.live), When::Start(_)) {
-            restart = true;
+        if s.opts[i].wanted != pick {
+            if matches!(s.opts[i].when(s.live), When::Start(_)) {
+                restart = true;
+            }
+            menu::change(s, i, pick);
+            applied += 1;
         }
-        menu::change(s, i, pick);
-        applied += 1;
     }
     for set in std::mem::take(&mut plan.menu) {
         match set {
-            MenuSet::See(v) => menu::set_see(s, v),
-            MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
+            MenuSet::See(v) => {
+                if menu::see(s) != v {
+                    menu::set_see(s, v);
+                    applied += 1;
+                }
+            }
+            MenuSet::Text(name) => {
+                let wanted = (name != look::text_names()[0]).then_some(name);
+                if menu::value(s, "text").as_deref() != wanted {
+                    menu::set_value(s, "text", wanted);
+                    applied += 1;
+                }
+            }
             MenuSet::Console { series_s } => {
                 if menu::console_fixed() {
                     plan.skipped.push((format!("{MENU_SECTION}.console"), "fixed on the command line".to_owned()));
@@ -397,10 +410,10 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
                 if menu::series_s(s) != series_s {
                     menu::switch_console(s);
                     restart = true;
+                    applied += 1;
                 }
             }
         }
-        applied += 1;
     }
     for (i, v) in std::mem::take(&mut plan.starts) {
         let key = STARTS[i].key;
@@ -411,8 +424,8 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         if extra::current(s, i) != v {
             extra::set(s, i, v);
             restart |= start_needs_restart(key);
+            applied += 1;
         }
-        applied += 1;
     }
     let mut controls = std::mem::take(&mut plan.controls);
     if controls.enabled.is_some() && mouse::controls_mode() == mouse::ControlsMode::Pad {
@@ -1047,5 +1060,38 @@ mod tests {
         }
         assert!(settings_keys.contains(&"upscaler"));
         assert!(settings_keys.contains(&"gamma"));
+    }
+
+    #[test]
+    fn apply_counts_only_actually_changed_settings_and_starts() {
+        let dir = std::env::temp_dir().join(format!("larp_share_noop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let gamma_idx = SETTINGS.iter().position(|d| d.key == "gamma").unwrap();
+        let mut plan = Plan::default();
+        // Same as current (None).
+        plan.settings.push((gamma_idx, None));
+        let outcome = apply(&mut s, plan);
+        assert_eq!(outcome.applied, 0, "unchanged setting must not increment applied");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

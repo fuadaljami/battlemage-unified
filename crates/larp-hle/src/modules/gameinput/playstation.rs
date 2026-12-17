@@ -1009,11 +1009,11 @@ pub(super) fn rumble_report_with_lightbar(
     r[motors + 1] = low;
     match pad {
         Sony::DualSense => {
-            if triggers.right[0] != 0 {
+            if triggers.right[0] != 0 && r.len() >= common + 21 {
                 r[common] |= 0x04;
                 r[common + 10..common + 21].copy_from_slice(&triggers.right);
             }
-            if triggers.left[0] != 0 {
+            if triggers.left[0] != 0 && r.len() >= common + 32 {
                 r[common] |= 0x08;
                 r[common + 21..common + 32].copy_from_slice(&triggers.left);
             }
@@ -1761,9 +1761,6 @@ mod host {
                 && !wrote.is_null()
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = lightbar;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1773,8 +1770,11 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
+                if write(handle, wrote, &report) {
+                    sent = wanted;
+                    sent_triggers = wanted_triggers;
+                    sent_lightbar = lightbar;
+                } else if !write_failed && !RELEASING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -2917,5 +2917,30 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(8));
         }
+    }
+
+    #[test]
+    fn dualsense_usb_report_does_not_panic_when_length_at_most_32() {
+        let triggers = Triggers {
+            left: [0x01; 11],
+            right: [0x02; 11],
+        };
+        for len in [0usize, 16, 32] {
+            let report = rumble_report_with_lightbar(
+                Sony::DualSense,
+                false,
+                len,
+                0x1234,
+                0x5678,
+                triggers,
+                Some([10, 20, 30]),
+            );
+            assert!(report.len() >= 32);
+        }
+        // Without lightbar, min_usb is 32 so `common + 32 == 33` would panic without the guard.
+        let report = rumble_report(Sony::DualSense, false, 32, 0x1234, 0x5678, triggers);
+        assert_eq!(report.len(), 32);
+        assert_ne!(report[1] & 0x04, 0, "right trigger fits within 32 bytes");
+        assert_eq!(report[1] & 0x08, 0, "left trigger skipped when buffer is 32 bytes");
     }
 }
