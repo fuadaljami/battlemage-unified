@@ -142,6 +142,12 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         cause: "the title's 30-second watchdog ended the run because its main loop stood still (usually pipelines compiling for the first time, or a slow disk)",
         what_helps: "start again: the pipelines compiled so far are kept. LARP_STACKS_AT_KILL=1 shows what stood still; LARP_TITLE_WATCHDOG=0 tells the watchdog to quit",
     },
+    KnownEnd {
+        rvas: &[0x4da6315],
+        match_regs: None,
+        cause: "a texture-request list in TLS is zeroed, observed after a failed dstorage chunk inflate",
+        what_helps: "check play.log for a preceding `dstorage: request failed` warning; if the warning shows a corrupt or truncated stream, verify the game's .rpf files from your backup",
+    },
 ];
 
 /// What is known of an end at `rva` in the image named `image` (the name

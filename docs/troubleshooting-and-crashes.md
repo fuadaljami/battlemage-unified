@@ -139,6 +139,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **To see what stalled:** `set LARP_STACKS_AT_KILL=1` prints every thread's stack at the kill. **To ride out a stall:** `set LARP_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).
 - **Fix:** Simply relaunch — already-compiled pipeline blobs in `Larp\cache` are kept, so the next start picks up right where it left off.
 
+### `+0x4da6315` — Crashes With a Zeroed Texture-Request TLS List After a `dstorage` Failure
+- **Exact Cause:** The title hit a zeroed texture-request list in thread-local storage, observed after a `dstorage` chunk inflate failed.
+- **Fix:** Check `play.log` for a preceding `dstorage: request failed` warning. If the warning reports a corrupt or truncated stream, re-verify and re-copy the affected `.rpf` game files from your backup.
+
 ---
 
 ## 4. Visual, Audio & Input Quirks

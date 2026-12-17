@@ -59,14 +59,20 @@ pub fn log_crash(text: &str) {
 }
 
 fn append_to_log(text: &str) {
-    use std::io::Write;
     let Some(file) = LOG.get() else { return };
+    append_to_file(file, text);
+}
+
+fn append_to_file(file: &std::path::Path, text: &str) {
+    use std::io::Write;
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
-    if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+    let entry = format!("unix time {now}, process {}\n{text}\n", std::process::id());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        let _ = f.write_all(entry.as_bytes());
     }
 }
 
@@ -1240,5 +1246,39 @@ mod clwb_loop_tests {
         assert!(unsafe { emulate_amd_only(&mut ptrs) });
         assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
         assert_eq!(ctx.0.Rax, 0);
+    }
+
+    #[test]
+    fn concurrent_append_to_file_never_interleaves() {
+        let path = std::env::temp_dir().join(format!("larp-crash-log-test-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::thread::scope(|s| {
+            for id in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    for iter in 0..10 {
+                        append_to_file(
+                            path,
+                            &format!("thread-{id} line-1 iter-{iter}\nthread-{id} line-2 iter-{iter}\n"),
+                        );
+                    }
+                });
+            }
+        });
+        let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 8 * 10 * 4);
+        for chunk in lines.chunks_exact(4) {
+            assert!(chunk[0].starts_with("unix time "), "bad header: {:?}", chunk);
+            let prefix = chunk[1].split(' ').next().unwrap();
+            assert!(chunk[1].contains("line-1"), "interleaved: {:?}", chunk);
+            assert!(
+                chunk[2].starts_with(prefix) && chunk[2].contains("line-2"),
+                "interleaved: {:?}",
+                chunk
+            );
+            assert_eq!(chunk[3], "", "unexpected trailing line: {:?}", chunk);
+        }
     }
 }

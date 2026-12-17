@@ -1439,7 +1439,7 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let n = inflate(&source, &mut packed).map_err(|why| fail(request, INVALID_DATA, &why))?;
         packed.truncate(n);
         return Ok(Cow::Owned(packed));
     }
@@ -1453,42 +1453,46 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => inflate(source, out).map_err(|why| fail(request, INVALID_DATA, &why)),
     }
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
-fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, String> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
-fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, String> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
     }
     INFLATE.with_borrow_mut(|state| {
         state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
+        // `Inflate::decompress` cannot distinguish a valid empty stream or
+        // trailer-only step from an insufficient buffer when `avail_out == 0`,
+        // so pass a 1-byte scratch destination whenever `out_pos == out_len`
+        // and verify `written <= out_len` afterward.
         let out_len = out.len();
         let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
+            let dest = if out_pos < out_len {
+                &mut out[out_pos..]
+            } else {
+                &mut scratch[..]
+            };
+            match state.decompress(&source[in_pos..], dest, zlib_rs::InflateFlush::NoFlush) {
                 Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
                 Ok(zlib_rs::Status::Ok) => {
                     let next_in = state.total_in() as usize;
                     let next_out = state.total_out() as usize;
+                    if next_out > out_len {
+                        break Ok(zlib_rs::Status::Ok);
+                    }
                     if next_in == in_pos && next_out == out_pos {
                         break Ok(zlib_rs::Status::BufError);
                     }
@@ -1498,12 +1502,27 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
                 other => break other,
             }
         };
+        let final_in = state.total_in() as usize;
         let written = state.total_out() as usize;
         match status {
             Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
+            Ok(zlib_rs::Status::StreamEnd) => Err(format!(
+                "zlib: output overflow (in {final_in}/{}, out {written}/{out_len})",
+                source.len()
+            )),
             other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
+                tracing::debug!(
+                    ?other,
+                    in_pos = final_in,
+                    source_len = source.len(),
+                    written,
+                    out_len,
+                    "dstorage: zlib stream"
+                );
+                Err(format!(
+                    "zlib: {other:?} (in {final_in}/{}, out {written}/{out_len})",
+                    source.len()
+                ))
             }
         }
     })
@@ -2517,5 +2536,118 @@ mod queue_tests {
 
         assert_eq!(release::<File>(file), 0);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    fn zlib_compress_with_sync_flush_before_finish(data: &[u8]) -> Vec<u8> {
+        let mut deflater = zlib_rs::Deflate::new(6, true, 15);
+        let mut out = vec![0u8; data.len() + 64];
+        let mut in_pos = 0;
+        let mut out_pos = 0;
+        loop {
+            let status = deflater
+                .compress(
+                    &data[in_pos..],
+                    &mut out[out_pos..],
+                    zlib_rs::DeflateFlush::SyncFlush,
+                )
+                .unwrap();
+            in_pos = deflater.total_in() as usize;
+            out_pos = deflater.total_out() as usize;
+            if in_pos == data.len() && status == zlib_rs::Status::Ok {
+                break;
+            }
+        }
+        loop {
+            let status = deflater
+                .compress(&[], &mut out[out_pos..], zlib_rs::DeflateFlush::Finish)
+                .unwrap();
+            out_pos = deflater.total_out() as usize;
+            if status == zlib_rs::Status::StreamEnd {
+                break;
+            }
+        }
+        out.truncate(out_pos);
+        out
+    }
+
+    fn zlib_compress(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; data.len() + 64];
+        let (written, status) =
+            zlib_rs::compress_slice(&mut out, data, zlib_rs::DeflateConfig::default());
+        assert_eq!(status, zlib_rs::ReturnCode::Ok);
+        written.to_vec()
+    }
+
+    #[test]
+    fn inflate_into_exact_fill_and_edge_cases() {
+        // 1. Standard exact-fill zlib stream.
+        let payload: Vec<u8> = (0..4096).map(|i| (i * 31 % 251) as u8).collect();
+        let compressed = zlib_compress(&payload);
+        let mut out = vec![0u8; payload.len()];
+        assert_eq!(inflate_into(&compressed, &mut out), Ok(payload.len()));
+        assert_eq!(out, payload);
+
+        // 2. Exact-fill zlib stream that fills `out` before the final trailer step
+        //    (SyncFlush after payload, then Finish).
+        let split_compressed = zlib_compress_with_sync_flush_before_finish(&payload);
+        let mut out_split = vec![0u8; payload.len()];
+        assert_eq!(
+            inflate_into(&split_compressed, &mut out_split),
+            Ok(payload.len())
+        );
+        assert_eq!(out_split, payload);
+
+        // 3. Empty zlib stream (`out_len == 0`).
+        let empty_compressed = zlib_compress(&[]);
+        let mut empty_out = [];
+        assert_eq!(inflate_into(&empty_compressed, &mut empty_out), Ok(0));
+
+        // 4. Short valid stream (`written < out_len`).
+        let mut short_out = vec![0u8; payload.len() + 128];
+        assert_eq!(
+            inflate_into(&compressed, &mut short_out),
+            Ok(payload.len())
+        );
+        assert_eq!(&short_out[..payload.len()], &payload[..]);
+
+        // 5. Overflowing stream (`written > out_len` -> `INVALID_DATA`).
+        let mut small_out = vec![0u8; payload.len() - 1];
+        assert!(inflate_into(&compressed, &mut small_out).is_err());
+
+        // 6. Corrupt stream (`INVALID_DATA`).
+        let mut corrupt = compressed.clone();
+        corrupt[10] ^= 0xff;
+        let mut corrupt_out = vec![0u8; payload.len()];
+        let err = inflate_into(&corrupt, &mut corrupt_out).unwrap_err();
+        assert!(err.starts_with("zlib: "), "unexpected error: {err}");
+
+        // 7. Direct `zlib_rs` behavior check when `avail_out == 0` on the 4-byte trailer step:
+        //    passing `&mut []` vs `&mut [0u8; 1]`.
+        let mut raw = zlib_rs::Inflate::new(true, 15);
+        let mut raw_out = vec![0u8; payload.len()];
+        let split_at = compressed.len() - 4;
+        let s1 = raw
+            .decompress(&compressed[..split_at], &mut raw_out, zlib_rs::InflateFlush::NoFlush)
+            .unwrap();
+        assert_eq!(s1, zlib_rs::Status::Ok);
+        assert_eq!(raw.total_out() as usize, payload.len());
+        let mut raw_empty_out = zlib_rs::Inflate::new(true, 15);
+        let mut raw_out2 = vec![0u8; payload.len()];
+        assert_eq!(
+            raw_empty_out
+                .decompress(&compressed[..split_at], &mut raw_out2, zlib_rs::InflateFlush::NoFlush)
+                .unwrap(),
+            zlib_rs::Status::Ok
+        );
+        let s2_empty = raw_empty_out
+            .decompress(&compressed[split_at..], &mut [], zlib_rs::InflateFlush::NoFlush)
+            .unwrap();
+        assert_eq!(s2_empty, zlib_rs::Status::StreamEnd);
+
+        let mut scratch = [0u8; 1];
+        let s2_scratch = raw
+            .decompress(&compressed[split_at..], &mut scratch, zlib_rs::InflateFlush::NoFlush)
+            .unwrap();
+        assert_eq!(s2_scratch, zlib_rs::Status::StreamEnd);
     }
 }
