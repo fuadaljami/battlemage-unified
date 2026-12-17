@@ -903,6 +903,70 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ResolvedScalars {
+    lmb_melee: bool,
+    ads_sensitivity: f32,
+    walk_scale: f32,
+    flight_mouse: bool,
+    stick_drag_range: f32,
+}
+
+fn parse_ini_bool(v: &str) -> bool {
+    v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+}
+
+fn resolve_scalars_from(
+    entries: &HashMap<String, String>,
+    env_var: impl Fn(&str) -> Option<String>,
+) -> ResolvedScalars {
+    let env_f32 = |name: &str| {
+        env_var(name)
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+    };
+    let lmb_melee = entries
+        .get("lmb_melee")
+        .map(|v| parse_ini_bool(v))
+        .unwrap_or_else(|| env_var("LARP_LMB_MELEE").is_some_and(|v| parse_ini_bool(v.trim())));
+    let ads_sensitivity = entries
+        .get("ads_sensitivity")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .or_else(|| env_f32("LARP_ADS_SENS"))
+        .unwrap_or(1.0)
+        .clamp(0.1, 2.0);
+    let walk_scale = entries
+        .get("walk_scale")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .or_else(|| env_f32("LARP_WALK_SCALE"))
+        .unwrap_or(DEFAULT_WALK_SCALE)
+        .clamp(0.1, 0.95);
+    let flight_mouse = entries
+        .get("flight_mouse")
+        .map(|v| parse_ini_bool(v))
+        .unwrap_or_else(|| env_var("LARP_FLIGHT_MOUSE").is_some_and(|v| parse_ini_bool(v.trim())));
+    let stick_drag_range = entries
+        .get("stick_drag_range")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
+        .unwrap_or(DEFAULT_DRAG_RANGE)
+        .clamp(50.0, 5000.0);
+    ResolvedScalars {
+        lmb_melee,
+        ads_sensitivity,
+        walk_scale,
+        flight_mouse,
+        stick_drag_range,
+    }
+}
+
+fn resolve_scalars(entries: &HashMap<String, String>) -> ResolvedScalars {
+    resolve_scalars_from(entries, |name| std::env::var(name).ok())
+}
+
 struct LiveStore {
     path: PathBuf,
     raw_text: String,
@@ -915,6 +979,7 @@ struct LiveStore {
     keyboard_driving: bool,
     enabled: bool,
     profile: Profile,
+    scalars: ResolvedScalars,
 }
 
 /// The places a `controls.ini` is looked for, in order: `searched` (the
@@ -998,60 +1063,153 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
-    let key_for = |names: &[&str], default: u8| -> Vec<u8> {
-        for &name in names {
-            if let Some(raw) = custom.get(name) {
-                let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
-                    return Vec::new();
-                }
-                // A key named twice counts once.
-                let mut parsed = Vec::new();
-                for vk in trimmed.split(',').filter_map(|part| parse_vk(part.trim())) {
-                    if !parsed.contains(&vk) {
-                        parsed.push(vk);
-                    }
-                }
-                if !parsed.is_empty() {
-                    return parsed;
+    build_bindings_with_diagnostics(custom).0
+}
+
+#[cfg(test)]
+fn collect_binding_diagnostics(custom: &HashMap<String, String>) -> Vec<String> {
+    build_bindings_with_diagnostics(custom).1
+}
+
+fn record_rejected_tokens(key: &str, raw: &str, diagnostics: &mut Vec<String>) {
+    for part in raw.split(',') {
+        let token = part.trim();
+        if !token.is_empty() && parse_vk(token).is_none() {
+            diagnostics.push(format!("controls.ini: `{key}` rejected unknown key token `{token}`"));
+        }
+    }
+}
+
+fn record_shadowed(
+    custom: &HashMap<String, String>,
+    names: &[&str],
+    winner_idx: usize,
+    diagnostics: &mut Vec<String>,
+) {
+    let winner = names[winner_idx];
+    for &shadowed in &names[winner_idx + 1..] {
+        if custom.contains_key(shadowed) {
+            diagnostics.push(format!(
+                "controls.ini: `{shadowed}` is shadowed by `{winner}`"
+            ));
+        }
+    }
+}
+
+fn key_for_diag(
+    custom: &HashMap<String, String>,
+    names: &[&str],
+    default: u8,
+    diagnostics: &mut Vec<String>,
+) -> Vec<u8> {
+    for (idx, &name) in names.iter().enumerate() {
+        if let Some(raw) = custom.get(name) {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("unbound")
+            {
+                record_shadowed(custom, names, idx, diagnostics);
+                return Vec::new();
+            }
+            record_rejected_tokens(name, trimmed, diagnostics);
+            // A key named twice counts once.
+            let mut parsed = Vec::new();
+            for vk in trimmed.split(',').filter_map(|part| parse_vk(part.trim())) {
+                if !parsed.contains(&vk) {
+                    parsed.push(vk);
                 }
             }
+            if !parsed.is_empty() {
+                record_shadowed(custom, names, idx, diagnostics);
+                return parsed;
+            }
         }
-        vec![default]
-    };
+    }
+    vec![default]
+}
+
+fn single_key_diag(
+    custom: &HashMap<String, String>,
+    names: &[&str],
+    default: u8,
+    diagnostics: &mut Vec<String>,
+) -> u8 {
+    for (idx, &name) in names.iter().enumerate() {
+        if let Some(raw) = custom.get(name) {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("unbound")
+            {
+                record_shadowed(custom, names, idx, diagnostics);
+                return 0;
+            }
+            record_rejected_tokens(name, trimmed, diagnostics);
+            let mut valid_parts = trimmed
+                .split(',')
+                .map(str::trim)
+                .filter_map(|p| parse_vk(p).map(|vk| (p, vk)));
+            if let Some((_, vk)) = valid_parts.next() {
+                let trailing: Vec<&str> = valid_parts.map(|(p, _)| p).collect();
+                if !trailing.is_empty() {
+                    diagnostics.push(format!(
+                        "controls.ini: single-key `{name}` ignored trailing alternative(s): {}",
+                        trailing.join(", ")
+                    ));
+                }
+                record_shadowed(custom, names, idx, diagnostics);
+                return vk;
+            }
+        }
+    }
+    default
+}
+
+fn optional_keys_diag(
+    custom: &HashMap<String, String>,
+    names: &[&str],
+    diagnostics: &mut Vec<String>,
+) -> Vec<u8> {
+    key_for_diag(custom, names, 0, diagnostics)
+        .into_iter()
+        .filter(|&vk| vk != 0)
+        .collect()
+}
+
+fn build_bindings_with_diagnostics(custom: &HashMap<String, String>) -> (Bindings, Vec<String>) {
+    let mut diagnostics = Vec::new();
 
     // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
     // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
     // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
     let mut buttons: Vec<(u8, u32)> = Vec::new();
-    let mut push_bind = |names: &[&str], default: u8, bit: u32| {
-        for vk in key_for(names, default) {
+    let button_specs: &[(&[&str], u8, u32)] = &[
+        (&["menu", "start"], 0x1B, MENU),
+        (&["pause"], b'P', MENU),
+        (&["view", "back", "select"], b'V', VIEW),
+        (&["map"], b'M', MENU),
+        (&["a", "sprint"], 0x10, A),
+        (&["confirm"], 0x0D, A),
+        (&["x", "jump"], 0x20, X),
+        (&["b", "reload"], b'R', B),
+        (&["cancel"], 0x08, B),
+        (&["y", "enter_vehicle"], b'F', Y),
+        (&["interact"], b'E', RIGHT),
+        (&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER),
+        (&["rb", "cover"], b'Q', RIGHT_SHOULDER),
+        (&["ls", "crouch"], 0x11, LEFT_STICK),
+        (&["rs", "look_behind"], b'C', RIGHT_STICK),
+        (&["dpadup", "dpad_up"], 0x26, UP),
+        (&["dpaddown", "dpad_down"], 0x28, DOWN),
+        (&["dpadleft", "dpad_left"], 0x25, LEFT),
+        (&["dpadright", "dpad_right"], 0x27, RIGHT),
+    ];
+    for &(names, default, bit) in button_specs {
+        for vk in key_for_diag(custom, names, default, &mut diagnostics) {
             buttons.push((vk, bit));
         }
-    };
-    push_bind(&["menu", "start"], 0x1B, MENU);
-    push_bind(&["pause"], b'P', MENU);
-    push_bind(&["view", "back", "select"], b'V', VIEW);
-    push_bind(&["map"], b'M', MENU);
-    push_bind(&["a", "sprint"], 0x10, A);
-    push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump"], 0x20, X);
-    push_bind(&["b", "reload"], b'R', B);
-    push_bind(&["cancel"], 0x08, B);
-    push_bind(&["y", "enter_vehicle"], b'F', Y);
-    push_bind(&["interact"], b'E', RIGHT);
-    push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
-    push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-    push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
-    push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-    push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-    push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-    push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-    push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    }
     // `melee`: more keys for X beside jump's, none by default.
-    for vk in key_for(&["melee"], 0) {
+    for vk in key_for_diag(custom, &["melee"], 0, &mut diagnostics) {
         if vk != 0 {
             buttons.push((vk, X));
         }
@@ -1061,62 +1219,56 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     buttons.push((b'3', LEFT));
     buttons.push((b'4', RIGHT));
 
-    let single_key = |names: &[&str], default: u8| -> u8 {
-        for &name in names {
-            if let Some(raw) = custom.get(name) {
-                let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
-                    return 0;
-                }
-                if let Some(vk) = trimmed.split(',').find_map(|part| parse_vk(part.trim())) {
-                    return vk;
-                }
-            }
+    if let Some(raw_walk) = custom.get("walk") {
+        let trimmed = raw_walk.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("none")
+            && !trimmed.eq_ignore_ascii_case("unbound")
+        {
+            record_rejected_tokens("walk", trimmed, &mut diagnostics);
         }
-        default
-    };
-
-    // Keys that are unbound unless the file names them.
-    let optional_keys = |names: &[&str]| -> Vec<u8> {
-        key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
-    };
-
-    Bindings {
-        buttons,
-        focus_vks: key_for(&["focus"], 0x14),
-        left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-        right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: key_for(&["moveup", "move_up"], b'W'),
-        move_down: key_for(&["movedown", "move_down"], b'S'),
-        move_left: key_for(&["moveleft", "move_left"], b'A'),
-        move_right: key_for(&["moveright", "move_right"], b'D'),
-        handbrake_vk: single_key(&["handbrake"], 0x20),
-        right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
-        right_stick_up: key_for(&["rightstickup", "right_stick_up"], b'I'),
-        right_stick_down: key_for(&["rightstickdown", "right_stick_down"], b'K'),
-        right_stick_left: key_for(&["rightstickleft", "right_stick_left"], b'J'),
-        right_stick_right: key_for(&["rightstickright", "right_stick_right"], b'L'),
-        walk_vks: walk_keys(custom),
-        horn_vks: optional_keys(&["horn"]),
-        radio_vks: optional_keys(&["radio_wheel"]),
-        headlights_vks: optional_keys(&["headlights"]),
-        left_drag_vks: optional_keys(&["left_stick_drag"]),
-        right_drag_vks: optional_keys(&["right_stick_drag"]),
-        flight: FlightBinds {
-            throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
-            throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
-            yaw_left: optional_keys(&["flight_yaw_left", "flightyawleft"]),
-            yaw_right: optional_keys(&["flight_yaw_right", "flightyawright"]),
-            pitch_down: optional_keys(&["flight_pitch_down", "flightpitchdown"]),
-            pitch_up: optional_keys(&["flight_pitch_up", "flightpitchup"]),
-            roll_left: optional_keys(&["flight_roll_left", "flightrollleft"]),
-            roll_right: optional_keys(&["flight_roll_right", "flightrollright"]),
-            fire: optional_keys(&["flight_fire", "flightfire"]),
-            gear: optional_keys(&["flight_gear", "flightgear"]),
-        },
     }
+
+    let bindings = Bindings {
+        buttons,
+        focus_vks: key_for_diag(custom, &["focus"], 0x14, &mut diagnostics),
+        left_trigger_vk: single_key_diag(custom, &["lt", "aim_key"], b'Z', &mut diagnostics),
+        right_trigger_vk: single_key_diag(custom, &["rt", "shoot_key"], b'X', &mut diagnostics),
+        move_up: key_for_diag(custom, &["moveup", "move_up"], b'W', &mut diagnostics),
+        move_down: key_for_diag(custom, &["movedown", "move_down"], b'S', &mut diagnostics),
+        move_left: key_for_diag(custom, &["moveleft", "move_left"], b'A', &mut diagnostics),
+        move_right: key_for_diag(custom, &["moveright", "move_right"], b'D', &mut diagnostics),
+        handbrake_vk: single_key_diag(custom, &["handbrake"], 0x20, &mut diagnostics),
+        right_stick_mouse_vk: single_key_diag(
+            custom,
+            &["rightstickmouse", "right_stick_mouse"],
+            0x12,
+            &mut diagnostics,
+        ),
+        right_stick_up: key_for_diag(custom, &["rightstickup", "right_stick_up"], b'I', &mut diagnostics),
+        right_stick_down: key_for_diag(custom, &["rightstickdown", "right_stick_down"], b'K', &mut diagnostics),
+        right_stick_left: key_for_diag(custom, &["rightstickleft", "right_stick_left"], b'J', &mut diagnostics),
+        right_stick_right: key_for_diag(custom, &["rightstickright", "right_stick_right"], b'L', &mut diagnostics),
+        walk_vks: walk_keys(custom),
+        horn_vks: optional_keys_diag(custom, &["horn"], &mut diagnostics),
+        radio_vks: optional_keys_diag(custom, &["radio_wheel"], &mut diagnostics),
+        headlights_vks: optional_keys_diag(custom, &["headlights"], &mut diagnostics),
+        left_drag_vks: optional_keys_diag(custom, &["left_stick_drag"], &mut diagnostics),
+        right_drag_vks: optional_keys_diag(custom, &["right_stick_drag"], &mut diagnostics),
+        flight: FlightBinds {
+            throttle_up: optional_keys_diag(custom, &["flight_throttle_up", "flightthrottleup"], &mut diagnostics),
+            throttle_down: optional_keys_diag(custom, &["flight_throttle_down", "flightthrottledown"], &mut diagnostics),
+            yaw_left: optional_keys_diag(custom, &["flight_yaw_left", "flightyawleft"], &mut diagnostics),
+            yaw_right: optional_keys_diag(custom, &["flight_yaw_right", "flightyawright"], &mut diagnostics),
+            pitch_down: optional_keys_diag(custom, &["flight_pitch_down", "flightpitchdown"], &mut diagnostics),
+            pitch_up: optional_keys_diag(custom, &["flight_pitch_up", "flightpitchup"], &mut diagnostics),
+            roll_left: optional_keys_diag(custom, &["flight_roll_left", "flightrollleft"], &mut diagnostics),
+            roll_right: optional_keys_diag(custom, &["flight_roll_right", "flightrollright"], &mut diagnostics),
+            fire: optional_keys_diag(custom, &["flight_fire", "flightfire"], &mut diagnostics),
+            gear: optional_keys_diag(custom, &["flight_gear", "flightgear"], &mut diagnostics),
+        },
+    };
+    (bindings, diagnostics)
 }
 
 /// Updates `key = value` inside an INI text in place while preserving comments,
@@ -1176,6 +1328,11 @@ fn sync_atomics(s: &LiveStore) {
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
     crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
+    FLIGHT_MOUSE.store(s.scalars.flight_mouse, Ordering::Relaxed);
+    DRAG_RANGE_BITS.store(s.scalars.stick_drag_range.to_bits(), Ordering::Relaxed);
+    LMB_MELEE.store(s.scalars.lmb_melee, Ordering::Relaxed);
+    ADS_SENS_BITS.store(s.scalars.ads_sensitivity.to_bits(), Ordering::Relaxed);
+    WALK_SCALE_BITS.store(s.scalars.walk_scale.to_bits(), Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
 }
@@ -1275,54 +1432,19 @@ fn store() -> &'static Mutex<LiveStore> {
             raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
             on
         };
-        let env_f32 = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.trim().parse::<f32>().ok())
-                .filter(|v| v.is_finite())
-        };
-        let lmb_melee = custom
-            .get("lmb_melee")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
-        let ads_sens = custom
-            .get("ads_sensitivity")
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .or_else(|| env_f32("LARP_ADS_SENS"))
-            .unwrap_or(1.0)
-            .clamp(0.1, 2.0);
-        let walk_scale = custom
-            .get("walk_scale")
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .or_else(|| env_f32("LARP_WALK_SCALE"))
-            .unwrap_or(DEFAULT_WALK_SCALE)
-            .clamp(0.1, 0.95);
-        let flight_mouse = custom
-            .get("flight_mouse")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
-        let drag_range = custom
-            .get("stick_drag_range")
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
-            .unwrap_or(DEFAULT_DRAG_RANGE)
-            .clamp(50.0, 5000.0);
-        FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
-        DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
-        LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
-        ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
-        WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
+        let scalars = resolve_scalars(&custom);
 
-        let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+        let (bindings, diagnostics) = build_bindings_with_diagnostics(&custom);
+        for diag in diagnostics {
+            tracing::warn!("{diag}");
+        }
+        let bindings = Arc::new(bindings);
+        if scalars.lmb_melee || scalars.ads_sensitivity != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
-                lmb_melee,
-                ads_sensitivity = ads_sens,
+                lmb_melee = scalars.lmb_melee,
+                ads_sensitivity = scalars.ads_sensitivity,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
-                walk_scale,
+                walk_scale = scalars.walk_scale,
                 "mouse & keyboard extras on"
             );
         }
@@ -1331,9 +1453,9 @@ fn store() -> &'static Mutex<LiveStore> {
             tracing::info!(
                 left_stick_drag = ?names(&bindings.left_drag_vks),
                 right_stick_drag = ?names(&bindings.right_drag_vks),
-                stick_drag_range = drag_range,
+                stick_drag_range = scalars.stick_drag_range,
                 flight_keys = bindings.flight.any(),
-                flight_mouse,
+                flight_mouse = scalars.flight_mouse,
                 "mouse & keyboard: puzzle drag / pilot-seat flight keys"
             );
         }
@@ -1358,6 +1480,7 @@ fn store() -> &'static Mutex<LiveStore> {
             keyboard_driving,
             enabled,
             profile,
+            scalars,
         };
         sync_atomics(&live);
         Mutex::new(live)
@@ -1393,7 +1516,12 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     let (path, text) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
-        guard.bindings = Arc::new(build_bindings(&guard.entries));
+        let (bindings, diagnostics) = build_bindings_with_diagnostics(&guard.entries);
+        for diag in diagnostics {
+            tracing::warn!("{diag}");
+        }
+        guard.bindings = Arc::new(bindings);
+        guard.scalars = resolve_scalars(&guard.entries);
         sync_atomics(&guard);
         (guard.path.clone(), guard.raw_text.clone())
     };
@@ -2124,9 +2252,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::RightShoulder, then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2)),
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
-        // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        // The mouse buttons are the triggers first (`mnk_pad`), unless the
+        // trigger is explicitly bound to a mouse button (disabling fallback).
+        (C::LeftTrigger, trigger_prompt_keys(cfg.left_trigger_vk, VK_RBUTTON)),
+        (C::RightTrigger, trigger_prompt_keys(cfg.right_trigger_vk, VK_LBUTTON)),
         (C::LeftStickUp, cfg.move_up.clone()),
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
@@ -3421,23 +3550,25 @@ fn apply_driving_overrides(
     left_y: &mut f32,
 ) {
     let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
+        if bound_vk_held(keys, mb, vk) {
             1.0
         } else {
             0.0
         }
     };
+    let explicit_lmb_trigger = cfg.left_trigger_vk == 0x01 || cfg.right_trigger_vk == 0x01;
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
-    // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
-    // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
+    // strobing the LB wheel (unless LMB is explicitly bound to a trigger); in
+    // Cinematic Camera, RMB / LMB stay LT / RT so `SPEED 1 / 2 / 3 [RMB] [LMB]`
+    // prompts work directly alongside W / S.
     if cinematic {
         *left_trigger = (*left_trigger).max(held_f32(keys, mb, &cfg.move_down));
         *right_trigger = (*right_trigger).max(held_f32(keys, mb, &cfg.move_up));
     } else {
         *left_trigger = on(cfg.left_trigger_vk).max(held_f32(keys, mb, &cfg.move_down));
         *right_trigger = on(cfg.right_trigger_vk).max(held_f32(keys, mb, &cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        if !radial_wheel_active && !explicit_lmb_trigger && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
         // Lean only with the gameplay camera; in a non-gameplay one the move keys
@@ -3635,6 +3766,23 @@ fn wheel_press() -> i32 {
 /// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
 const WHEEL_BACKLOG: i32 = 8;
 
+/// Whether `vk` allows the hard LMB/RMB mouse fallback (`trigger_for_seat` &
+/// prompt candidate generation). Binding a trigger to any mouse button
+/// disables the hard mouse fallback so prompts and runtime stay in sync.
+fn trigger_uses_hard_mouse_fallback(vk: u8) -> bool {
+    !is_mouse_vk(vk)
+}
+
+fn trigger_prompt_keys(vk: u8, hard_vk: u8) -> Vec<u8> {
+    if !trigger_uses_hard_mouse_fallback(vk) {
+        vec![vk]
+    } else if vk != 0 && vk != hard_vk {
+        vec![hard_vk, vk]
+    } else {
+        vec![hard_vk]
+    }
+}
+
 /// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
 /// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
 /// mouse button frees the hard mouse button; in the pilot's seat, any key or
@@ -3651,7 +3799,10 @@ fn trigger_for_seat(
 ) -> f32 {
     if !(flying && flight.claims(vk)) && bound_vk_held(keys, mb, vk) {
         1.0
-    } else if !is_mouse_vk(vk) && !(flying && flight.claims(hard_vk)) && mb & hard_bit != 0 {
+    } else if trigger_uses_hard_mouse_fallback(vk)
+        && !(flying && flight.claims(hard_vk))
+        && mb & hard_bit != 0
+    {
         1.0
     } else {
         0.0
@@ -6227,5 +6378,297 @@ mod tests {
         discard_motion();
         assert!(!RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed));
         assert_eq!(*DRAG.lock().unwrap_or_else(|e| e.into_inner()), DragSticks::default());
+    }
+
+    #[test]
+    fn driving_triggers_prompts_and_seats_table_test() {
+        #[derive(Clone, Copy)]
+        enum Seat {
+            OnFoot,
+            Driving { cinematic: bool, radial_open: bool },
+            Flying,
+        }
+
+        struct Case {
+            name: &'static str,
+            rt: &'static str,
+            lt: &'static str,
+            seat: Seat,
+            keys: &'static [u8],
+            mb: u32,
+            want_lt: f32,
+            want_rt: f32,
+            want_rb: bool,
+            want_rt_first_prompt: u8,
+            want_lt_first_prompt: u8,
+        }
+
+        let cases = [
+            Case {
+                name: "rt=Mouse1 normal driving emits RT without RB double-output",
+                rt: "Mouse1",
+                lt: "Z",
+                seat: Seat::Driving { cinematic: false, radial_open: false },
+                keys: &[],
+                mb: MB_LEFT,
+                want_lt: 0.0,
+                want_rt: 1.0,
+                want_rb: false,
+                want_rt_first_prompt: 0x01,
+                want_lt_first_prompt: 0x02,
+            },
+            Case {
+                name: "lt=Mouse2 normal driving emits LT via bound_vk_held",
+                rt: "X",
+                lt: "Mouse2",
+                seat: Seat::Driving { cinematic: false, radial_open: false },
+                keys: &[],
+                mb: MB_RIGHT,
+                want_lt: 1.0,
+                want_rt: 0.0,
+                want_rb: false,
+                want_rt_first_prompt: 0x01,
+                want_lt_first_prompt: 0x02,
+            },
+            Case {
+                name: "rt=Mouse3 normal driving emits RT and LMB emits RB",
+                rt: "Mouse3",
+                lt: "Z",
+                seat: Seat::Driving { cinematic: false, radial_open: false },
+                keys: &[],
+                mb: MB_MIDDLE | MB_LEFT,
+                want_lt: 0.0,
+                want_rt: 1.0,
+                want_rb: true,
+                want_rt_first_prompt: 0x04,
+                want_lt_first_prompt: 0x02,
+            },
+            Case {
+                name: "rt=Mouse4 normal driving emits RT and prompt shows M4 first",
+                rt: "Mouse4",
+                lt: "Z",
+                seat: Seat::Driving { cinematic: false, radial_open: false },
+                keys: &[],
+                mb: MB_X1,
+                want_lt: 0.0,
+                want_rt: 1.0,
+                want_rb: false,
+                want_rt_first_prompt: 0x05,
+                want_lt_first_prompt: 0x02,
+            },
+            Case {
+                name: "lt=Mouse5 normal driving emits LT and prompt shows M5 first",
+                rt: "X",
+                lt: "Mouse5",
+                seat: Seat::Driving { cinematic: false, radial_open: false },
+                keys: &[],
+                mb: MB_X2,
+                want_lt: 1.0,
+                want_rt: 0.0,
+                want_rb: false,
+                want_rt_first_prompt: 0x01,
+                want_lt_first_prompt: 0x06,
+            },
+            Case {
+                name: "rt=X lt=Z normal driving with W/S gas/brake and radial open suppresses RB",
+                rt: "X",
+                lt: "Z",
+                seat: Seat::Driving { cinematic: false, radial_open: true },
+                keys: &[b'W'],
+                mb: MB_LEFT,
+                want_lt: 0.0,
+                want_rt: 1.0,
+                want_rb: false,
+                want_rt_first_prompt: 0x01,
+                want_lt_first_prompt: 0x02,
+            },
+            Case {
+                name: "rt=none normal driving LMB fires RB, RT stays 0",
+                rt: "none",
+                lt: "none",
+                seat: Seat::Driving { cinematic: false, radial_open: false },
+                keys: &[],
+                mb: MB_LEFT,
+                want_lt: 0.0,
+                want_rt: 0.0,
+                want_rb: true,
+                want_rt_first_prompt: 0x01,
+                want_lt_first_prompt: 0x02,
+            },
+            Case {
+                name: "rt=none cinematic driving LMB fires RT, not RB",
+                rt: "none",
+                lt: "none",
+                seat: Seat::Driving { cinematic: true, radial_open: false },
+                keys: &[],
+                mb: MB_LEFT,
+                want_lt: 0.0,
+                want_rt: 1.0,
+                want_rb: false,
+                want_rt_first_prompt: 0x01,
+                want_lt_first_prompt: 0x02,
+            },
+            Case {
+                name: "rt=Tab Alt+Tab chord filtered in normal driving",
+                rt: "Tab",
+                lt: "Z",
+                seat: Seat::Driving { cinematic: false, radial_open: false },
+                keys: &[0x12, 0x09],
+                mb: 0,
+                want_lt: 0.0,
+                want_rt: 0.0,
+                want_rb: false,
+                want_rt_first_prompt: 0x01,
+                want_lt_first_prompt: 0x02,
+            },
+            Case {
+                name: "on-foot rt=Mouse4 disables hard LMB fallback",
+                rt: "Mouse4",
+                lt: "Z",
+                seat: Seat::OnFoot,
+                keys: &[],
+                mb: MB_LEFT,
+                want_lt: 0.0,
+                want_rt: 0.0,
+                want_rb: false,
+                want_rt_first_prompt: 0x05,
+                want_lt_first_prompt: 0x02,
+            },
+            Case {
+                name: "flying pilot claim suppresses X and LMB from RT",
+                rt: "X",
+                lt: "Z",
+                seat: Seat::Flying,
+                keys: &[b'X'],
+                mb: MB_LEFT,
+                want_lt: 0.0,
+                want_rt: 0.0,
+                want_rb: false,
+                want_rt_first_prompt: 0x01,
+                want_lt_first_prompt: 0x02,
+            },
+        ];
+
+        for c in cases {
+            let mut map = preset_entries(Profile::Classic);
+            map.insert("rt".to_owned(), c.rt.to_owned());
+            map.insert("lt".to_owned(), c.lt.to_owned());
+            map.insert("flight_fire".to_owned(), "Mouse1".to_owned());
+            map.insert("flight_yaw_left".to_owned(), "X".to_owned());
+            let cfg = build_bindings(&map);
+
+            let key_vec: Vec<KeyState> = c.keys.iter().map(|&vk| ks(vk)).collect();
+            let flying = matches!(c.seat, Seat::Flying);
+            let mut buttons = 0u32;
+            let mut lt = trigger_for_seat(&key_vec, c.mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+            let mut rt = trigger_for_seat(&key_vec, c.mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+            let mut left_y = 0.0f32;
+
+            if let Seat::Driving { cinematic, radial_open } = c.seat {
+                apply_driving_overrides(
+                    &cfg,
+                    &key_vec,
+                    c.mb,
+                    radial_open,
+                    cinematic,
+                    &mut buttons,
+                    &mut lt,
+                    &mut rt,
+                    &mut left_y,
+                );
+            }
+
+            assert_eq!(lt, c.want_lt, "{}: lt", c.name);
+            assert_eq!(rt, c.want_rt, "{}: rt", c.name);
+            assert_eq!(buttons & RIGHT_SHOULDER != 0, c.want_rb, "{}: rb", c.name);
+
+            let prompts = bound_keys_of(&cfg);
+            let rt_first = prompts
+                .iter()
+                .find(|(ctrl, _)| *ctrl == larp_core::pad::PadControl::RightTrigger)
+                .and_then(|(_, vks)| vks.first().copied())
+                .unwrap_or(0);
+            let lt_first = prompts
+                .iter()
+                .find(|(ctrl, _)| *ctrl == larp_core::pad::PadControl::LeftTrigger)
+                .and_then(|(_, vks)| vks.first().copied())
+                .unwrap_or(0);
+            assert_eq!(rt_first, c.want_rt_first_prompt, "{}: rt prompt", c.name);
+            assert_eq!(lt_first, c.want_lt_first_prompt, "{}: lt prompt", c.name);
+        }
+    }
+
+    #[test]
+    fn f10_reset_scalars_match_fresh_reload_parity() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let custom_ini = "\
+            walk_scale = 0.85\n\
+            ads_sensitivity = 1.75\n\
+            lmb_melee = 1\n\
+            flight_mouse = 1\n\
+            stick_drag_range = 900\n";
+        let custom_entries = parse_ini_text(custom_ini);
+        let custom_scalars = resolve_scalars_from(&custom_entries, |_| None);
+        assert_eq!(custom_scalars.walk_scale, 0.85);
+        assert_eq!(custom_scalars.ads_sensitivity, 1.75);
+        assert!(custom_scalars.lmb_melee);
+        assert!(custom_scalars.flight_mouse);
+        assert_eq!(custom_scalars.stick_drag_range, 900.0);
+
+        // Simulate F10 reset text + LiveStore sync vs fresh reload of the same reset text.
+        let reset_text = default_controls_ini_text(true);
+        let reset_entries = parse_ini_text(&reset_text);
+        let reset_scalars = resolve_scalars_from(&reset_entries, |_| None);
+        let reloaded_scalars = resolve_scalars_from(&parse_ini_text(&reset_text), |_| None);
+        assert_eq!(reset_scalars, reloaded_scalars);
+
+        let dummy_live = LiveStore {
+            path: PathBuf::from("controls.ini"),
+            raw_text: reset_text,
+            entries: reset_entries.clone(),
+            bindings: Arc::new(build_bindings(&reset_entries)),
+            sens: 1.0,
+            invert_y: false,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::On,
+            keyboard_driving: true,
+            enabled: true,
+            profile: Profile::Classic,
+            scalars: reset_scalars,
+        };
+        let prev_init = STORE_INIT.load(Ordering::Acquire);
+        let prev_enabled = MNK_LIVE_ENABLED.load(Ordering::Relaxed);
+        sync_atomics(&dummy_live);
+
+        assert_eq!(f32::from_bits(WALK_SCALE_BITS.load(Ordering::Relaxed)), DEFAULT_WALK_SCALE);
+        assert_eq!(f32::from_bits(ADS_SENS_BITS.load(Ordering::Relaxed)), 1.0);
+        assert!(!LMB_MELEE.load(Ordering::Relaxed));
+        assert!(!FLIGHT_MOUSE.load(Ordering::Relaxed));
+        assert_eq!(f32::from_bits(DRAG_RANGE_BITS.load(Ordering::Relaxed)), DEFAULT_DRAG_RANGE);
+
+        STORE_INIT.store(prev_init, Ordering::Release);
+        MNK_LIVE_ENABLED.store(prev_enabled, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn parse_diagnostics_report_rejected_trailing_and_shadowed_while_preserving_unknown() {
+        let ini = "\
+            # comment\n\
+            unknown_custom_option = keep_me\n\
+            menu = Esc\n\
+            start = P\n\
+            rt = X, Mouse4\n\
+            a = Space, BogusKey, F13\n";
+        let entries = parse_ini_text(ini);
+        assert_eq!(entries.get("unknown_custom_option").map(String::as_str), Some("keep_me"));
+
+        let diags = collect_binding_diagnostics(&entries);
+        assert!(diags.iter().any(|d| d.contains("`start` is shadowed by `menu`")), "{diags:?}");
+        assert!(
+            diags.iter().any(|d| d.contains("single-key `rt` ignored trailing alternative(s): Mouse4")),
+            "{diags:?}"
+        );
+        assert!(diags.iter().any(|d| d.contains("`a` rejected unknown key token `BogusKey`")), "{diags:?}");
+        assert!(diags.iter().any(|d| d.contains("`a` rejected unknown key token `F13`")), "{diags:?}");
     }
 }

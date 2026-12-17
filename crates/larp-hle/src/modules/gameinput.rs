@@ -402,19 +402,31 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
-        if pad.pressed() {
-            note_input(LastInput::Pad);
-        }
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: first activity on a host pad");
-        }
+        observe_host_pad(slot, pad, LastInput::Pad, &HOST_PAD_USED);
     }
 
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
         if self.packet[slot].take().is_some() { ACTIVITY.gone(slot); }
+    }
+}
+
+/// Records host pad activity, last-input style, and first-use flag for either
+/// XInput or native PlayStation HID pads so `Pad` mode drops legacy KBM overlay
+/// equally for both.
+fn observe_host_pad(
+    slot: usize,
+    pad: &PadState,
+    last_input: LastInput,
+    used: &std::sync::atomic::AtomicBool,
+) {
+    ACTIVITY.observe(slot, pad, now());
+    if pad.pressed() {
+        note_input(last_input);
+        if !used.load(Ordering::Relaxed) {
+            used.store(true, Ordering::Relaxed);
+            tracing::debug!(slot, "input: first activity on a host pad");
+        }
     }
 }
 
@@ -1910,6 +1922,52 @@ mod host {
     pub(super) struct Host {
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
+        ps_assigned: [Option<u64>; PADS],
+        slot_cache: [Option<PadState>; PADS],
+    }
+
+    impl Host {
+        fn refresh_slots(&mut self) {
+            let mut xinput: [Option<PadState>; PADS] = [None; PADS];
+            for (slot, xinput_slot) in xinput.iter_mut().enumerate() {
+                if CONNECTED[slot].load(Ordering::Relaxed) {
+                    let mut state = XINPUT_STATE::default();
+                    let asked = Instant::now();
+                    // SAFETY: room for the state.
+                    let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+                    stats::get_state(asked.elapsed(), !failed);
+                    if !failed {
+                        let down = u32::from(state.Gamepad.wButtons)
+                            | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
+                            | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
+                        let pad = convert(&state.Gamepad);
+                        self.packets.read(slot, state.dwPacketNumber, down, &pad);
+                        *xinput_slot = Some(pad);
+                        continue;
+                    }
+                    CONNECTED[slot].store(false, Ordering::Relaxed);
+                    self.packets.gone(slot);
+                }
+            }
+
+            let mode = super::playstation::mode();
+            let resolved = super::playstation::slots(mode, xinput, &mut self.ps_assigned, || {
+                super::playstation::pads_into(&mut self.ps_cache);
+                self.ps_cache.clone()
+            });
+
+            for slot in 0..PADS {
+                if xinput[slot].is_some() {
+                    ps_slot(slot, u64::MAX);
+                } else if let (Some(ps_id), Some(ps_pad)) = (self.ps_assigned[slot], resolved[slot]) {
+                    ps_slot(slot, ps_id);
+                    observe_host_pad(slot, &ps_pad, LastInput::PlayStationPad, &HOST_PAD_USED);
+                } else {
+                    ps_slot(slot, u64::MAX);
+                }
+            }
+            self.slot_cache = resolved;
+        }
     }
 
     impl Source for Host {
@@ -1928,44 +1986,9 @@ mod host {
                 });
             });
             if slot == 0 {
-                if super::playstation::mode() == super::playstation::Mode::Off {
-                    self.ps_cache.clear();
-                } else {
-                    super::playstation::pads_into(&mut self.ps_cache);
-                }
+                self.refresh_slots();
             }
-            if CONNECTED[slot].load(Ordering::Relaxed) {
-                let mut state = XINPUT_STATE::default();
-                let asked = Instant::now();
-                // SAFETY: room for the state.
-                let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
-                stats::get_state(asked.elapsed(), !failed);
-                if !failed {
-                    ps_slot(slot, u64::MAX);
-                    let down = u32::from(state.Gamepad.wButtons)
-                        | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
-                        | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-                    let pad = convert(&state.Gamepad);
-                    self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                    return Some(pad);
-                }
-                CONNECTED[slot].store(false, Ordering::Relaxed);
-                self.packets.gone(slot);
-            }
-            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot)
-                .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
-                .count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
-                ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
-                if ps_pad.pressed() {
-                    note_input(LastInput::PlayStationPad);
-                }
-                return Some(ps_pad);
-            }
-            ps_slot(slot, u64::MAX);
-            None
+            self.slot_cache[slot]
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -2032,6 +2055,44 @@ mod host {
                 [b'A', b'B', b'Z']
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
+        }
+
+        #[test]
+        fn native_sony_hid_activity_sets_host_pad_used() {
+            let used = std::sync::atomic::AtomicBool::new(false);
+            let idle = PadState::default();
+            observe_host_pad(0, &idle, LastInput::PlayStationPad, &used);
+            assert!(!used.load(Ordering::Relaxed));
+
+            let active = PadState { buttons: A, ..Default::default() };
+            observe_host_pad(0, &active, LastInput::PlayStationPad, &used);
+            assert!(used.load(Ordering::Relaxed));
+        }
+
+        #[test]
+        fn sony_auto_deduplicates_virtual_xinput_and_both_keeps_mixed_pads() {
+            let xinput_pad = PadState { buttons: A, ..Default::default() };
+            let hid_pad = PadState { buttons: B, ..Default::default() };
+            let xinput = [Some(xinput_pad), None, None, None];
+
+            let mut assigned = [None; PADS];
+            let auto_resolved = super::playstation::slots(
+                super::playstation::Mode::Auto,
+                xinput,
+                &mut assigned,
+                || vec![(42, hid_pad)],
+            );
+            assert_eq!(auto_resolved, [Some(xinput_pad), None, None, None]);
+            assert_eq!(assigned, [None; PADS]);
+
+            let both_resolved = super::playstation::slots(
+                super::playstation::Mode::Both,
+                xinput,
+                &mut assigned,
+                || vec![(42, hid_pad)],
+            );
+            assert_eq!(both_resolved, [Some(xinput_pad), Some(hid_pad), None, None]);
+            assert_eq!(assigned, [None, Some(42), None, None]);
         }
     }
 

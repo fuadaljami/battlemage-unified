@@ -217,6 +217,32 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        0x60 => "Num0",
+        0x61 => "Num1",
+        0x62 => "Num2",
+        0x63 => "Num3",
+        0x64 => "Num4",
+        0x65 => "Num5",
+        0x66 => "Num6",
+        0x67 => "Num7",
+        0x68 => "Num8",
+        0x69 => "Num9",
+        0x6A => "Num*",
+        0x6B => "Num+",
+        0x6D => "Num-",
+        0x6E => "Num.",
+        0x6F => "Num/",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -1586,4 +1612,33 @@ mod tests {
         assert_eq!(exported.iter().map(|look| look.style).collect::<Vec<_>>(), [None, Some(Style::KeyCaps)]);
     }
 
+    #[test]
+    fn key_label_covers_numpad_and_oem_keys_and_preserves_glyph_fallback() {
+        for (vk, expected) in [
+            (0x60, "Num0"),
+            (0x69, "Num9"),
+            (0x6A, "Num*"),
+            (0x6B, "Num+"),
+            (0x6D, "Num-"),
+            (0x6E, "Num."),
+            (0x6F, "Num/"),
+            (0xBA, ";"),
+            (0xBB, "="),
+            (0xBC, ","),
+            (0xBD, "-"),
+            (0xBE, "."),
+            (0xBF, "/"),
+            (0xC0, "`"),
+            (0xDB, "["),
+            (0xDC, "\\"),
+            (0xDD, "]"),
+            (0xDE, "'"),
+        ] {
+            assert_eq!(super::key_label(vk), Some(expected), "vk {vk:#04x}");
+        }
+
+        // Missing glyph in the font still returns None so gamepad glyph fallback is preserved.
+        let empty_glyphs = HashMap::new();
+        assert!(super::label(&["Num*"], &empty_glyphs).is_none());
+    }
 }
