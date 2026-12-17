@@ -49,9 +49,9 @@ const RECORD: usize = 32;
 const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging, stall and crash diagnostics, and this switch
-/// itself.
-const RUNTIME_ONLY: [&str; 19] = [
+/// runtime knobs, logging, stall and crash diagnostics, UI/input/overlay/present
+/// menu settings, and this switch itself.
+const RUNTIME_ONLY: [&str; 37] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -71,6 +71,24 @@ const RUNTIME_ONLY: [&str; 19] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_DS_HAPTICS",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_MFG_UNLOCKER",
+    "LARP_FG_BACKEND",
+    "LARP_PERF_OVERLAY",
+    "LARP_NO_ADVISOR",
+    "LARP_STRETCH",
+    "LARP_DISPLAY_MODE",
+    "LARP_PANEL_CORNER",
+    "LARP_PANEL_OPACITY",
+    "LARP_PANEL_SMALL_DETAIL",
+    "LARP_PANEL_SCALE",
+    "LARP_PANEL_COLOR",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -1137,5 +1155,34 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn menu_choices_runtime_vars_do_not_affect_blobs() {
+        for var in [
+            "LARP_CONTROLS",
+            "LARP_PROMPTS",
+            "LARP_DS_TRIGGERS",
+            "LARP_DS_TRIGGER_STRENGTH",
+            "LARP_DS_LIGHTBAR",
+            "LARP_DS_HAPTICS",
+            "LARP_HAPTICS_GAIN_DB",
+            "LARP_MFG_UNLOCKER",
+            "LARP_FG_BACKEND",
+            "LARP_PERF_OVERLAY",
+            "LARP_NO_ADVISOR",
+            "LARP_STRETCH",
+            "LARP_DISPLAY_MODE",
+            "LARP_PANEL_CORNER",
+            "LARP_PANEL_OPACITY",
+            "LARP_PANEL_SMALL_DETAIL",
+            "LARP_PANEL_SCALE",
+            "LARP_PANEL_COLOR",
+        ] {
+            assert!(!affects_blobs(OsStr::new(var)), "{var} should not affect blobs");
+        }
+        assert!(affects_blobs(OsStr::new("LARP_SHADER_REPLACE")));
+        assert!(affects_blobs(OsStr::new("LARP_GAME_DIR")));
+        assert!(affects_blobs(OsStr::new("LARP_UNKNOWN_PIPELINE_KNOB")));
     }
 }
