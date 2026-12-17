@@ -592,6 +592,13 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
     let zero_b = build_for(0, false);
     assert_eq!(zero_a, zero_b);
 
+    let prior = larp_shader::emit::INTEL_BOUNDED_BIAS - 1;
+    assert_ne!(
+        build_for(prior, false),
+        build_for(prior | larp_shader::emit::INTEL_BOUNDED_BIAS, false),
+        "the bounded-bias pass must invalidate earlier Intel translations"
+    );
+
     let only_f16 = build_for(INTEL_EXACT_F16, false);
     assert_ne!(zero_a, only_f16, "setting bit 32 must change shader_cache build key");
 

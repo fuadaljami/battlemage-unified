@@ -124,7 +124,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
+    INTEL_BOUNDED_BIAS, INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
     INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE,
     INTEL_RAY_ORDERED, INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_amd_windows,

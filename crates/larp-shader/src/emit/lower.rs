@@ -2556,6 +2556,12 @@ pub const INTEL_RAW_LOAD_FUSE: u32 = 1024;
 /// `f16_bits` lowering on Windows Intel, hard-clamped by `intel && !wine && host_native_f16()`
 /// (RTZ continues to use [`INTEL_EXACT_F16`]'s `f16_bits_rtz_split`).
 pub const INTEL_NATIVE_F16: u32 = 2048;
+/// Prove non-wrapping raw view offsets before RAW_FUSE on native Windows Intel.
+pub const INTEL_BOUNDED_BIAS: u32 = 4096;
+
+fn bounded_bias_for(intel: bool, wine: bool, wave32: bool) -> bool {
+    cfg!(windows) && intel && !wine && wave32
+}
 
 /// Effective unsplit-wave compute LDS TGSM fence mode derived from [`intel_forms`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2703,6 +2709,9 @@ pub fn intel_forms() -> u32 {
     }
     if native_f16_for(intel, wine, native16_cap) {
         forms |= INTEL_NATIVE_F16;
+    }
+    if bounded_bias_for(intel, wine, host_uses_wave32()) {
+        forms |= INTEL_BOUNDED_BIAS;
     }
     normalize_intel_forms(forms)
 }
@@ -18480,6 +18489,16 @@ mod intel_form_tests {
         native_f16, native_f16_for, normalize_intel_forms, parse_lds_wave_fence, perm_ubfe,
         raw_load_fuse, ray_ordered, scalar_load_fuse, wave64_ballot_cache,
     };
+
+    #[test]
+    fn bounded_bias_requires_native_windows_intel_wave32() {
+        use super::bounded_bias_for;
+        assert_eq!(bounded_bias_for(true, false, true), cfg!(windows));
+        assert!(!bounded_bias_for(false, false, true));
+        assert!(!bounded_bias_for(false, false, false));
+        assert!(!bounded_bias_for(true, true, true));
+        assert!(!bounded_bias_for(true, false, false));
+    }
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
     /// decides on any host.

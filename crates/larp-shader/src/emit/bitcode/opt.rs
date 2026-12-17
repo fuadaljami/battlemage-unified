@@ -75,6 +75,23 @@ pub const ALL: u32 = MODULE | FIRST;
 /// Intentionally excluded from [`MODULE`] and [`ALL`] so non-Intel hosts and
 /// default `shader_opt()` (`127`) have 0-byte DXIL and cache-key delta.
 pub const RAW_FUSE: u32 = 1024;
+/// Only requested with RAW_FUSE by the native Intel form. Outside MODULE and ALL.
+pub const BOUNDED_BIAS: u32 = 4096;
+
+/// A scalar load's guarded byte address, with the proof specific to its raw SRV.
+struct BiasProof {
+    clamp: u32,
+    sum: V,
+    bias: V,
+    max: u32,
+    delta: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct HeapLimits {
+    title: u32,
+    heap: u32,
+}
 
 /// Maximum same-block instruction distance from an anchor `rawBufferLoad` to
 /// any load fused into it, keeping fused multi-dword live ranges short to avoid
@@ -513,7 +530,11 @@ impl Module {
         }
         if passes & RAW_FUSE != 0 {
             let effects = effects.as_deref().expect("effects computed");
-            if self.fuse_raw_loads(effects) {
+            let limits = (passes & BOUNDED_BIAS != 0).then(|| HeapLimits {
+                title: crate::emit::view_title_limit(),
+                heap: crate::emit::view_heap_limit(),
+            });
+            if self.fuse_raw_loads(effects, limits) {
                 dead_clean = false;
             }
         }
@@ -2536,11 +2557,186 @@ impl Module {
         (Some(v), delta)
     }
 
+    fn defining_op(&self, v: V) -> Option<&Op> {
+        let V::Inst(id) = v else { return None };
+        Some(&self.insts[id as usize].op)
+    }
+
+    fn dx_args(&self, v: V, name: &str, opcode: u64) -> Option<&[V]> {
+        let Op::Call(f, args) = self.defining_op(v)? else {
+            return None;
+        };
+        let (&op, rest) = args.split_first()?;
+        (self.funcs[*f as usize].name == name && self.int_k(op) == Some((32, opcode))).then_some(rest)
+    }
+
+    fn aggregate_is(&self, v: V, expected: &[u32]) -> bool {
+        let V::Const(id) = v else { return false };
+        let Const::Aggregate(fields) = &self.consts[id as usize].1 else {
+            return false;
+        };
+        fields.len() == expected.len()
+            && fields
+                .iter()
+                .zip(expected)
+                .all(|(&id, &word)| self.int_k(V::Const(id)).is_some_and(|(_, k)| k == u64::from(word)))
+    }
+
+    fn raw_srv(&self, h: V) -> Option<V> {
+        let &[handle, props] = self.dx_args(h, "dx.op.annotateHandle", 216)? else {
+            return None;
+        };
+        self.aggregate_is(props, &[11, 0]).then_some(handle)
+    }
+
+    /// Exactly a dword read by root_srv_handle + load_table_slot/shift_at.
+    /// Never infer a range from an arbitrary high bit or an untyped heap load.
+    fn table_word_offset(&self, v: V, slot: u8) -> Option<V> {
+        let Op::Cast(Cast::Bitcast, x) = *self.defining_op(v)? else {
+            return None;
+        };
+        let Op::Extract(load, 0) = *self.defining_op(x)? else {
+            return None;
+        };
+        let &[h, off, elem, mask, align] = self.dx_args(load, "dx.op.rawBufferLoad.f32", 139)? else {
+            return None;
+        };
+        let &[bind, index, _] = self.dx_args(self.raw_srv(h)?, "dx.op.createHandleFromBinding", 217)? else {
+            return None;
+        };
+        let slot = u32::from(slot);
+        (self.aggregate_is(bind, &[slot, slot, ROOT_CBV_SPACE, 0])
+            && self.int_k(index) == Some((32, u64::from(slot)))
+            && self.is_undef(elem)
+            && self.int_k(mask) == Some((8, 1))
+            && self.int_k(align) == Some((32, 4)))
+        .then_some(self.strip_noop_umin(off))
+    }
+
+    fn capped_at(&self, v: V, cap: u32) -> Option<V> {
+        let Op::Call(f, args) = self.defining_op(v)? else {
+            return None;
+        };
+        let (inner, limit) = self.match_umin_const(*f, args)?;
+        (limit == cap).then_some(inner)
+    }
+
+    /// Match listed_shift and the corresponding raw heap handle together. Only
+    /// raw_window's 0/4/8/12 can describe a raw SRV. SHIFT_STRUCTURE (0x80)
+    /// belongs exclusively to RTAS descriptors, never to a raw view. The fed
+    /// arm must use the very same t252 word for its tag, slot and byte offset.
+    fn raw_bias_max(&self, handle: V, bias: V, limits: HeapLimits) -> Option<u32> {
+        use crate::emit::shader::{CONSTANTS_REACH, SLOT_STRIDES_COUNT};
+        let &[index, sampler, _] = self.dx_args(self.raw_srv(handle)?, "dx.op.createHandleFromHeap", 218)? else {
+            return None;
+        };
+        if self.int_k(sampler) != Some((1, 0))
+            || limits.title == 0
+            || limits.title >= limits.heap
+            || limits.heap >= SLOT_STRIDES_COUNT
+        {
+            return None;
+        }
+        let slot = self.capped_at(index, limits.heap)?;
+        let (word, shift, max) = match *self.defining_op(bias)? {
+            Op::Select(tag, fed, shift) => {
+                let Op::Select(test, heap, word) = *self.defining_op(slot)? else {
+                    return None;
+                };
+                let Op::Cmp(pred::NE, flag, zero) = *self.defining_op(tag)? else {
+                    return None;
+                };
+                let Op::Bin(Bin::LShr, a, top) = *self.defining_op(flag)? else {
+                    return None;
+                };
+                let Op::Bin(Bin::Shl, b, four) = *self.defining_op(fed)? else {
+                    return None;
+                };
+                if test != tag
+                    || a != word
+                    || b != word
+                    || self.int_k(top) != Some((32, 31))
+                    || self.int_k(zero) != Some((32, 0))
+                    || self.int_k(four) != Some((32, 4))
+                    || self.int_k(heap) != Some((32, u64::from(limits.title + 1)))
+                    || limits.title + 1 >= limits.heap
+                {
+                    return None;
+                }
+                let table_byte = self.table_word_offset(word, SLOT_TABLES)?;
+                if self.known_zero_bits(table_byte, 8) & 3 != 3 {
+                    return None;
+                }
+                // HostHeap::heap_view checks each fed range against CONSTANTS_REACH.
+                (word, shift, u32::try_from(CONSTANTS_REACH).ok()?)
+            }
+            Op::Cast(Cast::Bitcast, _) => {
+                // Direct heap_slot(ResourceHeap): index capped at the title's null slot.
+                let addr = self.capped_at(slot, limits.title)?;
+                let Op::Bin(Bin::LShr, _, five) = *self.defining_op(addr)? else {
+                    return None;
+                };
+                if self.int_k(five) != Some((32, 5)) {
+                    return None;
+                }
+                (slot, bias, 12)
+            }
+            _ => return None,
+        };
+        let byte = self.table_word_offset(shift, SLOT_SHIFTS)?;
+        let Op::Bin(Bin::Shl, idx, two) = *self.defining_op(byte)? else {
+            return None;
+        };
+        (self.int_k(two) == Some((32, 2)) && self.capped_at(idx, SLOT_STRIDES_COUNT - 1)? == word).then_some(max)
+    }
+
+    fn bounded_bias(&self, handle: V, offset: V, limits: HeapLimits) -> Option<BiasProof> {
+        const LIMIT: u32 = 0x7fff_ffc0;
+        let V::Inst(clamp) = offset else { return None };
+        let &[sel, limit] = self.dx_args(offset, "dx.op.binary.i32", 40)? else {
+            return None;
+        };
+        if self.int_k(limit) != Some((32, u64::from(LIMIT))) {
+            return None;
+        }
+        let Op::Select(carry, base, sum) = *self.defining_op(sel)? else {
+            return None;
+        };
+        let Op::Cmp(pred::IULT, lhs, rhs) = *self.defining_op(carry)? else {
+            return None;
+        };
+        let Op::Bin(Bin::Add, a, b) = *self.defining_op(sum)? else {
+            return None;
+        };
+        if lhs != sum || (rhs != a && rhs != b) || (base != a && base != b) {
+            return None;
+        }
+        let bias = if a == base { b } else { a };
+        let max = self.raw_bias_max(handle, bias, limits)?;
+        let end = u64::from(self.known_u32_max(base, 8)?) + u64::from(max);
+        if end > u64::from(u32::MAX) {
+            return None;
+        }
+        // Only constant dword deltas below an inactive clamp can widen.
+        // Bounded dynamic bases keep the clamp and lose only the carry check.
+        let delta = match self.int_k(base) {
+            Some((32, k)) if k % 4 == 0 && end <= u64::from(LIMIT) => Some(k as u32),
+            _ => None,
+        };
+        Some(BiasProof {
+            clamp,
+            sum,
+            bias,
+            max,
+            delta,
+        })
+    }
+
     /// [`RAW_FUSE`]: fuses consecutive same-block `dx.op.rawBufferLoad.{f32,i32}` calls
     /// on the same handle and base into wider 2..=4 dword `align = 4` loads when
     /// contiguous, proven non-wrapping in `u32`, free of intervening `Effect::Writes`,
     /// within [`RAW_FUSE_MAX_WINDOW`] instructions, and without residency status reads.
-    fn fuse_raw_loads(&mut self, effects: &[Effect]) -> bool {
+    fn fuse_raw_loads(&mut self, effects: &[Effect], limits: Option<HeapLimits>) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -2591,7 +2787,7 @@ impl Module {
                 cand_count += 1;
             }
         }
-        if cand_count < 2 {
+        if cand_count < 2 && limits.is_none() {
             return false;
         }
 
@@ -2626,6 +2822,9 @@ impl Module {
             }
         }
 
+        // A range holds only for this raw SRV and its own shift. Don't teach
+        // known_u32_max a global bound on all uses of the t253 word.
+        let mut proofs = FxHashMap::default();
         let mut eligible_count = 0usize;
         for id in 0..n_insts {
             if cand_width[id] != 0 {
@@ -2633,11 +2832,23 @@ impl Module {
                     cand_width[id] = 0;
                 } else {
                     eligible_count += 1;
+                    if let Some(limits) = limits
+                        && cand_width[id] == 1
+                        && let Op::Call(_, args) = &self.insts[id].op
+                        && let Some(proof) = self.bounded_bias(args[1], args[2], limits)
+                    {
+                        proofs.insert(id as u32, proof);
+                    }
                 }
             }
         }
+        // Rewrite after matching: multiple reads can share the same UMin.
+        for proof in proofs.values() {
+            let Op::Call(_, args) = &mut self.insts[proof.clamp as usize].op else { unreachable!() };
+            args[1] = proof.sum;
+        }
         if eligible_count < 2 {
-            return false;
+            return !proofs.is_empty();
         }
 
         // 2. Dominator-tree Euler tour + instruction def positions for O(1) dominance checks.
@@ -2721,7 +2932,11 @@ impl Module {
                 let (func, handle, base) = bucket_keys[bi];
                 let base_max = match base {
                     None => None,
-                    Some(bv) => match module.known_u32_max(bv, 8) {
+                    Some(bv) => match proofs.get(&cands[0].inst)
+                        .filter(|proof| proof.delta.is_some() && proof.bias == bv)
+                        .map(|proof| proof.max)
+                        .or_else(|| module.known_u32_max(bv, 8))
+                    {
                         Some(m) => Some(m),
                         None => continue, // Dynamic base unproven: cannot prove no u32 wrap.
                     },
@@ -2895,8 +3110,12 @@ impl Module {
                     continue;
                 };
                 let (func, handle, raw_off) = (*func, args[1], args[2]);
-                let (base, offset) = self.decompose_raw_offset(raw_off);
-                let reuse_off = self.strip_noop_umin(raw_off);
+                // Raw SRV bounds apply per dword (ld_raw). The coverage mask
+                // above requires exactly the original dwords, even at a short tail.
+                let ((base, offset), reuse_off) = match proofs.get(&id) {
+                    Some(BiasProof { bias, delta: Some(k), .. }) => ((Some(*bias), *k), raw_off),
+                    _ => (self.decompose_raw_offset(raw_off), self.strip_noop_umin(raw_off)),
+                };
                 let key = (func, handle, base);
                 let bi = match bucket_map.get(&key) {
                     Some(&idx) => idx,
@@ -2989,7 +3208,7 @@ impl Module {
         }
 
         if replace_map.is_empty() {
-            return false;
+            return !proofs.is_empty();
         }
 
         // 4. Rewrite all `extractvalue` uses of replaced loads to the fused load's lane.
@@ -4992,6 +5211,149 @@ mod tests {
         fn sink_f32(&mut self, v: V) {
             let bits = self.m.cast(self.b, Cast::Bitcast, v, self.i32t);
             self.m.call(self.b, self.f_sink, vec![bits]);
+        }
+    }
+
+    use crate::emit::shader::Shader;
+
+    const LIMITS: HeapLimits = HeapLimits {
+        title: 606_782,
+        heap: 999_999,
+    };
+
+    fn capped(s: &mut Shader, x: V, cap: u32) -> V {
+        let cap = s.m.i32(cap);
+        s.op(s.entry, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[x, cap])
+    }
+
+    fn dword(s: &mut Shader, h: V, off: V) -> V {
+        let args = [h, off, s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4)];
+        let r = s.op(s.entry, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &args);
+        let f = s.m.extract(s.entry, r, 0);
+        s.m.cast(s.entry, Cast::Bitcast, f, s.t.i32)
+    }
+
+    // Build the real t252/t253 bindings without changing process-wide heap limits.
+    fn biased_view(mixed: bool) -> (Shader, V, V) {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let (zero, two, four, five, top) = (s.m.i32(0), s.m.i32(2), s.m.i32(4), s.m.i32(5), s.m.i32(31));
+        let root = s.root_srv_handle(if mixed { SLOT_TABLES } else { 0 });
+        let src = dword(&mut s, root, zero);
+        let (word, slot, fed) = if mixed {
+            let high = s.m.bin(b, Bin::LShr, src, top);
+            let tag = s.m.cmp(b, pred::NE, high, zero);
+            let heap = s.m.i32(LIMITS.title + 1);
+            let slot = s.m.select(b, tag, heap, src);
+            (src, slot, Some((tag, s.m.bin(b, Bin::Shl, src, four))))
+        } else {
+            let index = s.m.bin(b, Bin::LShr, src, five);
+            let slot = capped(&mut s, index, LIMITS.title);
+            (slot, slot, None)
+        };
+        let heap = capped(&mut s, slot, LIMITS.heap);
+        let h = s.heap_handle(b, heap, false, false, (11, 0));
+        let shifts = s.root_srv_handle(SLOT_SHIFTS);
+        let index = capped(&mut s, word, crate::emit::shader::SLOT_STRIDES_COUNT - 1);
+        let byte = s.m.bin(b, Bin::Shl, index, two);
+        let shift = dword(&mut s, shifts, byte);
+        let bias = fed.map_or(shift, |(tag, offset)| s.m.select(b, tag, offset, shift));
+        (s, h, bias)
+    }
+
+    fn guarded(s: &mut Shader, base: V, bias: V, compare_base: bool) -> V {
+        let sum = s.m.bin(s.entry, Bin::Add, base, bias);
+        let carry =
+            s.m.cmp(s.entry, pred::IULT, sum, if compare_base { base } else { bias });
+        s.m.select(s.entry, carry, base, sum)
+    }
+
+    fn shifted_reads(mixed: bool, count: u32) -> Module {
+        let (mut s, h, bias) = biased_view(mixed);
+        let b = s.entry;
+        let mut value = s.m.i32(0);
+        for i in 0..count {
+            let base = s.m.i32(112 + 4 * i);
+            let sel = guarded(&mut s, base, bias, i % 2 != 0);
+            let x = dword(&mut s, h, sel);
+            value = s.m.bin(b, Bin::Xor, value, x);
+        }
+        let ty = s.m.func_ty(s.t.void, vec![s.t.i32]);
+        s.m.ptr(ty);
+        let sink = s.m.function("test.sink", ty, Some(Attr::NoUnwind), false);
+        s.m.call(b, sink, vec![value]);
+        s.m.terminate(b, Term::Ret);
+        s.m
+    }
+
+    #[test]
+    fn bounded_table_and_raw_shifts_feed_raw_fuse() {
+        for mixed in [false, true] {
+            for count in 2..=4 {
+                let mut m = shifted_reads(mixed, count);
+                m.optimise(ALL & !DEAD);
+                assert!(m.fuse_raw_loads(&m.effects(), Some(LIMITS)));
+                m.optimise(DEAD);
+                let loads = raw_loads_in(&m, 0);
+                assert_eq!(loads.len(), 3); // original word, t253, fused data
+                assert_eq!(loads[2], ("dx.op.rawBufferLoad.f32".into(), (1 << count) - 1, 4));
+                assert!(!m.blocks[0].body.iter().any(|&id| matches!(m.insts[id as usize].op, Op::Cmp(pred::IULT, ..))));
+                m.write();
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_bias_rejects_unknowns_markers_and_overflow() {
+        let (mut s, h, bias) = biased_view(false);
+        let phi = s.m.phi(s.entry, s.t.i32);
+        let marker = s.m.i32(crate::emit::SHIFT_STRUCTURE);
+        let k = s.m.i32(112);
+        let overflow = s.m.i32(u32::MAX - 11);
+        let other = s.root_srv_handle(7);
+        let arbitrary = dword(&mut s, other, k);
+        for (base, shift) in [(k, marker), (k, phi), (k, arbitrary), (phi, bias), (overflow, bias)] {
+            let sel = guarded(&mut s, base, shift, false);
+            let off = capped(&mut s, sel, 0x7fff_ffc0);
+            assert!(s.m.bounded_bias(h, off, LIMITS).is_none());
+        }
+        let safe = s.m.i32(u32::MAX - 12);
+        let bounded = capped(&mut s, arbitrary, 1024);
+        for base in [safe, bounded] {
+            let sel = guarded(&mut s, base, bias, true);
+            let off = capped(&mut s, sel, 0x7fff_ffc0);
+            assert!(s.m.bounded_bias(h, off, LIMITS).unwrap().delta.is_none());
+            assert!(s.m.bounded_bias(other, off, LIMITS).is_none());
+        }
+    }
+
+    #[test]
+    fn mixed_bias_requires_the_same_table_word_and_an_inactive_clamp_to_widen() {
+        let (mut s, h, bias) = biased_view(true);
+        let Op::Select(tag, fed, shift) = *s.m.defining_op(bias).unwrap() else { unreachable!() };
+        let marker = s.m.i32(crate::emit::SHIFT_STRUCTURE);
+        let wrong_shift = s.m.select(s.entry, tag, fed, marker);
+        let wrong_fed = s.m.select(s.entry, tag, marker, shift);
+        for bad in [wrong_shift, wrong_fed, shift, fed] {
+            assert!(s.m.raw_bias_max(h, bad, LIMITS).is_none());
+        }
+        for (k, can_widen) in [(0xffc0, true), (0xffc4, false), (1, false)] {
+            let base = s.m.i32(k);
+            let sel = guarded(&mut s, base, bias, false);
+            let off = capped(&mut s, sel, 0x7fff_ffc0);
+            assert_eq!(s.m.bounded_bias(h, off, LIMITS).unwrap().delta.is_some(), can_widen);
+        }
+    }
+
+    #[test]
+    fn bounded_bias_gate_off_is_byte_identical() {
+        let mut reference = shifted_reads(true, 4);
+        reference.optimise(ALL);
+        for passes in [ALL | RAW_FUSE, ALL | BOUNDED_BIAS] {
+            let mut m = shifted_reads(true, 4);
+            m.optimise(passes);
+            assert_eq!(raw_loads_in(&m, 0).len(), 6);
+            assert_eq!(m.write(), reference.write());
         }
     }
 

@@ -856,6 +856,9 @@ impl Shader {
         if passes != 0 {
             if super::lower::raw_load_fuse() {
                 passes |= super::bitcode::opt::RAW_FUSE;
+                if super::intel_forms() & super::INTEL_BOUNDED_BIAS != 0 {
+                    passes |= super::bitcode::opt::BOUNDED_BIAS;
+                }
             }
             self.m.optimise(passes);
         }
