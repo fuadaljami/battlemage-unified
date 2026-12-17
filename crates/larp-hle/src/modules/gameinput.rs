@@ -411,6 +411,22 @@ impl Packets {
     }
 }
 
+fn observe_host_pad_into(
+    activity: &PadActivity,
+    slot: usize,
+    pad: &PadState,
+    now_us: u64,
+    used: &std::sync::atomic::AtomicBool,
+) -> bool {
+    activity.observe(slot, pad, now_us);
+    let pressed = pad.pressed();
+    if pressed && !used.load(Ordering::Relaxed) {
+        used.store(true, Ordering::Relaxed);
+        tracing::debug!(slot, "input: first activity on a host pad");
+    }
+    pressed
+}
+
 /// Records host pad activity, last-input style, and first-use flag for either
 /// XInput or native PlayStation HID pads so `Pad` mode drops legacy KBM overlay
 /// equally for both.
@@ -420,13 +436,8 @@ fn observe_host_pad(
     last_input: LastInput,
     used: &std::sync::atomic::AtomicBool,
 ) {
-    ACTIVITY.observe(slot, pad, now());
-    if pad.pressed() {
+    if observe_host_pad_into(&ACTIVITY, slot, pad, now(), used) {
         note_input(last_input);
-        if !used.load(Ordering::Relaxed) {
-            used.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: first activity on a host pad");
-        }
     }
 }
 
@@ -2059,13 +2070,14 @@ mod host {
 
         #[test]
         fn native_sony_hid_activity_sets_host_pad_used() {
+            let activity = PadActivity::new();
             let used = std::sync::atomic::AtomicBool::new(false);
             let idle = PadState::default();
-            observe_host_pad(0, &idle, LastInput::PlayStationPad, &used);
+            assert!(!observe_host_pad_into(&activity, 0, &idle, 1_000, &used));
             assert!(!used.load(Ordering::Relaxed));
 
             let active = PadState { buttons: A, ..Default::default() };
-            observe_host_pad(0, &active, LastInput::PlayStationPad, &used);
+            assert!(observe_host_pad_into(&activity, 0, &active, 2_000, &used));
             assert!(used.load(Ordering::Relaxed));
         }
 
