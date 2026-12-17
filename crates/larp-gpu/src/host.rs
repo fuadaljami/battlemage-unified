@@ -2383,6 +2383,8 @@ struct PresentsAhead {
     air: (u64, u64),
     /// `Present` calls, microseconds: summed, the longest.
     call: (u64, u64),
+    /// Wall pacing including hooks and result handling, summed and peak us.
+    pacing: (u64, u64),
     /// From `Present` returning to the flight landing, microseconds:
     /// landings, summed, the longest.
     land: (u64, u64, u64),
@@ -2395,15 +2397,23 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
 }
 
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
-/// finished, whose `Present` took `call`.
-fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
+/// finished. Flight age begins at raw return, before post-present pacing.
+fn present_ahead(
+    flown: u64,
+    air: u64,
+    raw_call: std::time::Duration,
+    returned: std::time::Instant,
+    pacing: std::time::Duration,
+) {
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
-    let us = call.as_micros() as u64;
+    let us = raw_call.as_micros() as u64;
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
-    p.flying.push_back((flown, std::time::Instant::now()));
+    let wall_us = pacing.as_micros() as u64;
+    p.pacing = (p.pacing.0 + wall_us, p.pacing.1.max(wall_us));
+    p.flying.push_back((flown, returned));
 }
 
 /// Submissions up to `last` have landed: the presents among them.
@@ -2430,18 +2440,22 @@ fn presents_ahead_line() {
     let n = p.presents as f64;
     tracing::debug!(
         "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
-         average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
+         average, {} at most; raw Present {:.2} ms on average, {:.1} ms the longest; wall pacing including hooks \
+         {:.2} ms on average, {:.1} ms the longest; from raw return \
          to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
         p.presents,
         p.air.0 as f64 / n,
         p.air.1,
         p.call.0 as f64 / n / 1000.0,
         p.call.1 as f64 / 1000.0,
+        p.pacing.0 as f64 / n / 1000.0,
+        p.pacing.1 as f64 / 1000.0,
         if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
         p.land.2 as f64 / 1000.0,
         p.land.0,
     );
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
+    p.pacing = (0, 0);
 }
 
 /// Whether the clock's thread for each host queue watches it
@@ -19550,21 +19564,36 @@ impl Host {
                 }
             }
             {
-                let _zone = larp_tracy::zone!("swap chain Present");
-                let called = std::time::Instant::now();
+                let _zone = larp_tracy::zone!("Present wall pacing");
+                let pacing_start = std::time::Instant::now();
                 if xess_fg {
+                    let _before = larp_tracy::zone!("XeFG before_present");
                     crate::xefg::before_present();
                 } else if streamline {
+                    let _before = larp_tracy::zone!("SL before_present");
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let flags = present_flags();
+                let (hr, returned, raw_call) = {
+                    let _raw = larp_tracy::zone!("swap chain Present");
+                    let start = std::time::Instant::now();
+                    let hr = p.swap_chain.Present(0, flags);
+                    let returned = std::time::Instant::now();
+                    (hr, returned, returned.duration_since(start))
+                };
+                {
+                    let _result = larp_tracy::zone!("Present result");
+                    presented(hr);
+                }
                 if xess_fg {
+                    let _after = larp_tracy::zone!("XeFG after_present");
                     crate::xefg::after_present();
                 } else if streamline {
+                    let _after = larp_tracy::zone!("SL after_present");
                     crate::slfg::after_present();
                 }
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, raw_call, returned, pacing_start.elapsed());
                 }
             }
             p.meter.frame(p.hwnd);
