@@ -925,6 +925,10 @@ pub(crate) fn report_cut_stats() {
     );
 }
 
+fn cut_units_after_failed_fresh_list(after_units: u32, eff: u32) -> u32 {
+    if eff > 0 && after_units >= eff { 0 } else { after_units }
+}
+
 /// Splits `list` onto a fresh host list, replaying draw state and handing over
 /// open queries and PIX scopes, then sets `list.cut_units` for the next
 /// recording (`after_units` plus any Intel replay preamble overhead).
@@ -941,6 +945,8 @@ fn cut_long_list(list: &mut List, after_units: u32) {
         ONCE.call_once(|| {
             tracing::warn!("command lists: no host list for cutting a long list (said once)");
         });
+        let eff = effective_cut_limit(list_cut(), crate::host::is_intel());
+        list.cut_units = cut_units_after_failed_fresh_list(after_units, eff);
         return;
     };
     let open = crate::query::hand_over(current);
@@ -5629,6 +5635,15 @@ mod list_cut_tests {
             decide_cut(166, immediate_state_units(ImmediateStateOp::Targets, true), 192, true),
             CutDecision::Cut { next_units: 10 }
         );
+    }
+
+    #[test]
+    fn failed_fresh_list_backs_off_cut_units_cleanly() {
+        let eff = effective_cut_limit(192, true);
+        let next = cut_units_after_failed_fresh_list(4, eff);
+        assert_eq!(next, 4);
+        assert!(matches!(decide_cut(next, 4, 192, true), CutDecision::Keep(8)));
+        assert_eq!(cut_units_after_failed_fresh_list(eff, eff), 0);
     }
 
     #[test]

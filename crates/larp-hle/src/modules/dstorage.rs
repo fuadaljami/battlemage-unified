@@ -1433,12 +1433,24 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+fn alloc_zeroed(size: usize) -> Result<Vec<u8>, HRESULT> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+    buf.resize(size, 0);
+    Ok(buf)
+}
+
+fn checked_read_offset(base: u64, done: usize) -> Result<u64, HRESULT> {
+    base.checked_add(done as u64).ok_or(E_INVALIDARG)
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = alloc_zeroed(request.intermediate_size as usize)
+            .map_err(|hr| fail(request, hr, "allocating intermediate buffer"))?;
         let n = inflate(&source, &mut packed).map_err(|why| fail(request, INVALID_DATA, &why))?;
         packed.truncate(n);
         return Ok(Cow::Owned(packed));
@@ -1561,7 +1573,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = alloc_zeroed(size)?;
     read_into(request, &mut bytes)?;
     Ok(Cow::Owned(bytes))
 }
@@ -1588,7 +1600,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        let offset = match checked_read_offset(request.offset, done) {
+            Ok(offset) => offset,
+            Err(hr) => break Err(hr),
+        };
+        match file.seek_read(&mut out[done..], offset) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
@@ -1829,6 +1845,14 @@ mod queue_tests {
         assert!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty());
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn read_offset_overflow_and_oom_allocation_fail_cleanly() {
+        assert_eq!(checked_read_offset(u64::MAX - 4, 4), Ok(u64::MAX));
+        assert_eq!(checked_read_offset(u64::MAX - 4, 5), Err(E_INVALIDARG));
+        assert_eq!(checked_read_offset(u64::MAX, 1), Err(E_INVALIDARG));
+        assert_eq!(alloc_zeroed(usize::MAX), Err(E_OUTOFMEMORY));
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {

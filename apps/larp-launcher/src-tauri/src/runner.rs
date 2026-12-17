@@ -408,10 +408,21 @@ impl GameRunner {
 
         #[cfg(windows)]
         let job = match JobHandle::create_kill_on_close() {
-            Ok(j) => {
-                let _ = j.assign_pid(pid);
-                Some(j)
-            }
+            Ok(j) => match j.assign_pid(pid) {
+                Ok(()) => Some(j),
+                Err(e) => {
+                    let _ = app.emit(
+                        EVENT_LOG,
+                        LogLinePayload {
+                            stream: "launcher".to_owned(),
+                            text: format!(
+                                "Warning: kill-on-close job object could not attach to pid {pid}: {e}"
+                            ),
+                        },
+                    );
+                    None
+                }
+            },
             Err(_) => None,
         };
 
@@ -605,10 +616,21 @@ impl GameRunner {
 
         #[cfg(windows)]
         let job = match JobHandle::create_kill_on_close() {
-            Ok(j) => {
-                let _ = j.assign_pid(pid);
-                Some(j)
-            }
+            Ok(j) => match j.assign_pid(pid) {
+                Ok(()) => Some(j),
+                Err(e) => {
+                    let _ = app.emit(
+                        EVENT_LOG,
+                        LogLinePayload {
+                            stream: "launcher".to_owned(),
+                            text: format!(
+                                "Warning: kill-on-close job object could not attach to pid {pid}: {e}"
+                            ),
+                        },
+                    );
+                    None
+                }
+            },
             Err(_) => None,
         };
 

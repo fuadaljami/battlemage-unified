@@ -1572,7 +1572,10 @@ mod env_tests {
         let mut offenders = Vec::new();
         for entry in std::fs::read_dir(&replace_dir).expect("read shaders/replace") {
             let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("hlsl") {
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if ext != "hlsl" && ext != "hlsli" {
                 continue;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");

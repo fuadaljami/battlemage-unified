@@ -556,12 +556,13 @@ fn flags_of(ctx_flags: u32, has_exposure: bool, has_reactive: bool) -> u32 {
     if ctx_flags & FFX_MV_JITTERED != 0 {
         flags |= FLAG_JITTERED_MV;
     }
-    if ctx_flags & FFX_HDR == 0 {
+    let is_hdr = ctx_flags & FFX_HDR != 0;
+    if !is_hdr {
         flags |= FLAG_LDR_INPUT_COLOR;
     }
     if has_exposure && (ctx_flags & FFX_AUTO_EXPOSURE == 0) {
         flags |= FLAG_EXPOSURE_SCALE_TEXTURE;
-    } else {
+    } else if is_hdr {
         flags |= FLAG_ENABLE_AUTOEXPOSURE;
     }
     if has_reactive {
@@ -1524,7 +1525,14 @@ mod tests {
         );
 
         let ldr_auto = flags_of(FFX_DISPLAY_RESOLUTION_MV | FFX_AUTO_EXPOSURE, true, false);
-        assert_eq!(ldr_auto, FLAG_HIGH_RES_MV | FLAG_LDR_INPUT_COLOR | FLAG_ENABLE_AUTOEXPOSURE);
+        assert_eq!(ldr_auto, FLAG_HIGH_RES_MV | FLAG_LDR_INPUT_COLOR);
+
+        let ldr_no_exp = flags_of(0, false, false);
+        assert_eq!(ldr_no_exp, FLAG_LDR_INPUT_COLOR);
+        assert_eq!(ldr_no_exp & FLAG_ENABLE_AUTOEXPOSURE, 0);
+
+        let hdr_with_exp = flags_of(FFX_HDR, true, false);
+        assert_eq!(hdr_with_exp, FLAG_EXPOSURE_SCALE_TEXTURE);
 
         let no_exp = flags_of(FFX_HDR, false, false);
         assert_eq!(no_exp, FLAG_ENABLE_AUTOEXPOSURE);
