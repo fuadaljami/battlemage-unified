@@ -91,8 +91,8 @@
 // - The numbering of the threads: the conversion rules let it go for a group of one console wave; this group is 16, and
 //   whether the host's lanes of a wave are always 32 consecutive threads of the group is not shown here.
 // - Thread 0: the console clears and sums only when thread 0 is live; when it is not, the counts of the live
-//   waves stay raw and dwords 800-824 hold what group-shared memory held, here as on the console (whose
-//   contents are not the host's). Thread 0 can be not live while another is only through the x test (x of
+//   waves stay raw and dwords 800-824 are undefined. Suppress stores in that case.
+//   Thread 0 can be not live while another is only through the x test (x of
 //   s6 << 10 past f17 while a later thread's row wraps to x = 0), which depends on s10 and f17, not read.
 // - The console's v_rcp_iflag_f32 (0x58) is an approximation; here, as in the translation, a division. The
 //   corrections (0x98-0xc4) make the quotient exact for s10 != 0; for s10 == 0 the result is the host's
@@ -294,7 +294,7 @@ void main(uint3 group_id : SV_GroupID)
     // 0x1060-0x110c: per class of the thread, its element: the class's first, dword 2 c of table 1 +0x20
     // (stride 8; descriptor 0x1060, load 0x10b8), plus the group's, the wave's and the lane's; there the word
     // (y << 8) | x | (word << 16), in the four components of table 0 +0x780's typed buffer.
-    if (live)
+    if (live0 && live)
     {
         uint fe = list_word(table1, 32u);
         uint fs = view_shift(fe);

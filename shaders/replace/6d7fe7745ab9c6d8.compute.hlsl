@@ -12033,102 +12033,57 @@ void comp_main()
         _29450 = 65535u;
         _29451 = 65535u;
     }
-    uint _29460;
-    uint _29457 = 0u;
-    uint _29459 = 1u;
-    bool _29461;
-    for (;;)
+    // Each iteration retires at least the elected lane. Keep every wave operation
+    // converged, excluding sentinels and previously counted lanes from the vote.
+    uint lane = WaveGetLaneIndex();
     {
-        _29461 = 0u != _29459;
-        if (_29461)
+        bool pending = _29451 != 65535u;
+        while (WaveActiveAnyTrue(pending))
         {
-            uint _29462 = WaveReadLaneFirst(_29451);
-            bool _29463 = 65535u != _29451;
-            bool _29464 = _29462 == _29451;
-            if (!(_29463 ? (!_29464) : true))
+            uint first = firstbitlow(WaveActiveBallot(pending).x);
+            uint _29462 = WaveReadLaneAt(_29451, first);
+            bool matched = pending && _29451 == _29462;
+            uint _29469 = WaveActiveCountBits(matched);
+            if (lane == first)
             {
-                bool _29467 = _29463 && _29464;
-                uint _29469 = WaveActiveSum(uint(_29467));
-                if (firstbitlow(WaveActiveBallot(_29467).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _29492;
-                    uint tl_171_352 = _50.Load<uint>(((((_171 + 352u) >> 5u) << 2u) >> 2u) * 4 + 0);
-                    uint s_171_352 = min(tl_171_352, NULL_SLOT);
+                uint _29492;
+                uint tl_171_352 = _50.Load<uint>(((((_171 + 352u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                uint s_171_352 = min(tl_171_352, NULL_SLOT);
 #ifdef LARP_COMMITTED_GUARD
-                    uint sh_171_352 = view_shifts.Load<uint>(min(s_171_352, 2097151u) * 4);
-                    intel_table_atomic_add(s_171_352, sh_171_352, (min((_29462 * 4u), 2147483584u) >> 2u) * 4 + 0, _29469, _29492);
+                uint sh_171_352 = view_shifts.Load<uint>(min(s_171_352, 2097151u) * 4);
+                intel_table_atomic_add(s_171_352, sh_171_352, (min((_29462 * 4u), 2147483584u) >> 2u) * 4 + 0, _29469, _29492);
 #else
-                    RWByteAddressBuffer h_uav_raw_171_352 = heap_uav_raw(s_171_352);
-                    uint sh_171_352 = view_shifts.Load<uint>(min(s_171_352, 2097151u) * 4);
-                    h_uav_raw_171_352.InterlockedAdd(shifted_by(sh_171_352, (min((_29462 * 4u), 2147483584u) >> 2u) * 4 + 0), _29469, _29492);
+                RWByteAddressBuffer h_uav_raw_171_352 = heap_uav_raw(s_171_352);
+                uint sh_171_352 = view_shifts.Load<uint>(min(s_171_352, 2097151u) * 4);
+                h_uav_raw_171_352.InterlockedAdd(shifted_by(sh_171_352, (min((_29462 * 4u), 2147483584u) >> 2u) * 4 + 0), _29469, _29492);
 #endif
-                }
             }
-            _29460 = 1u ^ uint(_29464);
-        }
-        else
-        {
-            _29460 = 0u;
-        }
-        uint _29458 = _29457 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _29460).x) != 0u) && (_29458 < 4096u))
-        {
-            _29457 = _29458;
-            _29459 = _29460;
-            continue;
-        }
-        else
-        {
-            break;
+            pending = pending && !matched;
         }
     }
-    uint _29510;
-    uint _29507 = 0u;
-    uint _29509 = 1u;
-    bool _29511;
-    for (;;)
     {
-        _29511 = 0u != _29509;
-        if (_29511)
+        bool pending = _29450 != 65535u;
+        while (WaveActiveAnyTrue(pending))
         {
-            uint _29512 = WaveReadLaneFirst(_29450);
-            bool _29513 = 65535u != _29450;
-            bool _29514 = _29512 == _29450;
-            if (!(_29513 ? (!_29514) : true))
+            uint first = firstbitlow(WaveActiveBallot(pending).x);
+            uint _29512 = WaveReadLaneAt(_29450, first);
+            bool matched = pending && _29450 == _29512;
+            uint _29519 = WaveActiveCountBits(matched);
+            if (lane == first)
             {
-                bool _29517 = _29513 && _29514;
-                uint _29519 = WaveActiveSum(uint(_29517));
-                if (firstbitlow(WaveActiveBallot(_29517).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _29542;
-                    uint tl_171_480 = _50.Load<uint>(((((_171 + 480u) >> 5u) << 2u) >> 2u) * 4 + 0);
-                    uint s_171_480 = min(tl_171_480, NULL_SLOT);
+                uint _29542;
+                uint tl_171_480 = _50.Load<uint>(((((_171 + 480u) >> 5u) << 2u) >> 2u) * 4 + 0);
+                uint s_171_480 = min(tl_171_480, NULL_SLOT);
 #ifdef LARP_COMMITTED_GUARD
-                    uint sh_171_480 = view_shifts.Load<uint>(min(s_171_480, 2097151u) * 4);
-                    intel_table_atomic_add(s_171_480, sh_171_480, (min((_29512 * 4u), 2147483584u) >> 2u) * 4 + 0, _29519, _29542);
+                uint sh_171_480 = view_shifts.Load<uint>(min(s_171_480, 2097151u) * 4);
+                intel_table_atomic_add(s_171_480, sh_171_480, (min((_29512 * 4u), 2147483584u) >> 2u) * 4 + 0, _29519, _29542);
 #else
-                    RWByteAddressBuffer h_uav_raw_171_480 = heap_uav_raw(s_171_480);
-                    uint sh_171_480 = view_shifts.Load<uint>(min(s_171_480, 2097151u) * 4);
-                    h_uav_raw_171_480.InterlockedAdd(shifted_by(sh_171_480, (min((_29512 * 4u), 2147483584u) >> 2u) * 4 + 0), _29519, _29542);
+                RWByteAddressBuffer h_uav_raw_171_480 = heap_uav_raw(s_171_480);
+                uint sh_171_480 = view_shifts.Load<uint>(min(s_171_480, 2097151u) * 4);
+                h_uav_raw_171_480.InterlockedAdd(shifted_by(sh_171_480, (min((_29512 * 4u), 2147483584u) >> 2u) * 4 + 0), _29519, _29542);
 #endif
-                }
             }
-            _29510 = 1u ^ uint(_29514);
-        }
-        else
-        {
-            _29510 = 0u;
-        }
-        uint _29508 = _29507 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _29510).x) != 0u) && (_29508 < 4096u))
-        {
-            _29507 = _29508;
-            _29509 = _29510;
-            continue;
-        }
-        else
-        {
-            break;
+            pending = pending && !matched;
         }
     }
 }

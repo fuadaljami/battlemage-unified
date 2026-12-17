@@ -198,10 +198,8 @@ fn compile(
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-/// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
-/// near 260 MB on the largest (3 MiB) source and near 110 MB on
-/// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
-/// driver's compiler at runtime, not dxc.)
+/// How many dxc runs go at once. The largest (3 MiB) source peaks near
+/// 260 MB, so the default four workers stay near 1 GB.
 fn parallel_jobs() -> usize {
     if let Ok(val) = std::env::var("LARP_DXC_JOBS")
         && let Ok(n) = val.trim().parse::<usize>()
@@ -303,6 +301,8 @@ fn replacements() {
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
+        // Blackwell now uses the compact structured -O3 build. Keep both
+        // heap sizes of the sidecar for explicit -Od and oversized packs.
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         // A source that reads a ray query's committed hit has those reads behind a branch
         // under `LARP_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s): compiled
