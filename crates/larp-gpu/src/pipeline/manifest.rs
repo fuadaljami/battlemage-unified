@@ -51,7 +51,8 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, UI/input/overlay/present
 /// menu settings, and this switch itself.
-const RUNTIME_ONLY: [&str; 42] = [
+const RUNTIME_ONLY: [&str; 43] = [
+    "LARP_CARD_COMPACT",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -1231,6 +1232,22 @@ mod tests {
             ));
             let entries = decode(&bytes, &tuned.identity())
                 .expect("scheduler/denormal switch invalidated the manifest");
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
+    fn card_compact_preserves_the_warm_manifest() {
+        assert!(!affects_blobs(OsStr::new("LARP_CARD_COMPACT")));
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for value in ["0", "1"] {
+            let mut tuned = base.clone();
+            tuned.env.extend(blob_env(
+                [(OsString::from("LARP_CARD_COMPACT"), OsString::from(value))].into_iter(),
+            ));
+            let entries = decode(&bytes, &tuned.identity())
+                .expect("LARP_CARD_COMPACT invalidated the manifest");
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
     }

@@ -48,8 +48,8 @@
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
 use std::collections::BTreeMap;
-use std::ffi::c_void;
-use std::sync::Mutex;
+use std::ffi::{OsStr, c_void};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -57,10 +57,58 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
+/// Default heap size (128 MiB), opt-in compact heap size (32 MiB via
+/// `LARP_CARD_COMPACT=1`), spare empty heap counts, and the largest buffer
+/// cut from a heap (larger ones are committed, as before).
 const HEAP: u64 = 128 << 20;
+const COMPACT_HEAP: u64 = 32 << 20;
+const DEFAULT_SPARE: usize = 1;
+const COMPACT_SPARE: usize = 3;
 const MOST: u64 = 32 << 20;
+
+const COMPACT_WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+
+fn parse_compact(value: Option<&OsStr>) -> bool {
+    matches!(
+        larp_core::switch::word_in("LARP_CARD_COMPACT", value, &COMPACT_WORDS),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+fn card_compact() -> bool {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    *COMPACT.get_or_init(|| {
+        let on = parse_compact(std::env::var_os("LARP_CARD_COMPACT").as_deref());
+        if on {
+            tracing::info!(
+                heap_mb = COMPACT_HEAP >> 20,
+                spare = COMPACT_SPARE,
+                "placed-buffer heaps: compact mode enabled (LARP_CARD_COMPACT)"
+            );
+        }
+        on
+    })
+}
+
+fn heap_size_for(compact: bool) -> u64 {
+    if compact { COMPACT_HEAP } else { HEAP }
+}
+
+fn spare_heaps_for(compact: bool) -> usize {
+    if compact { COMPACT_SPARE } else { DEFAULT_SPARE }
+}
+
+fn heap_size() -> u64 {
+    heap_size_for(card_compact())
+}
+
+fn spare_heaps() -> usize {
+    spare_heaps_for(card_compact())
+}
+
+fn should_release_empty(other_empty_count: usize, spare: usize) -> bool {
+    other_empty_count >= spare
+}
 
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
 /// where it is larger than [`MOST`] (the caller commits it).
@@ -95,12 +143,13 @@ impl Kind {
 
 struct Heap<T = ID3D12Heap> {
     heap: T,
+    size: u64,
     free: Free,
 }
 
 impl<T> Heap<T> {
     fn empty(&self) -> bool {
-        self.free.empty(HEAP)
+        self.free.empty(self.size)
     }
 }
 
@@ -296,8 +345,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,
     };
+    let size = heap_size();
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -333,8 +383,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -343,7 +393,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
         heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
+        size,
+        free: Free::first_taken(size, len),
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -380,8 +431,16 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let spare = spare_heaps();
+        let other_empty = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty))
+            .count();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty)
+            && should_release_empty(other_empty, spare)
+        {
             pool.heaps[heap].take()
         } else {
             None
@@ -390,7 +449,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -410,7 +469,7 @@ pub(crate) fn trim_for_watch() -> u64 {
     };
     let n = gone.len() as u64;
     for h in gone {
-        crate::hostmem::heap_of_pieces_gone(Kind::Card.place(), HEAP);
+        crate::hostmem::heap_of_pieces_gone(Kind::Card.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -688,7 +747,7 @@ mod tests {
     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
         let start = Instant::now();
         let mut pool = Pool {
-            heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP) })],
+            heaps: vec![Some(Heap { heap: 17u8, size: HEAP, free: Free::first_taken(HEAP, HEAP) })],
             creation: HeapCreation::Ready(0),
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
@@ -792,5 +851,25 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn card_compact_defaults_unchanged_and_opt_in_shrinks_heaps_and_keeps_three_spares() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("bogus")] {
+            assert!(!parse_compact(off.map(OsStr::new)), "{off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "yes", " 1 "] {
+            assert!(parse_compact(Some(OsStr::new(on))), "{on:?}");
+        }
+        assert_eq!(heap_size_for(false), 128 << 20);
+        assert_eq!(spare_heaps_for(false), 1);
+        assert!(!should_release_empty(0, spare_heaps_for(false)));
+        assert!(should_release_empty(1, spare_heaps_for(false)));
+
+        assert_eq!(heap_size_for(true), 32 << 20);
+        assert_eq!(spare_heaps_for(true), 3);
+        assert!(!should_release_empty(0, spare_heaps_for(true)));
+        assert!(!should_release_empty(2, spare_heaps_for(true)));
+        assert!(should_release_empty(3, spare_heaps_for(true)));
     }
 }
