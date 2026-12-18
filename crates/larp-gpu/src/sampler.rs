@@ -3,6 +3,9 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The fields both forms share.
@@ -71,6 +74,52 @@ impl Fields {
     }
 }
 
+/// Whether `LARP_SAMPLER_LOD_BIAS2` leaves the title's secondary LOD bias on:
+/// unset or anything other than `0` / `off` (trimmed, case-insensitive).
+fn secondary_bias_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+}
+
+/// The title's secondary level bias (word 12) is added to the host sampler;
+/// on by default, `LARP_SAMPLER_LOD_BIAS2=0` (or `off`) leaves it out.
+fn secondary_bias_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = secondary_bias_enabled(std::env::var_os("LARP_SAMPLER_LOD_BIAS2").as_deref());
+        tracing::info!(
+            on,
+            "samplers: secondary level bias (LARP_SAMPLER_LOD_BIAS2=0/off turns it off)"
+        );
+        on
+    })
+}
+
+/// Logs the first 16 distinct pairs of the title's two level biases with
+/// what the host takes for them (only while the secondary bias is on).
+fn note_bias(first: f32, second: f32, host: f32) {
+    static FULL: AtomicBool = AtomicBool::new(false);
+    static SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    if FULL.load(Relaxed) {
+        return;
+    }
+    let key = (first.to_bits(), second.to_bits());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    FULL.store(seen.len() >= 16, Relaxed);
+    tracing::info!(
+        first,
+        second,
+        host,
+        "samplers: title level bias pair (second is the title's secondary bias)"
+    );
+}
+
 /// The host's level bias for the console description's two, its LOD bias
 /// (word 11) and its secondary LOD bias (word 12): their sum, within what
 /// the host takes.
@@ -87,12 +136,27 @@ fn level_bias(first: f32, second: f32) -> f32 {
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
+/// Applies [`level_bias`] when `enabled`, or returns `first` bit-for-bit when
+/// `LARP_SAMPLER_LOD_BIAS2` is off.
+fn level_bias_with(first: f32, second: f32, enabled: bool) -> f32 {
+    if enabled {
+        level_bias(first, second)
+    } else {
+        first
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    let enabled = secondary_bias_on();
+    let bias = level_bias_with(f(11), f(12), enabled);
+    if enabled {
+        note_bias(f(11), f(12), bias);
+    }
     Fields {
         mag: words[1],
         min: words[2],
@@ -101,7 +165,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: level_bias(f(11), f(12)),
+        bias,
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -169,5 +233,29 @@ mod tests {
         let desc = console(&words);
         assert!(desc.MipLODBias.is_finite());
         assert_eq!(desc.MipLODBias, 0.0);
+    }
+
+    #[test]
+    fn secondary_bias_flag_defaults_on_and_honors_zero_or_off() {
+        use std::ffi::OsStr;
+        assert!(secondary_bias_enabled(None));
+        for on in ["1", "on", "ON", "", "true"] {
+            assert!(secondary_bias_enabled(Some(OsStr::new(on))), "{on:?}");
+        }
+        for off in ["0", "off", "OFF", "Off", " 0 ", "off\r\n"] {
+            assert!(!secondary_bias_enabled(Some(OsStr::new(off))), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn level_bias_with_enabled_vs_disabled_preserves_word_11() {
+        assert_eq!(level_bias_with(0.25, -1.5, true), -1.25);
+        assert_eq!(level_bias_with(0.25, -1.5, false), 0.25);
+        assert_eq!(
+            level_bias_with(-0.0f32, -2.0, false).to_bits(),
+            (-0.0f32).to_bits()
+        );
+        assert_eq!(level_bias_with(0.5, f32::NAN, false), 0.5);
+        assert!(level_bias_with(f32::NAN, -1.0, false).is_nan());
     }
 }

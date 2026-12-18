@@ -104,6 +104,7 @@ pub mod object;
 pub mod overlay;
 mod output_mode;
 pub mod pipeline;
+mod planewarm;
 mod primitive;
 pub mod query;
 pub mod queue;

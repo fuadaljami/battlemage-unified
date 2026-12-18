@@ -3224,6 +3224,9 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            if crate::planewarm::on() {
+                warm_plane_pipelines();
+            }
             Some(host)
         }
         Err(e) => {
@@ -4683,13 +4686,17 @@ const PLANE_VIEWS: u32 = 256;
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
-/// and pipeline, made when first needed (`None`: the host refused).
+/// and pipeline, made when first needed or ahead on a thread of their own
+/// (`crate::planewarm`; `None`: the host refused).
 struct PlanePass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
     step: u32,
     next: AtomicU32,
+    /// The pairs of `crate::planewarm::KEYS`.
+    slots: [OnceLock<Option<PlanePipeline>>; 4],
+    /// Any other pair.
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -4724,6 +4731,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 next: AtomicU32::new(0),
+                slots: Default::default(),
                 made: Mutex::default(),
             })
         }
@@ -4783,11 +4791,28 @@ impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
     fn pipeline(&self, steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        if let Some(i) = crate::planewarm::slot_of(steps, format.0) {
+            let slot = &self.slots[i];
+            // After the first use: no clock, no count.
+            if let Some(pipeline) = slot.get() {
+                return pipeline.clone();
+            }
+            let (pipeline, found) =
+                crate::planewarm::take(slot, || Self::make_or_warn(steps, format));
+            crate::planewarm::first_use(steps, format.0, found);
+            return pipeline.clone();
+        }
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (steps, format.0)) {
             return pipeline.clone();
         }
-        let pipeline = match Self::make(steps, format) {
+        let pipeline = Self::make_or_warn(steps, format);
+        made.push((steps, format.0, pipeline.clone()));
+        pipeline
+    }
+
+    fn make_or_warn(steps: bool, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        match Self::make(steps, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(
@@ -4798,9 +4823,7 @@ impl PlanePass {
                 );
                 None
             }
-        };
-        made.push((steps, format.0, pipeline.clone()));
-        pipeline
+        }
     }
 
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
@@ -4863,6 +4886,44 @@ impl PlanePass {
             let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
             Ok((root, pipeline))
         }
+    }
+
+    /// Makes the pipeline of every pair of `crate::planewarm::KEYS` not
+    /// started yet; whether all of them were made.
+    fn warm(&self) -> bool {
+        let mut all = true;
+        for (i, &(steps, format)) in crate::planewarm::KEYS.iter().enumerate() {
+            let t = std::time::Instant::now();
+            let (pipeline, found) = crate::planewarm::take(&self.slots[i], || {
+                PlanePass::make_or_warn(steps, DXGI_FORMAT(format))
+            });
+            if matches!(found, crate::planewarm::Found::MadeHere(_)) {
+                crate::planewarm::made_ahead(t.elapsed());
+            }
+            all &= pipeline.is_some();
+        }
+        all
+    }
+}
+
+/// `LARP_DEPTH_PLANE_WARM` (on unless `=0` / `=off`): makes the pass and its
+/// pipelines for every pair of `crate::planewarm::KEYS` on a thread of its own,
+/// started when the host device is made (the thread's first `host()` waits for
+/// `HOST` to finish initializing). A pair a recording thread already started
+/// is left to it.
+fn warm_plane_pipelines() {
+    let spawned = std::thread::Builder::new().name("larp-plane-warm".into()).spawn(|| {
+        let start = std::time::Instant::now();
+        if plane_pass().is_some_and(PlanePass::warm) {
+            tracing::info!(
+                "{}; warm thread done after {:.1} ms",
+                crate::planewarm::line(),
+                start.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "depth planes: no warm thread; pipelines are made at first use");
     }
 }
 
