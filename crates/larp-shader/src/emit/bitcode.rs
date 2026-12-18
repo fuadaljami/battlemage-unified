@@ -304,6 +304,43 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Inspect the dynamic mesh prologue before folding its guards.
+    #[cfg(test)]
+    pub(super) fn check_mesh_allocation(&self, block: usize, max_v: u32, max_p: u32, passes: u32) {
+        let op = |v| match v {
+            V::Inst(i) => &self.insts[i as usize].op,
+            _ => panic!("expected a dynamic value"),
+        };
+        let calls = |b: usize, opcode| {
+            self.blocks[b].body.iter().filter_map(move |&i| match &self.insts[i as usize].op {
+                Op::Call(_, args) if self.int_value(args[0]) == Some(opcode) => Some(&args[1..]),
+                _ => None,
+            })
+        };
+        let mut counts = calls(block, 168);
+        let &[v, p] = counts.next().unwrap() else { panic!() };
+        assert!(counts.next().is_none());
+        let &Op::Select(empty, zero, raw_p) = op(p) else { panic!() };
+        assert_eq!(self.int_value(zero), Some(0));
+        assert!(matches!(op(empty), &Op::Cmp(pred::EQ, a, z) if (a, z) == (v, zero)));
+        for (value, max) in [(v, max_v), (raw_p, max_p)] {
+            let Op::Call(_, args) = op(value) else { panic!() };
+            assert_eq!(self.int_value(args[0]), Some(40)); // UMin
+            assert!(matches!(op(args[1]), Op::Load(_)));
+            assert_eq!(self.int_value(args[2]), Some(i64::from(max)));
+        }
+        let Some(Term::CondBr(none, done, mut next)) = self.term(block) else { panic!() };
+        assert!(matches!(op(none), &Op::Cmp(pred::EQ, a, z) if (a, z) == (p, zero)));
+        assert!(matches!(self.term(done), Some(Term::Ret)));
+        for _ in 0..passes {
+            let Some(Term::CondBr(test, write, join)) = self.term(next) else { panic!() };
+            let &Op::Cmp(pred::IULT, idx, limit) = op(test) else { panic!() };
+            assert_eq!(limit, p);
+            assert_eq!(calls(write, 169).next().unwrap(), [idx, zero, zero, zero]);
+            next = join;
+        }
+    }
+
     /// Check the emitted operations too. Lowering can introduce votes, ballots, or
     /// first-lane reads (e.g. a dynamic code address) absent from the guest opcode scan.
     pub(super) fn only_first_reads(&self, mut reads: impl Iterator<Item = V>) -> bool {

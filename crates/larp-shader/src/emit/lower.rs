@@ -20,6 +20,8 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 
+mod mesh_alloc;
+
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
@@ -117,6 +119,8 @@ pub(crate) struct Parts<'a> {
 }
 
 enum Stop {
+    /// An otherwise dead allocation operand has no host value.
+    StaticMesh,
     /// Flat IDs were speculative. Rebuild the original console-wave program.
     ConsoleWave,
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
@@ -135,14 +139,20 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let mut retry_console = false;
+    let mut allocation = if parts.native.stage == HwStage::Ms && intel_forms() & INTEL_MESH_ALLOC_COUNTS != 0 {
+        mesh_alloc::plan(parts)
+    } else {
+        None
+    };
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         let mut lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
         lower.wide_skip &= !retry_console;
-        match lower.run() {
+        match lower.run(allocation) {
             Ok(l) => return Ok(l),
+            Err(Stop::StaticMesh) => allocation = None,
             Err(Stop::ConsoleWave) => retry_console = true,
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -687,6 +697,8 @@ struct Lower<'a> {
     wide_skip: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Clamped group counts, available only after the allocation meeting.
+    mesh_counts: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -2621,12 +2633,13 @@ pub const INTEL_LEGACY_MUL_CONST: u32 = 32768;
 pub const INTEL_WAVE16_AGNOSTIC: u32 = 65536;
 /// Split a wave32 group only when every observable vote decision is width independent.
 pub const INTEL_WAVE16_WIDE_SKIP: u32 = 131072;
+const INTEL_MESH_ALLOC_COUNTS: u32 = 262144;
 
 pub(super) fn xe2_forms(intel: bool, wine: bool, min_wave: u32) -> u32 {
     if !cfg!(windows) || !intel || wine {
         return 0;
     }
-    let mut forms = INTEL_SIZE_UNIFORM | INTEL_BARRIER_GROUP | INTEL_LEGACY_MUL_CONST;
+    let mut forms = INTEL_SIZE_UNIFORM | INTEL_BARRIER_GROUP | INTEL_LEGACY_MUL_CONST | INTEL_MESH_ALLOC_COUNTS;
     // Zero means the capability probe did not succeed.
     if (1..=16).contains(&min_wave) {
         forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
@@ -3885,6 +3898,7 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            mesh_counts: None,
             no_barrier,
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
@@ -4613,7 +4627,7 @@ impl<'a> Lower<'a> {
         })
     }
 
-    fn run(mut self) -> Result<Lowered, Stop> {
+    fn run(mut self, allocation: Option<mesh_alloc::Plan>) -> Result<Lowered, Stop> {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = self.x.p;
@@ -4665,7 +4679,7 @@ impl<'a> Lower<'a> {
             let entry = self.s.entry;
             self.s.kill_by_quad_mask(entry, position, mask);
         }
-        if let Some(mesh) = self.s.mesh {
+        if let Some(mesh) = self.s.mesh && allocation.is_none() {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
@@ -4737,6 +4751,9 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            if let Some(plan) = allocation && plan.block == b {
+                self.allocate_mesh(plan)?;
+            }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
@@ -7649,14 +7666,7 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Mesh: the counts and the primitives no lane exports. The console's
-    /// counts come from one lane's allocation request, which DXIL cannot
-    /// express (one call, dominating every output write).
-    // shortcut: the counts are the declared maxima and each lane first culls
-    // its primitive (all indices 0, zero area), so primitives past the
-    // program's count are culled and vertices past it unused; this costs
-    // the host the unused vertex and primitive slots. Pass the program's own
-    // counts if that shows in frame time.
+    /// Static fallback when the single sender cannot be lifted to a group call.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
@@ -7682,14 +7692,18 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
-        let e = self.s.entry;
-        let void = self.s.t.void;
         let (v, p) = (
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.s.op(self.s.entry, "setMeshOutputCounts", Attr::NoUnwind, self.s.t.void, 168, &[v, p]);
+        self.init_primitives(mesh.max_primitives, p);
+        Ok(())
+    }
+
+    fn init_primitives(&mut self, maximum: u32, p: V) {
+        let threads = self.s.threads.expect("mesh")[0];
+        let void = self.s.t.void;
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -7697,7 +7711,7 @@ impl<'a> Lower<'a> {
         // primitives n, n + lanes, ... The host draws all it was promised,
         // and one never written has whatever indices its memory held: long
         // triangles over the whole target, each pixel of them shaded.
-        let passes = mesh.max_primitives.div_ceil(threads.max(1));
+        let passes = maximum.div_ceil(threads.max(1));
         for pass in 0..passes {
             let index = if pass == 0 {
                 flat
@@ -7705,7 +7719,7 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            let guard = (self.mesh_counts.is_some() || (pass + 1) * threads > maximum)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -7718,7 +7732,6 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
-        Ok(())
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -16452,8 +16465,9 @@ impl<'a> Lower<'a> {
                 0
             };
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
+            let bound = self.mesh_counts.map(|(v, p)| if primitive { p } else { v })
+                .or_else(|| (limit > 0 && threads > limit).then(|| self.s.m.i32(limit)));
+            let mesh_guard = if let Some(lim) = bound {
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
                     Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
@@ -16530,8 +16544,9 @@ impl<'a> Lower<'a> {
         let flat = self.mesh_thread();
         let guard = if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            if threads > mesh.max_primitives {
-                let p = self.s.m.i32(mesh.max_primitives);
+            let bound = self.mesh_counts.map(|(_, p)| p)
+                .or_else(|| (threads > mesh.max_primitives).then(|| self.s.m.i32(mesh.max_primitives)));
+            if let Some(p) = bound {
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
                 match guard {
                     Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
@@ -16560,7 +16575,7 @@ impl<'a> Lower<'a> {
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
-                let n = self.s.m.i32(n);
+                let n = self.mesh_counts.map_or_else(|| self.s.m.i32(n), |(v, _)| v);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
@@ -18697,7 +18712,7 @@ mod intel_form_tests {
     #[test]
     fn xe2_platform_gates() {
         use super::*;
-        let base = INTEL_SIZE_UNIFORM | INTEL_BARRIER_GROUP | INTEL_LEGACY_MUL_CONST;
+        let base = INTEL_SIZE_UNIFORM | INTEL_BARRIER_GROUP | INTEL_LEGACY_MUL_CONST | INTEL_MESH_ALLOC_COUNTS;
         assert_eq!(xe2_forms(false, false, 16), 0);
         assert_eq!(xe2_forms(true, true, 16), 0);
         for min in [0, 32, 64] {
