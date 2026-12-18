@@ -41,12 +41,8 @@
 //! An entry is translated by itself, so the layout before one entry is the
 //! layout after the entry before it without the layer keeping any
 //! ([`side`]):
-//! - SHADER_RESOURCE becomes GENERIC_READ, and an access SHADER_RESOURCE
-//!   in a read layout also has COPY_SOURCE, its sync COPY: a texture the
-//!   title's shaders read is one the layer's copies read too (frame
-//!   generation's copies of the upscaler's inputs, a cast view's copy),
-//!   with no barrier of the layer's. A list cannot bracket such a read: it
-//!   does not know the layout a texture has at its start.
+//! - SHADER_RESOURCE stays in that layout. Layer copies that need a
+//!   different layout bracket the read (see [`side`]).
 //! - Layout 31, the back buffer handed to the display (state 22), becomes
 //!   the common layout with any access: the layer reads the frame from it
 //!   there (`crate::host` `present`).
@@ -363,11 +359,32 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
 /// accessible to such work. Do not turn an UNDEFINED discard into an access.
 /// Return the terminal bit separately: allowing an in-list copy must not
 /// allow a later list to reuse this texture in the same execution scope.
-fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> ((u32, u32, u32), bool) {
+fn after_side(
+    layout: u32,
+    access: u32,
+    sync: u32,
+    depth_unordered: bool,
+    scoped: bool,
+) -> ((u32, u32, u32), bool) {
     let (layout, access, sync) = side(layout, access, sync, depth_unordered);
     let terminal = sync == SYNC_NONE;
     let native = if layout != LAYOUT_UNDEFINED && terminal {
-        (layout, ACCESS_COMMON, SYNC_ALL)
+        // HostList::uses records uses, but cannot cut before a later draw,
+        // clear, resolve or copy. Cover the entire destination layout, not
+        // just the first use. The copy brackets use these same before scopes
+        // (or ALL), so they contain the new after scope.
+        let (sync, access) = match layout {
+            _ if !scoped => (SYNC_ALL, ACCESS_COMMON),
+            // Both directions of a depth twin copy use the original in
+            // COMMON. A shader read is legal here too. COMMON access keeps
+            // both copy directions available without mixing write/read bits.
+            LAYOUT_COMMON => (SYNC_COPY | SYNC_ALL_SHADING, ACCESS_COMMON),
+            // A UAV clear has its own sync bit, outside ALL_SHADING.
+            LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS => (SYNC_ALL, ACCESS_COMMON),
+            // Keep the conservative fallback for generic reads and unknown layouts.
+            _ => copy_bracket_layout_sync_access(layout, true),
+        };
+        (layout, access, sync)
     } else {
         (layout, access, sync)
     };
@@ -1261,6 +1278,7 @@ impl Read {
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
@@ -1274,7 +1292,11 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
-        let (after, terminal) = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
+        let scoped = r.sync[1] == SYNC_NONE
+            && self.direct
+            && crate::host::is_intel()
+            && copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 as u32 == 0;
+        let (after, terminal) = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered, scoped);
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -1517,6 +1539,8 @@ impl Wait {
                     ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS,
                 ],
             },
+            // Shared by AS builds, position/instance compute passes and
+            // post-build copies. The next consumer can itself copy or build.
             Wait::RtAfter => Global {
                 sync: [
                     SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_RTAS_POSTBUILD | SYNC_COMPUTE_SHADING | SYNC_COPY,
@@ -3108,7 +3132,7 @@ mod tests {
             (LAYOUT_RENDER_TARGET, false, LAYOUT_RENDER_TARGET),
         ];
         for (layout, depth_unordered, expected_layout) in cases {
-            let (native, terminal) = after_side(layout, ACCESS_NO_ACCESS, SYNC_NONE, depth_unordered);
+            let (native, terminal) = after_side(layout, ACCESS_NO_ACCESS, SYNC_NONE, depth_unordered, false);
             assert_eq!(native, (expected_layout, ACCESS_COMMON, SYNC_ALL));
             let mut scope = std::collections::HashMap::new();
             assert!(!scope_cut(&mut scope, [(1, false, terminal)]));
@@ -3118,18 +3142,53 @@ mod tests {
     }
 
     #[test]
+    fn intel_terminal_layouts_cover_same_list_uses_and_still_cut_on_reuse() {
+        for (layout, access, sync) in [
+            (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET),
+            (LAYOUT_DEPTH_STENCIL_READ, ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL),
+            (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_READ | ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL),
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING),
+            (LAYOUT_DIRECT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING),
+            (LAYOUT_COPY_SOURCE, ACCESS_COPY_SOURCE, SYNC_COPY),
+            (LAYOUT_DIRECT_COPY_DEST, ACCESS_COPY_DEST, SYNC_COPY),
+            (LAYOUT_RESOLVE_SOURCE, ACCESS_RESOLVE_SOURCE, SYNC_RESOLVE),
+            (LAYOUT_RESOLVE_DEST, ACCESS_RESOLVE_DEST, SYNC_RESOLVE),
+            (LAYOUT_SHADING_RATE_SOURCE, ACCESS_SHADING_RATE_SOURCE, SYNC_PIXEL_SHADING),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_COMMON, SYNC_ALL),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_COMMON, SYNC_ALL),
+        ] {
+            let (native, terminal) = after_side(layout, ACCESS_NO_ACCESS, SYNC_NONE, false, true);
+            assert_eq!(native, (layout, access, sync));
+            let mut scope = std::collections::HashMap::new();
+            assert!(!scope_cut(&mut scope, [(1, false, terminal), (1, false, false)]));
+            assert!(!scope_cut(&mut scope, [(2, false, false)]));
+            assert!(scope_cut(&mut scope, [(1, false, false)]));
+        }
+    }
+
+    #[test]
+    fn intel_terminal_depth_twin_allows_copy_in_and_out_before_scope_cut() {
+        let (native, terminal) = after_side(LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_NONE, true, true);
+        assert_eq!(native, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COPY | SYNC_ALL_SHADING));
+        assert!(holds(native.0, ACCESS_COPY_SOURCE) && holds(native.0, ACCESS_COPY_DEST));
+        let mut scope = std::collections::HashMap::new();
+        assert!(!scope_cut(&mut scope, [(7, false, terminal)]));
+        assert!(scope_cut(&mut scope, [(7, false, false)]));
+    }
+
+    #[test]
     fn undefined_discard_and_nonterminal_after_sides_stay_intact() {
         assert_eq!(
-            after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false, true),
             ((LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), true),
         );
         assert_eq!(
-            after_side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, false),
+            after_side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, false, true),
             ((LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL), false),
         );
         // A malformed NONE with a real access was already normalized by `side`.
         assert_eq!(
-            after_side(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_NONE, false),
+            after_side(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_NONE, false, true),
             ((LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_ALL), false),
         );
     }
