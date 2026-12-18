@@ -329,7 +329,7 @@ impl Drop for IdleRetireGateGuard {
 ///   is visible to the post-CAS `STARTED <= FINISHED` check.
 /// - While `retire_gate_count > 0`, no new submitter can pass [`enter_submit_guard`]'s gate CAS,
 ///   so [`STARTED`] cannot advance and no new submission can begin using host resources until
-///   [`IdleRetireGateGuard`] drops strictly after `drop(object)` completes.
+///   [`IdleRetireGateGuard`] drops strictly after the inline idle drop completes.
 #[inline]
 fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
     if STARTED.load(Ordering::SeqCst) > FINISHED.load(Ordering::SeqCst) {
@@ -2912,40 +2912,65 @@ pub(crate) fn heap_early() {
     }
 }
 
+/// Returns true when a live flight or a registered submitter (which has not
+/// advanced [`STARTED`] yet) can still read title memory.
+#[inline]
+fn early_feed_reader_live(prior: u64) -> bool {
+    prior > finished() || reg_count(REGISTERING.load(Ordering::SeqCst)) != 0
+}
+
+fn try_feed_early_with<T, R>(
+    submitted: &Mutex<T>,
+    take: impl FnOnce(u64) -> Option<R>,
+    send: impl FnOnce(std::sync::MutexGuard<'_, T>, u64, R),
+) {
+    // A live flight or a registered submitter can still read title memory.
+    // The latter has not advanced STARTED yet. Checked without the lock first,
+    // which submissions want.
+    if early_feed_reader_live(started()) {
+        EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
+        return;
+    }
+    let Ok(lock) = submitted.try_lock() else {
+        EARLY_FEED_SKIPS.with(|c| c.busy.fetch_add(1, Ordering::Relaxed));
+        return;
+    };
+    // Recheck after taking the lock: a submitter may have registered between
+    // the first check and this one. Leave writes staged until normal
+    // submission if any older reader is live.
+    let prior = started();
+    if early_feed_reader_live(prior) {
+        EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
+        return;
+    }
+    let number = prior + 1;
+    let Some(taken) = take(number) else { return };
+    send(lock, number, taken);
+}
+
 impl Host {
     fn try_feed_early(
         &self,
         take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
     ) {
-        let Ok(_lock) = self.submitted.try_lock() else {
-            EARLY_FEED_SKIPS.with(|c| c.busy.fetch_add(1, Ordering::Relaxed));
-            return;
-        };
-        // The copy queue waiting for graphics here can form a cycle. Leave
-        // writes staged until normal submission if any older reader is live.
-        let prior = started();
-        if prior > finished() {
-            EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
-            return;
-        }
-        let number = prior + 1;
-        let Some((queued, buffer)) = take(number) else { return };
-        let copies: Vec<_> = queued.iter().map(|q| CopyRef {
-            class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        }).collect();
-        self.copy_send_refs(number, &copies);
-        self.signal_copies();
-        let value = self.copy_sent.load(Ordering::Acquire);
-        let mut held = vec![buffer];
-        held.extend(queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer));
-        EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push((value, held));
-        drop(_lock);
-        release_early(self);
+        try_feed_early_with(&self.submitted, take, |lock, number, (queued, buffer)| {
+            let copies: Vec<_> = queued.iter().map(|q| CopyRef {
+                class: CopyClass::Heap,
+                to: &buffer,
+                from: &q.buffer,
+                offset: q.offset,
+                at: q.at,
+                len: q.len,
+            }).collect();
+            self.copy_send_refs(number, &copies);
+            self.signal_copies();
+            let value = self.copy_sent.load(Ordering::Acquire);
+            let mut held = vec![buffer];
+            held.extend(queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer));
+            EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push((value, held));
+            drop(lock);
+            release_early(self);
+        });
     }
 }
 
@@ -18041,7 +18066,7 @@ mod execute_own_retirement_tests {
 
     static LOCK: Mutex<()> = Mutex::new(());
 
-    struct StateGuard {
+    pub(super) struct StateGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         started: u64,
         finished: u64,
@@ -18062,7 +18087,7 @@ mod execute_own_retirement_tests {
             });
         }
 
-        fn enter(started: u64, finished: u64) -> Self {
+        pub(super) fn enter(started: u64, finished: u64) -> Self {
             let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
             Self::clear_thread_hooks();
             let prev_started = STARTED.swap(started, Ordering::SeqCst);
@@ -21731,6 +21756,9 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod safe_stamp_tests;
 
 #[cfg(test)]
 mod switch_tests {
