@@ -308,6 +308,7 @@ export default function DoctorPage() {
             type="button"
             className="l-btn"
             disabled={ctx.disabled}
+            title={uiT("play.cardTimesOverheadWarn")}
             onClick={() =>
               void diag(uiT("doctor.diagProfileLabel"), async () => {
                 const ok = await ctx.startGame("cardTimes");

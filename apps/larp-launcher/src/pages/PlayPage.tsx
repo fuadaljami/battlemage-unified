@@ -327,6 +327,7 @@ export default function PlayPage() {
             {mode !== "normal" && activeModeOption && (
               <span
                 className="l-badge text-xs"
+                title={mode === "cardTimes" ? uiT("play.cardTimesOverheadWarn") : undefined}
                 style={{ color: "var(--warn)", borderColor: "var(--warn)", background: "rgba(5,8,14,0.58)" }}
               >
                 {uiT(activeModeOption.labelKey)}
@@ -623,6 +624,14 @@ export default function PlayPage() {
                 <Activity size={15} /> {uiT("play.measureBtn")}
               </button>
             </div>
+            {mode === "cardTimes" && (
+              <div
+                className="text-xs px-2.5 py-1.5 rounded border"
+                style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
+              >
+                {uiT("play.cardTimesOverheadWarn")}
+              </div>
+            )}
 
             <div className="flex flex-col gap-3">
               <div className="flex items-start justify-between gap-3 text-sm">

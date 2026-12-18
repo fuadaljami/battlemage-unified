@@ -5,7 +5,7 @@ import { errText, humanizeKey } from "../lib/format";
 import type { UiKey } from "../lib/i18n";
 import { Card, Modal, RowShell, SegmentedControl, StartControl } from "../components/ui";
 
-type BindContext = "on-foot" | "driving" | "aircraft";
+type BindContext = "on-foot" | "right-stick" | "driving" | "aircraft";
 
 interface BindingAction {
   /** Canonical controls.ini key read/written by `crates/larp-hle/src/modules/gameinput/mouse.rs`. */
@@ -25,6 +25,10 @@ const CONTEXT_META: Record<BindContext, { titleKey: UiKey; subtitleKey: UiKey }>
   "on-foot": {
     titleKey: "controls.ctxOnFootTitle",
     subtitleKey: "controls.ctxOnFootSub",
+  },
+  "right-stick": {
+    titleKey: "controls.ctxRightStickTitle",
+    subtitleKey: "controls.ctxRightStickSub",
   },
   driving: {
     titleKey: "controls.ctxDrivingTitle",
@@ -65,10 +69,23 @@ const BINDINGS: BindingAction[] = [
   { key: "shoot_key", aliases: ["rt"], readOrder: ["rt", "shoot_key"], labelKey: "controls.bind.shoot_key", padButton: "Xbox RT", context: "on-foot", modernDef: "X", classicDef: "X" },
   { key: "aim_key", aliases: ["lt"], readOrder: ["lt", "aim_key"], labelKey: "controls.bind.aim_key", padButton: "Xbox LT", context: "on-foot", modernDef: "Z", classicDef: "Z" },
   { key: "walk", readOrder: ["walk"], labelKey: "controls.bind.walk", padButton: "Slow walk", context: "on-foot", modernDef: "none", classicDef: "G" },
+  { key: "right_stick_mouse", aliases: ["rightstickmouse"], readOrder: ["rightstickmouse", "right_stick_mouse"], labelKey: "controls.bind.right_stick_mouse", padButton: "Mouse -> RS", context: "right-stick", modernDef: "Alt", classicDef: "Alt" },
+  { key: "right_stick_up", aliases: ["rightstickup"], readOrder: ["rightstickup", "right_stick_up"], labelKey: "controls.bind.right_stick_up", padButton: "RS Up", context: "right-stick", modernDef: "I", classicDef: "I" },
+  { key: "right_stick_down", aliases: ["rightstickdown"], readOrder: ["rightstickdown", "right_stick_down"], labelKey: "controls.bind.right_stick_down", padButton: "RS Down", context: "right-stick", modernDef: "K", classicDef: "K" },
+  { key: "right_stick_left", aliases: ["rightstickleft"], readOrder: ["rightstickleft", "right_stick_left"], labelKey: "controls.bind.right_stick_left", padButton: "RS Left", context: "right-stick", modernDef: "J", classicDef: "J" },
+  { key: "right_stick_right", aliases: ["rightstickright"], readOrder: ["rightstickright", "right_stick_right"], labelKey: "controls.bind.right_stick_right", padButton: "RS Right", context: "right-stick", modernDef: "L", classicDef: "L" },
   { key: "handbrake", readOrder: ["handbrake"], labelKey: "controls.bind.handbrake", padButton: "Vehicle A", context: "driving", modernDef: "Space", classicDef: "Space" },
   { key: "horn", readOrder: ["horn"], labelKey: "controls.bind.horn", padButton: "Vehicle LS", context: "driving", modernDef: "none", classicDef: "G" },
   { key: "radio_wheel", readOrder: ["radio_wheel"], labelKey: "controls.bind.radio_wheel", padButton: "Vehicle D-pad Left", context: "driving", modernDef: "none", classicDef: "Q" },
   { key: "headlights", readOrder: ["headlights"], labelKey: "controls.bind.headlights", padButton: "Vehicle X", context: "driving", modernDef: "none", classicDef: "H" },
+  { key: "flight_throttle_up", aliases: ["flightthrottleup"], readOrder: ["flight_throttle_up", "flightthrottleup"], labelKey: "controls.bind.flight_throttle_up", padButton: "Pilot RT", context: "aircraft", modernDef: "none", classicDef: "W, NumAdd" },
+  { key: "flight_throttle_down", aliases: ["flightthrottledown"], readOrder: ["flight_throttle_down", "flightthrottledown"], labelKey: "controls.bind.flight_throttle_down", padButton: "Pilot LT", context: "aircraft", modernDef: "none", classicDef: "S, NumSubtract" },
+  { key: "flight_yaw_left", aliases: ["flightyawleft"], readOrder: ["flight_yaw_left", "flightyawleft"], labelKey: "controls.bind.flight_yaw_left", padButton: "Pilot X", context: "aircraft", modernDef: "none", classicDef: "A, Num7" },
+  { key: "flight_yaw_right", aliases: ["flightyawright"], readOrder: ["flight_yaw_right", "flightyawright"], labelKey: "controls.bind.flight_yaw_right", padButton: "Pilot B", context: "aircraft", modernDef: "none", classicDef: "D, Num9" },
+  { key: "flight_pitch_down", aliases: ["flightpitchdown"], readOrder: ["flight_pitch_down", "flightpitchdown"], labelKey: "controls.bind.flight_pitch_down", padButton: "Pilot LS Up", context: "aircraft", modernDef: "none", classicDef: "Num8, I" },
+  { key: "flight_pitch_up", aliases: ["flightpitchup"], readOrder: ["flight_pitch_up", "flightpitchup"], labelKey: "controls.bind.flight_pitch_up", padButton: "Pilot LS Down", context: "aircraft", modernDef: "none", classicDef: "Num5, K" },
+  { key: "flight_roll_left", aliases: ["flightrollleft"], readOrder: ["flight_roll_left", "flightrollleft"], labelKey: "controls.bind.flight_roll_left", padButton: "Pilot LS Left", context: "aircraft", modernDef: "none", classicDef: "Num4, J" },
+  { key: "flight_roll_right", aliases: ["flightrollright"], readOrder: ["flight_roll_right", "flightrollright"], labelKey: "controls.bind.flight_roll_right", padButton: "Pilot LS Right", context: "aircraft", modernDef: "none", classicDef: "Num6, L" },
   { key: "flight_fire", aliases: ["flightfire"], readOrder: ["flight_fire", "flightfire"], labelKey: "controls.bind.flight_fire", padButton: "Pilot RB", context: "aircraft", modernDef: "none", classicDef: "Space, Num0" },
   { key: "flight_gear", aliases: ["flightgear"], readOrder: ["flight_gear", "flightgear"], labelKey: "controls.bind.flight_gear", padButton: "Pilot LS", context: "aircraft", modernDef: "none", classicDef: "G" },
 ];
@@ -351,7 +368,8 @@ export default function ControlsPage() {
     for (const context of contexts) {
       const tokenOwners = new Map<string, { key: string; label: string }[]>();
       for (const b of BINDINGS) {
-        if (b.context !== context) continue;
+        // Right-stick keys share the on-foot runtime context without colliding with aircraft IJKL.
+        if (b.context !== context && !(context === "on-foot" && b.context === "right-stick")) continue;
         const lbl = uiT(b.labelKey);
         for (const tok of splitTokens(readRaw(b))) {
           const list = tokenOwners.get(tok) ?? [];
@@ -610,7 +628,7 @@ export default function ControlsPage() {
             <span>{captureError}</span>
           </div>
         )}
-        {(["on-foot", "driving", "aircraft"] as BindContext[]).map((context) => {
+        {(["on-foot", "right-stick", "driving", "aircraft"] as BindContext[]).map((context) => {
           const items = BINDINGS.filter((b) => b.context === context);
           const meta = CONTEXT_META[context];
           const contextTitle = uiT(meta.titleKey);

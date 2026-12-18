@@ -2534,4 +2534,110 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn all_44_controls_ini_keys_round_trip_without_dropping() {
+        let dir = temp_dir("all_44_controls");
+        let controls_path = dir.join("controls.ini");
+
+        let all_44: &[(&str, &str)] = &[
+            ("move_up", "W"),
+            ("move_down", "S"),
+            ("move_left", "A"),
+            ("move_right", "D"),
+            ("sprint", "SHIFT"),
+            ("jump", "SPACE"),
+            ("reload", "R"),
+            ("enter_vehicle", "F"),
+            ("interact", "E"),
+            ("weapon_wheel", "TAB"),
+            ("cover", "Q"),
+            ("crouch", "CTRL"),
+            ("look_behind", "C"),
+            ("focus", "CAPSLOCK"),
+            ("menu", "ESC"),
+            ("view", "V"),
+            ("dpad_up", "UP"),
+            ("dpad_down", "DOWN"),
+            ("dpad_left", "LEFT"),
+            ("dpad_right", "RIGHT"),
+            ("shoot_key", "X"),
+            ("aim_key", "Z"),
+            ("handbrake", "SPACE"),
+            ("right_stick_mouse", "ALT"),
+            ("right_stick_up", "I"),
+            ("right_stick_down", "K"),
+            ("right_stick_left", "J"),
+            ("right_stick_right", "L"),
+            ("walk", "CAPSLOCK"),
+            ("horn", "G"),
+            ("radio_wheel", "Q"),
+            ("headlights", "H"),
+            ("left_stick_drag", "MOUSE4"),
+            ("right_stick_drag", "R, MOUSE5"),
+            ("flight_throttle_up", "W, NUMADD"),
+            ("flight_throttle_down", "S, NUMSUBTRACT"),
+            ("flight_yaw_left", "A, NUM7"),
+            ("flight_yaw_right", "D, NUM9"),
+            ("flight_pitch_down", "I, NUM8"),
+            ("flight_pitch_up", "K, NUM5"),
+            ("flight_roll_left", "J, NUM4"),
+            ("flight_roll_right", "L, NUM6"),
+            ("flight_fire", "SPACE, NUM0"),
+            ("flight_gear", "G"),
+        ];
+        assert_eq!(all_44.len(), 44);
+
+        let mut seed = String::from("profile = custom\n# keep comment\n");
+        for &(k, v) in all_44 {
+            seed.push_str(&format!("{k} = {v}\n"));
+        }
+        fs::write(&controls_path, &seed).unwrap();
+
+        let loaded = load_all_settings(None, None, Some(&controls_path)).unwrap();
+        for &(k, v) in all_44 {
+            assert_eq!(
+                loaded.controls.get(k).map(String::as_str),
+                Some(v),
+                "initial load missing/corrupted {k}"
+            );
+        }
+
+        // Editing one aircraft axis preserves all other 43 keys and comments.
+        let mut edit = SettingsPatch::default();
+        edit.controls.insert("flight_pitch_down".to_owned(), "U, NUM8".to_owned());
+        let saved = save_settings_patch(None, None, Some(&controls_path), &edit, false).unwrap();
+        for &(k, v) in all_44 {
+            let expected = if k == "flight_pitch_down" { "U, NUM8" } else { v };
+            assert_eq!(
+                saved.controls.get(k).map(String::as_str),
+                Some(expected),
+                "round-trip after edit missing/corrupted {k}"
+            );
+        }
+        let raw = fs::read_to_string(&controls_path).unwrap();
+        assert!(raw.contains("# keep comment"));
+
+        // Resetting to Classic writes every Classic preset key cleanly (all 10 flight_* included).
+        apply_controls_profile(&controls_path, "classic", false).unwrap();
+        let classic = load_all_settings(None, None, Some(&controls_path)).unwrap();
+        assert_eq!(classic.controls_effective_profile, "classic");
+        for &(k, v) in CLASSIC_CONTROLS_PRESET {
+            assert_eq!(
+                classic.controls.get(k).map(String::as_str),
+                Some(v),
+                "classic reset mismatch for {k}"
+            );
+        }
+
+        // Resetting to Modern strips custom bindings and resolves to modern.
+        apply_controls_profile(&controls_path, "modern", false).unwrap();
+        let modern = load_all_settings(None, None, Some(&controls_path)).unwrap();
+        assert_eq!(modern.controls_effective_profile, "modern");
+        for &(k, _) in all_44 {
+            assert!(!modern.controls.contains_key(k), "modern reset left {k}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
