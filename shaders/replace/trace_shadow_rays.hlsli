@@ -611,6 +611,12 @@ ShadowRaysHit shadow_rays_miss(float tmax)
 //   let one go on that the console would have ended.
 // - The LDS stack and the walk's registers are gone with the walk.
 // - `kind` and `bound`: the hit kind the walk is entered with and the matched path's bound (shadow_rays_body_at).
+#ifdef LARP_COMMITTED_GUARD
+// Sequential traces reuse one query. Keep site-specific flags on the trace.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> intel_rq;
+#define q intel_rq
+#endif
+
 ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3 origin, float tmin, float3 direction,
                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
@@ -620,9 +626,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
     {
         return h;
     }
-#ifdef LARP_COMMITTED_GUARD
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-#else
+#ifndef LARP_COMMITTED_GUARD
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
 #endif
     RayDesc ray = { origin, t0, direction, tmax };
@@ -672,6 +676,9 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
     }
     return h;
 }
+#ifdef LARP_COMMITTED_GUARD
+#undef q
+#endif
 
 // A walk entered with hit kind 0 (the four programs above).
 ShadowRaysHit shadow_rays_trace(RaytracingAccelerationStructure scene, float3 origin, float tmin, float3 direction,

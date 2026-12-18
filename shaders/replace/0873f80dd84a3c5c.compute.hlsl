@@ -87,9 +87,11 @@ struct SPIRV_Cross_Input
 
 groupshared uint _50[512];
 #ifdef LARP_COMMITTED_GUARD
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1226;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1240;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1353;
+// Sequential traces reuse one query. Keep site-specific flags on the trace.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> intel_rq;
+#define _1226 intel_rq
+#define _1240 intel_rq
+#define _1353 intel_rq
 #else
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> _1226;
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1240;
@@ -428,7 +430,11 @@ void comp_main()
                     {
                         RayDesc _6ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
+#ifdef LARP_COMMITTED_GUARD
+                        _1353.TraceRayInline(_40, (21u) | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 64u, _6ident);
+#else
                         _1353.TraceRayInline(_40, 21u, 64u, _6ident);
+#endif
                         bool _1356;
                         do
                         {
@@ -477,7 +483,11 @@ void comp_main()
                     {
                         RayDesc _7ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // Site 1 (console entry 0x6e0): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x80.
+#ifdef LARP_COMMITTED_GUARD
+                        _1226.TraceRayInline(_39, (5u) | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 128u, _7ident);
+#else
                         _1226.TraceRayInline(_39, 5u, 128u, _7ident);
+#endif
                         bool _1231;
                         do
                         {
@@ -525,7 +535,11 @@ void comp_main()
                             {
                                 RayDesc _8ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                                 // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
+#ifdef LARP_COMMITTED_GUARD
+                                _1240.TraceRayInline(_40, (21u) | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 64u, _8ident);
+#else
                                 _1240.TraceRayInline(_40, 21u, 64u, _8ident);
+#endif
                                 bool _1244;
                                 do
                                 {

@@ -121,6 +121,15 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+#ifdef LARP_COMMITTED_GUARD
+// Sequential traces reuse one query. Keep site-specific flags on the trace.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> intel_rq;
+#define site1_q intel_rq
+#define site2_q intel_rq
+#define site3_q intel_rq
+#define site4_q intel_rq
+#endif
+
 void comp_main()
 {
     uint _70 = WaveReadLaneFirst(gl_LocalInvocationIndex);
@@ -1584,8 +1593,14 @@ void comp_main()
                         if ((site1_tmin <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
                         {
                             RayDesc site1_ray = {site1_origin, site1_tmin, site1_direction, site1_tmax};
+#ifndef LARP_COMMITTED_GUARD
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
+#endif
+#ifdef LARP_COMMITTED_GUARD
+                            site1_q.TraceRayInline(scene0, (_2699) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, 192u, site1_ray);
+#else
                             site1_q.TraceRayInline(scene0, _2699, 192u, site1_ray);
+#endif
                             while (site1_q.Proceed())
                             {
                                 // The title's stop (console 0x1ac0 and 0x21cc count, 0x2594 compares): the walk goes on
@@ -1603,6 +1618,9 @@ void comp_main()
                                 }
                             }
                             site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifdef LARP_COMMITTED_GUARD
+                            [branch]
+#endif
                             if (site1_hit)
                             {
                                 site1_contribution = site1_q.CommittedInstanceContributionToHitGroupIndex();
@@ -1712,8 +1730,14 @@ void comp_main()
                                 if ((site2_tmin <= site2_tmax) && !any(isnan(site2_origin)) && !any(isnan(site2_direction)))
                                 {
                                     RayDesc site2_ray = {site2_origin, site2_tmin, site2_direction, site2_tmax};
+#ifndef LARP_COMMITTED_GUARD
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site2_q;
+#endif
+#ifdef LARP_COMMITTED_GUARD
+                                    site2_q.TraceRayInline(scene1, (_2699) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, 192u, site2_ray);
+#else
                                     site2_q.TraceRayInline(scene1, _2699, 192u, site2_ray);
+#endif
                                     while (site2_q.Proceed())
                                     {
                                         // The title's stop (console 0x2818 and 0x2f24 count, 0x32e4 compares): the walk
@@ -1731,6 +1755,9 @@ void comp_main()
                                         }
                                     }
                                     site2_hit = site2_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifdef LARP_COMMITTED_GUARD
+                                    [branch]
+#endif
                                     if (site2_hit)
                                     {
                                         site2_contribution = site2_q.CommittedInstanceContributionToHitGroupIndex();
@@ -2181,8 +2208,14 @@ void comp_main()
                                     if ((site3_tmin <= site3_tmax) && !any(isnan(site3_origin)) && !any(isnan(site3_direction)))
                                     {
                                         RayDesc site3_ray = {site3_origin, site3_tmin, site3_direction, site3_tmax};
+#ifndef LARP_COMMITTED_GUARD
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site3_q;
+#endif
+#ifdef LARP_COMMITTED_GUARD
+                                        site3_q.TraceRayInline(scene0, (_2699) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, 192u, site3_ray);
+#else
                                         site3_q.TraceRayInline(scene0, _2699, 192u, site3_ray);
+#endif
                                         while (site3_q.Proceed())
                                         {
                                             // The title's stop (console 0x3b08 and 0x421c count, 0x45dc compares): the
@@ -2200,6 +2233,9 @@ void comp_main()
                                             }
                                         }
                                         site3_hit = site3_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifdef LARP_COMMITTED_GUARD
+                                        [branch]
+#endif
                                         if (site3_hit)
                                         {
                                             site3_contribution = site3_q.CommittedInstanceContributionToHitGroupIndex();
@@ -2277,8 +2313,14 @@ void comp_main()
                                             if ((site4_tmin <= site4_tmax) && !any(isnan(site4_origin)) && !any(isnan(site4_direction)))
                                             {
                                                 RayDesc site4_ray = {site4_origin, site4_tmin, site4_direction, site4_tmax};
+#ifndef LARP_COMMITTED_GUARD
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site4_q;
+#endif
+#ifdef LARP_COMMITTED_GUARD
+                                                site4_q.TraceRayInline(scene1, (_2699) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, 192u, site4_ray);
+#else
                                                 site4_q.TraceRayInline(scene1, _2699, 192u, site4_ray);
+#endif
                                                 while (site4_q.Proceed())
                                                 {
                                                     // The title's stop (console 0x4838 and 0x4f4c count, 0x530c
@@ -2296,6 +2338,9 @@ void comp_main()
                                                     }
                                                 }
                                                 site4_hit = site4_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifdef LARP_COMMITTED_GUARD
+                                                [branch]
+#endif
                                                 if (site4_hit)
                                                 {
                                                     site4_contribution = site4_q.CommittedInstanceContributionToHitGroupIndex();

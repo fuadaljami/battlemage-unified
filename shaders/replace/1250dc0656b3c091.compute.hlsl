@@ -4587,6 +4587,12 @@ bool site35_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
     return 4294967295u == b18;
 }
 
+#ifdef LARP_COMMITTED_GUARD
+// Sequential traces reuse one query. Keep site-specific flags on the trace.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> intel_rq;
+#define rq intel_rq
+#endif
+
 void comp_main()
 {
     uint4 _85 = asuint(_62_m0[1u]);
@@ -6972,7 +6978,9 @@ void comp_main()
                                     uint rq_count = 0u;
                                     if ((rq_tmin < rq_tmax) && !isnan(_3759) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
+#ifndef LARP_COMMITTED_GUARD
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                         rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                         while (rq.Proceed())
@@ -6992,6 +7000,9 @@ void comp_main()
                                                 break;
                                             }
                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                        [branch]
+#endif
                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                         {
                                             rq_hit = true;
@@ -7308,7 +7319,9 @@ void comp_main()
                                                     uint rq_count = 0u;
                                                     if ((rq_tmin < rq_tmax) && !isnan(_3759) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
+#ifndef LARP_COMMITTED_GUARD
                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                         rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                         while (rq.Proceed())
@@ -7328,6 +7341,9 @@ void comp_main()
                                                                 break;
                                                             }
                                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                                        [branch]
+#endif
                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                         {
                                                             rq_hit = true;
@@ -7709,9 +7725,15 @@ void comp_main()
                                                 uint rq_count = 0u;
                                                 if ((rq_tmin < rq_tmax) && !isnan(_3825) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
+#ifndef LARP_COMMITTED_GUARD
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                    rq.TraceRayInline(scene1, (_11209) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                     rq.TraceRayInline(scene1, _11209, 0xA0u, rq_ray);
+#endif
                                                     while (rq.Proceed())
                                                     {
                                                         // the walk's stop (console 0x4db4): the lane leaves where 65535u > its count of passes fails
@@ -7729,6 +7751,9 @@ void comp_main()
                                                             break;
                                                         }
                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                    [branch]
+#endif
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
@@ -9022,7 +9047,9 @@ void comp_main()
                                             uint rq_count = 0u;
                                             if ((rq_tmin < rq_tmax) && !isnan(_16254) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                 while (rq.Proceed())
@@ -9042,6 +9069,9 @@ void comp_main()
                                                         break;
                                                     }
                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                [branch]
+#endif
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
@@ -9280,7 +9310,9 @@ void comp_main()
                                                             uint rq_count = 0u;
                                                             if ((rq_tmin < rq_tmax) && !isnan(_16254) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                                 while (rq.Proceed())
@@ -9300,6 +9332,9 @@ void comp_main()
                                                                         break;
                                                                     }
                                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                                [branch]
+#endif
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
@@ -9578,9 +9613,15 @@ void comp_main()
                                                         uint rq_count = 0u;
                                                         if ((rq_tmin < rq_tmax) && !isnan(_16316) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
+#ifndef LARP_COMMITTED_GUARD
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                            rq.TraceRayInline(scene1, (_23593) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                             rq.TraceRayInline(scene1, _23593, 0xA0u, rq_ray);
+#endif
                                                             while (rq.Proceed())
                                                             {
                                                                 // the walk's stop (console 0x8c1c): the lane leaves where 65535u > its count of passes fails
@@ -9598,6 +9639,9 @@ void comp_main()
                                                                     break;
                                                                 }
                                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                                            [branch]
+#endif
                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
@@ -12392,7 +12436,9 @@ void comp_main()
                                                 uint rq_count = 0u;
                                                 if ((rq_tmin < rq_tmax) && !isnan(_30960) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
+#ifndef LARP_COMMITTED_GUARD
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                     rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                     while (rq.Proceed())
@@ -12412,6 +12458,9 @@ void comp_main()
                                                             break;
                                                         }
                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                    [branch]
+#endif
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
@@ -12746,7 +12795,9 @@ void comp_main()
                                                                 uint rq_count = 0u;
                                                                 if ((rq_tmin < rq_tmax) && !isnan(_30960) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                 {
+#ifndef LARP_COMMITTED_GUARD
                                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                                     rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                                     while (rq.Proceed())
@@ -12766,6 +12817,9 @@ void comp_main()
                                                                             break;
                                                                         }
                                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                                    [branch]
+#endif
                                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                     {
                                                                         rq_hit = true;
@@ -13175,9 +13229,15 @@ void comp_main()
                                                             uint rq_count = 0u;
                                                             if ((rq_tmin < rq_tmax) && !isnan(_30975) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                                rq.TraceRayInline(scene1, (_38243) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                                 rq.TraceRayInline(scene1, _38243, 0xA0u, rq_ray);
+#endif
                                                                 while (rq.Proceed())
                                                                 {
                                                                     // the walk's stop (console 0xdf3c): the lane leaves where 65535u > its count of passes fails
@@ -13195,6 +13255,9 @@ void comp_main()
                                                                         break;
                                                                     }
                                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                                [branch]
+#endif
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
@@ -14642,7 +14705,9 @@ void comp_main()
                                                         uint rq_count = 0u;
                                                         if ((rq_tmin < rq_tmax) && !isnan(_43338) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
+#ifndef LARP_COMMITTED_GUARD
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                             rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                             while (rq.Proceed())
@@ -14662,6 +14727,9 @@ void comp_main()
                                                                     break;
                                                                 }
                                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                                            [branch]
+#endif
                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
@@ -14904,7 +14972,9 @@ void comp_main()
                                                                         uint rq_count = 0u;
                                                                         if ((rq_tmin < rq_tmax) && !isnan(_43338) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                         {
+#ifndef LARP_COMMITTED_GUARD
                                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                                             rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                                             while (rq.Proceed())
@@ -14924,6 +14994,9 @@ void comp_main()
                                                                                     break;
                                                                                 }
                                                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                                                            [branch]
+#endif
                                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                             {
                                                                                 rq_hit = true;
@@ -15200,9 +15273,15 @@ void comp_main()
                                                                     uint rq_count = 0u;
                                                                     if ((rq_tmin < rq_tmax) && !isnan(_43353) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                     {
+#ifndef LARP_COMMITTED_GUARD
                                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                                        rq.TraceRayInline(scene1, (_50266) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                                         rq.TraceRayInline(scene1, _50266, 0xA0u, rq_ray);
+#endif
                                                                         while (rq.Proceed())
                                                                         {
                                                                             // the walk's stop (console 0x11bec): the lane leaves where 65535u > its count of passes fails
@@ -15220,6 +15299,9 @@ void comp_main()
                                                                                 break;
                                                                             }
                                                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                                                        [branch]
+#endif
                                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                         {
                                                                             rq_hit = true;
@@ -18694,7 +18776,9 @@ void comp_main()
                                     uint rq_count = 0u;
                                     if ((rq_tmin < rq_tmax) && !isnan(_58776) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
+#ifndef LARP_COMMITTED_GUARD
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                         rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                         while (rq.Proceed())
@@ -18714,6 +18798,9 @@ void comp_main()
                                                 break;
                                             }
                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                        [branch]
+#endif
                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                         {
                                             rq_hit = true;
@@ -19044,7 +19131,9 @@ void comp_main()
                                                     uint rq_count = 0u;
                                                     if ((rq_tmin < rq_tmax) && !isnan(_58776) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
+#ifndef LARP_COMMITTED_GUARD
                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                         rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                         while (rq.Proceed())
@@ -19064,6 +19153,9 @@ void comp_main()
                                                                 break;
                                                             }
                                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                                        [branch]
+#endif
                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                         {
                                                             rq_hit = true;
@@ -19469,9 +19561,15 @@ void comp_main()
                                                 uint rq_count = 0u;
                                                 if ((rq_tmin < rq_tmax) && !isnan(_58838) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
+#ifndef LARP_COMMITTED_GUARD
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                    rq.TraceRayInline(scene1, (_66196) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                     rq.TraceRayInline(scene1, _66196, 0xA0u, rq_ray);
+#endif
                                                     while (rq.Proceed())
                                                     {
                                                         // the walk's stop (console 0x179fc): the lane leaves where 65535u > its count of passes fails
@@ -19489,6 +19587,9 @@ void comp_main()
                                                             break;
                                                         }
                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                    [branch]
+#endif
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
@@ -20807,7 +20908,9 @@ void comp_main()
                                             uint rq_count = 0u;
                                             if ((rq_tmin < rq_tmax) && !isnan(_71238) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                 while (rq.Proceed())
@@ -20827,6 +20930,9 @@ void comp_main()
                                                         break;
                                                     }
                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                [branch]
+#endif
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
@@ -21070,7 +21176,9 @@ void comp_main()
                                                             uint rq_count = 0u;
                                                             if ((rq_tmin < rq_tmax) && !isnan(_71238) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                                 while (rq.Proceed())
@@ -21090,6 +21198,9 @@ void comp_main()
                                                                         break;
                                                                     }
                                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                                [branch]
+#endif
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
@@ -21376,9 +21487,15 @@ void comp_main()
                                                         uint rq_count = 0u;
                                                         if ((rq_tmin < rq_tmax) && !isnan(_71300) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
+#ifndef LARP_COMMITTED_GUARD
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                            rq.TraceRayInline(scene1, (_78580) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                             rq.TraceRayInline(scene1, _78580, 0xA0u, rq_ray);
+#endif
                                                             while (rq.Proceed())
                                                             {
                                                                 // the walk's stop (console 0x1b834): the lane leaves where 65535u > its count of passes fails
@@ -21396,6 +21513,9 @@ void comp_main()
                                                                     break;
                                                                 }
                                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                                            [branch]
+#endif
                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
@@ -24163,7 +24283,9 @@ void comp_main()
                                                 uint rq_count = 0u;
                                                 if ((rq_tmin < rq_tmax) && !isnan(_85928) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
+#ifndef LARP_COMMITTED_GUARD
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                     rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                     while (rq.Proceed())
@@ -24183,6 +24305,9 @@ void comp_main()
                                                             break;
                                                         }
                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                    [branch]
+#endif
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
@@ -24514,7 +24639,9 @@ void comp_main()
                                                                 uint rq_count = 0u;
                                                                 if ((rq_tmin < rq_tmax) && !isnan(_85928) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                 {
+#ifndef LARP_COMMITTED_GUARD
                                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                                     rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                                     while (rq.Proceed())
@@ -24534,6 +24661,9 @@ void comp_main()
                                                                             break;
                                                                         }
                                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                                    [branch]
+#endif
                                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                     {
                                                                         rq_hit = true;
@@ -24932,9 +25062,15 @@ void comp_main()
                                                             uint rq_count = 0u;
                                                             if ((rq_tmin < rq_tmax) && !isnan(_85943) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                                rq.TraceRayInline(scene1, (_93183) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                                 rq.TraceRayInline(scene1, _93183, 0xA0u, rq_ray);
+#endif
                                                                 while (rq.Proceed())
                                                                 {
                                                                     // the walk's stop (console 0x20b44): the lane leaves where 65535u > its count of passes fails
@@ -24952,6 +25088,9 @@ void comp_main()
                                                                         break;
                                                                     }
                                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                                [branch]
+#endif
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
@@ -26370,7 +26509,9 @@ void comp_main()
                                                         uint rq_count = 0u;
                                                         if ((rq_tmin < rq_tmax) && !isnan(_98256) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
+#ifndef LARP_COMMITTED_GUARD
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                             rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                             while (rq.Proceed())
@@ -26390,6 +26531,9 @@ void comp_main()
                                                                     break;
                                                                 }
                                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                                            [branch]
+#endif
                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
@@ -26622,7 +26766,9 @@ void comp_main()
                                                                         uint rq_count = 0u;
                                                                         if ((rq_tmin < rq_tmax) && !isnan(_98256) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                         {
+#ifndef LARP_COMMITTED_GUARD
                                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                                             rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                                             while (rq.Proceed())
@@ -26642,6 +26788,9 @@ void comp_main()
                                                                                     break;
                                                                                 }
                                                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                                                            [branch]
+#endif
                                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                             {
                                                                                 rq_hit = true;
@@ -26899,9 +27048,15 @@ void comp_main()
                                                                     uint rq_count = 0u;
                                                                     if ((rq_tmin < rq_tmax) && !isnan(_98271) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                     {
+#ifndef LARP_COMMITTED_GUARD
                                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                                        rq.TraceRayInline(scene1, (_105160) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                                         rq.TraceRayInline(scene1, _105160, 0xA0u, rq_ray);
+#endif
                                                                         while (rq.Proceed())
                                                                         {
                                                                             // the walk's stop (console 0x247d4): the lane leaves where 65535u > its count of passes fails
@@ -26919,6 +27074,9 @@ void comp_main()
                                                                                 break;
                                                                             }
                                                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                                                        [branch]
+#endif
                                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                         {
                                                                             rq_hit = true;
@@ -30182,7 +30340,9 @@ void comp_main()
                                 uint rq_count = 0u;
                                 if ((rq_tmin < rq_tmax) && !isnan(_113749) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                 {
+#ifndef LARP_COMMITTED_GUARD
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                     rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                     while (rq.Proceed())
@@ -30202,6 +30362,9 @@ void comp_main()
                                             break;
                                         }
                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                    [branch]
+#endif
                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                     {
                                         rq_hit = true;
@@ -30487,7 +30650,9 @@ void comp_main()
                                                 uint rq_count = 0u;
                                                 if ((rq_tmin < rq_tmax) && !isnan(_113749) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
+#ifndef LARP_COMMITTED_GUARD
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                     rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                     while (rq.Proceed())
@@ -30507,6 +30672,9 @@ void comp_main()
                                                             break;
                                                         }
                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                    [branch]
+#endif
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
@@ -30852,9 +31020,15 @@ void comp_main()
                                             uint rq_count = 0u;
                                             if ((rq_tmin < rq_tmax) && !isnan(_113752) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                rq.TraceRayInline(scene1, (_121067) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                 rq.TraceRayInline(scene1, _121067, 0xA0u, rq_ray);
+#endif
                                                 while (rq.Proceed())
                                                 {
                                                     // the walk's stop (console 0x2a54c): the lane leaves where 65535u > its count of passes fails
@@ -30872,6 +31046,9 @@ void comp_main()
                                                         break;
                                                     }
                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                [branch]
+#endif
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
@@ -32129,7 +32306,9 @@ void comp_main()
                                         uint rq_count = 0u;
                                         if ((rq_tmin < rq_tmax) && !isnan(_126144) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                         {
+#ifndef LARP_COMMITTED_GUARD
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                             rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                             while (rq.Proceed())
@@ -32149,6 +32328,9 @@ void comp_main()
                                                     break;
                                                 }
                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                            [branch]
+#endif
                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                             {
                                                 rq_hit = true;
@@ -32369,7 +32551,9 @@ void comp_main()
                                                         uint rq_count = 0u;
                                                         if ((rq_tmin < rq_tmax) && !isnan(_126144) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
+#ifndef LARP_COMMITTED_GUARD
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                             rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                             while (rq.Proceed())
@@ -32389,6 +32573,9 @@ void comp_main()
                                                                     break;
                                                                 }
                                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                                            [branch]
+#endif
                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
@@ -32635,9 +32822,15 @@ void comp_main()
                                                     uint rq_count = 0u;
                                                     if ((rq_tmin < rq_tmax) && !isnan(_126147) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
+#ifndef LARP_COMMITTED_GUARD
                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                        rq.TraceRayInline(scene1, (_133396) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                         rq.TraceRayInline(scene1, _133396, 0xA0u, rq_ray);
+#endif
                                                         while (rq.Proceed())
                                                         {
                                                             // the walk's stop (console 0x2e374): the lane leaves where 65535u > its count of passes fails
@@ -32655,6 +32848,9 @@ void comp_main()
                                                                 break;
                                                             }
                                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                                        [branch]
+#endif
                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                         {
                                                             rq_hit = true;
@@ -35307,7 +35503,9 @@ void comp_main()
                                             uint rq_count = 0u;
                                             if ((rq_tmin < rq_tmax) && !isnan(_140698) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                 while (rq.Proceed())
@@ -35327,6 +35525,9 @@ void comp_main()
                                                         break;
                                                     }
                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                [branch]
+#endif
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
@@ -35648,7 +35849,9 @@ void comp_main()
                                                             uint rq_count = 0u;
                                                             if ((rq_tmin < rq_tmax) && !isnan(_140698) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                                 while (rq.Proceed())
@@ -35668,6 +35871,9 @@ void comp_main()
                                                                         break;
                                                                     }
                                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                                [branch]
+#endif
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
@@ -36051,9 +36257,15 @@ void comp_main()
                                                         uint rq_count = 0u;
                                                         if ((rq_tmin < rq_tmax) && !isnan(_140710) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
+#ifndef LARP_COMMITTED_GUARD
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                            rq.TraceRayInline(scene1, (_147804) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                             rq.TraceRayInline(scene1, _147804, 0xA0u, rq_ray);
+#endif
                                                             while (rq.Proceed())
                                                             {
                                                                 // the walk's stop (console 0x3365c): the lane leaves where 65535u > its count of passes fails
@@ -36071,6 +36283,9 @@ void comp_main()
                                                                     break;
                                                                 }
                                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                                            [branch]
+#endif
                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
@@ -37445,7 +37660,9 @@ void comp_main()
                                                     uint rq_count = 0u;
                                                     if ((rq_tmin < rq_tmax) && !isnan(_152869) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
+#ifndef LARP_COMMITTED_GUARD
                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                         rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                         while (rq.Proceed())
@@ -37465,6 +37682,9 @@ void comp_main()
                                                                 break;
                                                             }
                                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                                        [branch]
+#endif
                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                         {
                                                             rq_hit = true;
@@ -37671,7 +37891,9 @@ void comp_main()
                                                                     uint rq_count = 0u;
                                                                     if ((rq_tmin < rq_tmax) && !isnan(_152869) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                     {
+#ifndef LARP_COMMITTED_GUARD
                                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                                         rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                                         while (rq.Proceed())
@@ -37691,6 +37913,9 @@ void comp_main()
                                                                                 break;
                                                                             }
                                                                         }
+#ifdef LARP_COMMITTED_GUARD
+                                                                        [branch]
+#endif
                                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                         {
                                                                             rq_hit = true;
@@ -37907,9 +38132,15 @@ void comp_main()
                                                                 uint rq_count = 0u;
                                                                 if ((rq_tmin < rq_tmax) && !isnan(_152881) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                 {
+#ifndef LARP_COMMITTED_GUARD
                                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                                                     RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                                                    rq.TraceRayInline(scene1, (_159723) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                                                     rq.TraceRayInline(scene1, _159723, 0xA0u, rq_ray);
+#endif
                                                                     while (rq.Proceed())
                                                                     {
                                                                         // the walk's stop (console 0x372dc): the lane leaves where 65535u > its count of passes fails
@@ -37927,6 +38158,9 @@ void comp_main()
                                                                             break;
                                                                         }
                                                                     }
+#ifdef LARP_COMMITTED_GUARD
+                                                                    [branch]
+#endif
                                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                     {
                                                                         rq_hit = true;

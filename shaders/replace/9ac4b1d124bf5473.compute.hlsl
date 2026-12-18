@@ -236,9 +236,11 @@ struct SPIRV_Cross_Input
 
 groupshared uint _47[512];
 #ifdef LARP_COMMITTED_GUARD
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1116;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1416;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1606;
+// Sequential traces reuse one query. Keep site-specific flags on the trace.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> intel_rq;
+#define _1116 intel_rq
+#define _1416 intel_rq
+#define _1606 intel_rq
 #else
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1116;
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1416;
@@ -820,7 +822,11 @@ void comp_main()
                                 {
                                     RayDesc _6ident = {float3(_1108, _1109, _1101), 0.0f, float3(_457, _468, _473), _1113};
                                     // Site 1 (console entry 0x8d0): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xda; its candidate body runs in the Proceed() loop.
+#ifdef LARP_COMMITTED_GUARD
+                                    _1116.TraceRayInline(_36, (16u) | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, _6ident);
+#else
                                     _1116.TraceRayInline(_36, 16u, 218u, _6ident);
+#endif
                                 }
                                 uint _1153;
                                 uint _1155;
@@ -1413,7 +1419,11 @@ void comp_main()
                             {
                                 RayDesc _7ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                 // Site 2 (console entry 0x1818): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
+#ifdef LARP_COMMITTED_GUARD
+                                _1416.TraceRayInline(_37, (2u) | RAY_FLAG_FORCE_NON_OPAQUE, 255u, _7ident);
+#else
                                 _1416.TraceRayInline(_37, 2u, 255u, _7ident);
+#endif
                             }
                             uint _1451;
                             _1451 = 1176256512u;
@@ -1598,7 +1608,11 @@ void comp_main()
                                 {
                                     RayDesc _8ident = {float3(_651, _654, _657), 0.0f, float3(_457, _468, _473), 10000.0f};
                                     // Site 3 (console entry 0x2200): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
+#ifdef LARP_COMMITTED_GUARD
+                                    _1606.TraceRayInline(_37, (2u) | RAY_FLAG_FORCE_NON_OPAQUE, 255u, _8ident);
+#else
                                     _1606.TraceRayInline(_37, 2u, 255u, _8ident);
+#endif
                                 }
                                 uint _1640;
                                 _1640 = 1176256512u;

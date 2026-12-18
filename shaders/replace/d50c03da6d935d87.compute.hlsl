@@ -784,6 +784,12 @@ bool site5_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     return 4294967295u == b18;
 }
 
+#ifdef LARP_COMMITTED_GUARD
+// Sequential traces reuse one query. Keep site-specific flags on the trace.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> intel_rq;
+#define rq intel_rq
+#endif
+
 void comp_main()
 {
     uint _89 = WaveReadLaneFirst(gl_LocalInvocationIndex);
@@ -2841,7 +2847,9 @@ void comp_main()
                             uint rq_count = 0u;
                             if ((rq_tmin < rq_tmax) && !isnan(_3783) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
+#ifndef LARP_COMMITTED_GUARD
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                 while (rq.Proceed())
@@ -2861,6 +2869,9 @@ void comp_main()
                                         break;
                                     }
                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                [branch]
+#endif
                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                 {
                                     rq_hit = true;
@@ -3080,7 +3091,9 @@ void comp_main()
                                             uint rq_count = 0u;
                                             if ((rq_tmin < rq_tmax) && !isnan(_3783) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                 while (rq.Proceed())
@@ -3100,6 +3113,9 @@ void comp_main()
                                                         break;
                                                     }
                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                [branch]
+#endif
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
@@ -3344,9 +3360,15 @@ void comp_main()
                                         uint rq_count = 0u;
                                         if ((rq_tmin < rq_tmax) && !isnan(_3788) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                         {
+#ifndef LARP_COMMITTED_GUARD
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                            rq.TraceRayInline(scene1, (_10844) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                             rq.TraceRayInline(scene1, _10844, 0xA0u, rq_ray);
+#endif
                                             while (rq.Proceed())
                                             {
                                                 // the walk's stop (console 0x4bec): the lane leaves where 65535u > its count of passes fails
@@ -3364,6 +3386,9 @@ void comp_main()
                                                     break;
                                                 }
                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                            [branch]
+#endif
                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                             {
                                                 rq_hit = true;
@@ -9302,7 +9327,9 @@ void comp_main()
                             uint rq_count = 0u;
                             if ((rq_tmin < rq_tmax) && !isnan(_26312) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
+#ifndef LARP_COMMITTED_GUARD
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                 while (rq.Proceed())
@@ -9322,6 +9349,9 @@ void comp_main()
                                         break;
                                     }
                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                [branch]
+#endif
                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                 {
                                     rq_hit = true;
@@ -9533,7 +9563,9 @@ void comp_main()
                                             uint rq_count = 0u;
                                             if ((rq_tmin < rq_tmax) && !isnan(_26312) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
+#ifndef LARP_COMMITTED_GUARD
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq;
+#endif
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
                                                 while (rq.Proceed())
@@ -9553,6 +9585,9 @@ void comp_main()
                                                         break;
                                                     }
                                                 }
+#ifdef LARP_COMMITTED_GUARD
+                                                [branch]
+#endif
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
@@ -9784,9 +9819,15 @@ void comp_main()
                                         uint rq_count = 0u;
                                         if ((rq_tmin < rq_tmax) && !isnan(_26332) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                         {
+#ifndef LARP_COMMITTED_GUARD
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#endif
                                             RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                            rq.TraceRayInline(scene1, (_33332) | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xA0u, rq_ray);
+#else
                                             rq.TraceRayInline(scene1, _33332, 0xA0u, rq_ray);
+#endif
                                             while (rq.Proceed())
                                             {
                                                 // the walk's stop (console 0xe38c): the lane leaves where 65535u > its count of passes fails
@@ -9804,6 +9845,9 @@ void comp_main()
                                                     break;
                                                 }
                                             }
+#ifdef LARP_COMMITTED_GUARD
+                                            [branch]
+#endif
                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                             {
                                                 rq_hit = true;

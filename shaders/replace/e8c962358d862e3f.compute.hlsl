@@ -204,6 +204,16 @@ uint candidate_decision(uint _6495, uint _6598, uint _6677, float _6434, float _
     return _6911;
 }
 
+#ifdef LARP_COMMITTED_GUARD
+// Sequential traces reuse one query. Keep site-specific flags on the trace.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> intel_rq;
+#define rq1 intel_rq
+#define rq2 intel_rq
+#define rq3 intel_rq
+#define rq4 intel_rq
+#define rq5 intel_rq
+#endif
+
 void comp_main()
 {
     uint4 _73 = asuint(_52_m0[1u]);
@@ -623,9 +633,7 @@ void comp_main()
                     float rq1_t = 20.0f;
                     if (!any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                     {
-#ifdef LARP_COMMITTED_GUARD
-                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
-#else
+#ifndef LARP_COMMITTED_GUARD
                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq1;
 #endif
                         RayDesc rq1_ray = { rq1_origin, 0.0f, rq1_direction, 20.0f };
@@ -793,9 +801,7 @@ void comp_main()
                         if ((rq2_tmin < rq2_tmax) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                         {
                             uint rq2_count = 0u;
-#ifdef LARP_COMMITTED_GUARD
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
-#else
+#ifndef LARP_COMMITTED_GUARD
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
 #endif
                             RayDesc rq2_ray = { rq2_origin, rq2_tmin, rq2_direction, rq2_tmax };
@@ -944,9 +950,7 @@ void comp_main()
                                 if ((rq3_tmin < rq3_tmax) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                 {
                                     uint rq3_count = 0u;
-#ifdef LARP_COMMITTED_GUARD
-                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
-#else
+#ifndef LARP_COMMITTED_GUARD
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq3;
 #endif
                                     RayDesc rq3_ray = { rq3_origin, rq3_tmin, rq3_direction, rq3_tmax };
@@ -1410,9 +1414,7 @@ void comp_main()
                                         if ((rq4_tmin < rq4_tmax) && !any(isnan(rq4_origin)) && !any(isnan(rq4_direction)))
                                         {
                                             uint rq4_count = 0u;
-#ifdef LARP_COMMITTED_GUARD
-                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq4;
-#else
+#ifndef LARP_COMMITTED_GUARD
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq4;
 #endif
                                             RayDesc rq4_ray = { rq4_origin, rq4_tmin, rq4_direction, rq4_tmax };
@@ -1561,9 +1563,7 @@ void comp_main()
                                                 if ((rq5_tmin < rq5_tmax) && !any(isnan(rq5_origin)) && !any(isnan(rq5_direction)))
                                                 {
                                                     uint rq5_count = 0u;
-#ifdef LARP_COMMITTED_GUARD
-                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq5;
-#else
+#ifndef LARP_COMMITTED_GUARD
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq5;
 #endif
                                                     RayDesc rq5_ray = { rq5_origin, rq5_tmin, rq5_direction, rq5_tmax };

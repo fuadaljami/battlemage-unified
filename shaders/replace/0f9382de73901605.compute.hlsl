@@ -101,6 +101,14 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+#ifdef LARP_COMMITTED_GUARD
+// Sequential traces reuse one query. Keep site-specific flags on the trace.
+static RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> intel_rq;
+#define rq1 intel_rq
+#define rq2 intel_rq
+#define rq3 intel_rq
+#endif
+
 void comp_main()
 {
     uint4 _63 = asuint(_46_m0[2u]);
@@ -964,9 +972,7 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-#ifdef LARP_COMMITTED_GUARD
-                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
-#else
+#ifndef LARP_COMMITTED_GUARD
                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
 #endif
                                 rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
@@ -1874,9 +1880,7 @@ void comp_main()
                         if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                         {
                             RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-#ifdef LARP_COMMITTED_GUARD
-                            RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
-#else
+#ifndef LARP_COMMITTED_GUARD
                             RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq2;
 #endif
                             rq2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
@@ -2273,9 +2277,7 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-#ifdef LARP_COMMITTED_GUARD
-                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
-#else
+#ifndef LARP_COMMITTED_GUARD
                                 RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq3;
 #endif
                                 rq3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
