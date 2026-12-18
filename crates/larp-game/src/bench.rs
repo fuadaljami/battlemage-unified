@@ -5,8 +5,8 @@
 //! zone/path route JSON files and `kelvaroq-virage-tracks` (`virage-reference.json`)
 //! routes without external dependencies or VISE plugins.
 //!
-//! Note: camera/clock/weather/fade/focus/freeze native invocation awaits the
-//! remaining verified 1.0.2.1 signatures in [`crate::bench_natives`].
+//! Deterministic settle/hold/fly benchmark runner wired into the title's
+//! `PLAYER_PED_ID` script handler strictly when `LARP_BENCH_ROUTE` is set.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -268,14 +268,71 @@ impl BenchRunner {
     }
 }
 
-/// Logs whether all required 1.0.2.1 benchmark natives are verified and available.
+/// Tracks which script thread runs most consistently across 60 distinct frames,
+/// matching `larc-linux`'s single-tick-per-frame election rule.
+#[derive(Clone, Debug, Default)]
+pub struct ScriptElection {
+    last_frame: Option<u32>,
+    start_frame: Option<u32>,
+    votes: BTreeMap<i32, (u32, u32)>,
+    elected: Option<(i32, u32)>,
+    serviced_frame: Option<u32>,
+}
+
+impl ScriptElection {
+    pub fn admits(&mut self, frame: u32, thread_id: i32) -> bool {
+        if self.last_frame.is_some_and(|last| frame < last || frame.saturating_sub(last) > 90)
+            || self.elected.is_some_and(|(_, seen)| frame.saturating_sub(seen) > 90)
+        {
+            *self = Self::default();
+        }
+        self.last_frame = Some(frame);
+        if thread_id <= 0 || self.serviced_frame == Some(frame) {
+            return false;
+        }
+        if self.elected.is_none() {
+            let start = *self.start_frame.get_or_insert(frame);
+            if frame.saturating_sub(start) < 60 {
+                let vote = self.votes.entry(thread_id).or_insert((0, frame));
+                if vote.0 == 0 || vote.1 != frame {
+                    *vote = (vote.0 + 1, frame);
+                }
+                return false;
+            }
+            let Some((&winner, &(_, last))) = self
+                .votes
+                .iter()
+                .max_by_key(|&(id, (count, _))| (*count, std::cmp::Reverse(*id)))
+            else {
+                return false;
+            };
+            self.elected = Some((winner, last));
+            self.votes.clear();
+        }
+        if self.elected.map(|e| e.0) != Some(thread_id) {
+            return false;
+        }
+        self.elected = Some((thread_id, frame));
+        self.serviced_frame = Some(frame);
+        true
+    }
+}
+
+/// Logs how many of the 19 required 1.0.2.1 benchmark natives carry metadata.
 pub fn report_native_readiness() {
-    let report = crate::bench_natives::verify_all(|_, _| false);
-    if !report.is_complete() {
+    let populated = crate::bench_natives::populated_count();
+    let total = crate::bench_natives::ALL.len();
+    if populated < total {
         tracing::warn!(
-            unpopulated = report.unpopulated.len(),
-            total = crate::bench_natives::ALL.len(),
+            populated,
+            total,
             "LARP_BENCH_ROUTE: camera/env native signatures are incomplete for 1.0.2.1; runner stays inert"
+        );
+    } else {
+        tracing::info!(
+            populated,
+            total,
+            "LARP_BENCH_ROUTE: all 1.0.2.1 benchmark native signatures populated; image check runs before hooking"
         );
     }
 }
