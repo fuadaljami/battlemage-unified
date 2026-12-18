@@ -383,7 +383,7 @@ fn figures() -> Vec<Figure> {
     use crate::hostmem::Place;
     let a = crate::hostmem::now();
     let card = a.total(Place::Card);
-    let mut out = Vec::with_capacity(24);
+    let mut out = Vec::with_capacity(30);
     if let Some([own, shared]) =
         crate::host::host_if_initialized().and_then(|h| h.video_memory_groups())
     {
@@ -422,6 +422,14 @@ fn figures() -> Vec<Figure> {
     let [.., heaps, released] = crate::heaps::counts();
     out.push(Figure::count("heaps of placed buffers held", heaps));
     out.push(Figure::count("heaps of placed buffers released", released));
+    let pools = crate::list::pool_stats();
+    let (alloc_alive, alloc_free) = crate::allocators::counts();
+    out.push(Figure::count("kept_dropped_len", pools.kept_dropped_len as u64));
+    out.push(Figure::bytes("kept_dropped_bytes", pools.kept_dropped_bytes));
+    out.push(Figure::count("idle_len", pools.idle_len as u64));
+    out.push(Figure::bytes("idle_retained_bytes", pools.idle_retained_bytes));
+    out.push(Figure::count("allocators::alive", alloc_alive));
+    out.push(Figure::count("allocators::free", alloc_free as u64));
     // Last, so the figures before keep their places: the process's commit
     // (its private bytes), then the system's, to tell the two apart.
     out.push(Figure::bytes("the process's commit", crate::host::private_bytes()));
@@ -668,5 +676,21 @@ mod tests {
         ];
         assert_eq!(changes(&from, &to), "b -60 (now 40), heaps +2 (now 5)");
         assert_eq!(changes(&from, &from), "nothing by 8 MB or more");
+    }
+
+    #[test]
+    fn figures_include_command_list_and_allocator_pool_telemetry() {
+        let figs = figures();
+        let names: Vec<&str> = figs.iter().map(|f| f.name).collect();
+        for expected in [
+            "kept_dropped_len",
+            "kept_dropped_bytes",
+            "idle_len",
+            "idle_retained_bytes",
+            "allocators::alive",
+            "allocators::free",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
     }
 }
