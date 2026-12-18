@@ -293,20 +293,30 @@ fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
-    host.send_late(|submitted| execute_locked(host, submitted, lists, queue));
+    let mut evicted = super::RecycledBindBuffers::default();
+    host.send_late(&mut evicted, |submitted, evicted| {
+        execute_locked(host, submitted, evicted, lists, queue)
+    });
+    drop(evicted);
 }
 
-fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize) -> usize {
+fn execute_locked(
+    host: &super::Host,
+    submitted: &mut [u64; 2],
+    evicted: &mut super::RecycledBindBuffers,
+    lists: &[This],
+    queue: usize,
+) -> usize {
     let n = lists.len();
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         let (taken, order) = crate::list::detach(lists);
-        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+        return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     if !reaches_min_weight(&hosts) {
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
-        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+        return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
     let (written, by_copy) = {
         let line = super::line();
@@ -317,7 +327,7 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
     let mut total_lists = 0;
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        total_lists += host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+        total_lists += host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
     total_lists
 }

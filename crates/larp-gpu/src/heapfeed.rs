@@ -223,6 +223,9 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// An upload crossed a chunk boundary since the last announcement
+    /// attempted an early send. Protected by the feed lock.
+    early_pending: bool,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -243,6 +246,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    early_pending: false,
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -313,6 +317,13 @@ pub(crate) const EARLY_BYTES: u64 = 512 << 10;
 /// Whether the queued copies are [`EARLY_BYTES`] or more.
 fn early_due(queued: u64) -> bool {
     queued >= EARLY_BYTES
+}
+
+/// Whether staging `len` additional bytes after `before` crosses a new
+/// [`EARLY_BYTES`] chunk boundary.
+#[inline]
+fn crossed_chunk(before: u64, len: u64) -> bool {
+    len > 0 && before.saturating_add(len) / EARLY_BYTES > before / EARLY_BYTES
 }
 
 pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
@@ -397,7 +408,8 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
-        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
+        let before = QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
+        self.early_pending |= crossed_chunk(before, len);
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
             && let Some(merged_len) =
@@ -726,12 +738,17 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        // Try once per new chunk boundary. Keep the request across a staging
+        // allocation retry and release the feed lock before trying the send.
+        let crossed = wanted.is_none() && std::mem::take(&mut feed.early_pending);
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else {
-            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            if crossed {
+                try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            }
             return;
         };
         match want.make() {
@@ -1812,6 +1829,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         let mut feed = feed();
         QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
+        feed.early_pending = false;
         if feed.queued.is_empty() {
             return None;
         }
@@ -1835,6 +1853,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         let mut feed = feed();
         QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
+        feed.early_pending = false;
         if feed.queued.is_empty() {
             return;
         }
@@ -1897,6 +1916,21 @@ mod tests {
         assert!(early_due(EARLY_BYTES));
         assert!(EARLY_BYTES >= 64 << 10 && EARLY_BYTES <= 4 << 20);
         assert!(25_000_000 / EARLY_BYTES >= 8);
+    }
+
+    #[test]
+    fn crossed_chunk_only_triggers_when_advancing_past_an_early_bytes_boundary() {
+        assert!(!crossed_chunk(0, 0));
+        assert!(!crossed_chunk(0, EARLY_BYTES - 1));
+        assert!(crossed_chunk(0, EARLY_BYTES));
+        assert!(crossed_chunk(EARLY_BYTES - 8192, 8192));
+        // Small writes within the same chunk do not retry early sends.
+        assert!(!crossed_chunk(EARLY_BYTES, 64));
+        assert!(!crossed_chunk(EARLY_BYTES + 64, EARLY_BYTES - 128));
+        // Crossing into the next 512 KiB chunk retries once.
+        assert!(crossed_chunk(2 * EARLY_BYTES - 64, 64));
+        assert!(crossed_chunk(EARLY_BYTES + 64, EARLY_BYTES));
+        assert!(!crossed_chunk(u64::MAX - 8, 64));
     }
 
     #[test]

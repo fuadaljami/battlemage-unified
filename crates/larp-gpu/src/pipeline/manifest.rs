@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, UI/input/overlay/present
 /// menu settings, and this switch itself.
-const RUNTIME_ONLY: [&str; 37] = [
+const RUNTIME_ONLY: [&str; 39] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -71,6 +71,8 @@ const RUNTIME_ONLY: [&str; 37] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    "LARP_DENORMALS",
+    "LARP_TITLE_PRIORITY_MAX",
     "LARP_CONTROLS",
     "LARP_PROMPTS",
     "LARP_DS_TRIGGERS",
@@ -1208,5 +1210,25 @@ mod tests {
         assert!(affects_blobs(OsStr::new("LARP_SHADER_REPLACE")));
         assert!(affects_blobs(OsStr::new("LARP_GAME_DIR")));
         assert!(affects_blobs(OsStr::new("LARP_UNKNOWN_PIPELINE_KNOB")));
+    }
+
+    #[test]
+    fn title_scheduler_and_denormal_switches_preserve_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (denormals, prio_max) in [("flush", "0"), ("keep", "off")] {
+            let mut tuned = base.clone();
+            tuned.env.extend(blob_env(
+                [
+                    ("LARP_DENORMALS", denormals),
+                    ("LARP_TITLE_PRIORITY_MAX", prio_max),
+                ]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            ));
+            let entries = decode(&bytes, &tuned.identity())
+                .expect("scheduler/denormal switch invalidated the manifest");
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
     }
 }

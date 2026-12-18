@@ -177,6 +177,13 @@ pub fn holds(at: u64, len: u64) -> bool {
     at.wrapping_sub(base) < size
 }
 
+/// Whether `[from, to)` overlaps the reserved pieces address range.
+#[inline]
+pub(crate) fn meets_reservation(from: u64, to: u64) -> bool {
+    let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
+    size != 0 && from < base.saturating_add(size) && to > base
+}
+
 /// The classes of buffer objects a piece is counted by: the vtables of a
 /// buffer placed in a streamed resource (`gbuf_place_from_resource`) and of
 /// a vertex buffer (`gbuf_vertex_buffer_create`; in the arena, a vertex

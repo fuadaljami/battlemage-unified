@@ -1893,7 +1893,6 @@ impl Shadow {
     }
 
     /// Whether the copy is a window of memory in no known buffer.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn window(&self) -> bool {
         self.window
     }
@@ -3583,6 +3582,10 @@ thread_local! {
 #[cfg(feature = "diagnostics")]
 static KEPT_ASKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Heap views resolved with their padding check and those needing a lookup.
+#[cfg(feature = "diagnostics")]
+static PLACED_ASKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 /// [`OPENED`] at the last report.
 #[cfg(feature = "diagnostics")]
 static OPENED_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -3600,6 +3603,11 @@ pub(crate) fn kept_report(frames: f64) {
         n(1),
         opened.abs_diff(OPENED_SEEN.swap(opened, Ordering::Relaxed)) as f64 / frames,
         LOST.swap(0, Ordering::Relaxed) as f64 / frames
+    );
+    tracing::debug!(
+        "placed buffer views per frame: {:.0} resolved with padding, {:.0} needing a separate lookup",
+        PLACED_ASKS[0].swap(0, Ordering::Relaxed) as f64 / frames,
+        PLACED_ASKS[1].swap(0, Ordering::Relaxed) as f64 / frames
     );
 }
 
@@ -4206,13 +4214,19 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     }
     // Not answered: the answers the table's change has ended go, with
     // their copies, whatever this ask finds.
+    release_stale_answers();
+    lookup(address, len, end).map(Found::Shared)
+}
+
+/// A miss of the thread cache must release its stale copies even if a
+/// placed view already found its backing. Drop them outside the table lock.
+fn release_stale_answers() {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
         if kept.iter().any(|k| k.opened != opened) {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -4403,6 +4417,47 @@ fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), 
     None
 }
 
+/// First holder within the lookup limit, or the longest registration at
+/// the exact base. Only the latter search can extend beyond 64 entries.
+fn view_registration(map: &Buffers, base: u64, end: u64) -> Option<(usize, &Entry)> {
+    let mut best: Option<(usize, &Entry)> = None;
+    for (i, (key, entry)) in map.range(..=(base, usize::MAX)).rev().enumerate() {
+        if i < 64 && entry.end >= end {
+            return Some((i, entry));
+        }
+        if key.0 != base && (best.is_none() || i >= 64) {
+            break;
+        }
+        // Equal lengths keep the highest key, as in forward max_by_key.
+        if key.0 == base && best.is_none_or(|(_, prior)| entry.end > prior.end) {
+            best = Some((i, entry));
+        }
+    }
+    best
+}
+
+/// When a view is clipped, a second search for the shorter width would
+/// find the same longest registration. Ties keep the highest key, but a
+/// registration beyond the holder limit can only decide the width.
+fn placed_range(
+    registration: Option<(usize, &Entry)>,
+    base: u64,
+    end: u64,
+    read_end: u64,
+) -> (u64, Option<&Entry>) {
+    let width = end - base;
+    let Some((i, entry)) = registration else { return (width, None) };
+    let len = entry.end - base;
+    if len >= width {
+        return (width, (i < 64).then_some(entry));
+    }
+    if len.next_multiple_of(16) == width && read_end <= entry.end {
+        (len, (i < 64 && len != 0).then_some(entry))
+    } else {
+        (width, None)
+    }
+}
+
 /// The bytes from `base` a buffer view described as `[base, base + width)`
 /// is found by, the view's elements ending at `read_end`: `width`, or the
 /// size of the buffer registered at `base` where the description pads it.
@@ -4421,6 +4476,36 @@ fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), 
 /// longest buffer at `base` rounded up to 16 B and the view's elements end
 /// inside that buffer, the view is that buffer's.
 pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
+    view_extent_with(base, width, read_end, |_| {})
+}
+
+/// Also return an already-resolved copy for the heap pass or descriptor
+/// staging. Never retain a borrowed entry outside the map lock. The normal
+/// lookup handles pieces, fed-heap caching, missing copies and buffers
+/// changing class.
+pub(crate) fn placed_copy(base: u64, width: u64, read_end: u64) -> (u64, Option<Arc<Shadow>>) {
+    let mut ready = None;
+    let width = view_extent_with(base, width, read_end, |entry| {
+        if let Some(shadow) = &entry.shadow
+            && !shadow.fed
+            && !crate::pieces::meets_reservation(base, entry.end)
+        {
+            ready = ready_shadow(entry, shadow);
+        }
+    });
+    if ready.is_some() {
+        release_stale_answers();
+        #[cfg(feature = "diagnostics")]
+        if crate::pager::in_arena(base as usize, 1) {
+            crate::pieces::arena_asked(base, std::panic::Location::caller());
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    PLACED_ASKS[usize::from(ready.is_none())].fetch_add(1, Ordering::Relaxed);
+    (width, ready)
+}
+
+fn view_extent_with(base: u64, width: u64, read_end: u64, use_holder: impl FnOnce(&Entry)) -> u64 {
     if width == 0 || !width.is_multiple_of(16) {
         return width;
     }
@@ -4430,25 +4515,26 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
         return width;
     }
     let map = buffers();
-    if holding(&map, base, end).is_some() {
-        return width;
+    let registration = view_registration(&map, base, end);
+    let (extent, holder) = placed_range(registration, base, end, read_end);
+    if let Some(entry) = holder {
+        use_holder(entry);
     }
-    let Some((_, entry)) = map.range((base, 0)..=(base, usize::MAX)).max_by_key(|(_, e)| e.end) else {
-        return width;
-    };
-    let len = entry.end - base;
-    let padded = len.next_multiple_of(16) == width;
-    let inside = read_end <= entry.end;
     #[cfg(feature = "diagnostics")]
+    if let Some((i, entry)) = registration
+        && (i >= 64 || entry.end < end)
     {
+        let len = entry.end - base;
+        let padded = len.next_multiple_of(16) == width;
+        let inside = read_end <= entry.end;
         // Another buffer registered in the bytes the cut leaves out: they
         // would not be the allocation's alignment (must be 0).
-        let tail_held = map.range((entry.end, 0)..(end, 0)).next().is_some();
+        let tail_held = entry.end < end && map.range((entry.end, 0)..(end, 0)).next().is_some();
         let chain = entry.object.as_ref().map(|o| o.chain());
         drop(map);
         padded::seen(base, len, width, padded, inside, tail_held, chain);
     }
-    if padded && inside { len } else { width }
+    extent
 }
 
 /// Diagnostics of [`view_extent`] and of the windows outside buffers in the
@@ -4661,6 +4747,19 @@ impl Seen {
 #[cfg(feature = "diagnostics")]
 static LOST: AtomicU64 = AtomicU64::new(0);
 
+/// Under the table read lock: an uploaded copy stops answering as soon as
+/// its object leaves the class. The next lookup makes a mirrored copy.
+fn ready_shadow(entry: &Entry, shadow: &Arc<Shadow>) -> Option<Arc<Shadow>> {
+    match &entry.object {
+        Some(object) if object.in_class() => Some(shadow.clone()),
+        Some(_) if shadow.uploaded.is_some() => None,
+        _ => {
+            note_small(shadow);
+            Some(shadow.clone())
+        }
+    }
+}
+
 /// [`found`] by the table of title buffers.
 ///
 /// The table's lock protects the table; the host's calls that make a copy
@@ -4706,16 +4805,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         copy: std::rc::Rc::new(shadow.clone()),
                     });
                 }
-                match &entry.object {
-                    // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
-                    // One that left its class: once its uploaded copy is
-                    // replaced (below), the mirrored copy.
-                    Some(_) if shadow.uploaded.is_some() => {}
-                    _ => {
-                        note_small(shadow);
-                        return Some(shadow.clone());
-                    }
+                if let Some(copy) = ready_shadow(entry, shadow) {
+                    return Some(copy);
                 }
             }
             let bytes = entry.end - key.0;
@@ -5579,7 +5670,7 @@ mod retire_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock};
 
-    use super::{Entry, insert_entry, unregister_from};
+    use super::{Buffers, Entry, holding, insert_entry, placed_range, unregister_from, view_registration};
 
     struct TrackDrop(Arc<AtomicBool>);
 
@@ -5650,5 +5741,50 @@ mod retire_tests {
         assert!(!dropped.load(Ordering::SeqCst), "replaced shadow must not drop inline under BUFFERS.write()");
         drop(stale);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    fn old_padding_candidate(map: &Buffers, base: u64, end: u64) -> Option<&Entry> {
+        if holding(map, base, end).is_some() {
+            return None;
+        }
+        map.range((base, 0)..=(base, usize::MAX)).max_by_key(|(_, e)| e.end).map(|(_, e)| e)
+    }
+
+    #[test]
+    fn placed_lookup_only_reuses_the_holder_the_clipped_range_would_find() {
+        let entry = |end| Entry { end, shadow: None, taken: false, upload: false, object: None };
+        let mut map = Buffers::new();
+        let base = 4096;
+        // A 252-byte allocation underneath a 256-byte descriptor.
+        map.insert((base, 0), entry(base + 252));
+        let verify = |map: &Buffers, read_end| {
+            let mut width = 256;
+            if let Some(e) = old_padding_candidate(map, base, base + width) {
+                let len = e.end - base;
+                if len.next_multiple_of(16) == width && read_end <= e.end {
+                    width = len;
+                }
+            }
+            let expected = holding(map, base, base + width).map(|key| std::ptr::from_ref(&map[&key]));
+            let (got, holder) = placed_range(view_registration(map, base, base + 256), base, base + 256, read_end);
+            assert_eq!(got, width);
+            assert_eq!(holder.map(std::ptr::from_ref), expected, "read_end={read_end}, entries={}", map.len());
+        };
+        for i in 1..=70 {
+            // The longest registration can fall outside the 64-entry search.
+            map.insert((base, i), entry(base + 240 + (i % 11) as u64));
+            for read in [0, 240, 248, 251, 252, 253, 256, 260] {
+                verify(&map, base + read);
+            }
+        }
+        map.insert((base, 71), entry(base + 252));
+        verify(&map, base + 248);
+        map.insert((base, 72), entry(base + 260));
+        verify(&map, base + 248);
+        let mut overlap = Buffers::new();
+        overlap.insert((base - 16, 1), entry(base + 256));
+        overlap.insert((base, 2), entry(base + 252));
+        verify(&overlap, base + 232);
+        verify(&Buffers::new(), base + 232);
     }
 }

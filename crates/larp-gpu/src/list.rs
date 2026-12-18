@@ -302,25 +302,30 @@ fn note_work(this: This, kind: u8) {
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU, marking the draw state dirty unless `reset` is skipping
-/// a redundant clear on a recycled spare.
+/// a redundant clear on a recycled spare. Releases `List::state` before
+/// returning `f`'s output so deferred drops (such as evicted spare bind
+/// buffers) execute strictly off-lock.
 #[inline]
-fn with_state_raw(
+fn with_state_raw<R>(
     this: This,
     mark_used: bool,
-    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
-) {
-    let Some(list) = host_list(this) else { return };
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
+) -> Option<R> {
+    let list = host_list(this)?;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    if mark_used {
-        guard.mark_used();
-    }
-    f(list, &mut guard);
+    let out = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if mark_used {
+            guard.mark_used();
+        }
+        f(list, &mut guard)
+    };
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+    Some(out)
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
@@ -338,7 +343,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// own `W_` kind): the list's work bits are not modified here.
 #[inline]
 fn state_only(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_raw(this, true, f);
+    let _ = with_state_raw(this, true, f);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -1119,13 +1124,40 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    recycle_into(&IDLE, lists, ran, keep_command_memory(), crate::perf_flags::opt_list_reuse());
+    let mut evicted = crate::host::RecycledBindBuffers::default();
+    recycle_into(lists, ran, &mut evicted);
+    drop(evicted);
 }
 
-fn recycle_into(pool: &IdlePool, lists: Vec<Detached>, ran: &[usize], keep_all: bool, reuse: bool) {
+/// [`recycle`] collecting evicted bind buffers into caller-owned `evicted`
+/// (declared strictly outside any outer mutex) so COM resources drop off-lock
+/// even on unwind.
+pub(crate) fn recycle_into(
+    lists: Vec<Detached>,
+    ran: &[usize],
+    evicted: &mut crate::host::RecycledBindBuffers,
+) {
+    recycle_into_pool(
+        &IDLE,
+        lists,
+        ran,
+        keep_command_memory(),
+        crate::perf_flags::opt_list_reuse(),
+        evicted,
+    );
+}
+
+fn recycle_into_pool(
+    pool: &IdlePool,
+    lists: Vec<Detached>,
+    ran: &[usize],
+    keep_all: bool,
+    reuse: bool,
+    evicted: &mut crate::host::RecycledBindBuffers,
+) {
     // detach normally supplies every index in order. Even in keep mode,
     // never release or shrink a recording absent from the submission.
-    let landed = |i: usize, mut host: crate::host::HostList| {
+    let landed = |i: usize, mut host: crate::host::HostList, evicted: &mut crate::host::RecycledBindBuffers| {
         if ran.get(i) != Some(&i) && !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -1135,7 +1167,7 @@ fn recycle_into(pool: &IdlePool, lists: Vec<Detached>, ran: &[usize], keep_all: 
             }
             return None;
         }
-        host.release_for_idle();
+        host.release_for_idle_collecting(evicted);
         Some(Idle::released(host))
     };
     if reuse {
@@ -1154,7 +1186,7 @@ fn recycle_into(pool: &IdlePool, lists: Vec<Detached>, ran: &[usize], keep_all: 
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
             }
-            if let Some(item) = landed(i, host) {
+            if let Some(item) = landed(i, host, evicted) {
                 to_idle.push(item);
                 projected += 1;
             }
@@ -1193,7 +1225,7 @@ fn recycle_into(pool: &IdlePool, lists: Vec<Detached>, ran: &[usize], keep_all: 
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
         }
-        if let Some(item) = landed(i, host) {
+        if let Some(item) = landed(i, host, evicted) {
             let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
             item.admit(&mut idle, keep_all);
         }
@@ -1771,12 +1803,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .clear();
         list.cut_units = 0;
     }
-    with_state_raw(this, false, |host, state| {
+    let mut evicted = crate::host::RecycledBindBuffers::default();
+    let _ = with_state_raw(this, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.reset();
+        host.reset(&mut evicted);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
+    drop(evicted);
     S_OK
 }
 
@@ -5830,69 +5864,138 @@ mod list_cut_tests {
     }
 
     #[test]
-    fn idle_byte_accounting_measures_post_shrink_retained_bytes_and_enforces_idle_cap() {
-        const FIXED: u64 = (1 << 20) + 2 * 256; // constants and both budgets
+    fn idle_byte_accounting_measures_post_recycle_retained_bytes_and_enforces_idle_cap() {
+        // After `#217`, landed recycle returns `card_constants` and
+        // `indirect_args` to `BindSpares`, leaving only the two 256-byte
+        // budgets on the idle list.
+        const FIXED: u64 = 2 * 256;
         for reuse in [false, true] {
             let pool = IdlePool::default();
             let (mut host, _) = mock_host_list();
             seed_idle_buffers(&mut host, 4 << 20, true);
             assert!(host.scratch_kept() > 0);
             assert_eq!(upload_bytes(&host), 1 << 20);
-            for _ in 0..3 {
-                recycle_into(&pool, vec![detached_mock(host)], &[0], false, reuse);
-                assert_eq!(idle_stats(&pool), (1, FIXED + (4 << 20)));
-                host = take_idle(&pool).unwrap();
-                assert_eq!(idle_stats(&pool), (0, 0));
-                assert_eq!((host.scratch_kept(), upload_bytes(&host)), (0, 0));
-            }
+            let mut evicted = crate::host::RecycledBindBuffers::default();
+            recycle_into_pool(&pool, vec![detached_mock(host)], &[0], false, reuse, &mut evicted);
+            assert!(evicted.is_empty());
+            assert_eq!(idle_stats(&pool), (1, FIXED));
+            host = take_idle(&pool).unwrap();
+            assert_eq!(idle_stats(&pool), (0, 0));
+            assert_eq!((host.scratch_kept(), upload_bytes(&host), host.indirect_capacity()), (0, 0, 0));
 
-            // The fourth recycle fits only if the old 4 MiB is no longer
-            // charged. The two budgets put the next 64 KiB just over the cap.
+            // Oversized (> 64 MiB) indirect scratch is rejected into `evicted`
+            // off-lock instead of being pinned to the idle list.
             let (mut big, _) = mock_host_list();
-            let (mut extra, _) = mock_host_list();
-            let fill = IDLE_MOST.1 - (1 << 20) - (64 << 10);
-            seed_idle_buffers(&mut big, fill, false);
-            seed_idle_buffers(&mut extra, 64 << 10, false);
-            let batch = vec![detached_mock(big), detached_mock(host), detached_mock(extra)];
-            recycle_into(&pool, batch, &[0, 1, 2], false, reuse);
-            assert_eq!(idle_stats(&pool), (2, fill + FIXED));
-            let shrunk = take_idle(&pool).unwrap();
-            assert_eq!(shrunk.indirect_capacity(), 0);
-            assert_eq!(idle_stats(&pool), (1, fill));
+            seed_idle_buffers(&mut big, 128 << 20, false);
+            recycle_into_pool(&pool, vec![detached_mock(big)], &[0], false, reuse, &mut evicted);
+            assert_eq!(evicted.len(), 1);
+            assert_eq!(idle_stats(&pool), (1, 0));
+            drop(evicted);
             let _ = take_idle(&pool).unwrap();
 
-            let (mut exact, _) = mock_host_list();
-            seed_idle_buffers(&mut exact, 256 << 20, false);
-            recycle_into(&pool, vec![detached_mock(exact)], &[0], false, reuse);
-            assert_eq!(idle_stats(&pool), (1, 256 << 20));
+            // `Idle::admit` still enforces the 256 MiB cap on retained bytes.
+            let mut idle = pool.lock().unwrap();
+            let (mut a, _) = mock_host_list();
+            let (mut b, _) = mock_host_list();
+            seed_idle_buffers(&mut a, 256 << 20, false);
+            seed_idle_buffers(&mut b, 64 << 10, false);
+            Idle::released(a).admit(&mut idle, false);
+            Idle::released(b).admit(&mut idle, false);
+            assert_eq!((idle.0.len(), idle.1), (1, 256 << 20));
         }
     }
 
     #[test]
-    fn indirect_args_shrink_hysteresis_prevents_thrash_and_reclaims_sustained_oversize() {
+    fn indirect_args_recycle_returns_buffer_to_bind_spares_and_reuses_without_pinning_idle_list() {
         const HEAVY: u64 = 4 << 20;
-        const LIGHT: u64 = 64 << 10;
         let pool = IdlePool::default();
         let (mut host, _) = mock_host_list();
         seed_idle_buffers(&mut host, HEAVY, false);
-        let record = |host: crate::host::HostList, peak: u64, expected: u64| {
-            // Exercise the real per-recording cursor, including a second clamp.
-            assert_eq!(host.indirect_slot(peak / 2).unwrap().1, 0);
-            assert_eq!(host.indirect_slot(peak / 2).unwrap().1, peak / 2);
-            recycle_into(&pool, vec![detached_mock(host)], &[0], true, true);
-            assert_eq!(idle_stats(&pool), (1, expected));
-            let host = take_idle(&pool).unwrap();
-            assert_eq!(host.indirect_capacity(), expected);
-            host
-        };
-        for _ in 0..8 {
-            host = record(host, LIGHT, HEAVY);
-            host = record(host, HEAVY, HEAVY);
+        assert_eq!(host.indirect_slot(HEAVY / 2).unwrap().1, 0);
+        assert_eq!(host.indirect_slot(HEAVY / 2).unwrap().1, HEAVY / 2);
+
+        let mut evicted = crate::host::RecycledBindBuffers::default();
+        recycle_into_pool(&pool, vec![detached_mock(host)], &[0], true, true, &mut evicted);
+        assert!(evicted.is_empty());
+        assert_eq!(idle_stats(&pool), (1, 0));
+        let host = take_idle(&pool).unwrap();
+        assert_eq!(host.indirect_capacity(), 0);
+
+        // Next recording reuses the pooled 4 MiB buffer from the list's
+        // `BindSpares` without touching D3D12 device allocation.
+        assert_eq!(host.indirect_slot(64 << 10).unwrap().1, 0);
+        assert_eq!(host.indirect_capacity(), HEAVY);
+        drop(evicted);
+    }
+
+    #[test]
+    fn with_state_raw_drops_returned_value_after_releasing_list_state_lock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct StateLockDropProbe<'a> {
+            state: &'a std::sync::Mutex<crate::draw::State>,
+            drops: &'a AtomicUsize,
+            saw_lock_free: &'a AtomicBool,
         }
-        for _ in 0..3 {
-            host = record(host, LIGHT, HEAVY);
+
+        impl Drop for StateLockDropProbe<'_> {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                if self.state.try_lock().is_ok() {
+                    self.saw_lock_free.store(true, Ordering::SeqCst);
+                }
+            }
         }
-        let _ = record(host, LIGHT, 0);
+
+        let (host, _) = mock_host_list();
+        let list = Box::new(List {
+            object: Object::new(&NEWER_LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: Some(host),
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            open_events: std::sync::Mutex::new(OpenEvents::default()),
+            cut_units: 0,
+            work: std::sync::atomic::AtomicU8::new(0),
+        });
+        let this: This = std::ptr::from_ref::<List>(&*list).cast_mut().cast();
+
+        let inner_drops = AtomicUsize::new(0);
+        let inner_saw_free = AtomicBool::new(false);
+        let returned_drops = AtomicUsize::new(0);
+        let returned_saw_free = AtomicBool::new(false);
+
+        let deferred = with_state_raw(this, false, |_host, _state| {
+            assert!(list.state.try_lock().is_err());
+            drop(StateLockDropProbe {
+                state: &list.state,
+                drops: &inner_drops,
+                saw_lock_free: &inner_saw_free,
+            });
+            assert_eq!(inner_drops.load(Ordering::SeqCst), 1);
+            assert!(!inner_saw_free.load(Ordering::SeqCst));
+            StateLockDropProbe {
+                state: &list.state,
+                drops: &returned_drops,
+                saw_lock_free: &returned_saw_free,
+            }
+        });
+        assert!(deferred.is_some());
+        assert_eq!(returned_drops.load(Ordering::SeqCst), 0);
+        drop(deferred);
+        assert_eq!(returned_drops.load(Ordering::SeqCst), 1);
+        assert!(returned_saw_free.load(Ordering::SeqCst));
     }
 
     #[test]

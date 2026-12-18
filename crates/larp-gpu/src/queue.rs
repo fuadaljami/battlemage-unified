@@ -380,11 +380,15 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
-    drain_held_with(all, emit_pix_op);
+fn drain_held(all: bool, evicted: &mut crate::host::RecycledBindBuffers) {
+    drain_held_with(all, evicted, emit_pix_op);
 }
 
-fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
+fn drain_held_with(
+    all: bool,
+    evicted: &mut crate::host::RecycledBindBuffers,
+    mut on_pix: impl FnMut(&Queue, PixOp),
+) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -473,7 +477,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            host.execute_late(lists, order, crate::queues::for_kind(kind), after, evicted);
                         } else {
                             let _ = after;
                             let ran = {
@@ -489,7 +493,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             };
                             // They have run: their host lists are used again.
                             if ran {
-                                crate::list::recycle(lists, &order);
+                                crate::list::recycle_into(lists, &order, evicted);
                             }
                         }
                         if all {
@@ -539,8 +543,11 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     if lock(&WAITING).is_empty() {
         return;
     }
-    let opt = crate::perf_flags::opt_release_held();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
+    // Declared before `guard` so evicted bind buffers drop strictly after
+    // `RELEASING` is released even on unwind.
+    let mut evicted = crate::host::RecycledBindBuffers::default();
+    let opt = crate::perf_flags::opt_release_held();
     // Only speculative queue/helper/watcher passes may return on contention;
     // fence signals stay synchronous so a rapid fence rewind cannot hide an
     // intermediate signal value, and present drains synchronously.
@@ -556,8 +563,9 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        drain_held(all, &mut evicted);
         drop(guard);
+        drop(std::mem::take(&mut evicted));
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
         }
@@ -576,14 +584,16 @@ fn release_held_at_present(late: bool) {
     if lock(&WAITING).is_empty() {
         return;
     }
+    let mut evicted = crate::host::RecycledBindBuffers::default();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
     if late {
-        drain_held(false);
+        drain_held(false, &mut evicted);
     }
-    drain_held(true);
+    drain_held(true, &mut evicted);
     drop(guard);
+    drop(evicted);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
     }
@@ -1798,11 +1808,12 @@ mod tests {
         assert_eq!(signal(q, progress, 20), S_OK);
 
         let mut drained: Vec<(PixOp, u64)> = Vec::new();
+        let mut evicted = crate::host::RecycledBindBuffers::default();
         {
             let _guard = releasing(Releaser::Fence);
 
             // While gate1 is still 0, nothing drains.
-            drain_held_with(false, |_, op| {
+            drain_held_with(false, &mut evicted, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
             assert!(drained.is_empty());
@@ -1811,7 +1822,7 @@ mod tests {
             // Satisfy gate1 -> drains BeginEvent("Frame") (progress==0), Signal(10),
             // SetMarker("AfterTen") (progress==10), then stops at gate2 == 2.
             crate::fence::set(gate1, 1);
-            drain_held_with(false, |_, op| {
+            drain_held_with(false, &mut evicted, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
             assert_eq!(
@@ -1826,10 +1837,11 @@ mod tests {
             // Satisfy gate2 -> drains EndEvent (progress==10), then Signal(20),
             // leaving the queue empty and off WAITING.
             crate::fence::set(gate2, 2);
-            drain_held_with(false, |_, op| {
+            drain_held_with(false, &mut evicted, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
         }
+        drop(evicted);
 
         assert_eq!(
             drained,
@@ -1901,10 +1913,12 @@ mod tests {
         assert_eq!(crate::fence::value(gate), 0);
 
         crate::fence::set(gate, 1);
+        let mut evicted = crate::host::RecycledBindBuffers::default();
         {
             let _guard = releasing(Releaser::Fence);
-            drain_held_with(false, |_, _| {});
+            drain_held_with(false, &mut evicted, |_, _| {});
         }
+        drop(evicted);
         assert_eq!(crate::fence::value(signalled), 3);
         assert_eq!(refs(signalled), 1, "drained signal must drop its fence reference");
         assert!(lock(&queue(q).held).is_empty());

@@ -37,6 +37,66 @@ pub(super) fn prepare(
     }
 }
 
+/// A large batch often writes mostly to the fed heap, even when
+/// writes to that heap also appear among the other destinations.
+/// Sort just (offset, original index) for its writes, keeping the others
+/// in the front of the same array. The full range is restored before any
+/// coverage or barrier decisions. The caller has filled the original
+/// indices in input order and reads lengths from the same immutable batch.
+/// False leaves the input intact for the ordinary sort.
+pub(super) fn sort_dominant(
+    items: &mut [(usize, u64, u64, u32)],
+    scratch: &mut Vec<u64>,
+    get: &impl Fn(usize) -> (usize, u64, u64),
+) -> bool {
+    let n = items.len();
+    // Bound retained scratch and leave 16 bits for every original index.
+    const LIMIT: usize = super::KEEP_BYTES / std::mem::size_of::<u64>();
+    if !(512..=LIMIT.min(u16::MAX as usize)).contains(&n) {
+        return false;
+    }
+    // These samples only reject unlikely batches. Count every destination
+    // and check every offset fits the remaining 48 bits before compacting.
+    let dst = items[n / 2].0;
+    if items[n / 4].0 != dst || items[n * 3 / 4].0 != dst {
+        return false;
+    }
+    let mut other = 0;
+    for &(to, at, _, _) in items.iter() {
+        other += usize::from(to != dst);
+        if at >> 48 != 0 || other > n / 4 {
+            return false;
+        }
+    }
+    scratch.clear();
+    // Round up once so a rising write count does not grow scratch one key at a time.
+    scratch.reserve_exact((n - other).next_power_of_two());
+    let mut head = 0;
+    for i in 0..n {
+        let (to, at, _, index) = items[i];
+        if to == dst {
+            scratch.push((at << 16) | u64::from(index));
+        } else {
+            items[head] = items[i];
+            head += 1;
+        }
+    }
+    scratch.sort_unstable();
+    items[..head].sort_unstable_by_key(|x| (x.0, x.1));
+    let first = items[..head].partition_point(|x| x.0 < dst);
+    // Move the larger destination IDs to the back, leaving exactly the
+    // space needed for all writes to dst, including any repeated offsets.
+    let end = first + scratch.len();
+    items.copy_within(first..head, end);
+    for (item, &key) in items[first..end].iter_mut().zip(scratch.iter()) {
+        let i = (key & u64::from(u16::MAX)) as u32;
+        let at = key >> 16;
+        let len = get(i as usize).2;
+        *item = (dst, at, at.saturating_add(len), i);
+    }
+    true
+}
+
 impl Runs {
     pub(super) fn len(&self) -> usize {
         match self {
@@ -194,5 +254,41 @@ mod tests {
         // A source change does not allow overlap in the same destination.
         v[32].2 = v[31].2;
         assert!(!linear(v.len(), &|i| v[i]));
+    }
+
+    #[test]
+    fn compact_sort_keeps_full_lengths_ties_and_barriers_for_interleaved_writes() {
+        let mut input: Vec<Info> = (0..1024u64)
+            .map(|i| {
+                let dst = match i % 32 {
+                    1 => 0,
+                    3 => usize::MAX,
+                    _ => 42,
+                };
+                (dst, (i % 7) as usize, (i * 317 % 1024) * 256, i * 64, 128, 0)
+            })
+            .collect();
+        input.extend_from_within(..61);
+        input.extend([
+            (42, 1, 32, 0, 129, 1),
+            (42, 2, 32, 0, 100, 0),
+            (42, 3, (1 << 48) - 1, 0, 131073, 1),
+        ]);
+        let mut scratch = Vec::new();
+        for (at, compact) in [((1 << 48) - 1, true), (1 << 48, false), (u64::MAX - 1, false)] {
+            input.last_mut().unwrap().2 = at;
+            let get = |i: usize| (input[i].0, input[i].2, input[i].4);
+            let before: Vec<_> = input.iter().enumerate()
+                .map(|(i, &(d, _, a, _, len, _))| (d, a, a.saturating_add(len), i as u32))
+                .collect();
+            let mut items = before.clone();
+            assert_eq!(sort_dominant(&mut items, &mut scratch, &get), compact);
+            if compact {
+                assert!(items.is_sorted_by_key(|x| (x.0, x.1)));
+                items.sort_unstable_by_key(|x| x.3);
+            }
+            assert_eq!(items, before);
+            assert_eq!(sequence(&input, true, true), sequence(&input, false, true));
+        }
     }
 }

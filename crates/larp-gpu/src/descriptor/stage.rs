@@ -1747,6 +1747,29 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     }
 }
 
+/// Only reuse the make's lookup if the registry stood still, the
+/// descriptor and readable view select the same extent, and changes to
+/// the whole lookup extent invalidate the staged view.
+fn resolve_staged(
+    view: &View,
+    range: (u64, u64),
+    stamp: u64,
+    made: Option<(Arc<crate::shadow::Shadow>, super::host::BufferWatch)>,
+) -> Option<Resolved> {
+    let covered = |(at, len): (u64, u64)| at >= range.0 && at.saturating_add(len.max(1)) <= range.1;
+    if let Some((copy, watch)) = made
+        && watch.lookup_extent().is_some_and(covered)
+        && seq() == stamp
+    {
+        count(N::Reused);
+        return Some((copy, watch.read.0, watch.read.1));
+    }
+    count(N::ResolvedAgain);
+    super::host::buffer_copy_by(view)
+        .filter(|(_, extent)| covered(*extent))
+        .map(|((copy, at, len), _)| (copy.shared(), at, len))
+}
+
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot.
 fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
@@ -1769,7 +1792,8 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
+    let mut made = None;
+    let resource = match super::host::make_staged(&view, at, &mut made) {
         Some((resource, shift)) => {
             let stride_word = super::host::view_stride_word(&view);
             let shift = super::host::shift_for_stride(shift, stride_word);
@@ -1812,24 +1836,13 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         let class = with_mine(|m| memory_class(&m.heap, range));
         count(N::PlacedClass + class);
     }
-    // The bind path's finds (`drawstat::FINDS`): a buffer view's making
-    // finds its copy, and resolving it below again.
+    // The bind path's finds (`drawstat::FINDS`) count the make itself.
     #[cfg(feature = "diagnostics")]
     if buffer {
         use super::host::drawstat;
         drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
     }
-    // The copy the view reads, as `readable` would resolve it now (after
-    // `stamp`: a change it does not see comes after), if the memory it was
-    // found by lies in `range`, whose changes make the view again (not so
-    // for a view that begins past its buffer's end, found by its own
-    // range).
-    let resolved = match range {
-        Some((start, end)) if buffer => super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len)),
-        _ => None,
-    };
+    let resolved = range.filter(|_| buffer).and_then(|r| resolve_staged(&view, r, stamp, made));
     // Of a texture view, what a use of it finds it to be, as `readable`
     // would find it now (after `stamp`, and after its host view made its
     // host copy): kept if it holds no host resource but the one the view's
@@ -2018,7 +2031,8 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let mut made = None;
+        let Some((resource, shift)) = super::host::make_staged(&view, cpu(heap, slot), &mut made) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -2036,10 +2050,7 @@ impl Mine {
             use super::host::drawstat;
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
-        // As for a kept view ([`make_kept`]).
-        let resolved = super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len));
+        let resolved = resolve_staged(&view, range, stamp, made);
         let framed = Framed {
             view,
             slot,
@@ -2442,7 +2453,9 @@ enum N {
     /// Views kept by address a change met at its event ([`changed`]): each
     /// moved [`MOVED`].
     MetPlaced = 41,
-    End = 42,
+    Reused = 42,
+    ResolvedAgain = 43,
+    End = 44,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2479,6 +2492,11 @@ pub(crate) fn line(frames: f64) {
     super::records_line(frames);
     let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
     let per = |n: usize| c[n] as f64 / frames;
+    tracing::debug!(
+        "  staged buffer views per frame: {:.0} reused the making's copy, {:.0} resolved again",
+        per(N::Reused.into()),
+        per(N::ResolvedAgain.into()),
+    );
     static SEEN: AtomicU64 = AtomicU64::new(0);
     let changes = SEQ.load(Relaxed);
     let changes = changes - SEEN.swap(changes, Relaxed);

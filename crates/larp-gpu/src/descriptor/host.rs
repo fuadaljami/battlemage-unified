@@ -2581,6 +2581,77 @@ pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64,
     buffer_copy_watched(view)?.0
 }
 
+/// The raw `(base, width)` backing range of a buffer view before placed
+/// padding clipping.
+fn buffer_backing(view: &View) -> Option<(u64, u64)> {
+    match view {
+        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) => {
+            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            Some((data as u64, len))
+        }
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            Some((base, width))
+        }
+        _ => None,
+    }
+}
+
+/// The read range, clipped backing extent, and invalidation watch range of a
+/// buffer view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BufferWatch {
+    pub(super) read: (u64, u64),
+    pub(super) extent: Option<(u64, u64)>,
+    pub(super) watch: (u64, u64),
+}
+
+impl BufferWatch {
+    /// The whole buffer when the read starts in it. A read beginning in
+    /// allocation padding needs a separate lookup at its own address.
+    pub(super) fn lookup_extent(&self) -> Option<(u64, u64)> {
+        let (base, width) = self.extent?;
+        (self.read.0.checked_sub(base)? < width.max(1)).then_some((base, width))
+    }
+}
+
+/// Resolve the range and backing together for a placed view. No second search
+/// is needed if the padding check already found its copy.
+fn buffer_candidate(view: &View) -> Option<(BufferWatch, Option<std::sync::Arc<crate::shadow::Shadow>>)> {
+    let mut ready = None;
+    let watch = buffer_watch_with(view, |base, width, end| {
+        let (width, copy) = crate::shadow::placed_copy(base, width, end);
+        ready = copy;
+        width
+    })?;
+    Some((watch, ready))
+}
+
+fn buffer_watch_with(view: &View, placed_width: impl FnOnce(u64, u64, u64) -> u64) -> Option<BufferWatch> {
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    let end = address.saturating_add(len);
+    let extent = buffer_backing(view).map(|(base, width)| {
+        let width = if matches!(view, View::Placed(..)) {
+            placed_width(base, width, end)
+        } else {
+            width
+        };
+        (base, width)
+    });
+    let watch = extent.map_or((address, end), |(base, width)| {
+        (base.min(address), base.saturating_add(width.max(1)).max(end))
+    });
+    Some(BufferWatch {
+        read: (address, len),
+        extent,
+        watch,
+    })
+}
+
 /// The host copy as [`buffer_copy_by`] gives it, if the view's memory has
 /// one, with the title memory `[start, end)` whose host copies decide the
 /// answer: the range the view reads together with the whole buffer it is
@@ -2591,20 +2662,10 @@ pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64,
 pub(crate) fn buffer_copy_watched(
     view: &View,
 ) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
-    let (address, len) = buffer_range(view)?;
-    if len == 0 {
-        return None;
-    }
-    let extent = buffer_extent(view);
-    let end = address.saturating_add(len);
-    let watch = extent.map_or((address, end), |(base, width)| {
-        (base.min(address), base.saturating_add(width.max(1)).max(end))
-    });
-    if let Some((base, width)) = extent
-        // (The console is lax: a view may begin past its buffer's end.)
-        && address >= base
-        && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::found(base, width)
+    let (ranges, ready) = buffer_candidate(view)?;
+    let BufferWatch { read: (address, len), watch, .. } = ranges;
+    if let Some((base, width)) = ranges.lookup_extent()
+        && let Some(shadow) = ready.map(crate::shadow::Found::Shared).or_else(|| crate::shadow::found(base, width))
     {
         return Some((Some(((shadow, address, len), (base, width))), watch));
     }
@@ -3298,17 +3359,31 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
     })
 }
 
+fn find_buffer(address: u64, len: u64) -> Option<crate::shadow::Found> {
+    if copy_memo() {
+        find_in_list(address, len).map(crate::shadow::Found::Shared)
+    } else {
+        crate::shadow::found(address, len)
+    }
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
-    let Some(shadow) = (if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
-    } else {
-        crate::shadow::found(address, len)
-    }) else {
+    buffer_srv_with(address, len, desc, at, find_buffer)
+}
+
+fn buffer_srv_with(
+    address: u64,
+    len: u64,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    find: impl FnOnce(u64, u64) -> Option<crate::shadow::Found>,
+) -> Option<(Kept, u32)> {
+    let Some(shadow) = find(address, len) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
@@ -3533,15 +3608,21 @@ fn buffer_srv_on(
 fn buffer_uav(
     address: u64,
     len: u64,
-    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
+    buffer_uav_with(address, len, desc, at, find_buffer)
+}
+
+fn buffer_uav_with(
+    address: u64,
+    len: u64,
+    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    find: impl FnOnce(u64, u64) -> Option<crate::shadow::Found>,
+) -> Option<(Kept, u32)> {
     use buffer_null as w;
-    let Some(shadow) = (if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
-    } else {
-        crate::shadow::found(address, len)
-    }) else {
+    let Some(shadow) = find(address, len) else {
         null_buffer(w::NO_COPY);
         return None;
     };
@@ -3925,6 +4006,43 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
         tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
     }
     true
+}
+
+/// Make a staging slot and remember the backing actually used for a placed
+/// buffer. The per-list memo can choose a different copy, so keep its ordinary
+/// make and independent resolution when enabled.
+pub(super) fn make_staged(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    made: &mut Option<(std::sync::Arc<crate::shadow::Shadow>, BufferWatch)>,
+) -> Option<(Kept, u32)> {
+    *made = None;
+    if let View::Placed(unordered, resource, desc) = view
+        && resource[0] == 1
+        && !copy_memo()
+        && let Some((watch, ready)) = buffer_candidate(view)
+        && let Some((address, len)) = watch.extent
+    {
+        let mut used = None;
+        let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+        let find = |base, width| {
+            let copy = ready
+                .map(crate::shadow::Found::Shared)
+                .or_else(|| crate::shadow::found(base, width))?;
+            if !copy.window() {
+                used = Some(std::sync::Arc::clone(&copy));
+            }
+            Some(copy)
+        };
+        let descriptor = if *unordered {
+            buffer_uav_with(address, len, uav_desc(words), at, find)?
+        } else {
+            buffer_srv_with(address, len, srv_desc(words), at, find)?
+        };
+        *made = used.map(|copy| (copy, watch));
+        return Some(descriptor);
+    }
+    make(view, at)
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
@@ -6186,6 +6304,61 @@ mod tests {
             readback.Unmap(0, None);
             assert_eq!(texel, [0x80; 4]);
         }
+    }
+
+    #[test]
+    fn only_reads_starting_inside_the_buffer_use_its_lookup() {
+        let extent = |at, width| {
+            BufferWatch {
+                read: (at, 4),
+                extent: Some((32, width)),
+                watch: (0, 96),
+            }
+            .lookup_extent()
+        };
+        assert_eq!(extent(31, 16), None);
+        assert_eq!(extent(32, 16), Some((32, 16)));
+        assert_eq!(extent(47, 16), Some((32, 16)));
+        assert_eq!(extent(48, 16), None);
+        assert_eq!(extent(32, 0), Some((32, 0)));
+        assert_eq!(extent(33, 0), None);
+    }
+
+    #[test]
+    fn buffer_watch_clips_placed_padding_and_preserves_watch_range() {
+        let base = 0x1_3000_0000u64;
+        // Placed raw R32_TYPELESS SRV: first=2, count=3 (bytes +8..+20) inside 256-byte padded buffer.
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = 256;
+        let mut desc = [0u32; 16];
+        desc[0] = 39; // R32_TYPELESS
+        desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+        desc[2] = 5768; // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        desc[4] = 2; // FirstElement (u64 at offset 16)
+        desc[6] = 3; // NumElements (u32 at offset 24)
+        desc[8] = 1; // D3D12_BUFFER_SRV_FLAG_RAW (u32 at offset 32)
+        desc[10] = base as u32;
+        desc[11] = (base >> 32) as u32;
+        let view = View::Placed(false, resource, desc);
+
+        let ranges = buffer_watch_with(&view, |_, width, _| width).unwrap();
+        assert_eq!(ranges.read, (base + 8, 12));
+        assert_eq!(ranges.extent, Some((base, 256)));
+        assert_eq!(ranges.watch, (base, base + 256));
+
+        let clipped = buffer_watch_with(&view, |start, width, end| {
+            assert_eq!((start, width, end), (base, 256, base + 20));
+            252
+        })
+        .unwrap();
+        assert_eq!(clipped.read, ranges.read);
+        assert_eq!(clipped.extent, Some((base, 252)));
+        assert_eq!(clipped.watch, (base, base + 252));
+        assert_eq!(clipped.lookup_extent(), Some((base, 252)));
+
+        resource[0] = 3;
+        assert!(buffer_watch_with(&View::Placed(false, resource, desc), |_, w, _| w).is_none());
     }
 }
 
