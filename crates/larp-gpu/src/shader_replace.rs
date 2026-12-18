@@ -1053,7 +1053,7 @@ fn initialized_nvidia_shadow_info<T>(
 // BLAKE3 of the validated, stripped cs_6_6 containers, portable then
 // wide. A different build must pass the hardware oracle before adding
 // its identity here. A filename or a sidecar alone grants no exception.
-const MATMUL: [(&str, [&str; 2]); 3] = [
+const MATMUL: [(&str, [&str; 2]); 4] = [
     ("e4576c6eca0f8ce3", [
         "00b08c654b4a7079e08a5e711975d157fd4cd18f339aabbf85d494b9da72b420",
         "27ef9e7c98bf5d1026423e62defbc1867bd6ddb80c4b7017b42342ac7c8cecc3",
@@ -1065,6 +1065,10 @@ const MATMUL: [(&str, [&str; 2]); 3] = [
     ("f8425d3c03df62a0", [
         "8d3c30cba30670dd5f1390a92b05e9c5841fa492d82106a10289d0f3a5cfd498",
         "0ece46c8ab6213932eae5a8f1fda9cc4b23466aeb51fda9cb54c450fc63d54e2",
+    ]),
+    ("7de0f9db96ddd295", [
+        "0baad2a1cf5e318687ca9df2e17608b61784e7dde8cb3b1453a194ee807d3160",
+        "21213cb3d8ef4f8f9ff1e9840bbdce928b295cd33c9b77c4685a93882a031eda",
     ]),
 ];
 
@@ -1185,6 +1189,55 @@ fn mismatched_matmul_keeps_translation() {
         change(&mut host);
         reject(host, "compute", digest, true, true);
     }
+}
+
+#[test]
+fn added_v06_replacements_and_untouched_matmul_identities() {
+    // Untouched Strike 1 MatMul trio digests remain byte-identical.
+    assert_eq!(MATMUL[0].0, "e4576c6eca0f8ce3");
+    assert_eq!(
+        MATMUL[0].1,
+        [
+            "00b08c654b4a7079e08a5e711975d157fd4cd18f339aabbf85d494b9da72b420",
+            "27ef9e7c98bf5d1026423e62defbc1867bd6ddb80c4b7017b42342ac7c8cecc3",
+        ]
+    );
+    assert_eq!(MATMUL[1].0, "0709e8356abd9082");
+    assert_eq!(
+        MATMUL[1].1,
+        [
+            "292b4035e9245bd6bd269719c93669794dd804365a2ed45ab4f04bbc6cc794cd",
+            "f686a020b6b310d11b8f2532fe47440d16ba6ae63b9132b991b15b9bd9e5ab99",
+        ]
+    );
+    assert_eq!(MATMUL[2].0, "f8425d3c03df62a0");
+    assert_eq!(
+        MATMUL[2].1,
+        [
+            "8d3c30cba30670dd5f1390a92b05e9c5841fa492d82106a10289d0f3a5cfd498",
+            "0ece46c8ab6213932eae5a8f1fda9cc4b23466aeb51fda9cb54c450fc63d54e2",
+        ]
+    );
+    // 7de0f9db96ddd295 accepts only its audited portable/wide digests.
+    let (gemv_hash, [gemv_portable, gemv_wide]) = MATMUL[3];
+    assert_eq!(gemv_hash, "7de0f9db96ddd295");
+    for (wide, digest) in [(false, gemv_portable), (true, gemv_wide)] {
+        let mut host = matmul_host();
+        replacement_halves(&mut host, gemv_hash, "compute", || digest, wide, true, || true).unwrap();
+        assert_eq!(host.half_views, matmul_host().half_views);
+        assert_eq!(host.half_accesses, 0);
+    }
+    let mut bad = matmul_host();
+    assert!(replacement_halves(&mut bad, gemv_hash, "compute", || gemv_wide, false, true, || true).is_err());
+    assert_eq!(bad.half_accesses, 16);
+    // 0c028454b58543f0 is a pure float/uint shadow clear shader (no unsigned half-view twins).
+    let mut shadow = matmul_host();
+    replacement_halves(&mut shadow, "0c028454b58543f0", "compute", || unreachable!(), false, true, || unreachable!()).unwrap();
+    assert!(shadow.half_views.is_empty());
+    // Sources for both new replacements exist in shaders/replace/.
+    let replace_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    assert!(replace_dir.join("0c028454b58543f0.compute.hlsl").is_file());
+    assert!(replace_dir.join("7de0f9db96ddd295.compute.hlsl").is_file());
 }
 
 #[cfg(test)]

@@ -398,3 +398,241 @@ fn native_matmul_parity() {
         eprintln!("D3D12 debug layer clean");
     }
 }
+
+#[test]
+#[ignore = "requires native D3D12 hardware, packaged DXIL and cached 7de0f9db VSH1 baseline"]
+fn gemv_7de0f9db_parity() {
+    let host = Host::new().unwrap();
+    assert!(host.native_16bit());
+    let device = &host.device;
+    let mut spec = matmul_host();
+    spec.user_data.push(UserData {
+        index: 5,
+        slot: 0,
+        root: RootType::Other(larp_shader::emit::USER_GROUP_BASE),
+        dword: 0,
+    });
+    let root = host
+        .root_signature_for(&[(&spec, D3D12_SHADER_VISIBILITY_ALL)])
+        .unwrap();
+    let hash = "7de0f9db96ddd295";
+    let builds = MATMUL.iter().find(|(h, _)| *h == hash).unwrap().1;
+    assert!(typed_matmul_supported(device, hash));
+    let baseline_path = std::env::var("LARP_7DE_BASELINE")
+        .expect("LARP_7DE_BASELINE points to cached 7de0f9db VSH1/DXIL");
+    let raw = std::fs::read(baseline_path).unwrap();
+    let baseline = if raw.starts_with(b"VSH1") {
+        let len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        raw[12..12 + len].to_vec()
+    } else {
+        raw
+    };
+    let original = host.compute_pipeline_with(&root, &baseline).unwrap();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+    let replacements = ["", "heap-2097152"].map(|sub| {
+        let (_, file) = load(&folder.join(sub).join(format!("{hash}.compute.dxil"))).unwrap();
+        assert!(!file.digest_set);
+        assert_eq!(
+            blake3::hash(&file.bytes).to_hex().as_str(),
+            builds[usize::from(!sub.is_empty())]
+        );
+        assert!(file.bindings.iter().all(|b| declared(&spec, b, b.lower)));
+        host.compute_pipeline_with(&root, &file.bytes).unwrap()
+    });
+    // SAFETY: query adapter and build runner resources.
+    let runner = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap();
+        let desc = adapter.GetDesc1().unwrap();
+        assert_eq!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        eprintln!(
+            "Adapter {}",
+            String::from_utf16_lossy(&desc.Description).trim_end_matches('\0')
+        );
+        Runner {
+            device: device.clone(),
+            root,
+            queue: device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+                .unwrap(),
+            samplers: device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap(),
+            heap: device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 606784,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap(),
+        }
+    };
+    let dispatch_gemv = |pso: &ID3D12PipelineState, case: &Case, tagged: bool, group_base: u32| {
+        let device = &runner.device;
+        let bytes = (case.data.len() * 2) as u64;
+        let upload = buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes + 64);
+        let gpu = buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes);
+        let readback = buffer(device, D3D12_HEAP_TYPE_READBACK, bytes);
+        let [m, k, n, split] = case.dims;
+        let mut table = [0u32; 16];
+        // slot 0 = B (range 1), slot 1 = C (range 2), slot 2 = A (range 0)
+        table[4..7].copy_from_slice(&[1, 2, 0]);
+        table[7] = if tagged { 0x8000_0002 } else { 3 };
+        // bases: C=2, A=0, B=1 -> shifted by <<3 elements inside upload buffer
+        table[8..].copy_from_slice(&[
+            (case.ranges[2].0 / 8) as u32 + 1,
+            (case.ranges[0].0 / 8) as u32 + 1,
+            (case.ranges[1].0 / 8) as u32 + 1,
+            0,
+            m,
+            k,
+            n,
+            split,
+        ]);
+        // SAFETY: all descriptors and resources live through fence completion.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            upload
+                .Map(0, Some(&D3D12_RANGE::default()), Some(&mut p))
+                .unwrap();
+            p.cast::<[u32; 16]>().write(table);
+            std::ptr::copy_nonoverlapping(
+                case.data.as_ptr(),
+                p.byte_add(64).cast(),
+                case.data.len(),
+            );
+            upload.Unmap(0, None);
+            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            let stride = device.GetDescriptorHandleIncrementSize(kind) as usize;
+            let slot = |index| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: runner.heap.GetCPUDescriptorHandleForHeapStart().ptr + index * stride,
+            };
+            for index in 0..3 {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R16G16B16A16_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: (case.data.len() / 4) as u32,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(&gpu, None, Some(&desc), slot(index));
+            }
+            let constants = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: if tagged { 0 } else { 8 },
+                        NumElements: if tagged { 16 } else { 8 },
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateShaderResourceView(
+                &upload,
+                Some(&constants),
+                slot(if tagged { 606783 } else { 3 }),
+            );
+            let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(ty).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, ty, &alloc, pso).unwrap();
+            list.CopyBufferRegion(&gpu, 0, &upload, 64, bytes);
+            list.ResourceBarrier(&[crate::host::transition(
+                &gpu,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.SetDescriptorHeaps(&[Some(runner.heap.clone()), Some(runner.samplers.clone())]);
+            list.SetComputeRootSignature(&runner.root);
+            let ud = [0u32, 0, 0, 0, 128, group_base, 0, 0];
+            list.SetComputeRoot32BitConstants(0, 8, ud.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, upload.GetGPUVirtualAddress());
+            let groups = n.div_ceil(16).saturating_sub(group_base).max(1);
+            list.Dispatch(groups, 1, 1);
+            list.ResourceBarrier(&[crate::host::transition(
+                &gpu,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&readback, 0, &gpu, 0, bytes);
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            runner
+                .queue
+                .ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            runner.queue.Signal(&fence, 1).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            let waited = WaitForSingleObject(event, 10000);
+            CloseHandle(event).unwrap();
+            assert_eq!(waited, WAIT_OBJECT_0);
+            device.GetDeviceRemovedReason().unwrap();
+            readback.Map(0, None, Some(&mut p)).unwrap();
+            let result = std::slice::from_raw_parts(p.cast::<u16>(), case.data.len()).to_vec();
+            readback.Unmap(0, Some(&D3D12_RANGE::default()));
+            result
+        }
+    };
+    let cases = [
+        ([1, 256, 64, 0], "random", false, 0),
+        ([1, 256, 64, 0], "random", false, 2),
+        ([1, 256, 64, 1], "random", false, 0),
+        ([1, 512, 128, 1], "random", false, 0),
+        ([1, 255, 60, 0], "random", false, 0),
+        ([1, 254, 48, 0], "random", false, 0),
+        ([1, 253, 36, 0], "random", false, 0),
+        ([1, 1, 16, 0], "random", false, 0),
+        ([1, 4, 4, 0], "zeros", false, 0),
+        ([1, 16, 32, 0], "denorm", true, 0),
+        ([1, 64, 32, 1], "denorm", false, 0),
+        ([1, 256, 64, 0], "ties", false, 0),
+        ([1, 256, 64, 0], "large", false, 0),
+        ([1, 256, 64, 0], "special", false, 0),
+        ([0, 256, 64, 0], "random", false, 0),
+        ([1, 0, 64, 0], "zeros", false, 0),
+        ([1, 256, 64, 2], "random", false, 0),
+    ];
+    let mut checked = 0usize;
+    for &(dims, pattern, tagged, gbase) in &cases {
+        let mut case = Case::new([dims[0].max(1), dims[1], dims[2], dims[3]], pattern);
+        case.dims = dims;
+        let expected = dispatch_gemv(&original, &case, tagged, gbase);
+        for (wide, pso) in replacements.iter().enumerate() {
+            let result = dispatch_gemv(pso, &case, tagged && wide == 0, gbase);
+            let mut diffs = expected
+                .iter()
+                .zip(&result)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b);
+            if let Some((index, (a, b))) = diffs.next() {
+                panic!(
+                    "{hash} wide={wide} {dims:?} {pattern} gbase={gbase}: {} mismatches, first word {index} baseline {a:04x} replacement {b:04x}",
+                    1 + diffs.count()
+                );
+            }
+            checked += result.len();
+        }
+    }
+    eprintln!(
+        "{hash} {} cases x 2 builds, {checked} half words checked, zero bit differences (0 ULP)",
+        cases.len()
+    );
+    if let Ok(info) = device.cast::<ID3D12InfoQueue>() {
+        // SAFETY: the queue remains live through the query.
+        unsafe { assert_eq!(info.GetNumStoredMessages(), 0, "D3D12 validation messages") };
+        eprintln!("D3D12 debug layer clean");
+    }
+}

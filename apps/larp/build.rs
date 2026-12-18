@@ -134,7 +134,12 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
 fn native_matmul(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|s| s.to_str()),
-        Some("e4576c6eca0f8ce3.compute.hlsl" | "0709e8356abd9082.compute.hlsl" | "f8425d3c03df62a0.compute.hlsl")
+        Some(
+            "e4576c6eca0f8ce3.compute.hlsl"
+                | "0709e8356abd9082.compute.hlsl"
+                | "f8425d3c03df62a0.compute.hlsl"
+                | "7de0f9db96ddd295.compute.hlsl"
+        )
     )
 }
 
