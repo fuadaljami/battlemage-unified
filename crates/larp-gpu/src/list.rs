@@ -682,13 +682,13 @@ fn immediate_state_units(op: ImmediateStateOp, is_intel: bool) -> u32 {
     }
 }
 
-fn barrier_groups_units(group_count: u32, total_barriers: u32, is_intel: bool) -> u32 {
+fn barrier_groups_units(group_count: u32, host_commands: u32, is_intel: bool) -> u32 {
     if group_count == 0 {
         0
     } else if !is_intel {
         1
     } else {
-        total_barriers.max(group_count).min(BARRIER_MAX_UNITS)
+        host_commands.min(BARRIER_MAX_UNITS)
     }
 }
 
@@ -936,7 +936,12 @@ fn cut_long_list(list: &mut List, after_units: u32) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    if current.untouched() {
+    // untouched() ignores global barriers. On Intel a run of buffer-only
+    // calls must actually cut instead of just resetting its accumulated cost.
+    let budgeted_barriers = list.cut_units != 0
+        && list.work.load(std::sync::atomic::Ordering::Relaxed) & W_BARRIER != 0
+        && crate::host::is_intel();
+    if !budgeted_barriers && current.untouched() {
         list.cut_units = after_units;
         return;
     }
@@ -983,6 +988,10 @@ fn cut_long_list(list: &mut List, after_units: u32) {
 /// list (and its dedicated allocator under `LARP_ALLOCATOR_PER_LIST`) inside
 /// the first piece of its command memory.
 fn maybe_cut(this: This, units: u32) {
+    charge_list(this, units, false);
+}
+
+fn charge_list(this: This, units: u32, force_cut: bool) {
     let limit = list_cut();
     if limit == 0 || this.is_null() {
         return;
@@ -990,9 +999,13 @@ fn maybe_cut(this: This, units: u32) {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    match decide_cut(list.cut_units, units, limit, crate::host::is_intel()) {
-        CutDecision::Keep(next) => list.cut_units = next,
-        CutDecision::Cut { .. } => cut_long_list(list, units),
+    if force_cut {
+        cut_long_list(list, units);
+    } else {
+        match decide_cut(list.cut_units, units, limit, crate::host::is_intel()) {
+            CutDecision::Keep(next) => list.cut_units = next,
+            CutDecision::Cut { .. } => cut_long_list(list, units),
+        }
     }
 }
 
@@ -4142,24 +4155,41 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
-    if count > 0 && list_cut() > 0 {
-        let is_intel = crate::host::is_intel();
-        let total = if is_intel {
-            crate::barriers::group_barrier_count(count, groups)
-        } else {
-            1
-        };
-        maybe_cut(this, barrier_groups_units(count, total, is_intel));
+    if count == 0 {
+        return;
     }
-    if count > 0
-        && let Some(list) = host_list(this)
-    {
-        list.leave_mesh();
-        let _orders = crate::barriers::title_groups(list, count, groups);
-        #[cfg(feature = "diagnostics")]
-        if _orders {
-            crate::barriers::title_ordered_indirect(list);
+    let Some(direct) = host_list(this).map(crate::barriers::direct_list) else { return };
+    let mut isolate = false;
+    let _orders = crate::barriers::title_groups_on(direct, count, groups, |read| {
+        if list_cut() > 0 {
+            let intel = crate::host::is_intel();
+            let commands = if intel {
+                // leave_mesh may bind a root signature, PSO and optional fence.
+                let mesh = host_list(this).is_some_and(|l| l.mesh_pipeline() != 0);
+                read.host_commands().saturating_add(if mesh { 3 } else { 0 })
+            } else {
+                1
+            };
+            let units = barrier_groups_units(count, commands, intel);
+            // Keep the Barrier and its generated work together. Above the
+            // per-call cap, never pack other work into the same budget.
+            isolate = intel && commands > BARRIER_MAX_UNITS;
+            if isolate {
+                charge_list(this, units, true);
+            } else if units != 0 {
+                maybe_cut(this, units);
+            }
         }
+        let list = host_list(this).expect("cut retains or replaces the recording list");
+        list.leave_mesh();
+        list
+    });
+    #[cfg(feature = "diagnostics")]
+    if _orders && let Some(list) = host_list(this) {
+        crate::barriers::title_ordered_indirect(list);
+    }
+    if isolate {
+        charge_list(this, 0, true);
     }
 }
 
@@ -4862,7 +4892,7 @@ mod pix_table_tests {
     use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
     use crate::pix::{DecodedMarker, EventKind, MAX_LIST_EVENT_DEPTH, MarkerColor};
 
-    fn test_list(host: crate::host::HostList) -> Box<List> {
+    pub(super) fn test_list(host: crate::host::HostList) -> Box<List> {
         Box::new(List {
             object: Object::new(&NEWER_LIST_FUNCTIONS),
             kind: 0,
@@ -5202,6 +5232,8 @@ mod list_cut_tests {
     fn barrier_groups_charges_proportionally_on_intel() {
         assert_eq!(barrier_groups_units(0, 0, true), 0);
         assert_eq!(barrier_groups_units(1, 1, true), 1);
+        assert_eq!(barrier_groups_units(20, 1, true), 1);
+        assert_eq!(barrier_groups_units(20, 0, true), 0);
         assert_eq!(barrier_groups_units(2, 10, true), 10);
         assert_eq!(barrier_groups_units(4, 100, true), 64);
         assert_eq!(
@@ -5218,6 +5250,61 @@ mod list_cut_tests {
         assert_eq!(legacy_barrier_units(12, false), 1);
         assert_eq!(begin_query_units(true), 2);
         assert_eq!(begin_query_units(false), 1);
+    }
+
+    #[test]
+    #[ignore = "requires native Intel D3D12, default list cut and enhanced barriers; run in isolation"]
+    fn coalesced_buffer_barriers_cut_on_hardware() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let host = crate::host::host().expect("hardware D3D12 host");
+        assert!(crate::host::is_intel());
+        assert_eq!(list_cut(), 192);
+        let mut cmd = host.new_list().unwrap();
+        cmd.mark_title();
+        let mut list = super::pix_table_tests::test_list(cmd);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let buffers: [_; 20] = std::array::from_fn(|_| D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            Size: u64::MAX,
+            ..Default::default()
+        });
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buffers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr() },
+        };
+        for _ in 0..167 {
+            barrier_groups(this, 1, std::ptr::from_ref(&group).cast());
+        }
+        assert_eq!(list.cut_units, 167);
+        assert!(list.earlier.is_empty());
+        barrier_groups(this, 1, std::ptr::from_ref(&group).cast());
+        assert_eq!(list.cut_units, INTEL_REPLAY_OVERHEAD + 1);
+        assert_eq!(list.earlier.len(), 1);
+        assert_eq!(close(this), S_OK);
+        host.execute(&host_lists_of(this));
+        // SAFETY: synchronous submission has completed on this live device.
+        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    }
+
+    #[test]
+    fn intel_barrier_budget_stays_below_the_first_command_page() {
+        let limit = list_cut_for(None, true);
+        for current in 0..effective_cut_limit(limit, true) {
+            for commands in 1..=BARRIER_MAX_UNITS {
+                let units = barrier_groups_units(1, commands, true);
+                let peak = match decide_cut(current, units, limit, true) {
+                    CutDecision::Keep(next) => next,
+                    CutDecision::Cut { next_units } => next_units.max(current),
+                };
+                let bytes = u64::from(peak) * ESTIMATED_BYTES_PER_UNIT;
+                assert!(bytes < 58_000 && bytes < INTEL_BUDGET_BYTES);
+            }
+        }
     }
 
     #[test]

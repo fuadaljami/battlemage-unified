@@ -901,7 +901,7 @@ fn format_top_work_by_phase(
             marks.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             let top: Vec<String> = marks
                 .iter()
-                .take(4)
+                .take(20)
                 .map(|(ms, name)| format!("{name} {ms:.3}"))
                 .collect();
             Some(format!("{phase_key} [{}]", top.join(", ")))
@@ -1200,11 +1200,11 @@ pub(crate) fn report() {
             by_phase.join("; ")
         );
         let top_work = format_top_work_by_phase(&phases_all, &mut phase_marks_all);
-        if !top_work.is_empty() {
+        for phase in top_work {
             tracing::info!(
                 "the card's top work inside each render phase (LARP_CARD_TIMES), per frame over {frames:.0} frames as \
                  ms a frame: {}",
-                top_work.join("; ")
+                phase
             );
         }
     }
@@ -1671,9 +1671,15 @@ mod phase_tests {
         ]);
         let lines = format_top_work_by_phase(&phases_all, &mut by_phase);
         assert_eq!(lines.len(), 5, "capped to top 5 phases");
-        assert_eq!(lines[0], "phase 58 [m1 2.500, m2 1.500, m3 0.900, m4 0.700]");
+        assert_eq!(lines[0], "phase 58 [m1 2.500, m2 1.500, m3 0.900, m4 0.700, m5 0.500]");
         assert_eq!(lines[1], "phase 78 [draws 2.000]");
         assert!(!lines.iter().any(|l| l.starts_with("phase 6")));
+        let marks = (1..=21).map(|i| (f64::from(i), format!("shader{i}"))).collect();
+        by_phase.insert("phase 58".to_owned(), marks);
+        let lines = format_top_work_by_phase(&phases_all, &mut by_phase);
+        assert_eq!(lines[0].matches("shader").count(), 20);
+        assert!(lines[0].starts_with("phase 58 [shader21 21.000, "));
+        assert!(lines[0].ends_with("shader2 2.000]"));
     }
 
     #[test]

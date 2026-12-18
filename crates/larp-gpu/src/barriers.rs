@@ -4,10 +4,9 @@
 //! `crate::list` `barrier_groups`): PC `D3D12_BARRIER_GROUP`s of buffer and
 //! texture barriers, the values PC sync, access and layout constants.
 //! Each call goes to the host as one `Barrier` call: its buffer
-//! entries as global barriers, one per entry with its four values
-//! unchanged (those that order nothing on the host, SyncBefore or
-//! SyncAfter NONE, are dropped), and its texture entries as texture
-//! barriers on the host textures ([`Read::texture`]). A buffer barrier's
+//! entries as coalesced global barriers (those that order nothing on
+//! the host, SyncBefore or SyncAfter NONE, are dropped), and its texture
+//! entries as barriers on the host textures ([`Read::texture`]). A buffer barrier's
 //! resource has no host counterpart: a title buffer's bytes are served by
 //! whichever host buffer holds their address (its host copy,
 //! `crate::shadow`; the graphics heap's one buffer, `crate::heapfeed`; a
@@ -1798,29 +1797,52 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
-/// Counts total barrier records across `count` title `D3D12_BARRIER_GROUP`s
-/// for command-list budget accounting (`crate::list::barrier_groups`).
-/// Uses the same bounds and null guards as [`read`]; a null/malformed group
-/// still counts as at least 1 (fallback `FULL` barrier).
-pub(crate) fn group_barrier_count(count: u32, groups: *const u8) -> u32 {
-    if count == 0 {
-        return 0;
+/// Mirrors HostList::twin_copy, record_twin_copy and the optional outbound
+/// depth-plane pass. Count both transitions of the colour twin even if
+/// own_use can elide one. Stencil copies through a buffer are whole only.
+fn twin_commands(shape: [u32; 3], sub: [u32; 6], stencil_rows: Option<u32>, plane_pass: bool) -> u32 {
+    let [mips, slices, _] = shape;
+    let copies = match stencil_rows {
+        Some(_) if sub != WHOLE => return 0,
+        Some(0) => 0,
+        Some(rows) => 3 + 2 * rows, // buffer transitions and both legs
+        None if sub[1] == 0 => 1, // whole resource or a single subresource
+        None => sub[1].min(mips.saturating_sub(sub[0])) * sub[3].min(slices.saturating_sub(sub[2])),
+    };
+    // Two depth barriers, two plane transitions, End/BeginQuery, four
+    // bindings, then four setters and a four-unit draw per (slice, mip).
+    let pass = if plane_pass { 10 + 8 * mips * slices } else { 0 };
+    2 + copies + pass + u32::from(crate::cardzones::on())
+}
+
+impl Read {
+    fn prepare(&mut self, count: u32, groups: *const u8) {
+        read(count, groups, self);
+        self.widen();
+        self.host_access();
+        self.coalesce_globals();
     }
-    if groups.is_null() || count > MOST_GROUPS {
-        return count.min(MOST_GROUPS);
+
+    /// Charge exactly the records passed to Barrier (including fallback
+    /// FULL) plus a conservative bound for generated work. Pooled clears
+    /// and tiled zero copies have variable expansion: isolate the call.
+    pub(crate) fn host_commands(&self) -> u32 {
+        if !self.zeroed.is_empty() || !self.copied.is_empty() {
+            return u32::MAX;
+        }
+        let mut total = (self.kept.len() + self.textures.len()) as u32;
+        for &(inbound, at, ref twin, sub) in &self.twins {
+            let rows = twin.through.as_ref().map(|_| twin.through_rows.len() as u32);
+            let pass = !inbound && twin.plane.is_some();
+            total = total.saturating_add(twin_commands(self.copies[at].shape(), sub, rows, pass));
+        }
+        total
     }
-    // SAFETY: the title passes `count` groups (`count <= MOST_GROUPS`).
-    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
-    let mut total: u32 = 0;
-    for group in groups {
-        let n = if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
-            1
-        } else {
-            group.count
-        };
-        total = total.saturating_add(n);
-    }
-    total
+}
+
+pub(crate) fn direct_list(list: &HostList) -> bool {
+    // SAFETY: a plain query on a live list. Avoid list7()'s mesh guard before budgeting.
+    unsafe { list.list7_state().GetType() == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT }
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -1832,17 +1854,24 @@ pub(crate) fn group_barrier_count(count: u32, groups: *const u8) -> u32 {
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    title_groups_on(direct_list(list), count, groups, |_| list)
+}
+
+/// Select the recording list only after coalescing. The caller may cut
+/// here: no borrow of the original HostList may span that cut.
+pub(crate) fn title_groups_on<'a>(
+    direct: bool,
+    count: u32,
+    groups: *const u8,
+    select: impl FnOnce(&Read) -> &'a HostList,
+) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        // SAFETY: a plain query on a live list.
-        read.direct = unsafe { list.list7().GetType() }
-            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
-        self::read(count, groups, read);
-        read.widen();
-        read.host_access();
-        read.coalesce_globals();
+        read.direct = direct;
+        read.prepare(count, groups);
+        let list = select(read);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -2665,39 +2694,58 @@ mod tests {
     }
 
     #[test]
-    fn group_barrier_count_handles_zero_null_valid_and_malformed() {
-        assert_eq!(group_barrier_count(0, std::ptr::null()), 0);
-        assert_eq!(group_barrier_count(3, std::ptr::null()), 3);
-        assert_eq!(group_barrier_count(MOST_GROUPS + 10, std::ptr::null()), MOST_GROUPS);
-
-        let dummy_records = [0u8; 64];
-        let groups = [
-            Group {
-                kind: GROUP_BUFFER,
-                count: 3,
-                records: dummy_records.as_ptr(),
-            },
-            Group {
-                kind: GROUP_TEXTURE,
-                count: 7,
-                records: dummy_records.as_ptr(),
-            },
+    fn host_commands_count_coalesced_buffers_drops_and_fallbacks_once() {
+        let mut read = Read::default();
+        let mut buffers: [_; 20] = std::array::from_fn(|resource| BufferRecord {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            resource,
+            offset: 0,
+            size: u64::MAX,
+        });
+        let groups = |buffers: &[BufferRecord]| [
+            Group { kind: GROUP_BUFFER, count: 10, records: buffers.as_ptr().cast() },
+            Group { kind: GROUP_BUFFER, count: 10, records: buffers[10..].as_ptr().cast() },
         ];
-        assert_eq!(group_barrier_count(2, groups.as_ptr().cast()), 10);
+        read.prepare(2, groups(&buffers).as_ptr().cast());
+        assert_eq!(read.host_commands(), 1);
+        assert!(read.orders_indirect);
+        assert_eq!(read.kept[0].sync[1], SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING);
+        for b in &mut buffers {
+            b.sync[1] = SYNC_NONE;
+            b.access[1] = ACCESS_NO_ACCESS;
+        }
+        read.prepare(2, groups(&buffers).as_ptr().cast());
+        assert_eq!(read.host_commands(), 0);
+        assert!(!read.orders_indirect);
 
-        let malformed = [
-            Group {
-                kind: GROUP_BUFFER,
-                count: 5,
-                records: std::ptr::null(),
-            },
-            Group {
-                kind: GROUP_TEXTURE,
-                count: 4,
-                records: dummy_records.as_ptr(),
-            },
-        ];
-        assert_eq!(group_barrier_count(2, malformed.as_ptr().cast()), 5);
+        let bad = Group { kind: GROUP_TEXTURE, count: 5, records: std::ptr::null() };
+        for (n, ptr) in [(1, std::ptr::from_ref(&bad).cast()), (3, std::ptr::null()), (MOST_GROUPS + 1, std::ptr::null())] {
+            read.prepare(n, ptr);
+            assert_eq!(read.kept, [FULL]);
+            assert_eq!(read.host_commands(), 1);
+        }
+    }
+
+    #[test]
+    fn host_commands_keep_each_texture_and_charge_generated_copies() {
+        let mut read = Read::default();
+        for mip in 0..7 {
+            read.textures.push(around_raw(std::ptr::null_mut(), [mip, 0, 0, 0, 0, 0], LAYOUT_COMMON, ACCESS_COPY_SOURCE)[0]);
+        }
+        assert_eq!(read.host_commands(), 7);
+        let shape = [4, 3, 1];
+        let stamp = u32::from(crate::cardzones::on());
+        assert_eq!(twin_commands(shape, WHOLE, None, false), 3 + stamp);
+        let range = [1, 3, 1, 2, 0, 1];
+        assert_eq!(twin_commands(shape, range, None, false), 2 + 6 + stamp);
+        assert_eq!(twin_commands(shape, range, Some(12), false), 0);
+        assert_eq!(twin_commands(shape, WHOLE, Some(12), true), 2 + 3 + 24 + 10 + 96 + stamp);
+        read.zeroed.push(0);
+        assert_eq!(read.host_commands(), u32::MAX);
+        read.zeroed.clear();
+        read.copied.push(1);
+        assert_eq!(read.host_commands(), u32::MAX);
     }
 
     #[test]
