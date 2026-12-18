@@ -45,6 +45,8 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _79[1155];
+groupshared uint larc_tile_vote[2];
+groupshared uint larc_tile_part[2][7];
 
 #include "trace_shadow_rays.hlsli"
 
@@ -67,6 +69,7 @@ void comp_main()
     uint _107;
     InterlockedAdd(_79[1154u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _107);
     uint _108 = WaveReadLaneFirst(_107);
+    uint larc_wave = _108 >> 5u;
     uint _110 = (_108 + WaveGetLaneIndex()) % 8u;
     uint _113 = _108 + WaveGetLaneIndex();
     uint _115 = (_113 / 8u) % 8u;
@@ -106,6 +109,7 @@ void comp_main()
         uint _315 = WaveReadLaneFirst(asuint(_276.x));
         uint _321 = WaveReadLaneFirst(uint(asfloat(asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 12u)).y)));
         uint _324 = ((_315 & 2u) == 0u) ? _321 : 0u;
+        GroupMemoryBarrierWithGroupSync();
         heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = 0.0f.xxxx;
         uint _338 = (_217 << 3u) + _200;
         uint _340 = (_221 << 3u) + _197;
@@ -3486,7 +3490,12 @@ void comp_main()
         uint4 _13674 = WaveActiveBallot(4294967295u == _13667);
         uint _13675 = _13674.x;
         bool _13676 = _150 >= 32u;
-        bool _13684 = uint((countbits(_13676 ? 0u : _13675) + countbits(_13676 ? _13675 : 0u)) != 0u) != 0u;
+        if (WaveIsFirstLane())
+        {
+            larc_tile_vote[larc_wave] = (_13675 != 0u) ? 1u : 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        bool _13684 = (larc_tile_vote[0u] | larc_tile_vote[1u]) != 0u;
         uint _13690 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13697 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13703 = (_13636 >> 21u) & 1u;
@@ -3923,24 +3932,46 @@ void comp_main()
         uint _14792 = WaveReadLaneAt(_14790, _14791);
         uint4 _14795 = WaveActiveBallot(!(_14792 == _14790));
         uint _14796 = _14795.x;
-        uint _14803 = ((countbits(_13676 ? 0u : _14796) + countbits(_13676 ? _14796 : 0u)) != 0u) ? 0u : 1u;
-        bool _14804 = _14803 != 0u;
+        uint larc_14803_w = (_14796 != 0u) ? 0u : 1u;
         uint _14805 = WaveReadLaneAt(_14767, _14791);
         bool _14806 = _14805 == _14767;
         uint4 _14808 = WaveActiveBallot(!_14806);
         uint _14809 = _14808.x;
-        bool _14818 = (((countbits(_13676 ? 0u : _14809) + countbits(_13676 ? _14809 : 0u)) != 0u) ? 0u : 1u) != 0u;
-        uint _14819 = WaveActiveMin(_14767);
-        float _14820 = WaveActiveSum(_14769);
-        float _14821 = WaveActiveSum((_14769 == 0.0f) ? 0.0f : _14786);
+        uint larc_14818_w = (_14809 != 0u) ? 0u : 1u;
+        uint _14819_w = WaveActiveMin(_14767);
+        float _14820_w = WaveActiveSum(_14769);
+        float _14821_w = WaveActiveSum((_14769 == 0.0f) ? 0.0f : _14786);
         precise float _14822 = 1.0f / _13642;
         precise float _14827 = _13625 * _14822;
-        float _14836 = WaveActiveMin(asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u));
+        float _14836_w = WaveActiveMin(asfloat((((-1000.0f) < _13599) || ((-1000.0f) > _13599)) ? asuint(((_13625 == 0.0f) || (_14822 == 0.0f)) ? 0.0f : _14827) : 1176256512u));
+        if (WaveIsFirstLane())
+        {
+            larc_tile_part[larc_wave][0u] = _14792;
+            larc_tile_part[larc_wave][1u] = _14805;
+            larc_tile_part[larc_wave][2u] = larc_14803_w | (larc_14818_w << 1u);
+            larc_tile_part[larc_wave][3u] = _14819_w;
+            larc_tile_part[larc_wave][4u] = asuint(_14820_w);
+            larc_tile_part[larc_wave][5u] = asuint(_14821_w);
+            larc_tile_part[larc_wave][6u] = asuint(_14836_w);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint _14803 = (((larc_tile_part[0u][2u] & larc_tile_part[1u][2u] & 1u) != 0u) && (larc_tile_part[0u][0u] == larc_tile_part[1u][0u])) ? 1u : 0u;
+        bool _14804 = _14803 != 0u;
+        bool _14818 = ((larc_tile_part[0u][2u] & larc_tile_part[1u][2u] & 2u) != 0u) && (larc_tile_part[0u][1u] == larc_tile_part[1u][1u]);
+        uint _14819 = min(larc_tile_part[0u][3u], larc_tile_part[1u][3u]);
+        float _14820 = asfloat(larc_tile_part[0u][4u]) + asfloat(larc_tile_part[1u][4u]);
+        float _14821 = asfloat(larc_tile_part[0u][5u]) + asfloat(larc_tile_part[1u][5u]);
+        float _14836 = min(asfloat(larc_tile_part[0u][6u]), asfloat(larc_tile_part[1u][6u]));
         uint _14842 = ((10000.0f < _14836) || (10000.0f > _14836)) ? asuint(_14836) : 0u;
         float _14843 = asfloat(_14842);
         uint4 _14849 = WaveActiveBallot((_14803 == 0u) && (4.0f < float(uint(_14843))));
         uint _14850 = _14849.x;
-        bool _14858 = uint((countbits(_13676 ? 0u : _14850) + countbits(_13676 ? _14850 : 0u)) != 0u) != 0u;
+        if (WaveIsFirstLane())
+        {
+            larc_tile_vote[larc_wave] = (_14850 != 0u) ? 1u : 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        bool _14858 = (larc_tile_vote[0u] | larc_tile_vote[1u]) != 0u;
         precise float _14873 = 1.0f / float((_14819 > 1u) ? _14819 : 1u);
         float _14874 = asfloat(_13684 ? asuint((((1069547520u | _14842) & 2147483647u) == 0u) ? asfloat(1069547520u & _14842) : max(1.5f, _14843)) : _14842);
         precise float _14875 = _14873 * _14874;

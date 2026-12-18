@@ -1978,6 +1978,237 @@ mod shadow_ray_tile_sync_tests {
     }
 
     #[test]
+    fn full_shadowsum_cross_wave_tile_sync() {
+        let source = include_str!("../../../shaders/replace/07c93bfb77fecebb.compute.hlsl");
+        assert!(source.contains("groupshared uint larc_tile_vote[2];"));
+        assert!(source.contains("groupshared uint larc_tile_part[2][7];"));
+        let code = body(source);
+        assert!(code.contains("uint larc_wave = _108 >> 5u;"));
+        // _315 must be snapshotted before either wave32 clears the tile record texture.
+        let (_, after_snap) = code.split_once("uint _315 = WaveReadLaneFirst(asuint(_276.x));").expect("_315 snapshot");
+        let (before_clear, _) = after_snap.split_once("= 0.0f.xxxx;").expect("tile record clear");
+        assert!(before_clear.contains(SYNC), "_315 snapshot must sync before tile record clear");
+        // Simple-path vote _13684 must combine both wave32s via larc_tile_vote.
+        assert!(code.contains(&format!("larc_tile_vote[larc_wave] = (_13675 != 0u) ? 1u : 0u;}}{SYNC}bool _13684 = (larc_tile_vote[0u] | larc_tile_vote[1u]) != 0u;")));
+        // Tile agreement votes, min, sums, near-distance min, and count vote must reduce across both wave32s.
+        let (_, after_part) = code.split_once("larc_tile_part[larc_wave][6u] = asuint(_14836_w);}").expect("larc_tile_part store");
+        let after_part = after_part.strip_prefix(SYNC).expect("sync after larc_tile_part store");
+        for expected in [
+            "larc_tile_part[0u][0u] == larc_tile_part[1u][0u]",
+            "larc_tile_part[0u][1u] == larc_tile_part[1u][1u]",
+            "uint _14819 = min(larc_tile_part[0u][3u], larc_tile_part[1u][3u]);",
+            "float _14820 = asfloat(larc_tile_part[0u][4u]) + asfloat(larc_tile_part[1u][4u]);",
+            "float _14821 = asfloat(larc_tile_part[0u][5u]) + asfloat(larc_tile_part[1u][5u]);",
+            "float _14836 = min(asfloat(larc_tile_part[0u][6u]), asfloat(larc_tile_part[1u][6u]));",
+            &format!("larc_tile_vote[larc_wave] = (_14850 != 0u) ? 1u : 0u;}}{SYNC}bool _14858 = (larc_tile_vote[0u] | larc_tile_vote[1u]) != 0u;"),
+        ] {
+            assert!(after_part.contains(expected), "missing cross-wave reduction: {expected}");
+        }
+        // Preserve RT_ONE_QUERY include and Intel committed guard atomics.
+        assert!(source.contains("#include \"trace_shadow_rays.hlsli\""));
+        assert!(source.contains("#ifdef LARP_COMMITTED_GUARD"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_b580_debug_layer_07c93bfb_compute_pso() {
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.expect("DXGI factory");
+        let mut intel_adapter = None;
+        let mut adapter_name = String::new();
+        for i in 0.. {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if desc.VendorId == 0x8086 {
+                let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                adapter_name = String::from_utf16_lossy(&desc.Description[..end]);
+                intel_adapter = Some(adapter);
+                break;
+            }
+        }
+        let Some(adapter) = intel_adapter else {
+            eprintln!("SKIP live_b580_debug_layer_07c93bfb_compute_pso: no Intel adapter found");
+            return;
+        };
+
+        let mut debug: Option<ID3D12Debug> = None;
+        unsafe { D3D12GetDebugInterface(&mut debug) }.expect("D3D12 Debug Layer");
+        unsafe { debug.as_ref().unwrap().EnableDebugLayer() };
+
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice on Intel adapter");
+        let device = device.expect("device");
+        let info_queue: ID3D12InfoQueue = device.cast().expect("ID3D12InfoQueue");
+        unsafe { info_queue.ClearStoredMessages() };
+
+        let srv = |register: u32, space: u32| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: register,
+                    RegisterSpace: space,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 8,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            srv(252, 1),
+            srv(253, 1),
+            srv(248, 1),
+            srv(255, 1),
+        ];
+        let sampler = |reg: u32| D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            MaxLOD: f32::MAX,
+            ShaderRegister: reg,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let samplers = [sampler(0), sampler(1)];
+        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: samplers.len() as u32,
+                    pStaticSamplers: samplers.as_ptr(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                },
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        let mut err: Option<ID3DBlob> = None;
+        if let Err(e) = unsafe { D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, Some(&mut err)) } {
+            let msg = err
+                .map(|b| unsafe {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast(), b.GetBufferSize())).into_owned()
+                })
+                .unwrap_or_default();
+            panic!("root signature serialize failed: {e}: {msg}");
+        }
+        let blob = blob.expect("rs blob");
+        let rs_bytes = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        };
+        let rs: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, rs_bytes) }.expect("CreateRootSignature");
+
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("shader-replace");
+        let variants = [
+            "07c93bfb77fecebb.compute.dxil",
+            "heap-2097152/07c93bfb77fecebb.compute.dxil",
+            "intel/07c93bfb77fecebb.compute.dxil",
+            "intel/heap-2097152/07c93bfb77fecebb.compute.dxil",
+        ];
+        for rel in variants {
+            let path = base.join(rel);
+            let dxil = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: dxil.as_ptr().cast(),
+                    BytecodeLength: dxil.len(),
+                },
+                ..Default::default()
+            };
+            let created: windows::core::Result<ID3D12PipelineState> =
+                unsafe { device.CreateComputePipelineState(&pso_desc) };
+            if let Err(e) = created {
+                let count = unsafe { info_queue.GetNumStoredMessagesAllowedByRetrievalFilter() };
+                let mut msgs = Vec::new();
+                for i in 0..count {
+                    let mut len = 0usize;
+                    if unsafe { info_queue.GetMessage(i, None, &mut len) }.is_err() || len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; len];
+                    let msg_ptr = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if unsafe { info_queue.GetMessage(i, Some(msg_ptr), &mut len) }.is_err() {
+                        continue;
+                    }
+                    let msg = unsafe { &*msg_ptr };
+                    let text = unsafe {
+                        let bytes = std::slice::from_raw_parts(msg.pDescription.cast::<u8>(), msg.DescriptionByteLength);
+                        String::from_utf8_lossy(bytes.split(|&b| b == 0).next().unwrap_or(bytes)).into_owned()
+                    };
+                    msgs.push(format!("[sev={} id={}] {text}", msg.Severity.0, msg.ID.0));
+                }
+                panic!("CreateComputePipelineState({rel}) on {adapter_name}: {e}\n{}", msgs.join("\n"));
+            }
+        }
+
+        let count = unsafe { info_queue.GetNumStoredMessagesAllowedByRetrievalFilter() };
+        let mut issues = Vec::new();
+        for i in 0..count {
+            let mut len = 0usize;
+            if unsafe { info_queue.GetMessage(i, None, &mut len) }.is_err() || len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; len];
+            let msg_ptr = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            if unsafe { info_queue.GetMessage(i, Some(msg_ptr), &mut len) }.is_err() {
+                continue;
+            }
+            let msg = unsafe { &*msg_ptr };
+            let sev = msg.Severity;
+            if matches!(
+                sev,
+                D3D12_MESSAGE_SEVERITY_CORRUPTION
+                    | D3D12_MESSAGE_SEVERITY_ERROR
+                    | D3D12_MESSAGE_SEVERITY_WARNING
+            ) {
+                let text = unsafe {
+                    let bytes = std::slice::from_raw_parts(msg.pDescription.cast::<u8>(), msg.DescriptionByteLength);
+                    String::from_utf8_lossy(bytes.split(|&b| b == 0).next().unwrap_or(bytes)).into_owned()
+                };
+                issues.push(format!("[sev={} id={}] {text}", sev.0, msg.ID.0));
+            }
+        }
+        eprintln!(
+            "live_b580_debug_layer_07c93bfb_compute_pso: adapter={adapter_name} variants={} stored_msgs={count} issues={}",
+            variants.len(),
+            issues.len()
+        );
+        assert!(
+            issues.is_empty(),
+            "D3D12 Debug Layer reported {} errors/warnings on {adapter_name}:\n{}",
+            issues.len(),
+            issues.join("\n")
+        );
+    }
+
+    #[test]
     fn rejects_missing_or_late_sync() {
         let check = |code: &str| ordered(code, "store;", "load;", 1);
         assert!(check(&format!("{{store;{SYNC}load;}}")));

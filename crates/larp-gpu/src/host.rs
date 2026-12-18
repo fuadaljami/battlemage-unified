@@ -10824,8 +10824,7 @@ impl Host {
     /// this thread's copy allocators: one whose copy-queue fence value has
     /// completed, or a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<CopySmall> {
-        // SAFETY: a plain query on our copy fence.
-        let completed = unsafe { self.copy_fence.GetCompletedValue() };
+        let completed = completed_value(&self.copy_fence, "copy queue");
         let (dropped_leases, kept) = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose copy-queue fence has completed give their allocators back
@@ -11603,6 +11602,7 @@ impl Host {
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
+        self.early_retire();
     }
 
     /// `LARP_COPY_ENGINE=early`: dispatches queued mip uploads for unused
@@ -11664,6 +11664,7 @@ impl Host {
                         && !graphics_first.contains(&at)
                         && !into.ready()
                         && into.initial_common()
+                        && into.desc().SampleDesc.Count == 1
                         && crate::copyback::copy_queue_flags(into.flags())
                         && into
                             .texture(crate::texevents::Maker::Drain)
@@ -11771,6 +11772,9 @@ impl Host {
     /// Retires `EARLY_FLIGHT` entries completed on `self.early_fence`,
     /// returning their copy lists with `copy_at = 0` so they are reusable.
     fn early_retire(&self) {
+        if self.early_sent.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let done = completed_value(&self.early_fence, "mip uploads sent ahead");
         let gone: Vec<EarlyFlight> = {
             let mut flight = EARLY_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
