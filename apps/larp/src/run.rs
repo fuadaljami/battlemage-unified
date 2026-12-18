@@ -333,6 +333,25 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    if let Some(cfg) = larp_game::bench::config_from_env() {
+        match larp_game::bench::load_route_file(&cfg.route_path) {
+            Ok(route) => {
+                tracing::info!(
+                    route = %route.name,
+                    zones = route.zones.len(),
+                    shots = cfg.shots,
+                    path = %cfg.route_path.display(),
+                    "LARP_BENCH_ROUTE: route loaded"
+                );
+                larp_game::bench::report_native_readiness();
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                path = %cfg.route_path.display(),
+                "LARP_BENCH_ROUTE: failed to load route"
+            ),
+        }
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
