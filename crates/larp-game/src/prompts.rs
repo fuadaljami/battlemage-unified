@@ -36,6 +36,8 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// Key caps of the pilot-seat aircraft bindings (`flight_*` overrides).
+    FlightKeyCaps,
 }
 
 impl Style {
@@ -52,6 +54,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::FlightKeyCaps => flight_key_caps(movie, glyph),
         }
     }
 }
@@ -271,6 +274,9 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
 static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+/// The keys active in an aircraft pilot seat (`flight_*` overrides first,
+/// unclaimed normal bindings after): shown while flying on keyboard & mouse.
+static FLIGHT_BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
@@ -281,6 +287,14 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+/// Has pilot-seat aircraft prompts ([`Style::FlightKeyCaps`]) show `keys`
+/// instead of the on-foot/ground-vehicle bindings. Called before the hook is
+/// placed; `false` when keys were given already.
+pub fn use_flight_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
+    FLIGHT_BOUND_KEYS.set(keys).is_ok()
+}
+
+#[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
     labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
@@ -535,13 +549,41 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    key_caps_for(movie, glyph, BOUND_KEYS.get().map(Vec::as_slice))
+}
+
+/// `movie` with each known icon drawn as a pilot-seat aircraft key cap. Falls
+/// back to [`BOUND_KEYS`] only if [`FLIGHT_BOUND_KEYS`] was never provided.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws key caps")
+)]
+pub(crate) fn flight_key_caps(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    key_caps_for(
+        movie,
+        glyph,
+        FLIGHT_BOUND_KEYS
+            .get()
+            .or_else(|| BOUND_KEYS.get())
+            .map(Vec::as_slice),
+    )
+}
+
+fn key_caps_for(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
+        .filter_map(|&(number, _)| labels_for(bound, controls(number)?))
         .flatten()
         .flat_map(str::chars)
     {
@@ -558,7 +600,7 @@ pub(crate) fn key_caps(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(keys) = controls(*number).and_then(|cs| labels_for(bound, cs)) else {
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
@@ -590,11 +632,17 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         None => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
+        Some(Style::FlightKeyCaps) => b"platform_flgt",
     }
 }
 
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 3] = [None, Some(Style::KeyCaps), Some(Style::PlayStation)];
+pub(crate) const LOOKS: [Option<Style>; 4] = [
+    None,
+    Some(Style::KeyCaps),
+    Some(Style::PlayStation),
+    Some(Style::FlightKeyCaps),
+];
 
 /// The package prefix of the live icon classes, which show every look and
 /// keep showing the one picked now.
@@ -605,7 +653,12 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
-pub(crate) const LOOK_MARKERS: [&[u8]; 3] = [b"larp_look.L0", b"larp_look.L1", b"larp_look.L2"];
+pub(crate) const LOOK_MARKERS: [&[u8]; 4] = [
+    b"larp_look.L0",
+    b"larp_look.L1",
+    b"larp_look.L2",
+    b"larp_look.L3",
+];
 
 /// The base of the live icon classes.
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
@@ -633,7 +686,7 @@ pub(crate) struct Exported {
 /// by frame.
 fn live_classes(
     abc: &mut Abc,
-    numbers: &[(u32, [Vec<u8>; 3])],
+    numbers: &[(u32, [Vec<u8>; 4])],
     aliases: &[(u32, Vec<u8>)],
 ) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
@@ -652,7 +705,12 @@ fn live_classes(
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
     let base = abc.class_name(LIVE_BASE)?;
-    let slots = [abc.qname(b"", b"larpLook0"), abc.qname(b"", b"larpLook1"), abc.qname(b"", b"larpLook2")];
+    let slots = [
+        abc.qname(b"", b"larpLook0"),
+        abc.qname(b"", b"larpLook1"),
+        abc.qname(b"", b"larpLook2"),
+        abc.qname(b"", b"larpLook3"),
+    ];
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
     let remove_children = abc.qname(b"", b"removeChildren");
@@ -664,8 +722,8 @@ fn live_classes(
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation): an instance of each, added as
-    // children; the frame handler run now and on every frame (a weak
+    // constructor(xbox, keys, playstation, flight_keys): an instance of each,
+    // added as children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
     let mut code = Code::new()
         .getlocal(0)
@@ -697,14 +755,14 @@ fn live_classes(
         .callpropvoid(frame, 1)
         .returnvoid();
     let constructor = Body {
-        parameters: 3,
+        parameters: 4,
         max_stack: 8,
-        locals: 4,
+        locals: 5,
         code,
     };
     // larpFrame(event): the look picked now is the marker the probe gives;
     // each look's instance is visible when it is that look's, the Xbox one
-    // also when the probe gives neither other marker.
+    // also when the probe gives none of the other markers.
     let mut code = Code::new()
         .getlocal(0)
         .pushscope()
@@ -713,7 +771,7 @@ fn live_classes(
         .pushstring(probe)
         .callproperty(get_definition, 1)
         .setlocal(2);
-    for look in 1..3 {
+    for look in 1..4 {
         code = code
             .getlocal(0)
             .getproperty(slots[look])
@@ -731,6 +789,11 @@ fn live_classes(
         .not()
         .getlocal(2)
         .getlex(markers[2])
+        .strictequals()
+        .not()
+        .bitand()
+        .getlocal(2)
+        .getlex(markers[3])
         .strictequals()
         .not()
         .bitand()
@@ -761,10 +824,10 @@ fn live_classes(
                 let class = abc.class_name(class)?;
                 code = code.getlex(class);
             }
-            code = code.constructsuper(3).returnvoid();
+            code = code.constructsuper(4).returnvoid();
             let constructor = Body {
                 parameters: 0,
-                max_stack: 4,
+                max_stack: 5,
                 locals: 1,
                 code,
             };
@@ -827,7 +890,7 @@ pub(crate) fn with_alternates(
     // A live class for each icon some look has; a look without it shows the
     // first look that has it.
     let any = exported.iter().fold(0, |all, look| all | look.numbers);
-    let live: Vec<(u32, [Vec<u8>; 3])> = (0..u64::BITS)
+    let live: Vec<(u32, [Vec<u8>; 4])> = (0..u64::BITS)
         .filter(|number| any & (1 << number) != 0)
         .map(|number| {
             let first = exported
@@ -1511,10 +1574,12 @@ mod tests {
         own[4..8].copy_from_slice(&len.to_le_bytes());
         let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
         let ps = Style::PlayStation.redraw(&own, &square).unwrap();
+        let flight = Style::FlightKeyCaps.redraw(&own, &square).unwrap();
         let looks = [
             (None, own.as_slice()),
             (Some(Style::KeyCaps), &keys),
             (Some(Style::PlayStation), &ps),
+            (Some(Style::FlightKeyCaps), &flight),
         ];
         let (combined, exported) = with_alternates(&own, &looks, true).unwrap();
         let movie = Movie::parse(&combined).unwrap();
@@ -1562,6 +1627,7 @@ mod tests {
             b"enterFrame",
             b"larp_look.Current",
             b"larpLook2",
+            b"larpLook3",
         ] {
             assert!(
                 body.windows(word.len()).any(|s| s == word),
@@ -1640,5 +1706,71 @@ mod tests {
         // Missing glyph in the font still returns None so gamepad glyph fallback is preserved.
         let empty_glyphs = HashMap::new();
         assert!(super::label(&["Num*"], &empty_glyphs).is_none());
+    }
+
+    #[test]
+    fn flight_prompt_labels_override_triggers_and_axes_while_clearing_claimed_camera_keys() {
+        use super::{LOOK_MARKERS, LOOKS, Style, alternate_platform, labels_for};
+
+        assert_eq!(LOOKS[3], Some(Style::FlightKeyCaps));
+        assert_eq!(LOOK_MARKERS[3], b"larp_look.L3");
+        assert_eq!(alternate_platform(Some(Style::FlightKeyCaps)), b"platform_flgt");
+
+        let on_foot = vec![
+            (PadControl::RightTrigger, vec![0x01, b'X']),
+            (PadControl::LeftTrigger, vec![0x02, b'Z']),
+            (PadControl::LeftStickUp, vec![b'W']),
+            (PadControl::LeftStickDown, vec![b'S']),
+            (PadControl::RightStickUp, vec![b'I']),
+        ];
+        let classic_flight = vec![
+            (PadControl::RightTrigger, vec![b'W', 0x6B, 0x01, b'X']),
+            (PadControl::LeftTrigger, vec![b'S', 0x6D, 0x02, b'Z']),
+            (PadControl::LeftStickUp, vec![0x68, b'I']),
+            (PadControl::LeftStickDown, vec![0x65, b'K']),
+            (PadControl::LeftStickLeft, vec![0x64, b'J']),
+            (PadControl::LeftStickRight, vec![0x66, b'L']),
+            (PadControl::RightStickUp, vec![]),
+        ];
+        let custom_flight = vec![
+            (PadControl::RightTrigger, vec![b'W']),
+            (PadControl::LeftStickUp, vec![b'I', 0x68]),
+            (PadControl::LeftStickDown, vec![b'K', 0x65]),
+            (PadControl::LeftStickLeft, vec![b'J', 0x64]),
+            (PadControl::LeftStickRight, vec![b'L', 0x66]),
+        ];
+
+        assert_eq!(
+            labels_for(Some(&on_foot), &[PadControl::RightTrigger, PadControl::LeftStickDown]),
+            Some(vec!["LMB", "S"])
+        );
+        assert_eq!(
+            labels_for(
+                Some(&classic_flight),
+                &[
+                    PadControl::RightTrigger,
+                    PadControl::LeftTrigger,
+                    PadControl::LeftStickUp,
+                    PadControl::LeftStickDown,
+                    PadControl::LeftStickLeft,
+                    PadControl::LeftStickRight,
+                ],
+            ),
+            Some(vec!["W", "S", "Num8", "Num5", "Num4", "Num6"])
+        );
+        assert_eq!(labels_for(Some(&classic_flight), &[PadControl::RightStickUp]), None);
+        assert_eq!(
+            labels_for(
+                Some(&custom_flight),
+                &[
+                    PadControl::RightTrigger,
+                    PadControl::LeftStickUp,
+                    PadControl::LeftStickDown,
+                    PadControl::LeftStickLeft,
+                    PadControl::LeftStickRight,
+                ],
+            ),
+            Some(vec!["W", "I", "K", "J", "L"])
+        );
     }
 }

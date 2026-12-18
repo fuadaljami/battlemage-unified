@@ -129,6 +129,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::FlightKeyCaps) => 3,
     }
 }
 
@@ -142,6 +143,9 @@ fn log_choice(style: Option<Style>) {
         Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+        }
+        Some(Style::FlightKeyCaps) => {
+            tracing::info!("prompts: the title loads the icon movie with pilot-seat flight key caps");
         }
     }
 }
@@ -456,6 +460,10 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::FlightKeyCaps => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: pilot-seat flight key caps drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -506,7 +514,7 @@ fn combined(
         if let Some(movie) = made_before(&kept) {
             return movie;
         }
-        if kept.combined.len() >= MOST_DRAWN * 3 {
+        if kept.combined.len() >= MOST_DRAWN * 4 {
             return base_movie;
         }
     }
@@ -676,13 +684,19 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
-static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static EXPORTED: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::FlightKeyCaps) => 3,
     }
 }
 
@@ -946,6 +960,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::FlightKeyCaps) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -963,10 +978,11 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::FlightKeyCaps],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
+                        3 => Some(Style::FlightKeyCaps),
                         _ => None,
                     }),
                 })
@@ -1033,6 +1049,8 @@ mod tests {
         let class = [ICON_CLASS, number.to_string().as_bytes()].concat();
         let live = icon_class(LIVE_PLATFORM, number);
         assert_eq!(redirected(&class).map(<[u8]>::to_vec), Some(live));
+        want(Some(Style::FlightKeyCaps));
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[3]));
         want(Some(Style::PlayStation));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));
@@ -1066,6 +1084,7 @@ mod tests {
             (None, 0),
             (Some(Style::PlayStation), 2),
             (Some(Style::KeyCaps), 1),
+            (Some(Style::FlightKeyCaps), 3),
         ] {
             want(style);
             assert_eq!(

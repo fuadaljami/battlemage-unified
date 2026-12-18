@@ -167,31 +167,54 @@ pub fn run(
         let live = asked == PromptsAsked::Auto
             && larp_hle::modules::gameinput::mouse::controls_mode()
                 == larp_hle::modules::gameinput::mouse::ControlsMode::Auto;
+        let mnk_on = larp_hle::modules::gameinput::mouse::mnk_enabled();
+        let flight_keys = (mnk_on && (live || at_start == Some(Style::KeyCaps)))
+            .then(larp_hle::modules::gameinput::mouse::flight_bound_keys)
+            .flatten();
+        let has_flight = flight_keys.is_some();
         let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if live {
+            let mut styles = vec![Style::KeyCaps, Style::PlayStation];
+            if has_flight {
+                styles.push(Style::FlightKeyCaps);
+            }
             Some((
-                vec![Style::KeyCaps, Style::PlayStation],
+                styles,
                 Box::new(move || {
-                    follow_last_input(larp_hle::modules::gameinput::last_input(), at_start)
+                    key_prompt_style(
+                        follow_last_input(larp_hle::modules::gameinput::last_input(), at_start),
+                        has_flight && larp_hle::modules::gameinput::mouse::flight_prompts_active(),
+                    )
                 }),
                 "Following the last device used",
             ))
         } else {
             at_start.map(|style| {
-                let label = match style {
-                    Style::PlayStation => "PlayStation symbols",
-                    Style::KeyCaps => "Keyboard key caps",
-                };
-                let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
-                (vec![style], pick, label)
+                if style == Style::KeyCaps && has_flight {
+                    let pick: larp_game::prompts::hook::Pick = Box::new(move || {
+                        key_prompt_style(
+                            Some(Style::KeyCaps),
+                            larp_hle::modules::gameinput::mouse::flight_prompts_active(),
+                        )
+                    });
+                    (vec![Style::KeyCaps, Style::FlightKeyCaps], pick, "Keyboard key caps")
+                } else {
+                    let label = match style {
+                        Style::PlayStation => "PlayStation symbols",
+                        Style::KeyCaps | Style::FlightKeyCaps => "Keyboard key caps",
+                    };
+                    let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
+                    (vec![style], pick, label)
+                }
             })
         };
         if let Some((styles, pick, label)) = plan {
-            if styles.contains(&Style::KeyCaps)
-                && larp_hle::modules::gameinput::mouse::mnk_enabled()
-            {
+            if styles.contains(&Style::KeyCaps) && mnk_on {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
+                if let Some(flight) = flight_keys {
+                    larp_game::prompts::use_flight_bound_keys(flight);
+                }
             }
 
             if let Some(b) = build {
@@ -837,7 +860,9 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
             ControlsMode::Auto => "auto",
         },
         style = match style {
-            Some(larp_game::prompts::Style::KeyCaps) => "key caps",
+            Some(larp_game::prompts::Style::KeyCaps | larp_game::prompts::Style::FlightKeyCaps) => {
+            "key caps"
+        }
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
             None => "Xbox",
         },
@@ -863,6 +888,19 @@ fn follow_last_input(
         Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
         Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
         Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+    }
+}
+
+/// Promotes keyboard key caps to pilot-seat flight key caps while flying;
+/// leaves Xbox and PlayStation prompts untouched.
+fn key_prompt_style(
+    base: Option<larp_game::prompts::Style>,
+    flight_active: bool,
+) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    match base {
+        Some(Style::KeyCaps) if flight_active => Some(Style::FlightKeyCaps),
+        other => other,
     }
 }
 
@@ -970,6 +1008,15 @@ mod prompt_style_tests {
             || panic!("XInput check asked"),
         );
         assert_eq!(style, Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn flight_prompt_style_only_promotes_key_caps_when_flying() {
+        use super::key_prompt_style;
+        assert_eq!(key_prompt_style(Some(Style::KeyCaps), false), Some(Style::KeyCaps));
+        assert_eq!(key_prompt_style(Some(Style::KeyCaps), true), Some(Style::FlightKeyCaps));
+        assert_eq!(key_prompt_style(Some(Style::PlayStation), true), Some(Style::PlayStation));
+        assert_eq!(key_prompt_style(None, true), None);
     }
 }
 

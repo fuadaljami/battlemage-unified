@@ -2184,7 +2184,22 @@ pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     bound_keys_of(&cfg)
 }
 
+/// Pilot-seat aircraft prompt keys (`flight_*` overrides ahead of unclaimed
+/// normal bindings), or `None` when no `flight_*` binding is configured.
+pub fn flight_bound_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
+    let cfg = load_config();
+    flight_bound_keys_of(&cfg)
+}
+
 fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    bound_keys_for(cfg, false)
+}
+
+fn flight_bound_keys_of(cfg: &Bindings) -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
+    cfg.flight.any().then(|| bound_keys_for(cfg, true))
+}
+
+fn bound_keys_for(cfg: &Bindings, flying: bool) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     use larp_core::pad::PadControl as C;
     // Virtual keys of the mouse buttons, as `prompts::key_label` names them.
     const VK_LBUTTON: u8 = 0x01;
@@ -2193,12 +2208,39 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     const VK_XBUTTON1: u8 = 0x05;
     const VK_XBUTTON2: u8 = 0x06;
 
+    let claimed = |vk: u8| flying && cfg.flight.claims(vk);
+    let unclaimed = |vks: &[u8]| -> Vec<u8> {
+        let mut found: Vec<u8> = Vec::new();
+        for &vk in vks {
+            if vk != 0 && !claimed(vk) && !found.contains(&vk) {
+                found.push(vk);
+            }
+        }
+        found
+    };
+    let flight_first = |flight_vks: &[u8], fallback: Vec<u8>| -> Vec<u8> {
+        if !flying {
+            return fallback;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        for &vk in flight_vks {
+            if vk != 0 && !out.contains(&vk) {
+                out.push(vk);
+            }
+        }
+        for vk in fallback {
+            if vk != 0 && !claimed(vk) && !out.contains(&vk) {
+                out.push(vk);
+            }
+        }
+        out
+    };
     // In the order `load_config` binds them, which puts a control's named
     // action (sprint, enter_vehicle, interact, ...) before its extra keys.
     let keys = |bit: u32| -> Vec<u8> {
         let mut found: Vec<u8> = Vec::new();
         for &(vk, bound) in &cfg.buttons {
-            if bound == bit && !found.contains(&vk) {
+            if bound == bit && !claimed(vk) && !found.contains(&vk) {
                 found.push(vk);
             }
         }
@@ -2206,14 +2248,15 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     };
     let then = |mut first: Vec<u8>, more: &[u8]| -> Vec<u8> {
         for &vk in more {
-            if vk != 0 && !first.contains(&vk) {
+            if vk != 0 && !claimed(vk) && !first.contains(&vk) {
                 first.push(vk);
             }
         }
         first
     };
     let mouse_claimed = |vk: u8| {
-        cfg.buttons.iter().any(|&(k, _)| k == vk)
+        claimed(vk)
+            || cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
@@ -2241,29 +2284,49 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::Menu, keys(MENU)),
         (C::View, keys(VIEW)),
         (C::A, keys(A)),
-        (C::B, keys(B)),
-        (C::X, keys(X)),
+        (C::B, flight_first(&cfg.flight.yaw_right, keys(B))),
+        (C::X, flight_first(&cfg.flight.yaw_left, keys(X))),
         (C::Y, keys(Y)),
         (C::Up, keys(UP)),
         (C::Down, keys(DOWN)),
         (C::Left, keys(LEFT)),
         (C::Right, keys(RIGHT)),
         (C::LeftShoulder, then_mouse(keys(LEFT_SHOULDER), VK_XBUTTON1)),
-        (C::RightShoulder, then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2)),
-        (C::LeftStick, keys(LEFT_STICK)),
+        (
+            C::RightShoulder,
+            flight_first(
+                &cfg.flight.fire,
+                then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2),
+            ),
+        ),
+        (C::LeftStick, flight_first(&cfg.flight.gear, keys(LEFT_STICK))),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
         // The mouse buttons are the triggers first (`mnk_pad`), unless the
         // trigger is explicitly bound to a mouse button (disabling fallback).
-        (C::LeftTrigger, trigger_prompt_keys(cfg.left_trigger_vk, VK_RBUTTON)),
-        (C::RightTrigger, trigger_prompt_keys(cfg.right_trigger_vk, VK_LBUTTON)),
-        (C::LeftStickUp, cfg.move_up.clone()),
-        (C::LeftStickDown, cfg.move_down.clone()),
-        (C::LeftStickLeft, cfg.move_left.clone()),
-        (C::LeftStickRight, cfg.move_right.clone()),
-        (C::RightStickUp, cfg.right_stick_up.clone()),
-        (C::RightStickDown, cfg.right_stick_down.clone()),
-        (C::RightStickLeft, cfg.right_stick_left.clone()),
-        (C::RightStickRight, cfg.right_stick_right.clone()),
+        // In the pilot seat, `flight_throttle_*` leads and claimed keys are
+        // excluded so prompts match `apply_flight_overrides` / `trigger_for_seat`.
+        (
+            C::LeftTrigger,
+            flight_first(
+                &cfg.flight.throttle_down,
+                trigger_prompt_keys(cfg.left_trigger_vk, VK_RBUTTON),
+            ),
+        ),
+        (
+            C::RightTrigger,
+            flight_first(
+                &cfg.flight.throttle_up,
+                trigger_prompt_keys(cfg.right_trigger_vk, VK_LBUTTON),
+            ),
+        ),
+        (C::LeftStickUp, flight_first(&cfg.flight.pitch_down, unclaimed(&cfg.move_up))),
+        (C::LeftStickDown, flight_first(&cfg.flight.pitch_up, unclaimed(&cfg.move_down))),
+        (C::LeftStickLeft, flight_first(&cfg.flight.roll_left, unclaimed(&cfg.move_left))),
+        (C::LeftStickRight, flight_first(&cfg.flight.roll_right, unclaimed(&cfg.move_right))),
+        (C::RightStickUp, unclaimed(&cfg.right_stick_up)),
+        (C::RightStickDown, unclaimed(&cfg.right_stick_down)),
+        (C::RightStickLeft, unclaimed(&cfg.right_stick_left)),
+        (C::RightStickRight, unclaimed(&cfg.right_stick_right)),
     ]
 }
 
@@ -2289,6 +2352,7 @@ pub(super) fn discard_motion() {
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    FLYING_NOW.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     crate::mousehook::clear_motion();
@@ -2372,6 +2436,16 @@ pub fn keyboard_driving_wanted() -> bool {
 /// `crate::vehicle` then reads where the player sits.
 pub fn flight_keys_wanted() -> bool {
     mnk_enabled() && load_config().flight.any()
+}
+
+/// True while the player is in an aircraft pilot seat with at least one
+/// `flight_*` binding active (updated once per `mnk_pad` poll).
+static FLYING_NOW: AtomicBool = AtomicBool::new(false);
+
+/// Whether pilot-seat aircraft key-cap prompts should be displayed right now.
+/// Zero-overhead atomic load for `larp_game::prompts`'s per-frame probe.
+pub fn flight_prompts_active() -> bool {
+    FLYING_NOW.load(Ordering::Relaxed)
 }
 
 /// Whether the mouse's vertical look is inverted (`invert_y`).
@@ -3911,6 +3985,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    FLYING_NOW.store(flying, Ordering::Relaxed);
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) and puzzle drag (`left_stick_drag` / `right_stick_drag`):
@@ -6759,5 +6834,71 @@ mod tests {
         );
         assert!(diags.iter().any(|d| d.contains("`a` rejected unknown key token `BogusKey`")), "{diags:?}");
         assert!(diags.iter().any(|d| d.contains("`a` rejected unknown key token `F13`")), "{diags:?}");
+    }
+
+    #[test]
+    fn flight_bound_keys_reflect_default_classic_and_custom_binds_without_changing_on_foot() {
+        use larp_core::pad::PadControl as C;
+
+        // Default (Modern PC) profile: no flight keys configured.
+        let modern = default_bindings();
+        assert!(flight_bound_keys_of(&modern).is_none());
+        let modern_ground = bound_keys_of(&modern);
+        assert_eq!(keys_of(&modern_ground, C::RightTrigger), [0x01, b'X']);
+        assert_eq!(keys_of(&modern_ground, C::LeftTrigger), [0x02, b'Z']);
+        assert_eq!(keys_of(&modern_ground, C::LeftStickUp), [b'W']);
+        assert_eq!(keys_of(&modern_ground, C::LeftStickDown), [b'S']);
+        assert_eq!(keys_of(&modern_ground, C::RightStickUp), [b'I']);
+
+        // Classic PC profile: flight prompts lead with flight_* and drop claimed keys;
+        // normal on-foot / ground-vehicle prompts stay completely unchanged.
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        let ground = bound_keys_of(&classic);
+        assert_eq!(keys_of(&ground, C::RightTrigger), [0x01, b'X']);
+        assert_eq!(keys_of(&ground, C::LeftTrigger), [0x02, b'Z']);
+        assert_eq!(keys_of(&ground, C::LeftStickUp), [b'W']);
+        assert_eq!(keys_of(&ground, C::LeftStickDown), [b'S']);
+        assert_eq!(keys_of(&ground, C::RightStickUp), [b'I']);
+
+        let flight = flight_bound_keys_of(&classic).expect("classic binds flight keys");
+        assert_eq!(keys_of(&flight, C::RightTrigger), [b'W', 0x6B, 0x01, b'X']);
+        assert_eq!(keys_of(&flight, C::LeftTrigger), [b'S', 0x6D, 0x02, b'Z']);
+        assert_eq!(keys_of(&flight, C::X), [b'A', 0x67, b'B']);
+        assert_eq!(keys_of(&flight, C::B), [b'D', 0x69, 0x11, 0x08]);
+        assert_eq!(keys_of(&flight, C::RightShoulder), [0x20, 0x60, b'Q', 0x04]);
+        assert_eq!(keys_of(&flight, C::LeftStick), [b'G', 0x10]);
+        assert_eq!(keys_of(&flight, C::LeftStickUp), [0x68, b'I']);
+        assert_eq!(keys_of(&flight, C::LeftStickDown), [0x65, b'K']);
+        assert_eq!(keys_of(&flight, C::LeftStickLeft), [0x64, b'J']);
+        assert_eq!(keys_of(&flight, C::LeftStickRight), [0x66, b'L']);
+        assert!(keys_of(&flight, C::RightStickUp).is_empty());
+        assert!(keys_of(&flight, C::RightStickDown).is_empty());
+        assert!(keys_of(&flight, C::RightStickLeft).is_empty());
+        assert!(keys_of(&flight, C::RightStickRight).is_empty());
+
+        // Custom flight binds: IJKL-first axes, Mouse1 fire claims LMB from RT,
+        // and custom throttle R leaves W available as pitch fallback.
+        let custom = build_bindings(&parse_ini_text(
+            "\
+            flight_throttle_up = R\n\
+            flight_throttle_down = F\n\
+            flight_pitch_down = I, NUM8\n\
+            flight_pitch_up = K, NUM5\n\
+            flight_roll_left = J, NUM4\n\
+            flight_roll_right = L, NUM6\n\
+            flight_fire = Mouse1\n\
+            flight_gear = Mouse5\n",
+        ));
+        let custom_flight = flight_bound_keys_of(&custom).expect("custom binds flight keys");
+        assert_eq!(keys_of(&custom_flight, C::RightTrigger), [b'R', b'X']);
+        assert!(!keys_of(&custom_flight, C::RightTrigger).contains(&0x01));
+        assert_eq!(keys_of(&custom_flight, C::LeftTrigger), [b'F', 0x02, b'Z']);
+        assert_eq!(keys_of(&custom_flight, C::RightShoulder), [0x01, b'Q']);
+        assert_eq!(keys_of(&custom_flight, C::LeftStick), [0x06, 0x11]);
+        assert!(!keys_of(&custom_flight, C::LeftShoulder).contains(&0x06));
+        assert_eq!(keys_of(&custom_flight, C::LeftStickUp), [b'I', 0x68, b'W']);
+        assert_eq!(keys_of(&custom_flight, C::LeftStickDown), [b'K', 0x65, b'S']);
+        assert_eq!(keys_of(&custom_flight, C::LeftStickLeft), [b'J', 0x64, b'A']);
+        assert_eq!(keys_of(&custom_flight, C::LeftStickRight), [b'L', 0x66, b'D']);
     }
 }
