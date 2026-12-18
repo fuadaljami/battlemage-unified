@@ -3373,14 +3373,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         if enhanced {
             crate::barriers::wait(l, crate::barriers::Wait::RtAfter);
         } else {
-            let mut barriers = Vec::with_capacity(written.len() + 2);
-            barriers.push(uav_barrier_for(&ready.counts));
-            barriers.push(uav_barrier_for(&ready.copies._pool));
-            barriers.extend(written.iter().map(|w| {
-                transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-            }));
-            // SAFETY: an open list, live buffers in unordered access.
-            unsafe { l.list().ResourceBarrier(&barriers) };
+            input_barriers(
+                &written,
+                !tables.is_empty(),
+                || [uav_barrier_for(&ready.copies._pool), uav_barrier_for(&ready.counts)],
+                |w| transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                |barriers| {
+                    // SAFETY: the list is open. The live inputs in written are kept below.
+                    // The pool and counts belong to ready for the lifetime of the device.
+                    unsafe { l.list().ResourceBarrier(barriers) };
+                },
+            );
         }
         for w in &written {
             l.keep(w);
@@ -3695,12 +3698,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if enhanced {
         crate::barriers::wait(l, crate::barriers::Wait::RtBeforeBuild);
     } else {
-        let mut before = vec![uav_barrier()];
-        if let Some(p) = &post {
-            before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        // SAFETY: the list is open and the new post-build buffer starts in COMMON.
+        unsafe {
+            if let Some(p) = &post {
+                l7.ResourceBarrier(&[
+                    uav_barrier(),
+                    transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+            } else {
+                l7.ResourceBarrier(&[uav_barrier()]);
+            }
         }
-        // SAFETY: an open list; the post-build buffer is new, in the common state.
-        unsafe { l7.ResourceBarrier(&before) };
     }
     l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
@@ -3936,6 +3944,12 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     made
 }
 
+fn triangle_copy_groups(triangles: u32) -> u32 {
+    // triangles_of divides a u32 index or vertex count by three. Even
+    // an empty geometry needs thread zero to write its header.
+    (3 * triangles).div_ceil(64).clamp(1, MOST_GROUPS)
+}
+
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
@@ -3963,7 +3977,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             let (vb, vbias) = align(any);
             let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
             let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+            let groups = triangle_copy_groups(triangles);
             let constants = [
                 triangles,
                 first,
@@ -4216,6 +4230,113 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Only the instance pass writes the shared pool and miss counter. Decoding
+/// indices and positions writes private buffers. The later global UAV barrier
+/// still orders earlier pool accesses before the triangle copies or builds.
+fn input_barriers<T, B: Default>(
+    written: &[T],
+    instances: bool,
+    shared: impl FnOnce() -> [B; 2],
+    transition: impl Fn(&T) -> B,
+    record: impl FnOnce(&[B]),
+) {
+    if written.is_empty() {
+        return;
+    }
+    let prefix = instances.then(shared);
+    // At most two decode outputs. Small instance runs fit here too.
+    const INLINE: usize = 8;
+    if written.len() <= INLINE {
+        let mut batch: [B; INLINE + 2] = Default::default();
+        let start = if let Some([pool, counts]) = prefix {
+            batch[0] = pool;
+            batch[1] = counts;
+            2
+        } else {
+            0
+        };
+        for (dst, w) in batch[start..].iter_mut().zip(written) {
+            *dst = transition(w);
+        }
+        record(&batch[..start + written.len()]);
+    } else {
+        let mut batch = Vec::with_capacity(written.len() + 2);
+        if let Some([pool, counts]) = prefix {
+            batch.push(pool);
+            batch.push(counts);
+        }
+        batch.extend(written.iter().map(transition));
+        record(&batch);
+    }
+}
+
+#[cfg(test)]
+mod input_barrier_tests {
+    use super::input_barriers;
+
+    #[test]
+    fn only_instance_dispatches_order_the_shared_buffers() {
+        input_barriers(&[] as &[u32], false, || panic!("no shared writes"), |w| *w, |_| panic!("empty batch"));
+        for count in [1, 2, 3, 8, 9, 31] {
+            let inputs: Vec<_> = (0..count).collect();
+            for instances in [false, true] {
+                let mut expected = if instances { vec![100, 101] } else { Vec::new() };
+                expected.extend(10..10 + count);
+                let mut calls = 0;
+                input_barriers(
+                    &inputs,
+                    instances,
+                    || {
+                        assert!(instances);
+                        [100, 101]
+                    },
+                    |w| w + 10,
+                    |batch| {
+                        calls += 1;
+                        assert_eq!(batch, expected, "inputs {count}, instances {instances}");
+                    },
+                );
+                assert_eq!(calls, 1);
+            }
+        }
+    }
+
+    /// cargo test --release -p larp-gpu --lib bench_rt_input_barriers -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn bench_rt_input_barriers() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Use the same size as a legacy D3D12 barrier, without a device.
+        type Barrier = [u64; std::mem::size_of::<super::D3D12_RESOURCE_BARRIER>() / std::mem::size_of::<u64>()];
+        let make = |w: &u64| -> Barrier { [*w; std::mem::size_of::<Barrier>() / std::mem::size_of::<u64>()] };
+        let shared = [make(&100), make(&101)];
+        let rounds = 200_000;
+        for count in [1, 2, 8] {
+            let inputs: Vec<_> = (0..count).collect();
+            for instances in [false, true] {
+                let start = Instant::now();
+                for _ in 0..rounds {
+                    input_barriers(
+                        black_box(&inputs),
+                        black_box(instances),
+                        || shared,
+                        make,
+                        |batch| {
+                            black_box(batch);
+                        },
+                    );
+                }
+                println!(
+                    "rt-input count={count} instances={instances} ns={:.2}",
+                    start.elapsed().as_nanos() as f64 / f64::from(rounds)
+                );
+            }
+        }
+    }
+}
+
 // ---- our passes ----
 
 /// A compute pass of ours.
@@ -4463,7 +4584,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// UNORM n / (2^b - 1), SNORM max(n / (2^(b-1) - 1), -1), a two-component format's z 0, a
 /// fourth component not read. An index past the vertices reads the last vertex (a root view
 /// has no bounds). Thread 0 writes the geometry's dword of the header (and the first
-/// geometry's the count, the last's the total); the threads step by `threads`.
+/// geometry's the count, the last's the total). Each thread copies one corner at a time,
+/// stepping by `threads` when the dispatch reaches the group limit. The pool is smaller
+/// than 4 GiB and each corner uses 12 bytes, so the corner count plus a full dispatch
+/// stride still fits in a uint.
 const TRIANGLES: &str = r"
 cbuffer C : register(b0) {
     uint triangles; uint first; uint geometry; uint geometries;
@@ -4522,20 +4646,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u && id.x < triangles) {
+    uint corners = 3u * triangles;
+    if (transform != 0u && id.x < corners) {
         r0 = asfloat(tf.Load4(tbias));
         r1 = asfloat(tf.Load4(tbias + 16u));
         r2 = asfloat(tf.Load4(tbias + 32u));
     }
-    uint area = 4u * (geometries + 2u);
-    for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
+    uint area = 4u * (geometries + 2u) + 36u * first;
+    for (uint k = id.x; k < corners; k += threads) {
+        float3 p = placed(vertex(index_of(k)), r0, r1, r2);
+        outb.Store3(area + 12u * k, asuint(p));
     }
 }
 ";
@@ -5638,12 +5758,21 @@ mod live_parts_tests {
     }
 
     #[test]
+    fn triangle_dispatch_covers_each_corner_and_keeps_the_empty_header() {
+        use super::{MOST_GROUPS, triangle_copy_groups};
+        for (triangles, groups) in [(0, 1), (21, 1), (22, 2), (42, 2), (43, 3), (64, 3), (65, 4)] {
+            assert_eq!(triangle_copy_groups(triangles), groups, "{triangles} triangles");
+        }
+        assert_eq!(triangle_copy_groups(64 * MOST_GROUPS / 3 + 1), MOST_GROUPS);
+    }
+
+    #[test]
     fn triangles_shader_hoists_transform_loads_and_compiles() {
         use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};
 
-        let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
+        let loop_pos = TRIANGLES.find("for (uint k = id.x;").expect("corner loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
-        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
+        assert!(before_loop.contains("if (transform != 0u && id.x < corners)"));
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
 
