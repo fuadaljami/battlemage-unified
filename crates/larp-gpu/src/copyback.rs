@@ -231,12 +231,63 @@ pub(crate) struct Behind {
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
+/// `LARP_COPY_ENGINE`: what of a list behind goes past the host queue: the
+/// copy queue's closed list of the texture copies, and the host queue's
+/// list that takes the textures back to their layouts once they have run
+/// (None where none needed a change), with the copies and bytes counted.
+pub(crate) struct EngineBack {
+    pub(crate) copy: crate::host::BackCopy,
+    pub(crate) after: Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>,
+    pub(crate) copies: usize,
+    pub(crate) bytes: u64,
+    /// Copies of the same list behind kept on the host queue (render target / depth / ineligible textures).
+    pub(crate) kept: usize,
+}
+
+/// The fewest copies a copy queue copies that a list behind sends there
+/// (`LARP_COPY_ENGINE`): under it the hop costs more than it moves.
+pub(crate) const HOP_LEAST: usize = 4;
+
+/// Whether a copy out of host texture `c` may run on a native Windows D3D12
+/// `D3D12_COMMAND_LIST_TYPE_COPY` queue: eligible flags (no depth-stencil,
+/// no render-target unless simultaneous access) and single-sampled.
+pub(crate) fn copy_queue_copies(c: &crate::resource::HostTexture) -> bool {
+    // SAFETY: plain descriptor query on a live resource.
+    let single_sample = unsafe { c.texture.GetDesc().SampleDesc.Count == 1 };
+    single_sample && copy_queue_flags(c.flags())
+}
+
+/// [`copy_queue_copies`] by a texture's resource flags.
+/// Depth-stencil textures are never allowed on a copy queue; render-target
+/// textures are excluded unless `ALLOW_SIMULTANEOUS_ACCESS` (0x20) is set.
+pub(crate) fn copy_queue_flags(flags: u32) -> bool {
+    const RT: u32 = 0x1;
+    const DS: u32 = 0x2;
+    const SIMULTANEOUS: u32 = 0x20;
+    flags & DS == 0 && (flags & RT == 0 || flags & SIMULTANEOUS != 0)
+}
+
+#[cfg(test)]
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
 ) -> Option<Behind> {
+    behind_on(host, runs, number, false, moved).map(|(behind, _)| behind)
+}
+
+/// [`behind`] with optional copy-queue offload (`engine` = `LARP_COPY_ENGINE`
+/// `back`/`all`). Eligible non-RT/non-DS textures whose layouts can safely
+/// round-trip through `LAYOUT_COMMON` execute on `Host::back_queue` between
+/// the submission's lists and its fence (`Host::send_groups_back`).
+pub(crate) fn behind_on(
+    host: &Host,
+    runs: &[&HostList],
+    number: u64,
+    engine: bool,
+    moved: &mut Vec<usize>,
+) -> Option<(Behind, Option<EngineBack>)> {
     let last = runs.last()?;
     let mut scope = Vec::new();
     // The textures read through a buffer that the runs' lists wrote.
@@ -247,14 +298,71 @@ pub(crate) fn behind(
         return None;
     }
     let frame = crate::frame::current();
+    let count_engine = crate::perf_flags::copy_engine() && !kept.is_empty();
+    // Compute copy-queue brackets up front so textures in UNDEFINED/DISPLAYED
+    // layouts stay on the host queue and don't trigger a needless hop.
+    let mut eligible: Vec<bool> = vec![false; kept.len()];
+    let mut brackets: Vec<Option<(Vec<crate::barriers::Texture>, Vec<crate::barriers::Texture>)>> =
+        vec![None; kept.len()];
+    let mut fit = 0usize;
+    if count_engine || engine {
+        for (i, (_, copy)) in kept.iter().enumerate() {
+            if !copy_queue_copies(copy) {
+                continue;
+            }
+            if !engine {
+                fit += 1;
+                continue;
+            }
+            if let Some(pair) = crate::barriers::bracket_copy_queue(copy) {
+                eligible[i] = true;
+                brackets[i] = Some(pair);
+                fit += 1;
+            }
+        }
+        if count_engine {
+            crate::copyengine::seen(kept.len(), fit);
+        }
+    }
+    let copy = if engine && fit >= HOP_LEAST {
+        let copy = host.back_copies(|list| {
+            let hop: Vec<_> = kept
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| eligible[*i])
+                .map(|(_, entry)| entry.clone())
+                .collect();
+            buffers::record(list, &hop);
+        });
+        if copy.is_none() {
+            crate::copyengine::kept_old();
+        }
+        copy
+    } else {
+        if engine && fit > 0 {
+            crate::copyengine::few(fit);
+        }
+        None
+    };
+    let engine_copy = copy.is_some();
     // Every host texture copied, once; deduplicate in-place without a second Vec.
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
+    let mut hop_to = Vec::new();
+    let mut hop_from = Vec::new();
     for (i, (_, copy)) in kept.iter().enumerate() {
         if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+            continue;
+        }
+        if engine_copy && eligible[i] {
+            let (there, back) = brackets[i].take().unwrap_or_default();
+            // A texture read on the copy queue crosses engines even if already COMMON.
+            moved.push(Arc::as_ptr(copy) as usize);
+            hop_to.extend(there);
+            hop_from.extend(back);
             continue;
         }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
@@ -270,22 +378,67 @@ pub(crate) fn behind(
     }
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
+        crate::barriers::record_textures(list, &hop_to);
         crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
+        if engine_copy {
+            let stay: Vec<_> = kept
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !eligible[*i])
+                .map(|(_, entry)| entry.clone())
+                .collect();
+            buffers::record(list, &stay);
+        } else {
+            buffers::record(list, &kept);
+        }
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {
+        if let Some(copy) = copy {
+            host.back_copies_unsent(copy);
+        }
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
         return None;
+    };
+    let engine_back = match copy {
+        Some(copy) => {
+            let after = if hop_from.is_empty() {
+                None
+            } else {
+                let after = last.record_behind_after(|list| {
+                    crate::barriers::record_textures(list, &hop_from);
+                });
+                if after.is_none() {
+                    crate::host::fail(format_args!(
+                        "no host list to take textures back from the copy queue's layout"
+                    ));
+                }
+                after
+            };
+            let hop: Vec<_> = kept
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| eligible[*i])
+                .map(|(_, entry)| entry.clone())
+                .collect();
+            Some(EngineBack {
+                copy,
+                after,
+                copies: hop.len(),
+                bytes: buffers::bytes(&hop),
+                kept: kept.len() - hop.len(),
+            })
+        }
+        None => None,
     };
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
-    Some(Behind { list, sources: scope })
+    Some((Behind { list, sources: scope }, engine_back))
 }
 
 /// The copies into textures' readback buffers of a submission that has

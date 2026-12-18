@@ -532,7 +532,13 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload {
+        into: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        /// Early copy-queue fence value (0: not sent ahead yet).
+        early: std::sync::atomic::AtomicU64,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -565,6 +571,15 @@ pub(crate) fn take() -> Vec<Op> {
         OPS.lock().unwrap_or_else(|e| e.into_inner())
     };
     std::mem::take(&mut *g)
+}
+
+/// Inspects queued ops under `OPS`'s lock without removing them
+/// (`Host::mips_early_send`).
+pub(crate) fn peek_ops(mut f: impl FnMut(&Op)) {
+    let g = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    for op in g.iter() {
+        f(op);
+    }
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1411,7 +1426,12 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload {
+            into: hosted.clone(),
+            buffer,
+            copies,
+            early: std::sync::atomic::AtomicU64::new(0),
+        });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d

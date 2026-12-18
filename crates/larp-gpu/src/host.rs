@@ -211,6 +211,17 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// Fence signalled on `copy_queue` behind early mip uploads
+    /// (`LARP_COPY_ENGINE=early`, [`Host::mips_early_send`]), separate from
+    /// `copy_fence` so buffer copies do not wait behind mip uploads.
+    early_fence: ID3D12Fence,
+    early_sent: std::sync::atomic::AtomicU64,
+    early_waited: std::sync::atomic::AtomicU64,
+    /// Dedicated `D3D12_COMMAND_LIST_TYPE_COPY` queue and fence for copies back
+    /// (`LARP_COPY_ENGINE=back`/`all`), separate from `copy_queue` so
+    /// cross-queue waits cannot deadlock.
+    back_queue: Option<(ID3D12CommandQueue, ID3D12Fence)>,
+    back_sent: std::sync::atomic::AtomicU64,
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -694,6 +705,41 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
 fn keep_copy(copy_at: u64, (lease, list, list7): CopySmall) {
     lease.closed();
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((copy_at, Some(lease), list, list7));
+}
+
+/// Closed copy-queue command list prepared for `Host::send_groups_back`.
+pub(crate) struct BackCopy(CopySmall);
+
+/// Copy lists sent on `Host::back_queue`, reaped strictly against
+/// `Host::back_queue`'s own fence (never `copy_fence`).
+static BACK_COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
+
+fn keep_back_copy(back_at: u64, (lease, list, list7): CopySmall) {
+    lease.closed();
+    BACK_COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((back_at, Some(lease), list, list7));
+}
+
+/// Early mip uploads in flight on `copy_queue` behind `Host::early_fence`:
+/// `(fence_value, textures, upload_buffers, copy_list)`.
+type EarlyFlight = (
+    u64,
+    Vec<std::sync::Arc<crate::texevents::Hosted>>,
+    Vec<ID3D12Resource>,
+    CopySmall,
+);
+static EARLY_FLIGHT: Mutex<Vec<EarlyFlight>> = Mutex::new(Vec::new());
+
+/// Returns `fence.GetCompletedValue()`, treating `u64::MAX` (device removed)
+/// as `0` so callers never mistake a removed device for completed GPU work.
+fn completed_value(fence: &ID3D12Fence, what: &str) -> u64 {
+    // SAFETY: plain query on a live fence.
+    let done = unsafe { fence.GetCompletedValue() };
+    if done == u64::MAX {
+        tracing::warn!(what, "copy engine: fence reported u64::MAX (device removed)");
+        0
+    } else {
+        done
+    }
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -3975,6 +4021,10 @@ fn create() -> windows::core::Result<Host> {
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let early_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let back_queue = crate::perf_flags::copy_engine_back()
+            .then(|| crate::copyengine::queue_made(&device))
+            .flatten();
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -4100,6 +4150,11 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            early_fence,
+            early_sent: std::sync::atomic::AtomicU64::new(0),
+            early_waited: std::sync::atomic::AtomicU64::new(0),
+            back_queue,
+            back_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -4408,6 +4463,10 @@ pub(crate) struct HostList {
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
     behind: OnceLock<Option<ID3D12GraphicsCommandList7>>,
+    /// Second list behind for `LARP_COPY_ENGINE=back`: transitions textures
+    /// back from `LAYOUT_COMMON` after `Host::back_queue` completes.
+    behind_after: OnceLock<Option<ID3D12GraphicsCommandList7>>,
+    behind_after_lease: Mutex<Option<crate::allocators::Lease>>,
     /// The leases of the allocators the list, its prelude and its list
     /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
@@ -10404,6 +10463,8 @@ impl Host {
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
                 behind: OnceLock::new(),
+                behind_after: OnceLock::new(),
+                behind_after_lease: Mutex::new(None),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
@@ -10802,6 +10863,102 @@ impl Host {
     /// take one signal. The lists and their allocator leases are reused once
     /// [`Host::copy_fence`] reaches that signal; what they read and write (the
     /// upload buffers and the destinations) is the caller's to keep until then.
+    /// Copy-queue list for `Host::back_copies`, reaped strictly against
+    /// `back_queue`'s own fence (never `copy_fence`).
+    fn back_copy_list(&self, back_fence: &ID3D12Fence) -> Option<CopySmall> {
+        let completed = completed_value(back_fence, "back copy queue");
+        let (dropped_leases, kept) = {
+            let mut pool = BACK_COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            reap_completed_copy_lists(&mut pool, completed)
+        };
+        drop(dropped_leases);
+        let (list, list7) = match kept {
+            Some(pair) => pair,
+            None => {
+                let list = self.closed_list(crate::allocators::COPY)?;
+                let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+                (list, list7)
+            }
+        };
+        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
+            Ok(lease) => Some((lease, list, list7)),
+            Err(e) => {
+                tracing::warn!(error = %e, "back copy queue: no list");
+                None
+            }
+        }
+    }
+
+    /// Records eligible copies back onto a closed `D3D12_COMMAND_LIST_TYPE_COPY`
+    /// command list for `Host::send_groups_back`.
+    pub(crate) fn back_copies(
+        &self,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Option<BackCopy> {
+        let (_, back_fence) = self.back_queue.as_ref()?;
+        let (lease, list, list7) = self.back_copy_list(back_fence)?;
+        record(&list);
+        // SAFETY: open list on this thread's copy allocator.
+        if let Err(e) = unsafe { list.Close() } {
+            fail(format_args!("the copy queue's list of copies back did not close ({e})"));
+        }
+        Some(BackCopy((lease, list, list7)))
+    }
+
+    /// Returns an unused `BackCopy` list immediately (`back_at = 0`).
+    pub(crate) fn back_copies_unsent(&self, copy: BackCopy) {
+        keep_back_copy(0, copy.0);
+    }
+
+    /// `Host::send_groups` for a submission with copy-queue readbacks:
+    /// host queue executes `lists` (ending with `LAYOUT_COMMON` release barriers)
+    /// and signals `mid`; `back_queue` waits for `mid`, executes `back.copy`,
+    /// signals `back_fence`; host queue waits for `back_fence`, executes
+    /// `back.after` (acquiring back from `LAYOUT_COMMON`), and signals the
+    /// flight's final fence.
+    fn send_groups_back(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        ends: &[usize],
+        scopes: &scopes::Scopes,
+        back: crate::copyback::EngineBack,
+    ) -> windows::core::Result<(Vec<u64>, u64)> {
+        let (marks, mid) = self.send_groups(submitted, queue, lists, ends, scopes)?;
+        let Some((copy_queue, fence)) = &self.back_queue else {
+            fail(format_args!("copies back for the copy queue with no copy queue"));
+        };
+        let hop = std::time::Instant::now();
+        let crate::copyback::EngineBack {
+            copy: BackCopy((lease, list, list7)),
+            after,
+            copies,
+            bytes,
+            kept,
+        } = back;
+        let value = self.back_sent.load(Ordering::Acquire) + 1;
+        // SAFETY: our queues and fences, each wait matches a signal already
+        // queued; `list` is closed and its resources stay live until the flight lands.
+        unsafe {
+            copy_queue.Wait(&self.fences[queue], mid)?;
+            copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            copy_queue.Signal(fence, value)?;
+        }
+        self.back_sent.store(value, Ordering::Release);
+        keep_back_copy(value, (lease, list, list7));
+        // SAFETY: as above.
+        unsafe { self.queues[queue].Wait(fence, value)? };
+        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        crate::copyengine::flight(copies, bytes, kept);
+        crate::copyengine::waited(hop.elapsed());
+        let last = match after {
+            Some(after) => self.send_lists(submitted, queue, &[Some(after)], &scopes::Scopes::default(), 0)?,
+            None => self.send_lists(submitted, queue, &[], &scopes::Scopes::default(), 0)?,
+        };
+        Ok((marks, last))
+    }
+
     pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
         if copies.is_empty() {
             return;
@@ -11209,7 +11366,13 @@ impl Host {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let state = if hosted.ready() {
+                hosted.rest()
+            } else if hosted.initial_common() {
+                D3D12_RESOURCE_STATE_COMMON
+            } else {
+                D3D12_RESOURCE_STATE_COPY_DEST
+            };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
         }
@@ -11224,6 +11387,31 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
+        let early_mode = crate::perf_flags::copy_engine_early();
+        let engine = crate::perf_flags::copy_engine_mips() && !early_mode;
+        let copied: std::collections::HashSet<usize> = if engine {
+            ops.iter()
+                .filter_map(|op| match op {
+                    Op::Copy { from, into, .. } => Some([
+                        std::sync::Arc::as_ptr(from) as usize,
+                        std::sync::Arc::as_ptr(into) as usize,
+                    ]),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        } else {
+            Default::default()
+        };
+        let mut on_copy: Option<CopySmall> = None;
+        let mut no_copy_list = false;
+        let mut engine_textures: std::collections::HashSet<usize> = Default::default();
+        let mut engine_copies = 0usize;
+        let mut engine_kept = 0usize;
+        let mut early_at = 0u64;
+        let mut early_uploads = 0usize;
+        let mut early_moved = 0usize;
+        let mut late_uploads = 0usize;
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
@@ -11235,13 +11423,56 @@ impl Host {
                 let mut barriers = Vec::new();
                 for op in &ops {
                     match op {
-                        Op::Upload { into, buffer, copies } => {
+                        Op::Upload { into, buffer, copies, early } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            let key = std::sync::Arc::as_ptr(into) as usize;
+                            let ahead = early.load(Ordering::Acquire);
+                            if ahead != 0 {
+                                early_at = early_at.max(ahead);
+                                early_uploads += 1;
+                                // Uploaded on the copy queue in `COMMON` and decayed back
+                                // to `COMMON`; skip re-recording unless state diverged.
+                                if !seen[i].hosted.ready()
+                                    && seen[i].hosted.initial_common()
+                                    && seen[i].state == D3D12_RESOURCE_STATE_COMMON
+                                {
+                                    continue;
+                                }
+                                early_moved += 1;
+                            } else if early_mode {
+                                late_uploads += 1;
                             }
+                            let would = engine
+                                && !seen[i].hosted.ready()
+                                && seen[i].hosted.initial_common()
+                                && seen[i].state == D3D12_RESOURCE_STATE_COMMON
+                                && !copied.contains(&key)
+                                && !engine_textures.contains(&key)
+                                && crate::copyback::copy_queue_flags(seen[i].hosted.flags())
+                                && !crate::poolheap::pooled(&seen[i].texture);
+                            if engine && !would {
+                                engine_kept += 1;
+                            }
+                            if would && on_copy.is_none() && !no_copy_list {
+                                on_copy = self.copy_list();
+                                if on_copy.is_none() {
+                                    no_copy_list = true;
+                                    crate::copyengine::kept_old();
+                                }
+                            }
+                            let to_copy = would && on_copy.is_some();
+                            let rec = if to_copy {
+                                engine_textures.insert(key);
+                                engine_copies += copies.len();
+                                &on_copy.as_ref().unwrap().1
+                            } else {
+                                move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                                if !barriers.is_empty() {
+                                    list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                }
+                                &list
+                            };
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -11253,7 +11484,7 @@ impl Host {
                                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                                 };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                rec.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
                         Op::Copy { from, into, subresources } => {
@@ -11284,6 +11515,49 @@ impl Host {
                             shows.push((*handle, hosted.clone()));
                         }
                     }
+                }
+                if let Some((copy_lease, copy, copy_list7)) = on_copy.take() {
+                    let hop = std::time::Instant::now();
+                    copy.Close()?;
+                    let copy_at = next_copy_fence(self.copy_sent.load(Ordering::Acquire));
+                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                        self.copy_queue.ExecuteCommandLists(&[Some(copy.cast()?)]);
+                        Ok(())
+                    })?;
+                    keep_copy(copy_at, (copy_lease, copy, copy_list7));
+                    COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                    // Order graphics queue behind the copy queue BEFORE executing `list`
+                    // so `COMMON -> rest` barriers run after the copy decays to `COMMON`.
+                    let waits = COPY_WAITS[1].load(Ordering::Relaxed);
+                    self.behind_copies(crate::queues::GRAPHICS);
+                    let waited = COPY_WAITS[1].load(Ordering::Relaxed) > waits;
+                    crate::copyengine::mip_uploads(
+                        engine_textures.len(),
+                        engine_copies,
+                        waited,
+                        hop.elapsed(),
+                    );
+                }
+                if engine_kept > 0 {
+                    crate::copyengine::mip_kept(engine_kept);
+                }
+                if early_mode || early_at != 0 {
+                    let mut waited = false;
+                    if early_at > self.early_waited.load(Ordering::Relaxed) {
+                        self.early_waited.store(early_at, Ordering::Relaxed);
+                        if completed_value(&self.early_fence, "mip uploads sent ahead") < early_at {
+                            self.queues[crate::queues::GRAPHICS].Wait(&self.early_fence, early_at)?;
+                            crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_COPY);
+                            waited = true;
+                        }
+                    }
+                    crate::copyengine::early_taken(
+                        early_uploads,
+                        early_at != 0,
+                        waited,
+                        early_moved,
+                        late_uploads,
+                    );
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
@@ -11328,6 +11602,185 @@ impl Host {
         crate::mips::remade(slots.len() as u64);
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
+    }
+
+    /// `LARP_COPY_ENGINE=early`: dispatches queued mip uploads for unused
+    /// `COMMON`-initialized non-RT/non-DS/non-pooled textures onto `copy_queue`
+    /// at the end of a submission so they overlap the card's rendering before
+    /// the next `mips_send` takes them. Called under the submission lock.
+    fn mips_early_send(&self) {
+        if !crate::perf_flags::copy_engine_early() {
+            return;
+        }
+        use crate::mips::Op;
+        let _zone = larp_tracy::zone!("mips: uploads sent ahead");
+        let started = std::time::Instant::now();
+        self.early_retire();
+        enum Seen {
+            Upload(
+                std::sync::Arc<crate::texevents::Hosted>,
+                ID3D12Resource,
+                Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+                bool,
+            ),
+            Touches(usize, Option<usize>),
+        }
+        let key = |into: &std::sync::Arc<crate::texevents::Hosted>,
+                   buffer: &ID3D12Resource,
+                   copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]| {
+            (
+                std::sync::Arc::as_ptr(into) as usize,
+                buffer.as_raw() as usize,
+                copies.first().map_or(0, |c| c.1.Offset),
+            )
+        };
+        let mut queued: Vec<Seen> = Vec::new();
+        crate::mips::peek_ops(|op| {
+            queued.push(match op {
+                Op::Upload { into, buffer, copies, early } => Seen::Upload(
+                    into.clone(),
+                    buffer.clone(),
+                    copies.clone(),
+                    early.load(Ordering::Acquire) != 0,
+                ),
+                Op::Copy { from, into, .. } => Seen::Touches(
+                    std::sync::Arc::as_ptr(from) as usize,
+                    Some(std::sync::Arc::as_ptr(into) as usize),
+                ),
+                Op::Shows { hosted, .. } => {
+                    Seen::Touches(std::sync::Arc::as_ptr(hosted) as usize, None)
+                }
+            });
+        });
+        let mut graphics_first: std::collections::HashSet<usize> = Default::default();
+        let mut picked = Vec::new();
+        for seen in queued {
+            match seen {
+                Seen::Upload(_, _, _, true) => {}
+                Seen::Upload(into, buffer, copies, false) => {
+                    let at = std::sync::Arc::as_ptr(&into) as usize;
+                    let goes = !copies.is_empty()
+                        && !graphics_first.contains(&at)
+                        && !into.ready()
+                        && into.initial_common()
+                        && crate::copyback::copy_queue_flags(into.flags())
+                        && into
+                            .texture(crate::texevents::Maker::Drain)
+                            .is_some_and(|texture| !crate::poolheap::pooled(texture));
+                    if goes {
+                        // Prevent a second upload to the same texture in this copy list
+                        // from risking an unordered same-subresource write.
+                        graphics_first.insert(at);
+                        picked.push((into, buffer, copies));
+                    } else {
+                        graphics_first.insert(at);
+                    }
+                }
+                Seen::Touches(a, b) => {
+                    graphics_first.insert(a);
+                    graphics_first.extend(b);
+                }
+            }
+        }
+        if picked.is_empty() {
+            return;
+        }
+        let Some((lease, list, list7)) = self.copy_list() else {
+            crate::copyengine::kept_old();
+            return;
+        };
+        let value = self.early_sent.load(Ordering::Acquire) + 1;
+        let keys: std::collections::HashSet<(usize, usize, u64)> =
+            picked.iter().map(|(i, b, c)| key(i, b, c)).collect();
+        let mut marked: std::collections::HashSet<(usize, usize, u64)> = Default::default();
+        crate::mips::peek_ops(|op| {
+            if let Op::Upload { into, buffer, copies, early } = op {
+                let k = key(into, buffer, copies);
+                if early.load(Ordering::Relaxed) == 0 && keys.contains(&k) && marked.insert(k) {
+                    early.store(value, Ordering::Release);
+                }
+            }
+        });
+        picked.retain(|(i, b, c)| marked.contains(&key(i, b, c)));
+        if picked.is_empty() {
+            // SAFETY: open empty copy list, never executed.
+            if let Err(e) = unsafe { list.Close() } {
+                fail(format_args!("an empty copy list did not close ({e})"));
+            }
+            keep_copy(0, (lease, list, list7));
+            return;
+        }
+        let mut copies_n = 0usize;
+        // SAFETY: open copy list on this thread's copy allocator; textures and
+        // upload buffers remain in `EARLY_FLIGHT` until `early_fence >= value`.
+        // Textures are created in `D3D12_RESOURCE_STATE_COMMON` and decay back
+        // to `COMMON` on completion with zero barriers on the copy list.
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                for (into, buffer, copies) in &picked {
+                    let Some(texture) = into.made() else { continue };
+                    for &(subresource, footprint) in copies {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(texture),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                SubresourceIndex: subresource,
+                            },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(buffer),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: footprint,
+                            },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        copies_n += 1;
+                    }
+                }
+                list.Close()?;
+                // Signal pending buffer copies first so waiters on `copy_fence`
+                // do not stall behind these ahead-of-time mip uploads.
+                self.signal_copies();
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.copy_queue.Signal(&self.early_fence, value)
+                })
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("the mip uploads sent ahead could not be sent ({e})"));
+        }
+        self.early_sent.store(value, Ordering::Release);
+        lease.closed();
+        let textures_n = picked.len();
+        let mut textures = Vec::with_capacity(textures_n);
+        let mut buffers = Vec::with_capacity(textures_n);
+        for (into, buffer, _) in picked {
+            textures.push(into);
+            buffers.push(buffer);
+        }
+        crate::copyengine::early_sent(textures_n, copies_n, started.elapsed());
+        EARLY_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((value, textures, buffers, (lease, list, list7)));
+    }
+
+    /// Retires `EARLY_FLIGHT` entries completed on `self.early_fence`,
+    /// returning their copy lists with `copy_at = 0` so they are reusable.
+    fn early_retire(&self) {
+        let done = completed_value(&self.early_fence, "mip uploads sent ahead");
+        let gone: Vec<EarlyFlight> = {
+            let mut flight = EARLY_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            let (gone, kept): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut *flight).into_iter().partition(|e| e.0 <= done);
+            *flight = kept;
+            gone
+        };
+        for (_, _, _, list) in gone {
+            keep_copy(0, list);
         }
     }
 
@@ -14005,8 +14458,15 @@ impl Host {
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
-        if !own && let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
-            scopes.copyback(&mut lists, Some(behind.list), &behind.sources);
+        let mut back_engine = None;
+        if !own {
+            let want_engine = late && crate::perf_flags::copy_engine_back() && self.back_queue.is_some();
+            if let Some((behind, engine)) =
+                crate::copyback::behind_on(self, runs, this_submission, want_engine, &mut noted.moves)
+            {
+                scopes.copyback(&mut lists, Some(behind.list), &behind.sources);
+                back_engine = engine;
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
@@ -14169,7 +14629,12 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends, &scopes)
+                match back_engine.take() {
+                    Some(engine) => {
+                        self.send_groups_back(&mut submitted, queue, &lists, &ends, &scopes, engine)
+                    }
+                    None => self.send_groups(&mut submitted, queue, &lists, &ends, &scopes),
+                }
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -14226,6 +14691,7 @@ impl Host {
                 sent_at: crate::cardzones::sent_at(),
             };
             working(was_working);
+            self.mips_early_send();
             return Some(sent);
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
@@ -14874,6 +15340,7 @@ impl HostList {
     pub(crate) fn release_collecting(&self, evicted: &mut RecycledBindBuffers) {
         self.clear(evicted);
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+        *self.behind_after_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     #[cfg(test)]
@@ -14888,6 +15355,7 @@ impl HostList {
     /// behind) have all been released, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
         all_leases_released(&self.leases.lock().unwrap_or_else(|e| e.into_inner()))
+            && self.behind_after_lease.lock().unwrap_or_else(|e| e.into_inner()).is_none()
     }
 
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
@@ -16177,6 +16645,37 @@ impl HostList {
             fail(format_args!("a host list of texture copies back did not record ({e})"));
         }
         self.closed_side(LEASE_BEHIND);
+        list.cast().ok()
+    }
+
+    /// Records the post-copy-queue barrier list that acquires textures back
+    /// from `LAYOUT_COMMON` after `Host::back_queue` completes (`LARP_COPY_ENGINE=back`).
+    pub(crate) fn record_behind_after(
+        &self,
+        record: impl FnOnce(&ID3D12GraphicsCommandList7),
+    ) -> Option<ID3D12CommandList> {
+        let list = self
+            .behind_after
+            .get_or_init(|| host().and_then(|h| h.behind_list()))
+            .as_ref()?;
+        let mut lease_slot = self.behind_after_lease.lock().unwrap_or_else(|e| e.into_inner());
+        *lease_slot = None;
+        let lease = crate::submitzones::host(|| {
+            crate::allocators::open(crate::allocators::DIRECT, list)
+        })
+        .ok()?;
+        // SAFETY: freshly opened list; caller records commands on live objects.
+        let recorded = unsafe {
+            crate::cardzones::layer(list, false, "layer: copies back: layouts back after the copy queue");
+            record(list);
+            crate::cardzones::layer_close(list);
+            list.Close()
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host list taking textures back from the copy queue did not record ({e})"));
+        }
+        lease.closed();
+        *lease_slot = Some(lease);
         list.cast().ok()
     }
 
@@ -18435,6 +18934,7 @@ impl Meter {
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::heapfeed::line(frames);
         copy_line(frames);
+        crate::copyengine::line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -23605,6 +24105,8 @@ pub(crate) mod pix_test_support {
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),
             behind: OnceLock::new(),
+            behind_after: OnceLock::new(),
+            behind_after_lease: Mutex::new(None),
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
             budget: OnceLock::new(),
@@ -24431,6 +24933,8 @@ mod list7_tests {
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),
             behind: OnceLock::new(),
+            behind_after: OnceLock::new(),
+            behind_after_lease: Mutex::new(None),
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
             budget: OnceLock::new(),

@@ -452,6 +452,9 @@ pub(crate) struct Hosted {
     left: AtomicBool,
     /// The registry's entries that hold it.
     entries: std::sync::atomic::AtomicU32,
+    /// True when the texture was created in `D3D12_RESOURCE_STATE_COMMON`
+    /// (for native D3D12 copy-queue mip uploads) instead of `COPY_DEST`.
+    initial_common: bool,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
@@ -523,6 +526,7 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
+            initial_common: kind == MIP_HANDLE && crate::perf_flags::copy_engine_mips(),
             rest: SHADER_READ,
             heap: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
@@ -544,6 +548,16 @@ impl Hosted {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         Some(Arc::new(hosted))
+    }
+
+    /// Whether the texture was created in `D3D12_RESOURCE_STATE_COMMON`.
+    pub(crate) fn initial_common(&self) -> bool {
+        self.initial_common
+    }
+
+    /// The host texture's resource flags (`D3D12_RESOURCE_FLAGS`).
+    pub(crate) fn flags(&self) -> u32 {
+        self.desc.Flags.0 as u32
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -582,6 +596,7 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
+            initial_common: false,
             rest: self.rest,
             heap: AtomicU64::new(heap),
             #[cfg(feature = "diagnostics")]
@@ -627,7 +642,10 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some(texture) = crate::resource::placed_host_texture_in_state(
+                    &self.title,
+                    if self.initial_common { 0 } else { 0x400 },
+                ) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };

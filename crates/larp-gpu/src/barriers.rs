@@ -125,7 +125,7 @@ const ACCESS_RTAS_READ: u32 =
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
 const ACCESS_RTAS_WRITE: u32 =
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
-const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+pub(crate) const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -278,9 +278,9 @@ pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
     pub(crate) layout: [u32; 2],
-    resource: *mut core::ffi::c_void,
+    pub(crate) resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
-    flags: u32,
+    pub(crate) flags: u32,
 }
 
 /// Every subresource of a texture, as a barrier's range.
@@ -527,6 +527,67 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
     (there, back)
+}
+
+/// Whether a native Windows D3D12 `D3D12_COMMAND_LIST_TYPE_COPY` queue may
+/// read from a texture in Enhanced Barrier layout `layout` with no transition:
+/// ONLY `LAYOUT_COMMON`. (`COPY_SOURCE` is invalid on native Copy queues.)
+pub(crate) fn holds_copy_queue(layout: u32) -> bool {
+    layout == LAYOUT_COMMON
+}
+
+/// Pure helper for [`bracket_copy_queue`]: transitions non-`COMMON` subresources
+/// to `LAYOUT_COMMON` before a cross-queue fence handoff (`SYNC_NONE` /
+/// `ACCESS_NO_ACCESS` on the releasing side, `SYNC_ALL` / `ACCESS_COMMON` on
+/// the before side to synchronize prior work in the same `ExecuteCommandLists`)
+/// and back afterwards (`SYNC_NONE` / `ACCESS_NO_ACCESS` on both sides because
+/// `record_behind_after` always executes as a barrier-only list between
+/// `Wait(back_fence)` and `Signal`). Returns `None` if any subresource is
+/// `LAYOUT_UNDEFINED` or `LAYOUT_DISPLAYED`, keeping that texture safely on
+/// the host queue.
+pub(crate) fn bracket_copy_queue_layouts_raw(
+    resource: *mut core::ffi::c_void,
+    layouts: &[([u32; 6], u32)],
+) -> Option<(Vec<Texture>, Vec<Texture>)> {
+    if layouts.iter().any(|&(_, layout)| layout == LAYOUT_UNDEFINED || layout == LAYOUT_DISPLAYED) {
+        return None;
+    }
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    for &(sub, layout) in layouts {
+        if holds_copy_queue(layout) {
+            continue;
+        }
+        there.push(Texture {
+            sync: [SYNC_ALL, SYNC_NONE],
+            access: [ACCESS_COMMON, ACCESS_NO_ACCESS],
+            layout: [layout, LAYOUT_COMMON],
+            resource,
+            sub,
+            flags: 0,
+        });
+        back.push(Texture {
+            sync: [SYNC_NONE, SYNC_NONE],
+            access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS],
+            layout: [LAYOUT_COMMON, layout],
+            resource,
+            sub,
+            flags: 0,
+        });
+    }
+    Some((there, back))
+}
+
+/// [`bracket`] for a copy out of `texture` on a native D3D12 copy queue
+/// (`LARP_COPY_ENGINE`): transitions via `LAYOUT_COMMON` only, or returns
+/// `None` to keep the texture on the host queue.
+pub(crate) fn bracket_copy_queue(texture: &crate::resource::HostTexture) -> Option<(Vec<Texture>, Vec<Texture>)> {
+    use windows::core::Interface;
+    let layouts = texture.layouts();
+    let pair = bracket_copy_queue_layouts_raw(texture.texture.as_raw(), &layouts)?;
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, pair.0.len() as u64);
+    Some(pair)
 }
 
 /// The two barriers that take the subresources `sub` of `texture` from
