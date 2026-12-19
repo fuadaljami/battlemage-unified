@@ -274,6 +274,17 @@ function isBoolOn(val: string | undefined): boolean {
   return s === "1" || s === "true" || s === "on";
 }
 
+function toTitleCaseBinding(rawKey: string, translated: string): string {
+  // Always ensure flight_* and right_stick_* bindings display clean Title Case
+  if (rawKey.startsWith("flight_") || rawKey.startsWith("right_stick_")) {
+    const base = translated.includes("_") ? rawKey.replace(/^flight_/, "").replace(/^right_stick_/, "Right Stick ") : translated;
+    return base
+      .replaceAll("_", " ")
+      .replace(/\b([a-z])/g, (m) => m.toUpperCase());
+  }
+  return translated;
+}
+
 export default function ControlsPage() {
   const ctx = useLauncher();
   const { uiT } = ctx;
@@ -619,6 +630,17 @@ export default function ControlsPage() {
           ) : undefined
         }
       >
+        <div
+          className="text-[12px] px-3 py-2 rounded-md mb-3 flex items-center gap-2"
+          style={{
+            background: "var(--bg-card-2)",
+            border: "var(--border-width) solid var(--border-subtle)",
+            color: "var(--text-muted)",
+          }}
+        >
+          <AlertTriangle size={13} style={{ color: "var(--warn)" }} className="flex-none" />
+          <span>Changing keybinds requires restarting the game to refresh in-game HUD/F10 prompts.</span>
+        </div>
         {captureError && (
           <div
             className="text-xs flex items-center gap-1.5 mb-3 px-2.5 py-1.5 rounded border"
@@ -659,10 +681,11 @@ export default function ControlsPage() {
                     >
                       <div className="min-w-0">
                         <div className="font-semibold text-[13px] truncate cursor-help" title={iniTooltip}>
-                          {uiT(b.labelKey)}
+                          {toTitleCaseBinding(b.key, uiT(b.labelKey))}
                         </div>
-                        <div className="text-xs tnum" style={{ color: "var(--text-faint)" }} title={iniTooltip}>
-                          {uiT("controls.defaultVal", { pad: b.padButton, def })}
+                        <div className="text-[11px] mono-sm flex items-center gap-2 flex-wrap" style={{ color: "var(--text-faint)" }} title={iniTooltip}>
+                          <span>{b.key}</span>
+                          <span>· {uiT("controls.defaultVal", { pad: b.padButton, def })}</span>
                         </div>
                         {conflictLabels && conflictLabels.length > 0 && (
                           <div className="text-xs flex items-center gap-1 mt-0.5" style={{ color: "var(--warn)" }}>

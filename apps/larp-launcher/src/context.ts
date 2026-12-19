@@ -1,8 +1,11 @@
 import { createContext, useContext } from "react";
 import type { ExtrasStatus, SavesSection } from "./lib/bootstrapHydration";
 import type { UiLocaleTag, UiTranslateFn } from "./lib/i18n";
+import type { VramEstimate } from "./lib/vram";
 import type {
   AllSettingsSnapshot,
+  BenchProgressPayload,
+  BenchReportDto,
   BootstrapPayload,
   CacheInfo,
   ConfiguredPaths,
@@ -24,9 +27,17 @@ import type {
   WarmProgressPayload,
 } from "./ipc-contract";
 
-export type PageId = "play" | "graphics" | "controls" | "saves" | "doctor" | "sdk";
+export type PageId = "play" | "graphics" | "controls" | "saves" | "doctor" | "sdk" | "benchmark";
 
-export const PAGE_ORDER: PageId[] = ["play", "graphics", "controls", "saves", "doctor", "sdk"];
+export const PAGE_ORDER: PageId[] = [
+  "play",
+  "graphics",
+  "controls",
+  "saves",
+  "doctor",
+  "sdk",
+  "benchmark",
+];
 
 export interface PresetModalState {
   id: PresetId;
@@ -52,6 +63,10 @@ export interface LauncherContextValue {
   running: boolean;
   warmProgress: WarmProgressPayload | null;
   warming: boolean;
+  benchProgress: BenchProgressPayload | null;
+  benching: boolean;
+  benchReports: BenchReportDto[];
+  refreshBenchReports: () => Promise<BenchReportDto[]>;
   starting: boolean;
   loading: boolean;
   extrasStatus: ExtrasStatus;
@@ -63,6 +78,16 @@ export interface LauncherContextValue {
   clearLogs: () => void;
   splash: string | null;
   logo: string | null;
+  customHeroBanner: string | null;
+  setCustomHeroBannerPath: (path: string | null) => Promise<void>;
+  wizardOpen: boolean;
+  setWizardOpen: (open: boolean) => void;
+  completeFirstRun: () => Promise<void>;
+  dismissSetupChecklist: () => Promise<void>;
+  commandPaletteOpen: boolean;
+  setCommandPaletteOpen: (open: boolean) => void;
+  lastInputDevice: "kbm" | "gamepad";
+  setLastInputDevice: (dev: "kbm" | "gamepad") => void;
   theme: string;
   effectiveTheme: string;
   setTheme: (theme: string) => void;
@@ -76,8 +101,9 @@ export interface LauncherContextValue {
   t: (key: string) => string;
   uiT: UiTranslateFn;
   hardware: HardwareInfo | null;
+  vramEstimate: VramEstimate;
   activeEnv: Record<string, string>;
-  /** D4 read-only lock: true while the game or shader pre-compilation is running. */
+  /** D4 read-only lock: true while the game, benchmark, or shader pre-compilation is running. */
   disabled: boolean;
 
   patch: (p: SettingsPatch) => Promise<void>;

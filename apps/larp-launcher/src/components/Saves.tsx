@@ -337,7 +337,10 @@ export function SnapshotsPanel() {
   const { uiT } = ctx;
   const [busyId, setBusyId] = useState<string | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<SnapshotInfo | null>(null);
-  const [verifyMsg, setVerifyMsg] = useState<{ ok: boolean; message: string } | null>(null);
+  const [verifyMsg, setVerifyMsg] = useState<{ ok: boolean; snapshotId: string; message: string } | null>(null);
+  const [verifiedIds, setVerifiedIds] = useState<string[]>([]);
+  const [filterKind, setFilterKind] = useState<"all" | "manual" | "auto">("all");
+  const [search, setSearch] = useState("");
 
   useEffect(() => {
     setVerifyMsg(null);
@@ -364,8 +367,12 @@ export function SnapshotsPanel() {
     setBusyId(s.id);
     try {
       const r = await ipc.verifySnapshot(s.id);
+      if (r.ok) {
+        setVerifiedIds((prev) => (prev.includes(s.id) ? prev : [...prev, s.id]));
+      }
       setVerifyMsg({
         ok: r.ok,
+        snapshotId: s.id,
         message: r.ok
           ? uiT("saves.verifyOk", { id: s.id, files: r.checkedFiles })
           : uiT("saves.verifyFail", {
@@ -378,12 +385,28 @@ export function SnapshotsPanel() {
     } catch (e) {
       setVerifyMsg({
         ok: false,
+        snapshotId: s.id,
         message: uiT("saves.verifyFailed", { id: s.id, error: errText(e) }),
       });
     } finally {
       setBusyId(null);
     }
   };
+
+  const filteredSnapshots = ctx.snapshots.filter((s) => {
+    const isManual = s.trigger.toLowerCase() === "manual";
+    if (filterKind === "manual" && !isManual) return false;
+    if (filterKind === "auto" && isManual) return false;
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      s.id.toLowerCase().includes(q) ||
+      s.trigger.toLowerCase().includes(q) ||
+      triggerLabel(s.trigger, uiT).toLowerCase().includes(q)
+    );
+  });
+
+  const lastVerifiedSnap = ctx.snapshots.find((s) => verifiedIds.includes(s.id)) ?? null;
 
   const doRestore = async () => {
     if (!restoreTarget) return;
@@ -440,18 +463,65 @@ export function SnapshotsPanel() {
         }
       >
         {verifyMsg && (
-          <p
-            className="text-sm mb-3 flex gap-2 items-start"
-            style={{ color: verifyMsg.ok ? "var(--ok)" : "var(--danger)" }}
+          <div
+            className="rounded-lg px-3.5 py-2.5 text-[12.5px] mb-3 flex items-center justify-between gap-3 flex-wrap"
+            style={{
+              background: verifyMsg.ok ? "var(--ok-soft)" : "var(--danger-soft)",
+              border: `1px solid ${verifyMsg.ok ? "var(--ok-line)" : "var(--danger-line)"}`,
+              color: verifyMsg.ok ? "var(--ok)" : "var(--danger)",
+            }}
           >
-            {verifyMsg.ok ? (
-              <ShieldCheck size={16} className="flex-none mt-0.5" />
-            ) : (
-              <ShieldAlert size={16} className="flex-none mt-0.5" />
+            <div className="flex gap-2 items-start min-w-0 flex-1">
+              {verifyMsg.ok ? (
+                <ShieldCheck size={16} className="flex-none mt-0.5" />
+              ) : (
+                <ShieldAlert size={16} className="flex-none mt-0.5" />
+              )}
+              <div className="min-w-0">
+                {!verifyMsg.ok && <div className="font-semibold">Hash Mismatch</div>}
+                <span>{verifyMsg.message}</span>
+              </div>
+            </div>
+            {!verifyMsg.ok && lastVerifiedSnap && (
+              <button
+                type="button"
+                className="l-btn l-btn-danger flex-none"
+                disabled={ctx.disabled || busyId !== null}
+                onClick={() => setRestoreTarget(lastVerifiedSnap)}
+              >
+                <RotateCcw size={13} /> Restore Last Verified
+              </button>
             )}
-            <span>{verifyMsg.message}</span>
-          </p>
+          </div>
         )}
+
+        {/* Compact Filter Bar (All | Manual | Auto + search) */}
+        {ctx.snapshots.length > 0 && (
+          <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
+            <div className="l-seg" role="group" aria-label="Filter backup snapshots">
+              {(["all", "manual", "auto"] as const).map((kind) => (
+                <button
+                  key={kind}
+                  type="button"
+                  className={`l-seg-btn ${filterKind === kind ? "l-seg-btn-active" : ""}`}
+                  aria-pressed={filterKind === kind}
+                  onClick={() => setFilterKind(kind)}
+                >
+                  {kind === "all" ? "All" : kind === "manual" ? "Manual" : "Auto"}
+                </button>
+              ))}
+            </div>
+            <input
+              type="text"
+              className="l-input w-56 max-w-full text-[12px]"
+              placeholder="Search snapshots…"
+              aria-label="Search backup snapshots"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+        )}
+
         {ctx.snapshots.length === 0 ? (
           ctx.extrasStatus.saves === "loading" ? (
             <div className="flex flex-col gap-2 py-1" aria-busy="true">
@@ -465,9 +535,13 @@ export function SnapshotsPanel() {
               {uiT("saves.noSnapshots")}
             </p>
           )
+        ) : filteredSnapshots.length === 0 ? (
+          <p className="text-xs py-2" style={{ color: "var(--text-muted)" }}>
+            No snapshots match your filter.
+          </p>
         ) : (
-          <ul className="flex flex-col divide-y">
-            {ctx.snapshots.map((s) => (
+          <ul className="flex flex-col divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+            {filteredSnapshots.map((s) => (
               <li key={s.id} className="py-2.5 flex items-start justify-between gap-3 flex-wrap">
                 <div className="min-w-0">
                   <div className="font-semibold text-[13px]">

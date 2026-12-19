@@ -7,6 +7,7 @@ import {
 } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  Activity,
   Gamepad2,
   HeartPulse,
   History,
@@ -14,7 +15,6 @@ import {
   PanelLeft,
   Play,
   Puzzle,
-  Search,
   Settings2,
   SlidersHorizontal,
 } from "lucide-react";
@@ -23,6 +23,8 @@ import {
   ipc,
   onLauncherEvent,
   type AllSettingsSnapshot,
+  type BenchProgressPayload,
+  type BenchReportDto,
   type BootstrapPayload,
   type CacheInfo,
   type GameStatusPayload,
@@ -53,6 +55,7 @@ import {
 import { useGamepadNav } from "./hooks/useGamepadNav";
 import { errText, humanizeKey } from "./lib/format";
 import { createUiTranslator, resolveUiLocale, type UiKey } from "./lib/i18n";
+import { computeVramEstimate } from "./lib/vram";
 import {
   createBootstrapHydrator,
   formatExtrasStatusMessage,
@@ -63,12 +66,16 @@ import {
   type SavesSection,
 } from "./lib/bootstrapHydration";
 import { Card, Modal } from "./components/ui";
+import { Titlebar } from "./components/Titlebar";
+import { CommandPalette } from "./components/CommandPalette";
+import { SetupWizard } from "./components/SetupWizard";
 import PlayPage from "./pages/PlayPage";
 import GraphicsPage from "./pages/GraphicsPage";
 import ControlsPage from "./pages/ControlsPage";
 import SavesPage from "./pages/SavesPage";
 import DoctorPage from "./pages/DoctorPage";
 import SdkPage from "./pages/SdkPage";
+import BenchmarkPage from "./pages/BenchmarkPage";
 
 const THEMES: readonly { id: string; labelKey: UiKey }[] = [
   { id: "auto", labelKey: "theme.auto" },
@@ -91,18 +98,20 @@ function nearestScalePct(pct: number): number {
   );
 }
 
-const NAV: { id: PageId; labelKey: UiKey; icon: typeof Play; groupKey: UiKey }[] = [
-  { id: "play", labelKey: "nav.play", icon: Play, groupKey: "nav.groupPlay" },
-  { id: "graphics", labelKey: "nav.graphics", icon: Settings2, groupKey: "nav.groupPlay" },
-  { id: "controls", labelKey: "nav.controls", icon: Gamepad2, groupKey: "nav.groupPlay" },
-  { id: "saves", labelKey: "nav.saves", icon: History, groupKey: "nav.groupData" },
-  { id: "doctor", labelKey: "nav.doctor", icon: HeartPulse, groupKey: "nav.groupTools" },
-  { id: "sdk", labelKey: "nav.sdk", icon: Puzzle, groupKey: "nav.groupTools" },
+const NAV: { id: PageId; labelKey: UiKey; fallbackLabel: string; icon: typeof Play; groupKey: UiKey }[] = [
+  { id: "play", labelKey: "nav.play", fallbackLabel: "Play", icon: Play, groupKey: "nav.groupPlay" },
+  { id: "graphics", labelKey: "nav.graphics", fallbackLabel: "Graphics", icon: Settings2, groupKey: "nav.groupPlay" },
+  { id: "controls", labelKey: "nav.controls", fallbackLabel: "Controls", icon: Gamepad2, groupKey: "nav.groupPlay" },
+  { id: "saves", labelKey: "nav.saves", fallbackLabel: "Saves & Backups", icon: History, groupKey: "nav.groupData" },
+  { id: "doctor", labelKey: "nav.doctor", fallbackLabel: "System Check", icon: HeartPulse, groupKey: "nav.groupTools" },
+  { id: "sdk", labelKey: "nav.sdk", fallbackLabel: "Graphics Tools", icon: Puzzle, groupKey: "nav.groupTools" },
+  { id: "benchmark", labelKey: "nav.benchmark" as UiKey, fallbackLabel: "Benchmark", icon: Activity, groupKey: "nav.groupTools" },
 ];
 
 const DEAD_START_KEYS = new Set(["panel_shown", "graphics_preset"]);
 
 const PRESET_TITLE_KEYS: Record<PresetId, UiKey> = {
+  b580Smooth: "preset.b580Smooth" as UiKey,
   recommended: "preset.recommended",
   low: "preset.low",
   medium: "preset.medium",
@@ -152,22 +161,22 @@ function resolveEffectiveTheme(themePref: string, vendor: GpuVendor | undefined)
     return { dataTheme: "high-contrast", gpuName: null, dark: true, captionRgb: [0x00, 0x00, 0x00] };
   }
   if (themePref === "graphite") {
-    return { dataTheme: "graphite", gpuName: null, dark: true, captionRgb: [0x0b, 0x0d, 0x10] };
+    return { dataTheme: "graphite", gpuName: null, dark: true, captionRgb: [0x0c, 0x0e, 0x16] };
   }
   if (vendor === "intel") {
-    return { dataTheme: "gpu-intel", gpuName: "Arc Cobalt", dark: true, captionRgb: [0x08, 0x0c, 0x14] };
+    return { dataTheme: "gpu-intel", gpuName: "Arc Cobalt", dark: true, captionRgb: [0x0c, 0x0e, 0x16] };
   }
   if (vendor === "nvidia") {
-    return { dataTheme: "gpu-nvidia", gpuName: "GeForce Emerald", dark: true, captionRgb: [0x0a, 0x0e, 0x14] };
+    return { dataTheme: "gpu-nvidia", gpuName: "GeForce Emerald", dark: true, captionRgb: [0x0b, 0x0e, 0x14] };
   }
   if (vendor === "amd") {
-    return { dataTheme: "gpu-amd", gpuName: "Radeon Crimson", dark: true, captionRgb: [0x0e, 0x0a, 0x0c] };
+    return { dataTheme: "gpu-amd", gpuName: "Radeon Crimson", dark: true, captionRgb: [0x10, 0x0c, 0x0e] };
   }
   return {
     dataTheme: "graphite",
     gpuName: vendor ? "Graphite" : null,
     dark: true,
-    captionRgb: [0x0b, 0x0d, 0x10],
+    captionRgb: [0x0c, 0x0e, 0x16],
   };
 }
 
@@ -198,6 +207,14 @@ export default function App() {
   });
   const [warmProgress, setWarmProgress] = useState<WarmProgressPayload | null>(null);
   const warmDismissTimer = useRef<number | null>(null);
+  const [benchProgress, setBenchProgress] = useState<BenchProgressPayload | null>(null);
+  const [benchReports, setBenchReports] = useState<BenchReportDto[]>([]);
+  const [customHeroBanner, setCustomHeroBanner] = useState<string | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const wizardCheckedRef = useRef(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [lastInputDevice, setLastInputDevice] = useState<"kbm" | "gamepad">("kbm");
+  const [ctrlHeld, setCtrlHeld] = useState(false);
   const [loading, setLoading] = useState(true);
   const [extrasStatus, setExtrasStatus] = useState<ExtrasStatus>(INITIAL_EXTRAS_STATUS);
   const [fatalError, setFatalError] = useState<string | null>(null);
@@ -226,18 +243,19 @@ export default function App() {
   const jumpSeqRef = useRef(0);
   const patchGenRef = useRef(0);
   const uiPrefsRef = useRef<UiPrefs | undefined>(undefined);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
+    () => typeof window !== "undefined" && window.innerWidth < 1360,
+  );
+  const sidebarManualRef = useRef(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const appearanceRef = useRef<HTMLDivElement>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchOpen, setSearchOpen] = useState(false);
-  const searchRef = useRef<HTMLInputElement>(null);
   const [starting, setStarting] = useState(false);
   const startingRef = useRef(false);
 
   const running = gameStatus.running;
   const warming = Boolean(warmProgress?.running);
-  const disabled = running || warming || starting;
+  const benching = Boolean(benchProgress?.running);
+  const disabled = running || warming || benching || starting;
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -293,7 +311,92 @@ export default function App() {
     const pct = scaleFractionToPct(b.state.ui.uiScale);
     setUiScaleState(pct);
     void applyZoom(pct);
+    if (!wizardCheckedRef.current) {
+      wizardCheckedRef.current = true;
+      if (!b.state.firstRunCompleted) {
+        setWizardOpen(true);
+      }
+    }
   }, []);
+
+  const refreshBenchReports = useCallback(async (): Promise<BenchReportDto[]> => {
+    try {
+      const list = await ipc.listBenchReports();
+      setBenchReports(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const setCustomHeroBannerPath = useCallback(async (path: string | null) => {
+    const nextState = await ipc.setCustomHeroBanner(path);
+    setBootstrap((b) => (b ? { ...b, state: nextState } : b));
+    if (path) {
+      const uri = await ipc.readCustomHeroBanner();
+      setCustomHeroBanner(uri);
+    } else {
+      setCustomHeroBanner(null);
+    }
+  }, []);
+
+  const completeFirstRun = useCallback(async () => {
+    const nextState = await ipc.setOnboardingState(true, null);
+    setBootstrap((b) => (b ? { ...b, state: nextState } : b));
+  }, []);
+
+  const dismissSetupChecklist = useCallback(async () => {
+    const nextState = await ipc.setOnboardingState(null, true);
+    setBootstrap((b) => (b ? { ...b, state: nextState } : b));
+  }, []);
+
+  // Auto-collapse sidebar below 1360px viewport width (unlocks 1280x720 cleanly!)
+  useEffect(() => {
+    const onResize = () => {
+      if (sidebarManualRef.current) return;
+      setSidebarCollapsed(window.innerWidth < 1360);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Reveal Ctrl+1..7 hints when Ctrl is held; track KBM input device
+  useEffect(() => {
+    const onDown = (e: KeyboardEvent) => {
+      if (e.key === "Control") setCtrlHeld(true);
+      setLastInputDevice("kbm");
+    };
+    const onUp = (e: KeyboardEvent) => {
+      if (e.key === "Control") setCtrlHeld(false);
+    };
+    const onBlur = () => setCtrlHeld(false);
+    const onPtr = () => setLastInputDevice("kbm");
+    const onGp = () => setLastInputDevice("gamepad");
+    window.addEventListener("keydown", onDown);
+    window.addEventListener("keyup", onUp);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("pointerdown", onPtr);
+    window.addEventListener("gamepadconnected", onGp);
+    return () => {
+      window.removeEventListener("keydown", onDown);
+      window.removeEventListener("keyup", onUp);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pointerdown", onPtr);
+      window.removeEventListener("gamepadconnected", onGp);
+    };
+  }, []);
+
+  // Load initial bench reports + custom hero banner after bootstrap unlocks
+  useEffect(() => {
+    if (loading || !bootstrap) return;
+    void refreshBenchReports();
+    void ipc.benchStatus().then(setBenchProgress).catch(() => {});
+    if (bootstrap.state.customHeroBannerPath) {
+      void ipc.readCustomHeroBanner().then(setCustomHeroBanner).catch(() => setCustomHeroBanner(null));
+    } else {
+      setCustomHeroBanner(null);
+    }
+  }, [loading, bootstrap?.state.customHeroBannerPath, refreshBenchReports]);
 
   const hydratorRef = useRef<BootstrapHydrator | null>(null);
   if (!hydratorRef.current) {
@@ -467,6 +570,14 @@ export default function App() {
     track(
       onLauncherEvent(IPC_EVENTS.SAVE_SNAPSHOT, () => {
         void refreshSaves();
+      })
+    );
+    track(
+      onLauncherEvent(IPC_EVENTS.BENCH_PROGRESS, (payload) => {
+        setBenchProgress(payload);
+        if (!payload.running && (payload.status === "done" || payload.reportPath)) {
+          void refreshBenchReports();
+        }
       })
     );
     track(
@@ -867,8 +978,6 @@ export default function App() {
       setHighlightKey(key);
       setJumpRequest({ key, page: targetPage, kind, seq: ++jumpSeqRef.current });
       setPage(targetPage);
-      setSearchOpen(false);
-      setSearchQuery("");
     },
     []
   );
@@ -894,53 +1003,13 @@ export default function App() {
     return () => window.cancelAnimationFrame(raf);
   }, [jumpRequest, page]);
 
-  // Search index: 115 settings + 26 starts
-  const searchResults = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (q.length < 2 || !schema) return [];
-    const out: { key: string; label: string; page: PageId; kind: "setting" | "start" }[] = [];
-    schema.settings.forEach((s) => {
-      if (s.noReader) return;
-      const tLabelKey = `setting.${s.key}.label`;
-      const tLabel = t(tLabelKey);
-      const displayLabel = tLabel !== tLabelKey ? tLabel : s.label || humanizeKey(s.key, t, uiT);
-      const tAboutKey = `setting.${s.key}.about`;
-      const tAbout = t(tAboutKey);
-      const displayAbout = tAbout !== tAboutKey ? tAbout : s.about;
-      if (
-        s.key.toLowerCase().includes(q) ||
-        s.label.toLowerCase().includes(q) ||
-        s.about.toLowerCase().includes(q) ||
-        displayLabel.toLowerCase().includes(q) ||
-        displayAbout.toLowerCase().includes(q)
-      ) {
-        out.push({ key: s.key, label: displayLabel, page: "graphics", kind: "setting" });
-      }
-    });
-    schema.starts.forEach((s) => {
-      if (DEAD_START_KEYS.has(s.key)) return;
-      const displayLabel = humanizeKey(s.key, t, uiT);
-      if (
-        s.key.toLowerCase().includes(q) ||
-        humanizeKey(s.key).toLowerCase().includes(q) ||
-        displayLabel.toLowerCase().includes(q)
-      ) {
-        out.push({
-          key: s.key,
-          label: displayLabel,
-          page: CONTROLS_START_KEYS.has(s.key) ? "controls" : "graphics",
-          kind: "start",
-        });
-      }
-    });
-    return out.slice(0, 10);
-  }, [searchQuery, schema, t, uiT]);
-
   const closeTopModal = useCallback(() => {
-    if (presetModal) setPresetModal(null);
+    if (commandPaletteOpen) setCommandPaletteOpen(false);
+    else if (presetModal) setPresetModal(null);
     else if (closeModalOpen) setCloseModalOpen(false);
+    else if (wizardOpen) setWizardOpen(false);
     else (document.activeElement as HTMLElement | null)?.blur?.();
-  }, [presetModal, closeModalOpen]);
+  }, [commandPaletteOpen, presetModal, closeModalOpen, wizardOpen]);
 
   const pageIndex = PAGE_ORDER.indexOf(page);
   const prevPage = useCallback(() => {
@@ -964,18 +1033,20 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (presetModal || closeModalOpen) closeTopModal();
+        if (commandPaletteOpen || presetModal || closeModalOpen || appearanceOpen) {
+          if (appearanceOpen) setAppearanceOpen(false);
+          else closeTopModal();
+        }
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key >= "1" && e.key <= "6") {
+      if ((e.ctrlKey || e.metaKey) && e.key >= "1" && e.key <= "7") {
         e.preventDefault();
         setPage(PAGE_ORDER[Number(e.key) - 1]);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        searchRef.current?.focus();
-        searchRef.current?.select();
+        setCommandPaletteOpen((open) => !open);
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -987,12 +1058,23 @@ export default function App() {
           target.isContentEditable);
       if (e.key === "/" && !typing) {
         e.preventDefault();
-        searchRef.current?.focus();
+        setCommandPaletteOpen(true);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [presetModal, closeModalOpen, closeTopModal]);
+  }, [commandPaletteOpen, presetModal, closeModalOpen, appearanceOpen, closeTopModal]);
+
+  const vramEstimate = useMemo(
+    () =>
+      computeVramEstimate(
+        hardware,
+        snap?.settings ?? {},
+        snap?.layer ?? {},
+        snap?.menu ?? {},
+      ),
+    [hardware, snap],
+  );
 
   const extrasLoading = useMemo(() => isAnyExtrasLoading(extrasStatus), [extrasStatus]);
   const extrasStatusMessage = useMemo(
@@ -1012,6 +1094,10 @@ export default function App() {
     running,
     warmProgress,
     warming,
+    benchProgress,
+    benching,
+    benchReports,
+    refreshBenchReports,
     starting,
     loading,
     extrasStatus,
@@ -1023,6 +1109,16 @@ export default function App() {
     clearLogs: () => setLogs([]),
     splash,
     logo,
+    customHeroBanner,
+    setCustomHeroBannerPath,
+    wizardOpen,
+    setWizardOpen,
+    completeFirstRun,
+    dismissSetupChecklist,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
+    lastInputDevice,
+    setLastInputDevice,
     theme,
     effectiveTheme: resolvedTheme.dataTheme,
     setTheme,
@@ -1036,6 +1132,7 @@ export default function App() {
     t,
     uiT,
     hardware,
+    vramEstimate,
     activeEnv: bootstrap?.activeEnv ?? {},
     disabled,
     patch,
@@ -1119,363 +1216,428 @@ export default function App() {
   }
 
   const runtimeReady = Boolean(resolved?.larpExe);
-  const appVersion = bootstrap?.appVersion ?? "0.5.0";
+  const appVersion = bootstrap?.appVersion ?? "0.6.0-test";
+  const warmActive = Boolean(warmProgress && warmProgress.stage !== "idle");
+  const warmPct =
+    warmProgress && warmProgress.total > 0
+      ? Math.min(100, Math.round((warmProgress.done / warmProgress.total) * 100))
+      : 0;
 
   return (
     <LauncherContext.Provider value={ctxValue}>
-      <div className="flex h-full min-h-0" style={{ background: "var(--bg-canvas)", color: "var(--text)" }}>
-        {/* Sidebar */}
-        <aside
-          className={`flex flex-col flex-none ${sidebarCollapsed ? "w-[64px]" : "w-[224px]"}`}
-          style={{ background: "var(--bg-sidebar)", borderRight: "var(--border-width) solid var(--border)" }}
-        >
-          <div className="flex items-center gap-2 px-3 py-3" style={{ borderBottom: "var(--border-width) solid var(--border)" }}>
-            <img
-              src={brandIcon}
-              alt="Battlemage Unified"
-              className="w-8 h-8 object-contain flex-none"
-            />
-            {!sidebarCollapsed && (
-              <div className="min-w-0 flex-1">
-                <div className="font-black leading-tight truncate">Battlemage</div>
-                <div className="text-[10px] uppercase tracking-widest" style={{ color: "var(--text-faint)" }}>
-                  UNIFIED
-                </div>
-              </div>
-            )}
-            <button
-              type="button"
-              className="l-btn l-btn-ghost !px-1.5 !min-h-[28px]"
-              onClick={() => setSidebarCollapsed((c) => !c)}
-              aria-label={sidebarCollapsed ? uiT("shell.expandSidebar") : uiT("shell.collapseSidebar")}
-              title={sidebarCollapsed ? uiT("shell.expandSidebar") : uiT("shell.collapseSidebar")}
-            >
-              <PanelLeft size={16} />
-            </button>
-          </div>
+      <div
+        className={`h-screen w-screen overflow-hidden flex flex-col ${ctrlHeld ? "l-show-shortcuts" : ""}`}
+        style={{ background: "var(--bg-base)", color: "var(--text-primary)" }}
+      >
+        {/* Native Windows 11 36px Custom Titlebar */}
+        <Titlebar
+          version={appVersion}
+          onOpenPalette={() => setCommandPaletteOpen(true)}
+        />
 
-          <nav className="flex flex-col gap-1 p-2 flex-1" aria-label={uiT("nav.pagesAria")}>
-            {NAV.map((n, i) => {
-              const Icon = n.icon;
-              const active = page === n.id;
-              const label = uiT(n.labelKey);
-              const showGroupHeader = !sidebarCollapsed && (i === 0 || NAV[i - 1].groupKey !== n.groupKey);
-              return (
-                <div key={n.id} className="flex flex-col">
-                  {showGroupHeader && (
-                    <div
-                      className={`px-2.5 pb-1 text-[10px] font-bold uppercase tracking-widest ${i === 0 ? "pt-1" : "pt-2.5"}`}
-                      style={{ color: "var(--text-faint)" }}
-                    >
-                      {uiT(n.groupKey)}
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    className={`flex items-center gap-2.5 px-2.5 py-2 rounded text-left text-[13px] font-semibold ${active ? "" : ""}`}
-                    style={
-                      active
-                        ? { background: "var(--accent)", color: "var(--accent-text)" }
-                        : { color: "var(--text-muted)", border: "var(--border-width) solid transparent" }
-                    }
-                    onClick={() => setPage(n.id)}
-                    title={uiT("nav.shortcutTitle", { label, num: i + 1 })}
-                  >
-                    <Icon size={17} className="flex-none" />
-                    {!sidebarCollapsed && <span className="truncate flex-1">{label}</span>}
-                    {!sidebarCollapsed && (
-                      <span className="tnum text-[10px] opacity-70">Ctrl+{i + 1}</span>
-                    )}
-                  </button>
-                </div>
-              );
-            })}
-          </nav>
-
-          {/* STATUS widget */}
-          <div className="p-3" style={{ borderTop: "var(--border-width) solid var(--border)" }}>
-            {!sidebarCollapsed && (
-              <div className="text-[10px] font-bold uppercase tracking-widest mb-2" style={{ color: "var(--text-faint)" }}>
-                {uiT("shell.statusHeading")}
-              </div>
-            )}
-            <ul className="flex flex-col gap-1.5 text-xs">
-              <li className="flex items-center gap-2">
-                <span className={`l-dot ${runtimeReady ? "l-dot-ok" : "l-dot-bad"}`} />
-                {!sidebarCollapsed && (
-                  <span className="truncate">
-                    {uiT("shell.runtime")}{" "}
-                    <span style={{ color: runtimeReady ? "var(--ok)" : "var(--danger)" }}>
-                      {runtimeReady ? uiT("common.ready") : uiT("common.missing")}
-                    </span>
-                  </span>
-                )}
-              </li>
-              <li className="flex items-center gap-2">
-                <span className="l-dot l-dot-ok" />
-                {!sidebarCollapsed && <span className="truncate">{uiT("shell.launcherVersion", { version: appVersion })}</span>}
-              </li>
-              <li className="flex items-start gap-2">
-                <span
-                  className={`l-dot mt-1 ${
-                    hardware
-                      ? "l-dot-ok"
-                      : extrasStatus.hardware === "loading"
-                        ? "l-dot-warn l-pulse"
-                        : "l-dot-warn"
-                  }`}
-                />
-                {!sidebarCollapsed && (
-                  <div className="min-w-0 leading-snug">
-                    <div
-                      className="truncate font-medium"
-                      style={!hardware && extrasStatus.hardware === "loading" ? { color: "var(--text-muted)" } : undefined}
-                      title={hardware?.gpuName ?? ""}
-                    >
-                      {hardware?.gpuName ?? (extrasStatus.hardware === "loading" ? uiT("shell.detectingGpu") : uiT("shell.gpuNone"))}
-                    </div>
-                    {hardware?.driverVersion && (
-                      <div className="text-[11px] tnum truncate" style={{ color: "var(--text-faint)" }}>
-                        {uiT("shell.driverVersion", { version: hardware.driverVersion })}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </li>
-              <li className="flex items-center gap-2">
-                <span className={`l-dot ${running ? "l-dot-ok" : warming ? "l-dot-warn" : "l-dot-off"}`} />
-                {!sidebarCollapsed && (
-                  <span>
-                    {running
-                      ? gameStatus.pid
-                        ? uiT("shell.runningPid", { pid: gameStatus.pid })
-                        : uiT("shell.running")
-                      : warming
-                        ? uiT("shell.precompiling")
-                        : uiT("shell.idle")}
-                  </span>
-                )}
-              </li>
-            </ul>
-          </div>
-        </aside>
-
-        {/* Main column */}
-        <div className="flex-1 flex flex-col min-w-0 min-h-0">
-          {/* Top bar: single non-wrapping row at 1160px */}
-          <header
-            className="flex items-center gap-2 px-3 py-2 flex-none flex-nowrap relative z-30"
-            style={{ background: "var(--bg-sidebar)", borderBottom: "var(--border-width) solid var(--border)" }}
+        {/* Workspace Row */}
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+          {/* Collapsible Left Sidebar (224px expanded / 60px icon rail) */}
+          <aside
+            className={`flex flex-col flex-none min-h-0 ${sidebarCollapsed ? "w-[60px]" : "w-[224px]"}`}
+            style={{
+              background: "var(--bg-lowest)",
+              borderRight: "var(--border-width) solid var(--border-subtle)",
+            }}
           >
-            <div className="relative flex-1 min-w-[155px] max-w-[300px]">
-              <Search
-                size={14}
-                className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                style={{ color: "var(--text-faint)" }}
-              />
-              <input
-                ref={searchRef}
-                className="l-input w-full !pl-8 !py-1 !min-h-[30px] text-xs"
-                placeholder={uiT("shell.searchPlaceholder")}
-                value={searchQuery}
-                aria-label={uiT("shell.searchAria")}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setSearchOpen(true);
-                }}
-                onFocus={() => setSearchOpen(true)}
-                onBlur={() => window.setTimeout(() => setSearchOpen(false), 150)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && searchResults[0]) {
-                    jumpTo(searchResults[0].key, searchResults[0].page, searchResults[0].kind);
-                  }
-                  if (e.key === "Escape") setSearchOpen(false);
-                }}
-              />
-              {searchOpen && searchResults.length > 0 && (
-                <ul
-                  className="absolute left-0 right-0 top-full mt-1 z-40 l-card p-1 max-h-72 overflow-y-auto"
-                  style={{ background: "var(--bg-card)", boxShadow: "var(--shadow)" }}
+            <div className={`flex items-center ${sidebarCollapsed ? "justify-center" : "justify-between"} px-2.5 h-10 flex-none`}>
+              {!sidebarCollapsed && (
+                <span
+                  className="text-[10.5px] font-semibold uppercase tracking-[0.08em] px-1"
+                  style={{ color: "var(--text-faint)" }}
                 >
-                  {searchResults.map((r) => (
-                    <li key={`${r.kind}:${r.key}`}>
-                      <button
-                        type="button"
-                        className="w-full text-left px-2.5 py-1.5 rounded text-sm hover:bg-[var(--bg-hover)]"
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          jumpTo(r.key, r.page, r.kind);
-                        }}
-                      >
-                        <span className="font-semibold">{r.label}</span>{" "}
-                        <span className="tnum text-xs" style={{ color: "var(--text-faint)" }}>
-                          {r.key}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                  Launcher
+                </span>
               )}
-            </div>
-
-            <div className="flex items-center gap-2 flex-nowrap overflow-x-auto min-w-0 ml-auto">
-              <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
-                <span className="hidden xl:inline">{uiT("shell.themeLabel")}</span>
-                <select
-                  className="l-select !py-1 !min-h-[30px] text-xs w-[156px]"
-                  value={theme}
-                  aria-label={uiT("shell.themeLabel")}
-                  title={theme === "auto" && resolvedTheme.gpuName ? uiT("shell.themeAutoTitle", { gpu: resolvedTheme.gpuName }) : uiT("shell.themeLabel")}
-                  onChange={(e) => setTheme(e.target.value)}
-                >
-                  {THEMES.map((th) => (
-                    <option key={th.id} value={th.id}>
-                      {th.id === "auto"
-                        ? resolvedTheme.gpuName
-                          ? uiT("theme.autoWithGpu", { gpu: resolvedTheme.gpuName })
-                          : uiT(th.labelKey)
-                        : uiT(th.labelKey)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
-                <span className="hidden xl:inline">{uiT("shell.langLabel")}</span>
-                <select
-                  className="l-select !py-1 !min-h-[30px] text-xs w-[116px]"
-                  value={locale}
-                  aria-label={uiT("shell.langAria")}
-                  title={uiT("shell.langTitle")}
-                  onChange={(e) => setLocale(e.target.value)}
-                >
-                  <option value="auto">{uiT("common.auto")}</option>
-                  {(schema?.locales ?? []).map((l) => (
-                    <option key={l.tag} value={l.tag}>
-                      {l.name} ({l.tag})
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            <div ref={appearanceRef} className="relative flex-none">
               <button
                 type="button"
-                className={`l-btn !py-1 !px-2.5 !min-h-[30px] text-xs ${appearanceOpen ? "l-btn-primary" : ""}`}
-                aria-expanded={appearanceOpen}
-                aria-haspopup="dialog"
-                aria-label={uiT("shell.appearanceAria")}
-                title={uiT("shell.appearanceAria")}
-                onClick={() => setAppearanceOpen((o) => !o)}
+                className="l-btn l-btn-ghost !px-1.5 !min-h-[26px]"
+                aria-expanded={!sidebarCollapsed}
+                onClick={() => {
+                  sidebarManualRef.current = true;
+                  setSidebarCollapsed((c) => !c);
+                }}
+                aria-label={sidebarCollapsed ? uiT("shell.expandSidebar") : uiT("shell.collapseSidebar")}
+                title={sidebarCollapsed ? uiT("shell.expandSidebar") : uiT("shell.collapseSidebar")}
               >
-                <SlidersHorizontal size={13} />
-                <span className="hidden sm:inline">{uiT("shell.appearanceBtn")}</span>
+                <PanelLeft size={15} />
               </button>
-              {appearanceOpen && (
-                <div
-                  role="dialog"
-                  aria-label={uiT("shell.appearanceAria")}
-                  className="absolute right-0 top-full mt-1.5 z-40 l-card p-3 w-64 flex flex-col gap-3"
-                  style={{ background: "var(--bg-card)", boxShadow: "var(--shadow)" }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
-                      {uiT("shell.fontLabel")}
-                    </span>
-                    <div className="l-seg flex-none" role="group" aria-label={uiT("shell.fontAria")} title={uiT("shell.fontTitle")}>
-                      {FONTS.map((f) => (
-                        <button
-                          key={f.id}
-                          type="button"
-                          className={`l-seg-btn !px-2 !py-0.5 !min-h-[24px] text-[11px] ${font === f.id ? "l-seg-btn-active" : ""}`}
-                          aria-pressed={font === f.id}
-                          onClick={() => setFont(f.id)}
-                        >
-                          {f.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <label className="flex items-center justify-between gap-2 text-xs" style={{ color: "var(--text-muted)" }}>
-                    <span className="font-semibold">{uiT("shell.scaleLabel")}</span>
-                    <select
-                      className="l-select !py-1 !min-h-[30px] text-xs w-[84px] tnum"
-                      value={uiScale}
-                      aria-label={uiT("shell.scaleAria")}
-                      title={uiT("shell.scaleTitle")}
-                      onChange={(e) => setUiScale(Number(e.target.value))}
+            </div>
+
+            <nav className="flex flex-col gap-0.5 px-2 flex-1 min-h-0 overflow-y-auto" aria-label={uiT("nav.pagesAria")}>
+              {NAV.map((n, i) => {
+                const Icon = n.icon;
+                const active = page === n.id;
+                const rawLabel = uiT(n.labelKey);
+                const label = rawLabel === n.labelKey ? n.fallbackLabel : rawLabel;
+                const showGroupHeader = !sidebarCollapsed && (i === 0 || NAV[i - 1].groupKey !== n.groupKey);
+                return (
+                  <div key={n.id} className="flex flex-col">
+                    {showGroupHeader && (
+                      <div
+                        className={`px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.08em] ${i === 0 ? "pt-0.5" : "pt-3"}`}
+                        style={{ color: "var(--text-faint)" }}
+                      >
+                        {uiT(n.groupKey)}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      aria-current={active ? "page" : undefined}
+                      className={`l-nav-item flex items-center ${sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5"} h-[34px] rounded-md text-left text-[13px] font-medium cursor-pointer transition-colors duration-100`}
+                      style={
+                        active
+                          ? {
+                              background: "var(--bg-high)",
+                              color: "var(--accent-2)",
+                              border: "1px solid var(--accent-line)",
+                            }
+                          : {
+                              color: "var(--text-muted)",
+                              border: "1px solid transparent",
+                              background: "transparent",
+                            }
+                      }
+                      onClick={() => setPage(n.id)}
+                      title={`${label} (Ctrl+${i + 1})`}
                     >
-                      {SCALE_OPTIONS.map((pct) => (
-                        <option key={pct} value={pct}>
-                          {pct}%
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-              )}
-            </div>
-          </header>
+                      <Icon size={16} className="flex-none" />
+                      {!sidebarCollapsed && <span className="truncate flex-1">{label}</span>}
+                      {!sidebarCollapsed && (
+                        <span className="l-kbd-hint mono-sm text-[10px] flex-none" style={{ color: "var(--text-faint)" }}>
+                          Ctrl+{i + 1}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </nav>
 
-          {/* D4 read-only lock banner */}
-          {(running || warming) && (
+            {/* Sidebar Footer: Appearance Popover + Single-Source Hardware Pill */}
             <div
-              className="flex items-center gap-2 px-4 py-2 text-sm font-semibold flex-none"
-              style={{ background: "var(--warn)", color: "#1c1005" }}
-              role="alert"
+              className="p-2 flex flex-col gap-2 flex-none"
+              style={{ borderTop: "var(--border-width) solid var(--border-subtle)" }}
             >
-              <Lock size={16} />
-              {uiT("shell.lockBanner")}
-              {running && gameStatus.pid != null && (
-                <span className="tnum font-normal">PID {gameStatus.pid}</span>
-              )}
-            </div>
-          )}
+              <div ref={appearanceRef} className="relative">
+                <button
+                  type="button"
+                  className={`l-btn l-btn-ghost w-full !min-h-[30px] text-[12px] ${sidebarCollapsed ? "!px-0 justify-center" : "justify-start px-2"}`}
+                  aria-expanded={appearanceOpen}
+                  aria-haspopup="dialog"
+                  aria-label={uiT("shell.appearanceAria")}
+                  title={uiT("shell.appearanceAria")}
+                  onClick={() => setAppearanceOpen((o) => !o)}
+                >
+                  <SlidersHorizontal size={14} className="flex-none" />
+                  {!sidebarCollapsed && <span className="truncate">{uiT("shell.appearanceBtn")}</span>}
+                </button>
+                {appearanceOpen && (
+                  <div
+                    role="dialog"
+                    aria-label={uiT("shell.appearanceAria")}
+                    className="fixed bottom-12 left-3 z-50 w-72 rounded-xl p-3.5 flex flex-col gap-3"
+                    style={{
+                      background: "var(--bg-panel)",
+                      border: "var(--border-width) solid var(--border-default)",
+                      boxShadow: "var(--shadow)",
+                    }}
+                  >
+                    <label className="flex flex-col gap-1 text-xs" style={{ color: "var(--text-muted)" }}>
+                      <span className="font-semibold">{uiT("shell.themeLabel")}</span>
+                      <select
+                        className="l-select w-full text-xs"
+                        value={theme}
+                        onChange={(e) => setTheme(e.target.value)}
+                      >
+                        {THEMES.map((th) => (
+                          <option key={th.id} value={th.id}>
+                            {th.id === "auto"
+                              ? resolvedTheme.gpuName
+                                ? uiT("theme.autoWithGpu", { gpu: resolvedTheme.gpuName })
+                                : uiT(th.labelKey)
+                              : uiT(th.labelKey)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-1 text-xs" style={{ color: "var(--text-muted)" }}>
+                      <span className="font-semibold">{uiT("shell.langLabel")}</span>
+                      <select
+                        className="l-select w-full text-xs"
+                        value={locale}
+                        onChange={(e) => setLocale(e.target.value)}
+                      >
+                        <option value="auto">{uiT("common.auto")}</option>
+                        {(schema?.locales ?? []).map((l) => (
+                          <option key={l.tag} value={l.tag}>
+                            {l.name} ({l.tag})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold" style={{ color: "var(--text-muted)" }}>
+                        {uiT("shell.fontLabel")}
+                      </span>
+                      <div className="l-seg flex-none" role="group" aria-label={uiT("shell.fontAria")}>
+                        {FONTS.map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            className={`l-seg-btn !px-2 !py-0.5 !min-h-[24px] text-[11px] ${font === f.id ? "l-seg-btn-active" : ""}`}
+                            aria-pressed={font === f.id}
+                            onClick={() => setFont(f.id)}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <label className="flex items-center justify-between gap-2 text-xs" style={{ color: "var(--text-muted)" }}>
+                      <span className="font-semibold">{uiT("shell.scaleLabel")}</span>
+                      <select
+                        className="l-select !py-1 !min-h-[30px] text-xs w-[84px] tnum"
+                        value={uiScale}
+                        onChange={(e) => setUiScale(Number(e.target.value))}
+                      >
+                        {SCALE_OPTIONS.map((pct) => (
+                          <option key={pct} value={pct}>
+                            {pct}%
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                )}
+              </div>
 
-          {extrasStatusMessage && (
-            <div
-              className="flex items-center gap-2 px-4 py-1.5 text-xs flex-none"
-              style={{
-                background: "var(--bg-card-2)",
-                borderBottom: "var(--border-width) solid var(--border)",
-                color: "var(--text-muted)",
-              }}
-              role="status"
-              aria-live="polite"
+              {/* Single Source of Truth Hardware Pill */}
+              <div
+                className={`rounded-lg ${sidebarCollapsed ? "p-2 flex justify-center" : "p-2.5 flex flex-col gap-0.5"}`}
+                style={{
+                  background: "var(--bg-low)",
+                  border: "var(--border-width) solid var(--border-subtle)",
+                }}
+                title={
+                  hardware
+                    ? `${hardware.gpuName ?? "GPU"} · ${hardware.driverVersion} · ReBAR ${hardware.rebarStatus}`
+                    : "Detecting adapter"
+                }
+              >
+                {sidebarCollapsed ? (
+                  <span
+                    className={`l-dot ${
+                      !runtimeReady
+                        ? "l-dot-bad"
+                        : hardware
+                          ? "l-dot-ok"
+                          : "l-dot-warn"
+                    }`}
+                  />
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--text-faint)" }}>
+                        Primary Adapter
+                      </span>
+                      <span
+                        className={`l-dot ${
+                          hardware
+                            ? hardware.rebarStatus === "Enabled"
+                              ? "l-dot-ok"
+                              : "l-dot-warn"
+                            : "l-dot-off"
+                        }`}
+                      />
+                    </div>
+                    <div className="mono-sm text-[11px] font-semibold truncate" style={{ color: "var(--text-primary)" }}>
+                      {hardware?.gpuName ?? (extrasStatus.hardware === "loading" ? "Detecting GPU…" : "No GPU reported")}
+                    </div>
+                    <div className="mono-sm text-[10.5px] truncate" style={{ color: "var(--text-muted)" }}>
+                      {hardware
+                        ? `${hardware.driverVersion} · ReBAR ${hardware.rebarStatus === "Enabled" ? "ON" : hardware.rebarStatus}`
+                        : runtimeReady
+                          ? "Runtime ready"
+                          : "larp.exe missing"}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </aside>
+
+          {/* Main Content Column */}
+          <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+            {/* D4 read-only lock banner (only while running/warming/benching) */}
+            {(running || warming || benching) && (
+              <div
+                className="flex items-center gap-2 px-4 py-1.5 text-[12px] font-semibold flex-none"
+                style={{
+                  background: "var(--warn-soft)",
+                  borderBottom: "1px solid var(--warn-line)",
+                  color: "var(--warn)",
+                }}
+                role="alert"
+              >
+                <Lock size={14} />
+                <span>
+                  {benching
+                    ? `Benchmark running${benchProgress?.currentZoneName ? ` · ${benchProgress.currentZoneName}` : ""} — settings locked`
+                    : uiT("shell.lockBanner")}
+                </span>
+                {running && gameStatus.pid != null && (
+                  <span className="mono-sm font-normal opacity-80">PID {gameStatus.pid}</span>
+                )}
+              </div>
+            )}
+
+            {extrasStatusMessage && (
+              <div
+                className="flex items-center gap-2 px-4 py-1 text-[11.5px] flex-none"
+                style={{
+                  background: "var(--bg-card-2)",
+                  borderBottom: "var(--border-width) solid var(--border-subtle)",
+                  color: "var(--text-muted)",
+                }}
+                role="status"
+                aria-live="polite"
+              >
+                <span className="l-dot l-dot-warn l-pulse" />
+                <span>{extrasStatusMessage}</span>
+              </div>
+            )}
+
+            {bootstrap?.notice && (
+              <div
+                className="px-4 py-1.5 text-[12px] flex-none"
+                style={{
+                  background: "var(--bg-card-2)",
+                  borderBottom: "var(--border-width) solid var(--border-subtle)",
+                  color: "var(--text-muted)",
+                }}
+                role="status"
+              >
+                {bootstrap.notice}
+              </div>
+            )}
+
+            {/* Page area — Graphics manages its own inner split scroll */}
+            <main
+              className={`flex-1 min-h-0 min-w-0 ${
+                page === "graphics"
+                  ? "overflow-hidden flex flex-col px-5 pt-4 pb-0"
+                  : "overflow-y-auto px-6 py-5"
+              }`}
             >
-              <span className="l-dot l-dot-warn l-pulse" />
-              <span>{extrasStatusMessage}</span>
-            </div>
-          )}
-
-          {bootstrap?.notice && (
-            <div
-              className="px-4 py-2 text-sm flex-none"
-              style={{ background: "var(--bg-card-2)", borderBottom: "var(--border-width) solid var(--border)", color: "var(--text-muted)" }}
-              role="status"
-            >
-              {bootstrap.notice}
-            </div>
-          )}
-
-          {/* Page */}
-          <main className="flex-1 overflow-y-auto min-h-0 p-4">
-            {page === "play" && <PlayPage />}
-            {page === "graphics" && <GraphicsPage />}
-            {page === "controls" && <ControlsPage />}
-            {page === "saves" && <SavesPage />}
-            {page === "doctor" && <DoctorPage />}
-            {page === "sdk" && <SdkPage />}
-          </main>
+              {page === "play" && <PlayPage />}
+              {page === "graphics" && <GraphicsPage />}
+              {page === "controls" && <ControlsPage />}
+              {page === "saves" && <SavesPage />}
+              {page === "doctor" && <DoctorPage />}
+              {page === "sdk" && <SdkPage />}
+              {page === "benchmark" && <BenchmarkPage />}
+            </main>
+          </div>
         </div>
+
+        {/* Persistent non-modal Shader Pre-Compile Progress Strip */}
+        {warmActive && warmProgress && (
+          <div
+            className="flex items-center gap-3 px-4 h-9 flex-none"
+            style={{
+              background: "var(--bg-panel)",
+              borderTop: "var(--border-width) solid var(--border-default)",
+            }}
+            role="status"
+            aria-live="polite"
+          >
+            <span className={`l-dot ${warmProgress.running ? "l-dot-accent l-pulse" : warmProgress.stage === "done" ? "l-dot-ok" : "l-dot-warn"}`} />
+            <span className="mono-sm text-[11.5px] font-medium truncate">
+              {warmProgress.running
+                ? `Pre-compiling ${warmProgress.stage}: ${warmProgress.done}/${warmProgress.total || "?"}`
+                : warmProgress.message || `Warm ${warmProgress.stage}`}
+            </span>
+            <div className="flex-1 max-w-[260px] h-1.5 rounded-full overflow-hidden" style={{ background: "var(--bg-high)" }}>
+              <div
+                className="h-full rounded-full transition-all duration-150"
+                style={{
+                  width: `${warmProgress.total > 0 ? warmPct : 40}%`,
+                  background: warmProgress.stage === "error" ? "var(--danger)" : warmProgress.stage === "done" ? "var(--ok)" : "var(--accent)",
+                }}
+              />
+            </div>
+            <span className="mono-sm text-[11px]" style={{ color: "var(--text-muted)" }}>
+              {warmProgress.total > 0 ? `${warmPct}%` : ""}
+            </span>
+            {warmProgress.running ? (
+              <button type="button" className="l-btn !min-h-[24px] !py-0 !px-2.5 text-[11.5px] ml-auto" onClick={() => void stopWarm()}>
+                Cancel Warm
+              </button>
+            ) : (
+              <button type="button" className="l-btn l-btn-ghost !min-h-[24px] !py-0 !px-2 text-[11.5px] ml-auto" onClick={dismissWarm}>
+                Dismiss
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Contextual Bottom Input-Prompt Status Bar (28px, never clips) */}
+        <footer
+          className="h-7 flex-none px-3.5 flex items-center justify-between gap-4 mono-sm text-[11px]"
+          style={{
+            background: "var(--bg-lowest)",
+            borderTop: "var(--border-width) solid var(--border-subtle)",
+            color: "var(--text-muted)",
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0 truncate">
+            <span
+              className={`l-dot ${
+                running ? "l-dot-ok" : warming || benching ? "l-dot-accent" : runtimeReady ? "l-dot-ok" : "l-dot-warn"
+              }`}
+            />
+            <span className="truncate">
+              v{appVersion} ·{" "}
+              {running
+                ? `Running${gameStatus.pid ? ` (PID ${gameStatus.pid})` : ""}`
+                : benching
+                  ? "Benchmarking"
+                  : warming
+                    ? "Warming shaders"
+                    : runtimeReady
+                      ? "Ready"
+                      : "Setup required"}
+            </span>
+          </div>
+          <div className="flex items-center gap-3 flex-none whitespace-nowrap" style={{ color: "var(--text-faint)" }}>
+            {lastInputDevice === "gamepad" ? (
+              <span>D-Pad · LB/RB Tabs · A Confirm · B Back</span>
+            ) : (
+              <span>↑↓ Navigate · ←→ Change · Ctrl+K Search · Ctrl+S Apply</span>
+            )}
+          </div>
+        </footer>
       </div>
+
+      {/* Modals & Overlays */}
+      <CommandPalette />
+      <SetupWizard />
 
       {/* Toast */}
       {toast && (
         <div
-          className="fixed bottom-4 right-4 z-50 l-card px-4 py-3 max-w-md text-sm"
-          style={{ background: "var(--bg-card)", boxShadow: "var(--shadow)", borderColor: "var(--border-strong)" }}
+          className="fixed bottom-10 right-4 z-50 rounded-lg px-4 py-2.5 max-w-md text-[12.5px]"
+          style={{
+            background: "var(--bg-panel)",
+            border: "var(--border-width) solid var(--border-default)",
+            boxShadow: "var(--shadow)",
+          }}
           role="status"
         >
           {toast}
@@ -1517,7 +1679,16 @@ export default function App() {
 
       {/* Preset diff modal */}
       {presetModal && (
-        <Modal title={uiT("modal.presetTitle", { name: uiT(PRESET_TITLE_KEYS[presetModal.id]) })} onClose={closePreset} wide>
+        <Modal
+          title={uiT("modal.presetTitle", {
+            name:
+              presetModal.id === "b580Smooth"
+                ? "B580 12 GB Smooth"
+                : uiT(PRESET_TITLE_KEYS[presetModal.id]),
+          })}
+          onClose={closePreset}
+          wide
+        >
           <p className="text-sm mb-3" style={{ color: "var(--text-muted)" }}>
             {uiT("modal.presetLead")}
           </p>
@@ -1537,11 +1708,11 @@ export default function App() {
                 </thead>
                 <tbody>
                   {presetModal.rows.map((r, i) => (
-                    <tr key={`${r.file}:${r.key}:${i}`} className="border-t" style={{ borderColor: "var(--border)" }}>
-                      <td className="py-1.5 pr-3 tnum text-xs">{r.file}</td>
-                      <td className="py-1.5 pr-3 tnum font-semibold">{r.key}</td>
-                      <td className="py-1.5 pr-3 tnum">{r.current || uiT("common.defaultParen")}</td>
-                      <td className="py-1.5 pr-3 tnum" style={{ color: "var(--accent-2)" }}>
+                    <tr key={`${r.file}:${r.key}:${i}`} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
+                      <td className="py-1.5 pr-3 mono-sm text-xs">{r.file}</td>
+                      <td className="py-1.5 pr-3 mono-sm font-semibold">{r.key}</td>
+                      <td className="py-1.5 pr-3 mono-sm">{r.current || uiT("common.defaultParen")}</td>
+                      <td className="py-1.5 pr-3 mono-sm" style={{ color: "var(--accent-2)" }}>
                         {r.target || uiT("common.defaultParen")}
                       </td>
                       <td className="py-1.5">
@@ -1578,7 +1749,6 @@ export default function App() {
           </div>
         </Modal>
       )}
-
     </LauncherContext.Provider>
   );
 }

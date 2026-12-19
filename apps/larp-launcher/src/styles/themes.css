@@ -1,6 +1,6 @@
-/* Streamlined 4-theme GPU-aware system & offline bundled variable font pairings.
-   Selected via [data-theme="..."] and [data-font="..."] on <html>;
-   persisted through ipc.saveUiPrefs (see App.tsx). */
+/* Battlemage Unified v0.6.0-test — Obsidian & Restrained Cobalt Design Tokens
+   Supports Auto (GPU-aware Obsidian), Graphite, Daylight (light), and High-Contrast.
+   3-tier hairline border discipline: --border-subtle, --border-default, --border-strong. */
 
 :root,
 [data-font="jakarta"] {
@@ -13,234 +13,226 @@
   --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
 }
 
-/* Fallback / neutral dark — Graphite (#0B0D10) */
+/* Primary Obsidian + Intel Arc Cobalt (default / gpu-intel / graphite) */
 :root,
-[data-theme="graphite"] {
-  --bg-canvas: #0b0d10;
-  --bg-sidebar: #0b0d10;
-  --bg-card: #13161c;
-  --bg-card-2: #101318;
-  --bg-input: #090b0e;
-  --bg-hover: #1b2029;
-  --border: #232934;
-  --border-strong: #343d4d;
-  --text: #e6eaf0;
-  --text-muted: #98a2b3;
-  --text-faint: #6c7687;
-  --accent: #cbd5e1;
-  --accent-2: #e2e8f0;
-  --accent-deep: #94a3b8;
-  --accent-text: #0b0d10;
-  --accent-soft: rgba(203, 213, 225, 0.14);
-  --warn: #fbbf24;
-  --danger: #f87171;
-  --ok: #34d399;
-  --info: #93c5fd;
-  --focus: #cbd5e1;
-  --hero-1: #1e2430;
-  --hero-2: #475569;
-  --hero-3: #13161c;
-  --hero-glow: rgba(148, 163, 184, 0.24);
-  --play-grad-a: #e2e8f0;
-  --play-grad-b: #cbd5e1;
-  --play-grad-c: #94a3b8;
-  --play-btn-text: #0b0d10;
-  --card-highlight: rgba(255, 255, 255, 0.06);
-  --scrollbar-thumb: rgba(152, 162, 179, 0.24);
-  --scrollbar-thumb-hover: rgba(203, 213, 225, 0.44);
-  --border-width: 1px;
-  --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
-  color-scheme: dark;
-}
-
-/* Auto -> Intel Arc: Arc Cobalt (#080C14) */
+[data-theme="graphite"],
 [data-theme="gpu-intel"] {
-  --bg-canvas: #080c14;
-  --bg-sidebar: #080c14;
-  --bg-card: #101827;
-  --bg-card-2: #0c1320;
-  --bg-input: #070b12;
-  --bg-hover: #172338;
-  --border: #1c2a42;
-  --border-strong: #2b4063;
-  --text: #e6eef8;
-  --text-muted: #94a9c4;
-  --text-faint: #647b99;
-  --accent: #38bdf8;
-  --accent-2: #7dd3fc;
-  --accent-deep: #0071c5;
-  --accent-text: #041926;
-  --accent-soft: rgba(56, 189, 248, 0.14);
-  --warn: #f59e0b;
-  --danger: #ef4444;
-  --ok: #22c55e;
-  --info: #38bdf8;
-  --focus: #38bdf8;
-  --hero-1: #0b1f3a;
-  --hero-2: #0071c5;
-  --hero-3: #080c14;
-  --hero-glow: rgba(0, 113, 197, 0.38);
-  --play-grad-a: #7dd3fc;
-  --play-grad-b: #38bdf8;
-  --play-grad-c: #0071c5;
-  --play-btn-text: #04131f;
-  --card-highlight: rgba(255, 255, 255, 0.06);
-  --scrollbar-thumb: rgba(148, 169, 196, 0.24);
-  --scrollbar-thumb-hover: rgba(56, 189, 248, 0.46);
-  --border-width: 1px;
-  --shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-  color-scheme: dark;
-}
-
-/* Auto -> NVIDIA GeForce: GeForce Emerald (#0A0E14) */
-[data-theme="gpu-nvidia"] {
-  --bg-canvas: #0a0e14;
-  --bg-sidebar: #0a0e14;
-  --bg-card: #111824;
-  --bg-card-2: #0e141f;
-  --bg-input: #080c12;
-  --bg-hover: #172130;
-  --border: #1e293b;
-  --border-strong: #2c3d55;
-  --text: #e5edf5;
-  --text-muted: #94a3b8;
-  --text-faint: #64748b;
-  --accent: #22c55e;
-  --accent-2: #4ade80;
-  --accent-deep: #76b900;
-  --accent-text: #042410;
-  --accent-soft: rgba(34, 197, 94, 0.14);
-  --warn: #f59e0b;
-  --danger: #ef4444;
-  --ok: #22c55e;
-  --info: #38bdf8;
-  --focus: #4ade80;
-  --hero-1: #0d2717;
-  --hero-2: #15803d;
-  --hero-3: #0a0e14;
-  --hero-glow: rgba(118, 185, 0, 0.34);
-  --play-grad-a: #4ade80;
-  --play-grad-b: #22c55e;
-  --play-grad-c: #76b900;
-  --play-btn-text: #031c0c;
-  --card-highlight: rgba(255, 255, 255, 0.06);
-  --scrollbar-thumb: rgba(148, 163, 184, 0.24);
-  --scrollbar-thumb-hover: rgba(34, 197, 94, 0.45);
+  --bg-lowest: #0c0e16;
+  --bg-base: #11131b;
+  --bg-low: #191b23;
+  --bg-card: #191b23;
+  --bg-card-2: #151720;
+  --bg-panel: #1d1f27;
+  --bg-high: #282a32;
+  --bg-highest: #32343d;
+  --bg-canvas: #11131b;
+  --bg-sidebar: #0c0e16;
+  --bg-input: #0e1018;
+  --bg-hover: #232631;
+  --border-subtle: rgba(225, 226, 237, 0.06);
+  --border-default: rgba(225, 226, 237, 0.11);
+  --border-strong: #434655;
+  --border: rgba(225, 226, 237, 0.08);
+  --text-primary: #e1e2ed;
+  --text: #e1e2ed;
+  --text-muted: #9da2b6;
+  --text-faint: #6f7488;
+  --accent: #2563eb;
+  --accent-2: #b4c5ff;
+  --accent-hover: #1d4ed8;
+  --accent-deep: #1e3a8a;
+  --accent-text: #ffffff;
+  --accent-soft: rgba(37, 99, 235, 0.16);
+  --accent-line: rgba(180, 197, 255, 0.34);
+  --ok: #34d399;
+  --ok-soft: rgba(16, 185, 129, 0.14);
+  --ok-line: rgba(52, 211, 153, 0.35);
+  --warn: #fbbf24;
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --warn-line: rgba(251, 191, 36, 0.36);
+  --danger: #f87171;
+  --danger-soft: rgba(239, 68, 68, 0.15);
+  --danger-line: rgba(248, 113, 113, 0.42);
+  --info: #b4c5ff;
+  --focus: #b4c5ff;
+  --scrim-from: rgba(12, 14, 22, 0.96);
+  --scrim-mid: rgba(12, 14, 22, 0.86);
+  --scrim-to: rgba(12, 14, 22, 0.36);
+  --hatch-bg: rgba(225, 226, 237, 0.04);
+  --hatch-stripe: rgba(225, 226, 237, 0.12);
+  --card-highlight: rgba(255, 255, 255, 0.03);
+  --scrollbar-thumb: rgba(157, 162, 182, 0.22);
+  --scrollbar-thumb-hover: rgba(180, 197, 255, 0.42);
   --border-width: 1px;
   --shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
   color-scheme: dark;
 }
 
-/* Auto -> AMD Radeon: Radeon Crimson (#0E0A0C) */
-[data-theme="gpu-amd"] {
-  --bg-canvas: #0e0a0c;
-  --bg-sidebar: #0e0a0c;
-  --bg-card: #191115;
-  --bg-card-2: #140d11;
-  --bg-input: #0b0709;
-  --bg-hover: #251920;
-  --border: #33202a;
-  --border-strong: #4a2d3c;
-  --text: #f3e8ec;
-  --text-muted: #b59aa5;
-  --text-faint: #846a74;
-  --accent: #f43f5e;
-  --accent-2: #fb7185;
-  --accent-deep: #ed1c24;
+/* Auto -> NVIDIA GeForce: Obsidian + restrained emerald status tint */
+[data-theme="gpu-nvidia"] {
+  --bg-lowest: #0b0e14;
+  --bg-base: #101319;
+  --bg-low: #171b22;
+  --bg-card: #171b22;
+  --bg-card-2: #13161d;
+  --bg-panel: #1c212a;
+  --bg-high: #262b35;
+  --bg-highest: #303642;
+  --bg-canvas: #101319;
+  --bg-sidebar: #0b0e14;
+  --bg-input: #0d1016;
+  --bg-hover: #212630;
+  --border-subtle: rgba(225, 232, 239, 0.06);
+  --border-default: rgba(225, 232, 239, 0.11);
+  --border-strong: #3f4857;
+  --border: rgba(225, 232, 239, 0.08);
+  --text-primary: #e4ebf2;
+  --text: #e4ebf2;
+  --text-muted: #98a4b3;
+  --text-faint: #6c7786;
+  --accent: #16a34a;
+  --accent-2: #86efac;
+  --accent-hover: #15803d;
+  --accent-deep: #14532d;
   --accent-text: #ffffff;
-  --accent-soft: rgba(244, 63, 94, 0.16);
-  --warn: #f59e0b;
-  --danger: #f43f5e;
-  --ok: #22c55e;
-  --info: #38bdf8;
-  --focus: #fb7185;
-  --hero-1: #3b0d18;
-  --hero-2: #be123c;
-  --hero-3: #0e0a0c;
-  --hero-glow: rgba(237, 28, 36, 0.34);
-  --play-grad-a: #fb7185;
-  --play-grad-b: #f43f5e;
-  --play-grad-c: #ed1c24;
-  --play-btn-text: #ffffff;
-  --card-highlight: rgba(255, 255, 255, 0.06);
-  --scrollbar-thumb: rgba(181, 154, 165, 0.24);
-  --scrollbar-thumb-hover: rgba(244, 63, 94, 0.48);
-  --border-width: 1px;
-  --shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  --accent-soft: rgba(22, 163, 74, 0.16);
+  --accent-line: rgba(134, 239, 172, 0.34);
+  --focus: #86efac;
   color-scheme: dark;
 }
 
-/* Daylight (#F8FAFC) */
-[data-theme="daylight"] {
-  --bg-canvas: #f8fafc;
-  --bg-sidebar: #f8fafc;
-  --bg-card: #ffffff;
-  --bg-card-2: #f1f5f9;
-  --bg-input: #ffffff;
-  --bg-hover: #e8eef5;
-  --border: #cbd5e1;
-  --border-strong: #94a3b8;
-  --text: #0f172a;
-  --text-muted: #334155;
-  --text-faint: #475569;
-  --accent: #0284c7;
-  --accent-2: #0369a1;
-  --accent-deep: #075985;
+/* Auto -> AMD Radeon: Obsidian + restrained crimson accent */
+[data-theme="gpu-amd"] {
+  --bg-lowest: #100c0e;
+  --bg-base: #151013;
+  --bg-low: #1e171b;
+  --bg-card: #1e171b;
+  --bg-card-2: #191216;
+  --bg-panel: #241c21;
+  --bg-high: #2e252a;
+  --bg-highest: #382e34;
+  --bg-canvas: #151013;
+  --bg-sidebar: #100c0e;
+  --bg-input: #110d0f;
+  --bg-hover: #292025;
+  --border-subtle: rgba(238, 224, 228, 0.06);
+  --border-default: rgba(238, 224, 228, 0.11);
+  --border-strong: #523e46;
+  --border: rgba(238, 224, 228, 0.08);
+  --text-primary: #efe4e8;
+  --text: #efe4e8;
+  --text-muted: #b09ba3;
+  --text-faint: #816c74;
+  --accent: #e11d48;
+  --accent-2: #fda4af;
+  --accent-hover: #be123c;
+  --accent-deep: #881337;
   --accent-text: #ffffff;
-  --accent-soft: rgba(2, 132, 199, 0.12);
+  --accent-soft: rgba(225, 29, 72, 0.16);
+  --accent-line: rgba(253, 164, 175, 0.34);
+  --focus: #fda4af;
+  color-scheme: dark;
+}
+
+/* Daylight Light Mode — full semantic token swap, zero dark-only hover blobs */
+[data-theme="daylight"] {
+  --bg-lowest: #f1f3fa;
+  --bg-base: #f8f9fe;
+  --bg-low: #ffffff;
+  --bg-card: #ffffff;
+  --bg-card-2: #f3f5fc;
+  --bg-panel: #eef1fa;
+  --bg-high: #e6eaf5;
+  --bg-highest: #dce1f0;
+  --bg-canvas: #f8f9fe;
+  --bg-sidebar: #f1f3fa;
+  --bg-input: #ffffff;
+  --bg-hover: #e8ecf8;
+  --border-subtle: rgba(25, 27, 35, 0.07);
+  --border-default: rgba(25, 27, 35, 0.13);
+  --border-strong: #8c92a6;
+  --border: rgba(25, 27, 35, 0.1);
+  --text-primary: #191b23;
+  --text: #191b23;
+  --text-muted: #4b5064;
+  --text-faint: #6c7288;
+  --accent: #2563eb;
+  --accent-2: #004ac6;
+  --accent-hover: #1d4ed8;
+  --accent-deep: #1e3a8a;
+  --accent-text: #ffffff;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --accent-line: rgba(37, 99, 235, 0.34);
+  --ok: #047857;
+  --ok-soft: rgba(4, 120, 87, 0.1);
+  --ok-line: rgba(4, 120, 87, 0.28);
   --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.1);
+  --warn-line: rgba(180, 83, 9, 0.3);
   --danger: #b91c1c;
-  --ok: #15803d;
-  --info: #0369a1;
-  --focus: #0284c7;
-  --hero-1: #1e293b;
-  --hero-2: #0284c7;
-  --hero-3: #0f172a;
-  --hero-glow: rgba(2, 132, 199, 0.28);
-  --play-grad-a: #38bdf8;
-  --play-grad-b: #0284c7;
-  --play-grad-c: #0369a1;
-  --play-btn-text: #ffffff;
-  --card-highlight: rgba(255, 255, 255, 0.85);
-  --scrollbar-thumb: rgba(71, 85, 105, 0.28);
-  --scrollbar-thumb-hover: rgba(71, 85, 105, 0.48);
+  --danger-soft: rgba(185, 28, 28, 0.1);
+  --danger-line: rgba(185, 28, 28, 0.3);
+  --info: #1d4ed8;
+  --focus: #2563eb;
+  --scrim-from: rgba(12, 14, 22, 0.9);
+  --scrim-mid: rgba(12, 14, 22, 0.72);
+  --scrim-to: rgba(12, 14, 22, 0.26);
+  --hatch-bg: rgba(25, 27, 35, 0.04);
+  --hatch-stripe: rgba(25, 27, 35, 0.12);
+  --card-highlight: rgba(255, 255, 255, 0.8);
+  --scrollbar-thumb: rgba(67, 70, 85, 0.24);
+  --scrollbar-thumb-hover: rgba(37, 99, 235, 0.44);
   --border-width: 1px;
-  --shadow: 0 10px 28px rgba(15, 23, 42, 0.1);
+  --shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
   color-scheme: light;
 }
 
-/* High-Contrast (#000000) */
+/* High-Contrast Accessibility Theme */
 [data-theme="high-contrast"] {
-  --bg-canvas: #000000;
-  --bg-sidebar: #000000;
+  --bg-lowest: #000000;
+  --bg-base: #000000;
+  --bg-low: #050505;
   --bg-card: #000000;
   --bg-card-2: #0a0a0a;
+  --bg-panel: #0d0d0d;
+  --bg-high: #1a1a00;
+  --bg-highest: #262600;
+  --bg-canvas: #000000;
+  --bg-sidebar: #000000;
   --bg-input: #000000;
-  --bg-hover: #1a1a00;
-  --border: #ffffff;
+  --bg-hover: #1f1f00;
+  --border-subtle: rgba(255, 255, 255, 0.45);
+  --border-default: rgba(255, 255, 255, 0.75);
   --border-strong: #ffff00;
+  --border: #ffffff;
+  --text-primary: #ffffff;
   --text: #ffffff;
   --text-muted: #e8e8e8;
-  --text-faint: #d4d4d4;
+  --text-faint: #d0d0d0;
   --accent: #00ff88;
-  --accent-2: #00ff88;
-  --accent-deep: #00e5ff;
+  --accent-2: #ffff00;
+  --accent-hover: #00dd77;
+  --accent-deep: #00a859;
   --accent-text: #000000;
   --accent-soft: rgba(0, 255, 136, 0.22);
-  --warn: #ffff00;
-  --danger: #ff5252;
+  --accent-line: #00ff88;
   --ok: #00ff88;
+  --ok-soft: rgba(0, 255, 136, 0.2);
+  --ok-line: #00ff88;
+  --warn: #ffff00;
+  --warn-soft: rgba(255, 255, 0, 0.18);
+  --warn-line: #ffff00;
+  --danger: #ff5252;
+  --danger-soft: rgba(255, 82, 82, 0.2);
+  --danger-line: #ff5252;
   --info: #00e5ff;
   --focus: #ffff00;
-  --hero-1: #000000;
-  --hero-2: #111111;
-  --hero-3: #000000;
-  --hero-glow: rgba(0, 229, 255, 0.22);
-  --play-grad-a: #ffff00;
-  --play-grad-b: #ffea00;
-  --play-grad-c: #00e5ff;
-  --play-btn-text: #000000;
-  --card-highlight: rgba(255, 255, 255, 0.16);
+  --scrim-from: rgba(0, 0, 0, 0.96);
+  --scrim-mid: rgba(0, 0, 0, 0.88);
+  --scrim-to: rgba(0, 0, 0, 0.5);
+  --hatch-bg: rgba(255, 255, 255, 0.08);
+  --hatch-stripe: rgba(255, 255, 255, 0.35);
+  --card-highlight: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb: rgba(255, 255, 255, 0.55);
   --scrollbar-thumb-hover: #ffff00;
   --border-width: 2px;

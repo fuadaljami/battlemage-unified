@@ -169,22 +169,44 @@ export default function DoctorPage() {
     <div className="flex flex-col gap-4">
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div>
-          <h2 className="text-2xl font-black">{uiT("doctor.title")}</h2>
-          <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
+          <h1 className="text-[22px] font-bold tracking-tight">System Check</h1>
+          <p className="text-[12.5px] mt-0.5" style={{ color: "var(--text-muted)" }}>
             {uiT("doctor.subtitle")}
           </p>
         </div>
-        <button type="button" className="l-btn" disabled={busy} onClick={() => void run()}>
-          <RefreshCw size={14} /> {uiT("doctor.rerunBtn")}
-        </button>
+        <div className="flex items-center gap-2 flex-wrap">
+          <button type="button" className="l-btn" onClick={() => ctx.setWizardOpen(true)}>
+            <Wrench size={14} /> Re-open Setup Wizard
+          </button>
+          <button
+            type="button"
+            className="l-btn"
+            onClick={() =>
+              void diag(uiT("doctor.diagBundleLogsLabel"), async () => {
+                const r = await ipc.runZipLogs();
+                return r.archivePath
+                  ? uiT("doctor.diagZipLogsPath", { path: r.archivePath, code: r.exitCode ?? "?" })
+                  : uiT("doctor.diagZipLogsOut", { code: r.exitCode ?? "?", output: r.output });
+              })
+            }
+          >
+            <MonitorDown size={14} /> Save Logs
+          </button>
+          <button type="button" className="l-btn l-btn-primary" disabled={busy} onClick={() => void run()}>
+            <RefreshCw size={14} /> Check my PC
+          </button>
+        </div>
       </div>
 
-      <p
-        className="l-card-2 px-3 py-2 text-xs leading-relaxed"
+      <div
+        className="l-card-2 px-3.5 py-2.5 text-[12px] leading-relaxed"
         style={{ color: "var(--text-muted)" }}
       >
-        {uiT("doctor.guideText")}
-      </p>
+        <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+          Hardware Note:
+        </span>{" "}
+        Primary validation targets Intel Arc Battlemage (Xe2-HPG, 12 GB B580). Windows Intel Alchemist (Xe-HPG) support is experimental — keep shaders pre-compiled and verify VRAM headroom before launching.
+      </div>
 
       <Card title={uiT("doctor.checksTitle")} subtitle={uiT("doctor.checksSub")}>
         {report ? (

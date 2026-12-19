@@ -20,6 +20,7 @@ export const IPC_EVENTS = {
   CLOSE_REQUESTED: "larp://close-requested",
   SAVE_SNAPSHOT: "larp://save-snapshot",
   WARM_PROGRESS: "larp://warm-progress",
+  BENCH_PROGRESS: "larp://bench-progress",
 } as const;
 
 export interface GameStatusPayload {
@@ -71,6 +72,69 @@ export interface WarmProgressPayload {
   message: string;
 }
 
+export type BenchRunStatus = "idle" | "running" | "done" | "cancelled" | "error";
+
+export interface BenchZoneDto {
+  index: number;
+  name: string;
+  samples: number;
+  avgFps: number;
+  low1pctFps: number;
+  medianMs: number;
+  p99Ms: number;
+  minMs: number;
+  maxMs: number;
+  shotFile: string | null;
+}
+
+export interface BenchStatsDto {
+  samples: number;
+  avgFps: number;
+  low1pctFps: number;
+  medianMs: number;
+  p99Ms: number;
+  minMs: number;
+  maxMs: number;
+}
+
+export interface BenchReportDto {
+  id: string;
+  fileName: string;
+  path: string;
+  schemaVersion: number;
+  timestampUtc: string;
+  commitSha: string;
+  routeName: string;
+  adapterName: string | null;
+  driverVersion: string | null;
+  consoleProfile: string;
+  shotsEnabled: boolean;
+  shotsDir: string | null;
+  zones: BenchZoneDto[];
+  total: BenchStatsDto | null;
+}
+
+export interface BenchRouteInfo {
+  path: string;
+  name: string;
+  zoneCount: number;
+  zoneNames: string[];
+}
+
+export interface BenchProgressPayload {
+  running: boolean;
+  status: BenchRunStatus;
+  routeName: string;
+  currentZoneIndex: number;
+  totalZones: number;
+  currentZoneName: string;
+  completedZones: BenchZoneDto[];
+  elapsedMs: number;
+  shotsEnabled: boolean;
+  reportPath: string | null;
+  message: string;
+}
+
 export interface EventPayloads {
   [IPC_EVENTS.STATUS]: GameStatusPayload;
   [IPC_EVENTS.LOG]: LogLinePayload;
@@ -78,6 +142,7 @@ export interface EventPayloads {
   [IPC_EVENTS.CLOSE_REQUESTED]: CloseRequestedPayload;
   [IPC_EVENTS.SAVE_SNAPSHOT]: SnapshotInfo;
   [IPC_EVENTS.WARM_PROGRESS]: WarmProgressPayload;
+  [IPC_EVENTS.BENCH_PROGRESS]: BenchProgressPayload;
 }
 
 export function onLauncherEvent<K extends keyof EventPayloads>(
@@ -214,11 +279,15 @@ export interface SessionTelemetry {
 }
 
 export interface LauncherState {
+  schemaVersion?: number;
   paths: ConfiguredPaths;
   ui: UiPrefs;
   launch: LaunchPrefs;
   activeProfile: string;
   telemetry: SessionTelemetry;
+  firstRunCompleted: boolean;
+  setupChecklistDismissed: boolean;
+  customHeroBannerPath: string | null;
 }
 
 export type SplashKind = "splash" | "logo";
@@ -301,7 +370,7 @@ export interface SettingsPatch {
   controls?: Record<string, string>;
 }
 
-export type PresetId = "recommended" | "low" | "medium" | "high" | "ultra";
+export type PresetId = "b580Smooth" | "recommended" | "low" | "medium" | "high" | "ultra";
 
 export interface PresetDiffRow {
   file: string;
@@ -466,10 +535,11 @@ export type OpenFolderKind =
   | "saves"
   | "xess"
   | "fsr"
+  | "dittoSr"
   | "dlss";
 
-export type SdkVendor = "intelXess" | "amdFsr" | "nvidiaDlss";
-export type SdkOfficialLink = SdkVendor | "nvidiaStreamline";
+export type SdkVendor = "intelXess" | "amdFsr" | "dittoSr" | "nvidiaDlss";
+export type SdkOfficialLink = "intelXess" | "amdFsr" | "nvidiaDlss" | "nvidiaStreamline";
 
 export interface SdkDllInfo {
   name: string;
@@ -487,6 +557,7 @@ export interface SdkScanResult {
   xessSrReady: boolean;
   xessFgReady: boolean;
   fsrReady: boolean;
+  dittoSrReady: boolean;
   dlssSrReady: boolean;
   dlssFgReady: boolean;
 }
@@ -509,7 +580,7 @@ export interface SdkImportResult {
 // Runner & Diagnostics DTOs (`runner.rs`)
 // ---------------------------------------------------------------------------
 
-export type LaunchMode = "normal" | "cardTimes" | "debugDred30s";
+export type LaunchMode = "normal" | "cardTimes" | "debugDred30s" | "benchmark";
 
 export interface PresentMonResult {
   outputCsv: string;
@@ -542,6 +613,17 @@ export const ipc = {
     invoke<void>("set_window_chrome", { dark, captionRgb }),
   saveLaunchPrefs: (launch: LaunchPrefs) =>
     invoke<LauncherState>("save_launch_prefs", { launch }),
+  setOnboardingState: (
+    firstRunCompleted?: boolean | null,
+    setupChecklistDismissed?: boolean | null,
+  ) =>
+    invoke<LauncherState>("set_onboarding_state", {
+      firstRunCompleted: firstRunCompleted ?? null,
+      setupChecklistDismissed: setupChecklistDismissed ?? null,
+    }),
+  setCustomHeroBanner: (path: string | null) =>
+    invoke<LauncherState>("set_custom_hero_banner", { path }),
+  readCustomHeroBanner: () => invoke<string | null>("read_custom_hero_banner"),
   validatePathInput: (kind: PathValidationKind, path: string) =>
     invoke<PathValidationResult>("validate_path_input", { kind, path }),
   readSplash: (kind: SplashKind) =>
@@ -611,6 +693,18 @@ export const ipc = {
       jobs: jobs ?? null,
     }),
   stopWarm: () => invoke<boolean>("stop_warm"),
+  discoverBenchRoute: () => invoke<BenchRouteInfo | null>("discover_bench_route"),
+  validateBenchRoute: (routePath: string) =>
+    invoke<BenchRouteInfo>("validate_bench_route", { routePath }),
+  listBenchReports: () => invoke<BenchReportDto[]>("list_bench_reports"),
+  readBenchReport: (reportPath: string) =>
+    invoke<BenchReportDto>("read_bench_report", { reportPath }),
+  readBenchScreenshot: (shotsDir: string, shotFile: string) =>
+    invoke<string>("read_bench_screenshot", { shotsDir, shotFile }),
+  benchStatus: () => invoke<BenchProgressPayload>("bench_status"),
+  startBenchmark: (routePath: string, shotsEnabled: boolean) =>
+    invoke<BenchProgressPayload>("start_benchmark", { routePath, shotsEnabled }),
+  stopBenchmark: () => invoke<boolean>("stop_benchmark"),
   forceQuitApp: (stopRunningGame: boolean) =>
     invoke<void>("force_quit_app", { stopRunningGame }),
   startPresentmonCapture: () =>

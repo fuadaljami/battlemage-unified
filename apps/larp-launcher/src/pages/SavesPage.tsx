@@ -5,10 +5,10 @@ export default function SavesPage() {
   const ctx = useLauncher();
   const { uiT } = ctx;
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-4 max-w-[1280px]">
       <div>
-        <h2 className="text-2xl font-black">{uiT("saves.pageTitle")}</h2>
-        <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
+        <h1 className="text-[22px] font-bold tracking-tight">Saves &amp; Backups</h1>
+        <p className="text-[12.5px] mt-0.5" style={{ color: "var(--text-muted)" }}>
           {ctx.disabled ? uiT("saves.pageSubLocked") : uiT("saves.pageSub")}
         </p>
       </div>
