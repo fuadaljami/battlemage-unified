@@ -1771,11 +1771,14 @@ impl Store {
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let Some(holes) = free_block_bytes(credits_holes(dedicated), crate::texheap::bytes) else {
+            return;
+        };
+        let mut short = kept_deficit(asked, going, holes);
+        while short > 0 {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            short = short.saturating_sub(bytes);
         }
     }
 
@@ -3350,5 +3353,51 @@ mod compaction_tests {
         gate.scanned(frame + 3, 10, 0);
         assert!(!gate.ready(frame + 4, 0, true));
         assert!(gate.ready(frame + 5, 0, true));
+    }
+}
+
+/// Cards with at least this much dedicated memory (16 GB parts, which report
+/// slightly under 16 GiB) credit internal texheap holes as free when over
+/// budget; smaller cards (8-12 GiB) do not so eviction keeps up with budget.
+const HOLES_CREDIT_VRAM: u64 = 15 << 30;
+
+/// Whether internal texheap holes count as free space when over budget.
+/// Adapted from `recompdev/tequila` `f4227ff1` (from `larp-more-better` v0.7.0).
+fn credits_holes(dedicated: u64) -> bool {
+    dedicated == 0 || dedicated >= HOLES_CREDIT_VRAM
+}
+
+fn free_block_bytes(holes: bool, bytes: impl FnOnce() -> Option<[u64; 2]>) -> Option<u64> {
+    if holes { bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { Some(0) }
+}
+
+fn kept_deficit(asked: u64, going: u64, free: u64) -> u64 {
+    asked.saturating_sub(going.saturating_add(free))
+}
+
+#[cfg(test)]
+mod kept_deficit_tests {
+    use super::*;
+
+    #[test]
+    fn mips_kept_deficit_saturates() {
+        let asked = 64 << 20;
+        assert_eq!(kept_deficit(asked, 0, 0), asked);
+        assert_eq!(kept_deficit(asked, 16 << 20, 0), 48 << 20);
+        assert_eq!(kept_deficit(asked, 16 << 20, 48 << 20), 0);
+        assert_eq!(kept_deficit(asked, u64::MAX, 1), 0);
+    }
+
+    #[test]
+    fn mips_holes_credited_only_on_large_or_unknown_cards() {
+        let gib = 1u64 << 30;
+        assert!(credits_holes(0));
+        assert!(credits_holes(16 * gib - (8 << 20)));
+        assert!(!credits_holes(12 * gib - (8 << 20)));
+        assert!(!credits_holes(8 * gib));
+        let heaps = || Some([512 << 20, 448 << 20]);
+        assert_eq!(free_block_bytes(true, heaps), Some(64 << 20));
+        assert_eq!(free_block_bytes(false, heaps), Some(0));
+        assert_eq!(free_block_bytes(true, || None), None);
     }
 }

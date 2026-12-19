@@ -2291,10 +2291,11 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[self.stripes.at(index)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // Diagnostic text queried while a list records must never block on a
+        // stripe lock held by another worker (ArcVI 15fe4a20).
+        let Ok(_stripe) = self.made_locks[self.stripes.at(index)].0.try_lock() else {
+            return Some("(slot being written)".into());
+        };
         let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return Some("null".into());
