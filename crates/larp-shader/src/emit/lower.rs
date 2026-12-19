@@ -2831,8 +2831,9 @@ pub(super) fn xe2_forms(intel: bool, wine: bool, min_wave: u32) -> u32 {
         | INTEL_MESH_ALLOC_COUNTS
         | INTEL_ATOMIC_ADD_REDUCE;
     // Zero means the capability probe did not succeed.
+    // `INTEL_WAVE16_EXTENDED` stays off by default after Virage regression testing.
     if (1..=16).contains(&min_wave) {
-        forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP | INTEL_WAVE16_EXTENDED;
+        forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
     }
     forms
 }
@@ -19863,8 +19864,13 @@ mod intel_form_tests {
             assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base } else { 0 });
         }
         for min in [8, 16] {
-            let wave16 = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP | INTEL_WAVE16_EXTENDED;
+            let wave16 = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
             assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base | wave16 } else { 0 });
+            assert_eq!(xe2_forms(true, false, min) & INTEL_WAVE16_EXTENDED, 0);
+            assert_eq!(
+                xe2_forms(true, false, min) & INTEL_ATOMIC_ADD_REDUCE,
+                if cfg!(windows) { INTEL_ATOMIC_ADD_REDUCE } else { 0 }
+            );
         }
     }
 
