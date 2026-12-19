@@ -647,17 +647,40 @@ pub fn read_splash_data_uri(game_dir: &Path, kind: SplashKind) -> Result<Option<
     Ok(Some(format!("data:{mime};base64,{encoded}")))
 }
 
+/// Reads any validated local image (`path`, plain non-symlink file `<= max_bytes`,
+/// PNG/JPEG/WebP magic bytes) as a base64 `data:` URI.
+pub fn read_image_data_uri(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?;
+    if !meta.is_file() || is_reparse_point(&meta) {
+        return Err("Refusing non-regular or symlinked image asset.".to_owned());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "Image asset exceeds safety limit ({} bytes > {max_bytes} bytes).",
+            meta.len()
+        ));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let mime = detect_image_mime(&bytes)
+        .ok_or_else(|| "Unsupported image format (only PNG, JPEG, and WebP are allowed).".to_owned())?;
+    let encoded = base64_encode(&bytes);
+    Ok(format!("data:{mime};base64,{encoded}"))
+}
+
 fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
         Some("image/png")
     } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
     } else {
         None
     }
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {

@@ -1341,6 +1341,7 @@ pub fn import_settings_ini(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PresetId {
+    B580Smooth,
     Recommended,
     Low,
     Medium,
@@ -1486,6 +1487,49 @@ pub fn compute_preset_patch(
     let tex_detail = safe_texture_detail(hw);
 
     match id {
+        PresetId::B580Smooth => {
+            // Dedicated B580 12 GB Smooth profile: exact safe floor for 12 GB Arc
+            // (GI=medium floor, low shadows/volumetrics/hair, 512x256 water reflections,
+            // rt_dynamic_shadows/rt_lod_light_shadows off, Series S, uncapped stream_budget,
+            // frame_rate=60 — never writes frame_rate=30 or UI display labels).
+            apply_shared_quality_tier(&mut patch, "low");
+            patch.settings.insert("global_illumination_quality".into(), "medium".into());
+            patch.settings.insert("water_reflection_res_x".into(), "512".into());
+            patch.settings.insert("water_reflection_res_y".into(), "256".into());
+            patch.settings.insert("rt_dynamic_shadows".into(), "off".into());
+            patch.settings.insert("rt_lod_light_shadows".into(), "off".into());
+            patch.settings.insert("volumetrics_lighting_quality".into(), "low".into());
+            patch.settings.insert("volumetrics_quality".into(), "low".into());
+            patch.settings.insert("local_shadow_quality".into(), "low".into());
+            patch.settings.insert("hair_simulation_quality".into(), "low".into());
+            patch.settings.insert("shadow_soft_shadows".into(), "low".into());
+            patch.settings.insert("motion_blur".into(), "off".into());
+            patch.menu.insert("console".into(), "series-s".into());
+            patch.menu.insert("stream_budget".into(), String::new());
+            patch.settings.insert("texture_detail".into(), tex_detail.into());
+            patch.settings.insert("upscaler".into(), upscaler.into());
+            patch.settings.insert("upscaler_mode".into(), "balanced".into());
+            patch.settings.insert("upscaler_sharpening".into(), "0.5".into());
+            patch.settings.insert(
+                "frame_generator".into(),
+                if hw.vendor == GpuVendor::Intel && xess_fg_installed {
+                    "xess"
+                } else {
+                    "default"
+                }
+                .into(),
+            );
+            patch.settings.insert(
+                "frame_generation".into(),
+                if hw.vendor == GpuVendor::Intel && xess_fg_installed {
+                    "2x"
+                } else {
+                    "off"
+                }
+                .into(),
+            );
+            patch.settings.insert("frame_rate".into(), "60".into());
+        }
         PresetId::Recommended => {
             if is_uma_adapter(hw) {
                 // Integrated / UMA GPU (e.g. Intel Arc 130V/140V, Radeon 780M):
@@ -1579,7 +1623,7 @@ pub fn compute_preset_patch(
                 PresetId::Medium => "medium",
                 PresetId::High => "high",
                 PresetId::Ultra => "ultra",
-                PresetId::Recommended => unreachable!(),
+                PresetId::B580Smooth | PresetId::Recommended => unreachable!(),
             };
             apply_shared_quality_tier(&mut patch, tier_id);
             let tier_tex = patch
@@ -1847,6 +1891,72 @@ mod tests {
         assert_eq!(get(&diff_amd, "antilag2"), Some("off"));
         assert_eq!(get(&diff_amd, "upscaler"), Some("fsr"));
         assert_eq!(get(&diff_amd, "global_illumination_quality"), Some("high"));
+    }
+
+    #[test]
+    fn b580_smooth_preset_enforces_exact_settings_ini_contract() {
+        let cur = AllSettingsSnapshot::default();
+        let b580 = mock_hw(GpuVendor::Intel, 12288);
+        let patch = compute_preset_patch(PresetId::B580Smooth, &b580, true, true);
+        let expected = [
+            ("global_illumination_quality", "medium"),
+            ("water_reflection_res_x", "512"),
+            ("water_reflection_res_y", "256"),
+            ("rt_dynamic_shadows", "off"),
+            ("rt_lod_light_shadows", "off"),
+            ("volumetrics_lighting_quality", "low"),
+            ("volumetrics_quality", "low"),
+            ("local_shadow_quality", "low"),
+            ("hair_simulation_quality", "low"),
+            ("shadow_soft_shadows", "low"),
+            ("frame_rate", "60"),
+            ("upscaler", "xess"),
+            ("upscaler_mode", "balanced"),
+            ("frame_generator", "xess"),
+            ("frame_generation", "2x"),
+        ];
+        for (k, v) in expected {
+            assert_eq!(
+                patch.settings.get(k).map(String::as_str),
+                Some(v),
+                "B580Smooth key {k} mismatch"
+            );
+        }
+        assert_eq!(patch.menu.get("console").map(String::as_str), Some("series-s"));
+        assert_eq!(patch.menu.get("stream_budget").map(String::as_str), Some(""));
+        assert_ne!(patch.settings.get("frame_rate").map(String::as_str), Some("30"));
+        for (k, v) in &patch.settings {
+            assert!(
+                !schema::raw::is_unused_by_title(k),
+                "B580Smooth wrote unused key {k}"
+            );
+            assert!(
+                schema::validate_setting_value(k, v).is_ok(),
+                "B580Smooth wrote invalid value {k}={v}"
+            );
+        }
+
+        // Write round-trip through save_settings_patch produces clean INI on disk
+        let dir = temp_dir("b580-smooth-write");
+        let s_path = dir.join("settings.ini");
+        let m_path = dir.join("menu_style.ini");
+        let snap = save_settings_patch(Some(&s_path), Some(&m_path), None, &patch, false)
+            .expect("save succeeds");
+        assert_eq!(
+            snap.settings.get("global_illumination_quality").map(String::as_str),
+            Some("medium")
+        );
+        assert_eq!(
+            snap.settings.get("water_reflection_res_x").map(String::as_str),
+            Some("512")
+        );
+        assert_eq!(snap.menu.get("stream_budget"), None);
+        let raw_ini = fs::read_to_string(&s_path).unwrap();
+        assert!(!raw_ini.contains("frame_rate = 30"));
+        assert!(!raw_ini.contains("B580 12 GB Smooth"));
+        let diff = preset_preview(PresetId::B580Smooth, &cur, &b580, false, false);
+        assert!(diff.iter().any(|r| r.key == "upscaler" && r.target == "fsr"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

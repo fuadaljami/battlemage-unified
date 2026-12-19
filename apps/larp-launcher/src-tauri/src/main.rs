@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bench;
 mod doctor;
 mod paths;
 mod runner;
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, async_runtime};
 
+use bench::{BenchProgressPayload, BenchReportDto, BenchRouteInfo};
 use doctor::{
     CacheInfo, DevModeResult, DoctorReport, HardwareInfo, NvProfileResult, OpenFolderKind,
     TesterBundleResult, TesterReportInput,
@@ -968,6 +970,160 @@ async fn stop_warm(app: State<'_, AppState>) -> Reply<bool> {
 }
 
 #[tauri::command]
+async fn set_onboarding_state(
+    app: State<'_, AppState>,
+    first_run_completed: Option<bool>,
+    setup_checklist_dismissed: Option<bool>,
+) -> Reply<LauncherState> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let mut guard = st.state.lock().unwrap();
+        if let Some(done) = first_run_completed {
+            guard.first_run_completed = done;
+        }
+        if let Some(dismissed) = setup_checklist_dismissed {
+            guard.setup_checklist_dismissed = dismissed;
+        }
+        save_state(&st.data_dir, &guard)?;
+        Ok(guard.clone())
+    })
+    .await
+}
+
+const MAX_HERO_BANNER_BYTES: u64 = 8 * 1024 * 1024;
+
+#[tauri::command]
+async fn set_custom_hero_banner(
+    app: State<'_, AppState>,
+    path: Option<String>,
+) -> Reply<LauncherState> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let cleaned = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => {
+                // Validate file readability, regular file, format, and size before saving.
+                let _ = paths::read_image_data_uri(Path::new(p), MAX_HERO_BANNER_BYTES)?;
+                Some(p.to_owned())
+            }
+            None => None,
+        };
+        let mut guard = st.state.lock().unwrap();
+        guard.custom_hero_banner_path = cleaned;
+        save_state(&st.data_dir, &guard)?;
+        Ok(guard.clone())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn read_custom_hero_banner(app: State<'_, AppState>) -> Reply<Option<String>> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let Some(p) = st.snapshot_state().custom_hero_banner_path else {
+            return Ok(None);
+        };
+        let path = Path::new(&p);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        paths::read_image_data_uri(path, MAX_HERO_BANNER_BYTES).map(Some)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discover_bench_route(app: State<'_, AppState>) -> Reply<Option<BenchRouteInfo>> {
+    let st = app.inner().clone();
+    blocking(move || Ok(bench::discover_bench_route(&st.resolved_paths()))).await
+}
+
+#[tauri::command]
+async fn validate_bench_route(route_path: String) -> Reply<BenchRouteInfo> {
+    blocking(move || bench::validate_bench_route(Path::new(route_path.trim()))).await
+}
+
+#[tauri::command]
+async fn list_bench_reports(app: State<'_, AppState>) -> Reply<Vec<BenchReportDto>> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let resolved = st.resolved_paths();
+        let logs = resolved
+            .logs_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| st.data_dir.join("logs"));
+        Ok(bench::list_bench_reports(&logs))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn read_bench_report(app: State<'_, AppState>, report_path: String) -> Reply<BenchReportDto> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let resolved = st.resolved_paths();
+        let logs = resolved
+            .logs_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| st.data_dir.join("logs"));
+        bench::read_bench_report_file(Path::new(report_path.trim()), Some(&logs))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn read_bench_screenshot(
+    app: State<'_, AppState>,
+    shots_dir: String,
+    shot_file: String,
+) -> Reply<String> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let resolved = st.resolved_paths();
+        let logs = resolved
+            .logs_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| st.data_dir.join("logs"));
+        bench::read_bench_screenshot(&logs, shots_dir.trim(), shot_file.trim())
+    })
+    .await
+}
+
+#[tauri::command]
+fn bench_status(app: State<'_, AppState>) -> BenchProgressPayload {
+    app.runner.bench_status()
+}
+
+#[tauri::command]
+async fn start_benchmark(
+    app_handle: AppHandle,
+    app: State<'_, AppState>,
+    route_path: String,
+    shots_enabled: bool,
+) -> Reply<BenchProgressPayload> {
+    let st = app.inner().clone();
+    blocking(move || {
+        st.runner.start_benchmark(
+            app_handle,
+            PathBuf::from(route_path.trim()),
+            shots_enabled,
+            st.data_dir.clone(),
+            st.state.clone(),
+            st.settings_io.clone(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn stop_benchmark(app: State<'_, AppState>) -> Reply<bool> {
+    let st = app.inner().clone();
+    blocking(move || st.runner.stop_benchmark()).await
+}
+
+#[tauri::command]
 async fn force_quit_app(
     app_handle: AppHandle,
     app: State<'_, AppState>,
@@ -1163,6 +1319,9 @@ fn main() {
             save_ui_prefs,
             set_window_chrome,
             save_launch_prefs,
+            set_onboarding_state,
+            set_custom_hero_banner,
+            read_custom_hero_banner,
             validate_path_input,
             read_splash,
             load_all_settings,
@@ -1198,6 +1357,14 @@ fn main() {
             stop_game,
             start_warm,
             stop_warm,
+            discover_bench_route,
+            validate_bench_route,
+            list_bench_reports,
+            read_bench_report,
+            read_bench_screenshot,
+            bench_status,
+            start_benchmark,
+            stop_benchmark,
             force_quit_app,
             start_presentmon_capture,
             run_zip_logs,

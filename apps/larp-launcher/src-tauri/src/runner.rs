@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
+use crate::bench::{self, BenchLineEvent, BenchProgressPayload, BenchRunStatus};
 use crate::doctor::hidden_command;
 use crate::paths::{ResolvedPaths, resolve_paths, validate_larp_exe};
 use crate::saves::{self, SnapshotInfo, save_history_root};
@@ -27,6 +28,7 @@ pub const EVENT_SESSION_ENDED: &str = "larp://session-ended";
 pub const EVENT_CLOSE_REQUESTED: &str = "larp://close-requested";
 pub const EVENT_SAVE_SNAPSHOT: &str = "larp://save-snapshot";
 pub const EVENT_WARM_PROGRESS: &str = "larp://warm-progress";
+pub const EVENT_BENCH_PROGRESS: &str = "larp://bench-progress";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +99,7 @@ pub enum LaunchMode {
     Normal,
     CardTimes,
     DebugDred30s,
+    Benchmark,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +246,8 @@ pub struct GameRunner {
     active: Arc<Mutex<Option<RunningSession>>>,
     warm: Arc<Mutex<Option<RunningWarm>>>,
     warm_progress: Arc<Mutex<WarmProgressPayload>>,
+    bench_progress: Arc<Mutex<BenchProgressPayload>>,
+    bench_cancel_requested: Arc<AtomicBool>,
 }
 
 impl GameRunner {
@@ -282,11 +287,69 @@ impl GameRunner {
         }
     }
 
+    pub fn bench_status(&self) -> BenchProgressPayload {
+        self.bench_progress.lock().unwrap().clone()
+    }
+
+    pub fn is_bench_running(&self) -> bool {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.mode == LaunchMode::Benchmark)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn start_game(
         &self,
         app: AppHandle,
         mode: LaunchMode,
+        launcher_data_dir: PathBuf,
+        state_lock: Arc<Mutex<LauncherState>>,
+        settings_io_lock: Arc<Mutex<()>>,
+    ) -> Result<GameStatusPayload, String> {
+        self.start_game_inner(
+            app,
+            mode,
+            None,
+            false,
+            launcher_data_dir,
+            state_lock,
+            settings_io_lock,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_benchmark(
+        &self,
+        app: AppHandle,
+        route_path: PathBuf,
+        shots_enabled: bool,
+        launcher_data_dir: PathBuf,
+        state_lock: Arc<Mutex<LauncherState>>,
+        settings_io_lock: Arc<Mutex<()>>,
+    ) -> Result<BenchProgressPayload, String> {
+        let route_info = bench::validate_bench_route(&route_path)?;
+        self.bench_cancel_requested.store(false, Ordering::Relaxed);
+        self.start_game_inner(
+            app,
+            LaunchMode::Benchmark,
+            Some((route_path, route_info)),
+            shots_enabled,
+            launcher_data_dir,
+            state_lock,
+            settings_io_lock,
+        )?;
+        Ok(self.bench_status())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_game_inner(
+        &self,
+        app: AppHandle,
+        mode: LaunchMode,
+        bench_cfg: Option<(PathBuf, bench::BenchRouteInfo)>,
+        bench_shots: bool,
         launcher_data_dir: PathBuf,
         state_lock: Arc<Mutex<LauncherState>>,
         settings_io_lock: Arc<Mutex<()>>,
@@ -368,6 +431,20 @@ impl GameRunner {
                 cmd.env("LARP_D3D12_DEBUG", "1");
                 cmd.env("LARP_D3D12_DRED", "1");
             }
+            LaunchMode::Benchmark => {
+                // Explicitly keep LARP_CARD_TIMES unset for clean apples-to-apples FPS.
+                cmd.env_remove("LARP_CARD_TIMES");
+                if let Some((ref route_path, _)) = bench_cfg {
+                    cmd.env("LARP_BENCH_ROUTE", route_path);
+                } else {
+                    return Err("Benchmark mode requires a route JSON path.".to_owned());
+                }
+                if bench_shots {
+                    cmd.env("LARP_BENCH_SHOTS", "1");
+                } else {
+                    cmd.env_remove("LARP_BENCH_SHOTS");
+                }
+            }
         }
 
         cmd.stdout(Stdio::piped());
@@ -436,15 +513,38 @@ impl GameRunner {
         }
         drop(_io);
 
+        let bench_route_info = bench_cfg.as_ref().map(|(_, info)| info.clone());
+        if mode == LaunchMode::Benchmark
+            && let Some(ref info) = bench_route_info
+        {
+            let init_payload = BenchProgressPayload {
+                running: true,
+                status: BenchRunStatus::Running,
+                route_name: info.name.clone(),
+                current_zone_index: 0,
+                total_zones: info.zone_count,
+                current_zone_name: info.zone_names.first().cloned().unwrap_or_default(),
+                completed_zones: Vec::new(),
+                elapsed_ms: 0,
+                shots_enabled: bench_shots,
+                report_path: None,
+                message: format!("Starting route '{}' ({} zones)…", info.name, info.zone_count),
+            };
+            *self.bench_progress.lock().unwrap() = init_payload.clone();
+            let _ = app.emit(EVENT_BENCH_PROGRESS, &init_payload);
+        }
+
         let status_payload = self.status();
         let _ = app.emit(EVENT_STATUS, &status_payload);
 
-        // 5. Stream stdout & stderr to play.log + frontend `larp://log`
+        // 5. Stream stdout & stderr to play.log + frontend `larp://log` (and live bench progress)
+        let bench_hook = (mode == LaunchMode::Benchmark)
+            .then(|| (self.bench_progress.clone(), started_instant));
         if let Some(stdout) = child.stdout.take() {
-            spawn_log_pump(stdout, "stdout", shared_log.clone(), app.clone());
+            spawn_log_pump(stdout, "stdout", shared_log.clone(), app.clone(), bench_hook);
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_log_pump(stderr, "stderr", shared_log.clone(), app.clone());
+            spawn_log_pump(stderr, "stderr", shared_log.clone(), app.clone(), None);
         }
 
         // 6. Live 2 s XGameSave watcher (debounced 3 s after last commit)
@@ -478,6 +578,7 @@ impl GameRunner {
                 child,
                 runner_wait,
                 app,
+                mode,
                 resolved,
                 launcher_data_dir,
                 play_log_path,
@@ -490,6 +591,14 @@ impl GameRunner {
         });
 
         Ok(status_payload)
+    }
+
+    pub fn stop_benchmark(&self) -> Result<bool, String> {
+        if !self.is_bench_running() {
+            return Ok(false);
+        }
+        self.bench_cancel_requested.store(true, Ordering::Relaxed);
+        self.stop_game()
     }
 
     /// Carbon C3 graceful stop: posts `WM_SYSCOMMAND` + `SC_CLOSE` (`0xF060`) to the child's
@@ -1196,6 +1305,7 @@ fn spawn_log_pump<R: std::io::Read + Send + 'static>(
     stream_name: &'static str,
     log_file: Arc<Mutex<fs::File>>,
     app: AppHandle,
+    bench_hook: Option<(Arc<Mutex<BenchProgressPayload>>, Instant)>,
 ) {
     thread::spawn(move || {
         let mut buf = BufReader::new(reader);
@@ -1207,6 +1317,58 @@ fn spawn_log_pump<R: std::io::Read + Send + 'static>(
             let trimmed = strip_ansi(line.trim_end_matches(&['\r', '\n'][..]));
             if let Ok(mut f) = log_file.lock() {
                 let _ = writeln!(f, "{trimmed}");
+            }
+            if let Some((ref progress, started)) = bench_hook
+                && let Some(ev) = bench::parse_bench_line(&trimmed)
+            {
+                let snapshot = {
+                    let mut p = progress.lock().unwrap();
+                    p.elapsed_ms = started.elapsed().as_millis() as u64;
+                    match ev {
+                        BenchLineEvent::Started { route, total_zones } => {
+                            p.route_name = route;
+                            p.total_zones = total_zones;
+                            p.message = format!("Benchmark started ({total_zones} zones)");
+                        }
+                        BenchLineEvent::ZoneReady { zone_name } => {
+                            p.current_zone_name = zone_name.clone();
+                            p.current_zone_index = (p.completed_zones.len() + 1).min(p.total_zones.max(1));
+                            p.message = format!(
+                                "Zone {}/{}: {zone_name}",
+                                p.current_zone_index,
+                                p.total_zones.max(1)
+                            );
+                        }
+                        BenchLineEvent::ZoneStats { mut zone } => {
+                            zone.index = p.completed_zones.len() + 1;
+                            if let Some(existing) = p.completed_zones.iter_mut().find(|z| z.name == zone.name) {
+                                zone.index = existing.index;
+                                *existing = zone.clone();
+                            } else {
+                                p.completed_zones.push(zone.clone());
+                            }
+                            p.current_zone_index = p.completed_zones.len();
+                            p.current_zone_name = zone.name.clone();
+                            p.message = format!(
+                                "Completed {}/{}: {} ({:.2} FPS)",
+                                p.completed_zones.len(),
+                                p.total_zones.max(p.completed_zones.len()),
+                                zone.name,
+                                zone.avg_fps
+                            );
+                        }
+                        BenchLineEvent::Finished { route } => {
+                            p.route_name = route;
+                            p.message = "Finalizing benchmark report…".to_owned();
+                        }
+                        BenchLineEvent::ReportWritten { path } => {
+                            p.report_path = Some(path);
+                            p.message = "Benchmark report saved.".to_owned();
+                        }
+                    }
+                    p.clone()
+                };
+                let _ = app.emit(EVENT_BENCH_PROGRESS, &snapshot);
             }
             let _ = app.emit(
                 EVENT_LOG,
@@ -1260,6 +1422,7 @@ fn wait_for_session_end(
     mut child: Child,
     runner: GameRunner,
     app: AppHandle,
+    mode: LaunchMode,
     resolved: ResolvedPaths,
     launcher_data_dir: PathBuf,
     play_log_path: PathBuf,
@@ -1332,6 +1495,34 @@ fn wait_for_session_end(
         )
         .ok()
     };
+
+    if mode == LaunchMode::Benchmark {
+        let cancelled = runner.bench_cancel_requested.swap(false, Ordering::Relaxed);
+        let final_bench = {
+            let mut p = runner.bench_progress.lock().unwrap();
+            p.running = false;
+            p.elapsed_ms = started_instant.elapsed().as_millis() as u64;
+            if cancelled {
+                p.status = BenchRunStatus::Cancelled;
+                p.message = "Benchmark cancelled.".to_owned();
+            } else if wait_err.is_none() && (exit_code == Some(0) || p.report_path.is_some()) {
+                p.status = BenchRunStatus::Done;
+                if p.message.is_empty() || p.message.starts_with("Starting") || p.message.starts_with("Zone") {
+                    p.message = "Benchmark completed.".to_owned();
+                }
+            } else {
+                p.status = BenchRunStatus::Error;
+                p.message = wait_err.clone().unwrap_or_else(|| {
+                    format!(
+                        "Benchmark exited before writing a report (code {:?}).",
+                        exit_code
+                    )
+                });
+            }
+            p.clone()
+        };
+        let _ = app.emit(EVENT_BENCH_PROGRESS, &final_bench);
+    }
 
     let _ = app.emit(EVENT_STATUS, runner.status());
     let _ = app.emit(

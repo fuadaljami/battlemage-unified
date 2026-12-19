@@ -132,6 +132,7 @@ pub enum OpenFolderKind {
     Saves,
     Xess,
     Fsr,
+    DittoSr,
     Dlss,
 }
 
@@ -1339,6 +1340,9 @@ pub fn open_folder(
         OpenFolderKind::Fsr => exe_dir
             .map(|d| d.join("fsr"))
             .ok_or_else(|| "larp.exe path is not configured.".to_owned())?,
+        OpenFolderKind::DittoSr => exe_dir
+            .map(|d| d.join("dittosr"))
+            .ok_or_else(|| "larp.exe path is not configured.".to_owned())?,
         OpenFolderKind::Dlss => exe_dir
             .map(|d| d.join("dlss"))
             .ok_or_else(|| "larp.exe path is not configured.".to_owned())?,
@@ -1350,6 +1354,7 @@ pub fn open_folder(
             | OpenFolderKind::Snapshots
             | OpenFolderKind::Xess
             | OpenFolderKind::Fsr
+            | OpenFolderKind::DittoSr
             | OpenFolderKind::Dlss
     ) && !target.exists()
     {

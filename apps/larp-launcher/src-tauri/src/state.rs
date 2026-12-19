@@ -132,6 +132,9 @@ pub struct LauncherState {
     pub launch: LaunchPrefs,
     pub active_profile: String,
     pub telemetry: SessionTelemetry,
+    pub first_run_completed: bool,
+    pub setup_checklist_dismissed: bool,
+    pub custom_hero_banner_path: Option<String>,
 }
 
 impl Default for LauncherState {
@@ -143,6 +146,9 @@ impl Default for LauncherState {
             launch: LaunchPrefs::default(),
             active_profile: "default".to_owned(),
             telemetry: SessionTelemetry::default(),
+            first_run_completed: false,
+            setup_checklist_dismissed: false,
+            custom_hero_banner_path: None,
         }
     }
 }
@@ -313,10 +319,18 @@ mod tests {
         st.ui.font = "geist".to_owned();
         st.ui.ui_scale = 1.65;
         st.telemetry.launches = 3;
+        st.first_run_completed = true;
+        st.setup_checklist_dismissed = false;
+        st.custom_hero_banner_path = Some(r"D:\Wallpapers\custom.png".to_owned());
         save_state(&dir, &st).expect("save succeeds");
         let (loaded, notice) = load_state(&dir);
         assert!(notice.is_none());
         assert_eq!(loaded, st);
+        assert!(loaded.first_run_completed);
+        assert_eq!(
+            loaded.custom_hero_banner_path.as_deref(),
+            Some(r"D:\Wallpapers\custom.png")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
