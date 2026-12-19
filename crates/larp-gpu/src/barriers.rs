@@ -1651,6 +1651,60 @@ impl Wait {
     }
 }
 
+/// Tracks whether a title list recorded nothing between the `Wait::CopyAfter`
+/// of one card copy and the next card copy (`crate::list::copy_owned`), so the
+/// redundant `Wait::CopyBefore` can be omitted. Keyed on `(host_list_id, this,
+/// touch_count)` so `LARP_LIST_CUT=192` safely breaks runs whenever the host
+/// list changes. Adapted from `Ritchietos/larc-linux` `78217f56`.
+pub(crate) mod copymerge {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const SLOTS: usize = 256;
+
+    #[repr(align(64))]
+    struct Count(AtomicU64);
+
+    static COUNTS: [Count; SLOTS] = [const { Count(AtomicU64::new(0)) }; SLOTS];
+    static MARKS: [std::sync::Mutex<(u64, usize, u64)>; SLOTS] =
+        [const { std::sync::Mutex::new((0, 0, 0)) }; SLOTS];
+
+    #[inline]
+    fn slot(this: usize) -> usize {
+        let a = this >> 6;
+        (a ^ (a >> 8) ^ (a >> 16)) % SLOTS
+    }
+
+    #[inline]
+    pub(crate) fn touched(this: usize) {
+        if this != 0 {
+            COUNTS[slot(this)].0.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn after(this: usize, id: u64) {
+        if id == 0 || this == 0 {
+            return;
+        }
+        let s = slot(this);
+        let count = COUNTS[s].0.load(Relaxed);
+        *MARKS[s].lock().unwrap_or_else(|e| e.into_inner()) = (id, this, count);
+    }
+
+    pub(crate) fn right_after(this: usize, id: u64) -> bool {
+        if id == 0 || this == 0 {
+            return false;
+        }
+        let s = slot(this);
+        let count = COUNTS[s].0.load(Relaxed);
+        let mut mark = MARKS[s].lock().unwrap_or_else(|e| e.into_inner());
+        let right = mark.0 == id && mark.1 == this && mark.2.wrapping_add(1) == count;
+        if right {
+            *mark = (0, 0, 0);
+        }
+        right
+    }
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
@@ -4548,5 +4602,39 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
             sub[0]..sub[0].saturating_add(sub[1]).min(mips),
             sub[2]..sub[2].saturating_add(sub[3].max(1)).min(slices),
         )
+    }
+}
+
+#[cfg(test)]
+mod copymerge_tests {
+    use super::copymerge;
+
+    #[test]
+    fn merges_only_back_to_back_copies_on_same_host_list() {
+        let this = 0xfeed_0000usize;
+        let id = 42u64;
+        assert!(!copymerge::right_after(0, id));
+        assert!(!copymerge::right_after(this, 0));
+
+        // First copy records CopyAfter; next copy touches once and merges.
+        copymerge::touched(this);
+        copymerge::after(this, id);
+        copymerge::touched(this);
+        assert!(copymerge::right_after(this, id));
+        // Consumed once.
+        assert!(!copymerge::right_after(this, id));
+
+        // Intervening work/state touch breaks the run.
+        copymerge::touched(this);
+        copymerge::after(this, id);
+        copymerge::touched(this);
+        copymerge::touched(this);
+        assert!(!copymerge::right_after(this, id));
+
+        // List cut (`id` changes) breaks the run.
+        copymerge::touched(this);
+        copymerge::after(this, id);
+        copymerge::touched(this);
+        assert!(!copymerge::right_after(this, id + 1));
     }
 }

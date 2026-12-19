@@ -45,6 +45,12 @@ pub(crate) fn pair(written: u32, read: u32) -> bool {
     CASTS.contains(&(written, read))
 }
 
+/// Whether the pair table casts any texture to `read` at all: `cast_at` checks
+/// this before taking `TARGETS_AT`.
+pub(crate) fn casts_to(read: u32) -> bool {
+    CASTS.iter().any(|c| c.1 == read)
+}
+
 /// The formats outside its family a host texture of `format` (the host's),
 /// with resource `flags` and `samples`, is made castable to: those the pair
 /// table pairs with its format, for a texture shaders write (unordered
@@ -191,4 +197,18 @@ pub(crate) fn report(frames: f64) {
         at(N::SameFamilyOther),
         at(N::TitleLists),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn casts_to_matches_cast_table_targets() {
+        for &(_, read) in &CASTS {
+            assert!(casts_to(read), "missing target format {read}");
+        }
+        assert!(!casts_to(0));
+        assert!(!casts_to(u32::MAX));
+    }
 }

@@ -82,11 +82,25 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     let _zone = larp_tracy::zone!("write watch: ask ahead");
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|r| r.0 < r.1)
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
+    SCRATCH_PIECES.with(|cell| {
+        let mut pieces = std::mem::take(&mut *cell.borrow_mut());
+        ask_ahead_with(&mut pieces, ranges);
+        *cell.borrow_mut() = pieces;
+    });
+}
+
+thread_local! {
+    static SCRATCH_PIECES: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn ask_ahead_with(pieces: &mut Vec<(usize, usize)>, ranges: &[(usize, usize)]) {
+    pieces.clear();
+    pieces.extend(
+        ranges
+            .iter()
+            .filter(|r| r.0 < r.1)
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))),
+    );
     // Known views would fail the asking of every run they are in: left to
     // `writes`, which guards them.
     {
@@ -428,11 +442,11 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
-/// written since tracking began: `(page number, asking)` in page order, and
-/// this asking's number, which is higher than any in the list but those the
-/// kernel just reported. `None` if the memory is neither write-watched nor
-/// view memory, which is guarded.
-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// written since tracking began: `(page number, asking)` in page order
+/// written into `out` (cleared first), and this asking's number, which is
+/// higher than any in the list but those the kernel just reported. `None` if
+/// the memory is neither write-watched nor view memory, which is guarded.
+pub(crate) fn writes_into(out: &mut Vec<(usize, u64)>, start: usize, end: usize) -> Option<u64> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -442,26 +456,18 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            out.clear();
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+            return Some(j.ahead_asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+        out.clear();
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        return Some(j.ahead_asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -525,13 +531,32 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.clear();
+    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    Some(now)
+}
+
+/// [`writes_into`] with a `Vec` of its own, for callers that keep it.
+pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    writes_into(&mut out, start, end).map(|now| (now, out))
+}
+
+thread_local! {
+    static WRITTEN: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`writes_into`] of `[start, end)` handed to `f` as `(now, written)` without
+/// allocating a `Vec` when this thread's buffer is free. A nested call gets a
+/// `Vec` of its own, so calling `with_writes` inside `f` is safe.
+pub(crate) fn with_writes<R>(start: usize, end: usize, f: impl FnOnce(u64, &[(usize, u64)]) -> R) -> Option<R> {
+    WRITTEN.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut out) => writes_into(&mut out, start, end).map(|now| f(now, &out)),
+        Err(_) => {
+            let mut out = Vec::new();
+            writes_into(&mut out, start, end).map(|now| f(now, &out))
+        }
+    })
 }
 
 /// Guarded blocks of view memory.

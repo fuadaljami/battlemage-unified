@@ -293,6 +293,7 @@ pub(crate) const W_OTHER: u8 = 32;
 #[inline(always)]
 fn note_work(this: This, kind: u8) {
     if !this.is_null() {
+        crate::barriers::copymerge::touched(this as usize);
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }
             .work
@@ -343,6 +344,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// own `W_` kind): the list's work bits are not modified here.
 #[inline]
 fn state_only(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    crate::barriers::copymerge::touched(this as usize);
     let _ = with_state_raw(this, true, f);
 }
 
@@ -1978,7 +1980,7 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 /// recording (its first use uploads them; `tex_cmd_copy`'s staging buffer
 /// is released right after the copy is recorded). False otherwise: the copy
 /// is done in title memory at submission, as before.
-fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
+fn copy_owned(this: This, list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
     let n = len as usize;
     // A buffer object of the class as the destination leaves it first: the
     // copy then finds its mirrored copy.
@@ -2031,7 +2033,9 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    if !crate::barriers::copymerge::right_after(this as usize, list.id()) {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -2057,6 +2061,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    crate::barriers::copymerge::after(this as usize, list.id());
     true
 }
 
@@ -2079,7 +2084,7 @@ extern "system" fn copy_buffer_region(
     {
         list.leave_mesh();
         if !crate::rt::size_copied(list, to as usize, from as usize, len)
-            && !copy_owned(list, to as u64, from as u64, len)
+            && !copy_owned(this, list, to as u64, from as u64, len)
         {
             list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
         }
@@ -2260,7 +2265,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
-        ) && !copy_owned(list, to as u64, from as u64, a.min(b))
+        ) && !copy_owned(this, list, to as u64, from as u64, a.min(b))
         {
             list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
         }
@@ -2375,7 +2380,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
-        ) && !copy_owned(list, to as u64, from as u64, a.min(b))
+        ) && !copy_owned(this, list, to as u64, from as u64, a.min(b))
         {
             list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
         }
@@ -3301,7 +3306,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         list.leave_mesh();
-        if !copy_owned(list, dst, src, len) {
+        if !copy_owned(this, list, dst, src, len) {
             let len = len as usize;
             list.defer(move || {
                 if crate::texture::committed(src as *const u8, len)

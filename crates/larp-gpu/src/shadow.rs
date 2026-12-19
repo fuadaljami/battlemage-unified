@@ -2985,13 +2985,13 @@ impl Shadow {
             while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
                 k += 1;
             }
-            let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
+            let group = &pieces[i..k];
             i = k;
             let (first, last) = (group[0].0, group[group.len() - 1].1);
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes(first, last) {
+                if let Some(copied) = crate::watch::with_writes(first, last, |now, written| {
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3000,7 +3000,7 @@ impl Shadow {
                         crate::regions::asked(first, us);
                         crate::askwhy::asked(first, last, us);
                     }
-                    let copied = self.copy_stale_pieces(&group, span, now, &written);
+                    let copied = self.copy_stale_pieces(group, span, now, written);
                     #[cfg(feature = "diagnostics")]
                     {
                         use crate::copystat::{C, add};
@@ -3008,13 +3008,15 @@ impl Shadow {
                         add(C::Checked, asked as u64);
                         add(C::Unchanged, asked.saturating_sub(copied) as u64);
                     }
+                    copied
+                }) {
                     bytes += copied;
                     continue;
                 }
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
-            bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
+            bytes += group.iter().map(|&(a, b, _)| self.update_free(a, b)).sum::<usize>();
         }
         bytes
     }
@@ -3024,7 +3026,7 @@ impl Shadow {
     /// them before any page is noted, so a page two pieces share is copied
     /// in both; a page is noted copied at `now` if `span` holds all of it
     /// that is in the copy.
-    fn copy_stale_pieces(&self, pieces: &[(usize, usize)], span: (usize, usize), now: u64, written: &[(usize, u64)]) -> usize {
+    fn copy_stale_pieces(&self, pieces: &[(usize, usize, (usize, usize))], span: (usize, usize), now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let first = pieces[0].0 / PAGE;
@@ -3052,7 +3054,7 @@ impl Shadow {
             }
         }
         let mut bytes = 0;
-        for &(a, b) in pieces {
+        for &(a, b, _) in pieces {
             let mut run: Option<usize> = None;
             let (lo, hi) = (a / PAGE, (b - 1) / PAGE);
             for page in lo..=hi + 1 {
@@ -3079,7 +3081,7 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(from, to) {
+            if let Some(copied) = crate::watch::with_writes(from, to, |now, written| {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3088,13 +3090,15 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = self.copy_stale(from, to, now, written);
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                 }
+                copied
+            }) {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);

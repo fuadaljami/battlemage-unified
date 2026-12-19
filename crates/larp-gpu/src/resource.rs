@@ -1332,6 +1332,12 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only when the
     /// title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Raw pointers of the `Arc`s inside `made` for lock-free [`hosted_fast`].
+    /// On publish, `made_twin` is stored BEFORE `made_texture` (`Release`) so
+    /// an `Acquire` load observing non-null `made_texture` always sees the
+    /// matching `made_twin`. On drop, `made_texture` is cleared first.
+    made_texture: std::sync::atomic::AtomicPtr<HostTexture>,
+    made_twin: std::sync::atomic::AtomicPtr<Twin>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1574,6 +1580,9 @@ pub(crate) fn cast_at(
     desc: &[u32; 14],
     format: u32,
 ) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+    if !crate::formatviews::casts_to(format) {
+        return None;
+    }
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
@@ -1668,7 +1677,26 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && r.host.made_texture.load(std::sync::atomic::Ordering::Acquire).is_null()
+}
+
+/// Lock-free lookup of a texture's already-created host copy (and twin),
+/// avoiding the `made` mutex and `Arc` clones on per-use lookups.
+#[inline]
+fn hosted_fast<'a>(this: This) -> Option<(&'a HostTexture, Option<&'a Twin>)> {
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let texture = r.host.made_texture.load(std::sync::atomic::Ordering::Acquire);
+    if texture.is_null() {
+        return None;
+    }
+    let twin = r.host.made_twin.load(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: `made_twin` is published before `made_texture` with `Release`
+    // and both `Arc` allocations remain live inside `made` until `Drop`
+    // clears `made_texture` first.
+    Some((unsafe { &*texture }, (!twin.is_null()).then(|| unsafe { &*twin })))
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1746,7 +1774,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
             crate::texevents::object_made(this, &host);
         }
+        let texture_ptr = std::sync::Arc::as_ptr(&host).cast_mut();
+        let twin_ptr = twin
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |t| std::sync::Arc::as_ptr(t).cast_mut());
         *made = Some((host, twin));
+        // Store `made_twin` BEFORE `made_texture` with `Release` so any reader
+        // seeing non-null `made_texture` (`Acquire`) also observes `made_twin`.
+        r.host.made_twin.store(twin_ptr, std::sync::atomic::Ordering::Release);
+        r.host.made_texture.store(texture_ptr, std::sync::atomic::Ordering::Release);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2347,6 +2383,9 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
+    if let Some((host, _)) = hosted_fast(this) {
+        return Some(&host.texture);
+    }
     let (host, _) = hosted(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that).
@@ -2729,6 +2768,8 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            made_texture: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            made_twin: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -2775,6 +2816,9 @@ impl Drop for Resource {
                 }
             }
         }
+        // Clear `made_texture` before `made_twin` and before taking `made`.
+        self.host.made_texture.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+        self.host.made_twin.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
         let made = self
             .host
             .made
@@ -4487,6 +4531,51 @@ mod resource_desc1_tests {
                 E_NOTIMPL
             );
             assert!(placed_out.is_null());
+        }
+    }
+
+    #[test]
+    fn hosted_fast_publishes_twin_before_texture_and_clears_texture_first() {
+        use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+        let made_texture = AtomicPtr::<u32>::new(std::ptr::null_mut());
+        let made_twin = AtomicPtr::<u32>::new(std::ptr::null_mut());
+        let tex_val = Box::new(0x1111u32);
+        let twin_val = Box::new(0x2222u32);
+        let tex_ptr = Box::into_raw(tex_val);
+        let twin_ptr = Box::into_raw(twin_val);
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    let t = made_texture.load(Ordering::Acquire);
+                    if !t.is_null() {
+                        let w = made_twin.load(Ordering::Acquire);
+                        assert!(!w.is_null(), "saw non-null made_texture with null made_twin");
+                    }
+                }
+            });
+            // Match `hosted()` publish order: twin BEFORE texture with Release.
+            made_twin.store(twin_ptr, Ordering::Release);
+            made_texture.store(tex_ptr, Ordering::Release);
+            std::thread::yield_now();
+            done.store(true, Ordering::Release);
+            reader.join().unwrap();
+        });
+
+        // Match `Drop` clear order: texture first, then twin.
+        made_texture.store(std::ptr::null_mut(), Ordering::Release);
+        made_twin.store(std::ptr::null_mut(), Ordering::Release);
+        assert!(made_texture.load(Ordering::Acquire).is_null());
+        assert!(made_twin.load(Ordering::Acquire).is_null());
+        // Verify source invariant in `hosted()` directly so ordering cannot silently regress.
+        let src = include_str!("resource.rs");
+        let twin_store = src.find("r.host.made_twin.store(twin_ptr, std::sync::atomic::Ordering::Release)").unwrap();
+        let tex_store = src.find("r.host.made_texture.store(texture_ptr, std::sync::atomic::Ordering::Release)").unwrap();
+        assert!(twin_store < tex_store, "made_twin must be stored before made_texture");
+        unsafe {
+            drop(Box::from_raw(tex_ptr));
+            drop(Box::from_raw(twin_ptr));
         }
     }
 }

@@ -240,11 +240,20 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     let mut weight = 0u64;
     let mut prefix = Prefix::default();
     let mut tries = 0;
+    let mut taken = 0;
     for j in 1..n {
         weight += sums[j - 1].weight;
-        prefix.take(&sums[j - 1]);
-        if t >= targets.len() || weight < targets[t] {
+        if t >= targets.len() {
+            break;
+        }
+        if weight < targets[t] {
             continue;
+        }
+        // Only update the prefix when a cut is actually tried: past the last target
+        // no cut is tried again, avoiding wasted sorts and allocations.
+        while taken < j {
+            prefix.take(&sums[taken]);
+            taken += 1;
         }
         if is_cut_safe(&prefix, &sums[j..]) {
             bounds.push(j);

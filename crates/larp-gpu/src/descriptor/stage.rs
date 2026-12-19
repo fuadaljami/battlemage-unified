@@ -589,6 +589,25 @@ impl Drop for Live {
 
 /// Changes of the host copies buffer views find by address: a count, and
 /// the last [`LOG`] of them as (count after it, start, end).
+/// Changes kept for the heap buffer views pass so bursts between passes do not
+/// overflow into full heap scans (`1 << 18` entries, ~6 MB when full).
+const PASS_LOG: usize = 1 << 18;
+static PASS_CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+
+fn log_push(log: &mut VecDeque<(u64, u64, u64)>, most: usize, change: (u64, u64, u64)) {
+    if log.len() >= most {
+        log.pop_front();
+    }
+    log.push_back(change);
+}
+
+fn log_in(log: &VecDeque<(u64, u64, u64)>, after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+    if log.front().is_none_or(|c| c.0 > after + 1) {
+        return None;
+    }
+    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+}
+
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
@@ -607,10 +626,12 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        log_push(&mut log, LOG, (seq, start, end));
+        log_push(
+            &mut PASS_CHANGES.lock().unwrap_or_else(|e| e.into_inner()),
+            PASS_LOG,
+            (seq, start, end),
+        );
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -716,15 +737,21 @@ pub(crate) fn seq() -> u64 {
 /// if the log no longer has them all. With `upto` a count read before a
 /// copy was found ([`seq`]), the changes that copy does not show are those
 /// of later counts.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
-        return None;
+    log_in(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), after, upto)
+}
+
+/// [`changes_in`] for the heap buffer views pass, backed by the wider
+/// [`PASS_CHANGES`] ring so bursts avoid full heap scans.
+pub(crate) fn pass_changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+    if upto <= after {
+        return Some(Vec::new());
     }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    log_in(&PASS_CHANGES.lock().unwrap_or_else(|e| e.into_inner()), after, upto)
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -2960,5 +2987,22 @@ mod tests {
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
         );
+    }
+
+    #[test]
+    fn pass_ring_retains_burst_after_short_log_overflows() {
+        use super::{PASS_LOG, log_in, log_push};
+        use std::collections::VecDeque;
+        let mut short = VecDeque::new();
+        let mut wide = VecDeque::new();
+        for seq in 1..=8192u64 {
+            let entry = (seq, seq * 16, seq * 16 + 16);
+            log_push(&mut short, 4096, entry);
+            log_push(&mut wide, PASS_LOG, entry);
+        }
+        assert!(log_in(&short, 0, 8192).is_none());
+        let got = log_in(&wide, 0, 8192).expect("wide ring must retain 8192 entries");
+        assert_eq!(got.len(), 8192);
+        assert_eq!(log_in(&wide, 4096, 8192), log_in(&short, 4096, 8192));
     }
 }
