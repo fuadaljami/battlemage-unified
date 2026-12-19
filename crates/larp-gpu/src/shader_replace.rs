@@ -170,6 +170,9 @@ struct File {
     /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
     /// 2M-slot heap.
     intel: Option<Box<File>>,
+    /// True when the program exists only under `intel/` (no portable root DXIL):
+    /// [`host_build`] returns `None` on non-Intel hosts so they keep the translation.
+    intel_only: bool,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -290,7 +293,7 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage)).map(|file| host_build(file, committed_guard()))
+    files().get(&(hash, stage)).and_then(|file| host_build(file, committed_guard()))
 }
 
 /// Whether this host takes the replacements' builds with the ray queries' `Committed*`
@@ -303,12 +306,15 @@ fn committed_guard() -> bool {
 
 /// The build of replacement `file` for this host: its `intel/` build where `guard`
 /// ([`committed_guard`]) and the folder has one (the programs that read a committed hit),
-/// the file itself on every other host and for every other program.
-fn host_build(file: &File, guard: bool) -> &File {
-    match file.intel.as_deref() {
+/// `None` for an Intel-only build on any other host, or the file itself otherwise.
+fn host_build(file: &File, guard: bool) -> Option<&File> {
+    if file.intel_only {
+        return guard.then_some(file);
+    }
+    Some(match file.intel.as_deref() {
         Some(intel) if guard => intel,
         _ => file,
-    }
+    })
 }
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
@@ -548,7 +554,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants(dir, &mut files, &native, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -598,7 +604,15 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+/// Standalone files found solely under `intel/` load as `intel_only` so non-Intel
+/// hosts keep the translated shader while Intel hosts pick up their `intel/` build
+/// (and `intel/heap-2097152/` wide build).
+fn attach_variants(
+    dir: &Path,
+    files: &mut HashMap<(String, &'static str), File>,
+    native: &std::collections::HashSet<&str>,
+    refused: &mut u64,
+) {
     for file in files.values_mut() {
         let fname = file
             .path
@@ -621,6 +635,41 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                 load_variant(&dir.join("intel").join("heap-2097152").join(&fname), file, "Intel wide", refused)
                     .map(Box::new);
             file.intel = Some(Box::new(intel));
+        }
+    }
+    let intel_dir = dir.join("intel");
+    if let Ok(entries) = std::fs::read_dir(&intel_dir) {
+        let mut intel_paths: Vec<PathBuf> =
+            entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        intel_paths.sort();
+        for path in intel_paths {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name.split_once('.').is_some_and(|(hash, _)| native.contains(hash)) {
+                continue;
+            }
+            let Some((hash, stage, _)) = key(name, ".dxil") else {
+                continue;
+            };
+            if files.contains_key(&(hash.clone(), stage)) {
+                continue;
+            }
+            match load(&path) {
+                Ok((key, mut file)) => {
+                    file.intel_only = true;
+                    file.wide = load_variant(
+                        &intel_dir.join("heap-2097152").join(name),
+                        &file,
+                        "Intel wide",
+                        refused,
+                    )
+                    .map(Box::new);
+                    files.insert(key, file);
+                }
+                Err(why) => {
+                    *refused += 1;
+                    tracing::warn!(file = %path.display(), "Intel-only shader replacement refused: {why}; the translation is used");
+                }
+            }
         }
     }
 }
@@ -836,6 +885,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         intel: None,
+        intel_only: false,
     };
     Ok(((hash, stage), file))
 }
@@ -2251,6 +2301,253 @@ mod shadow_ray_tile_sync_tests {
         eprintln!(
             "live_b580_debug_layer_07c93bfb_compute_pso: adapter={adapter_name} variants={} stored_msgs={count} issues={}",
             variants.len(),
+            issues.len()
+        );
+        assert!(
+            issues.is_empty(),
+            "D3D12 Debug Layer reported {} errors/warnings on {adapter_name}:\n{}",
+            issues.len(),
+            issues.join("\n")
+        );
+    }
+
+    #[test]
+    fn intel_only_replacement_is_hidden_on_non_intel_hosts() {
+        let intel = super::File {
+            path: std::path::PathBuf::from("intel/915ed81ea580a276.compute.dxil"),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            intel: None,
+            intel_only: true,
+        };
+        assert!(super::host_build(&intel, false).is_none());
+        assert!(super::host_build(&intel, true).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_b580_debug_layer_c4c_compute_psos() {
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.expect("DXGI factory");
+        let mut intel_adapter = None;
+        let mut adapter_name = String::new();
+        for i in 0.. {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if desc.VendorId == 0x8086 {
+                let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                adapter_name = String::from_utf16_lossy(&desc.Description[..end]);
+                intel_adapter = Some(adapter);
+                break;
+            }
+        }
+        let Some(adapter) = intel_adapter else {
+            eprintln!("SKIP live_b580_debug_layer_c4c_compute_psos: no Intel adapter found");
+            return;
+        };
+
+        let mut debug: Option<ID3D12Debug> = None;
+        unsafe { D3D12GetDebugInterface(&mut debug) }.expect("D3D12 Debug Layer");
+        unsafe { debug.as_ref().unwrap().EnableDebugLayer() };
+
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice on Intel adapter");
+        let device = device.expect("device");
+        let info_queue: ID3D12InfoQueue = device.cast().expect("ID3D12InfoQueue");
+        unsafe { info_queue.ClearStoredMessages() };
+
+        let srv = |register: u32, space: u32| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: register,
+                    RegisterSpace: space,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 8,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            srv(252, 1),
+            srv(253, 1),
+        ];
+        let sampler = |reg: u32, compare: bool| D3D12_STATIC_SAMPLER_DESC {
+            Filter: if compare {
+                D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR
+            } else {
+                D3D12_FILTER_MIN_MAG_MIP_LINEAR
+            },
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: if compare {
+                D3D12_COMPARISON_FUNC_LESS_EQUAL
+            } else {
+                D3D12_COMPARISON_FUNC_ALWAYS
+            },
+            MaxLOD: f32::MAX,
+            ShaderRegister: reg,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let make_rs = |samplers: &[D3D12_STATIC_SAMPLER_DESC]| -> ID3D12RootSignature {
+            let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumParameters: params.len() as u32,
+                        pParameters: params.as_ptr(),
+                        NumStaticSamplers: samplers.len() as u32,
+                        pStaticSamplers: samplers.as_ptr(),
+                        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                    },
+                },
+            };
+            let mut blob: Option<ID3DBlob> = None;
+            let mut err: Option<ID3DBlob> = None;
+            if let Err(e) = unsafe { D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, Some(&mut err)) } {
+                let msg = err
+                    .map(|b| unsafe {
+                        String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast(), b.GetBufferSize())).into_owned()
+                    })
+                    .unwrap_or_default();
+                panic!("root signature serialize failed: {e}: {msg}");
+            }
+            let blob = blob.expect("rs blob");
+            let rs_bytes = unsafe {
+                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+            };
+            unsafe { device.CreateRootSignature(0, rs_bytes) }.expect("CreateRootSignature")
+        };
+
+        let rs_classified = make_rs(&[
+            sampler(0, false), sampler(1, false), sampler(2, false), sampler(3, false),
+            sampler(4, false), sampler(5, false), sampler(6, false), sampler(7, true),
+        ]);
+        let rs_secondary = make_rs(&[
+            sampler(0, false), sampler(1, false), sampler(2, false), sampler(3, false),
+            sampler(4, false), sampler(5, false), sampler(6, true),
+        ]);
+        let rs_191 = make_rs(&[
+            sampler(0, false), sampler(1, false), sampler(2, false), sampler(3, true),
+            sampler(4, false),
+        ]);
+
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("shader-replace");
+        let cases: [(&str, &ID3D12RootSignature); 14] = [
+            ("intel/915ed81ea580a276.compute.dxil", &rs_classified),
+            ("intel/heap-2097152/915ed81ea580a276.compute.dxil", &rs_classified),
+            ("intel/87df99711607dd60.compute.dxil", &rs_classified),
+            ("intel/heap-2097152/87df99711607dd60.compute.dxil", &rs_classified),
+            ("intel/8a7b68076089f7a8.compute.dxil", &rs_secondary),
+            ("intel/heap-2097152/8a7b68076089f7a8.compute.dxil", &rs_secondary),
+            ("intel/bc6ca78d5425c179.compute.dxil", &rs_secondary),
+            ("intel/heap-2097152/bc6ca78d5425c179.compute.dxil", &rs_secondary),
+            ("191ecaed66eea3b1.compute.dxil", &rs_191),
+            ("heap-2097152/191ecaed66eea3b1.compute.dxil", &rs_191),
+            ("nvidia-od/191ecaed66eea3b1.compute.dxil", &rs_191),
+            ("nvidia-od/heap-2097152/191ecaed66eea3b1.compute.dxil", &rs_191),
+            ("intel/191ecaed66eea3b1.compute.dxil", &rs_191),
+            ("intel/heap-2097152/191ecaed66eea3b1.compute.dxil", &rs_191),
+        ];
+        for (rel, rs) in cases {
+            let path = base.join(rel);
+            let dxil = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(rs) },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: dxil.as_ptr().cast(),
+                    BytecodeLength: dxil.len(),
+                },
+                ..Default::default()
+            };
+            let created: windows::core::Result<ID3D12PipelineState> =
+                unsafe { device.CreateComputePipelineState(&pso_desc) };
+            if let Err(e) = created {
+                let count = unsafe { info_queue.GetNumStoredMessagesAllowedByRetrievalFilter() };
+                let mut msgs = Vec::new();
+                for i in 0..count {
+                    let mut len = 0usize;
+                    if unsafe { info_queue.GetMessage(i, None, &mut len) }.is_err() || len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; len];
+                    let msg_ptr = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if unsafe { info_queue.GetMessage(i, Some(msg_ptr), &mut len) }.is_err() {
+                        continue;
+                    }
+                    let msg = unsafe { &*msg_ptr };
+                    let text = unsafe {
+                        let bytes = std::slice::from_raw_parts(msg.pDescription.cast::<u8>(), msg.DescriptionByteLength);
+                        String::from_utf8_lossy(bytes.split(|&b| b == 0).next().unwrap_or(bytes)).into_owned()
+                    };
+                    msgs.push(format!("[sev={} id={}] {text}", msg.Severity.0, msg.ID.0));
+                }
+                panic!("CreateComputePipelineState({rel}) on {adapter_name}: {e}\n{}", msgs.join("\n"));
+            }
+        }
+
+        let count = unsafe { info_queue.GetNumStoredMessagesAllowedByRetrievalFilter() };
+        let mut issues = Vec::new();
+        for i in 0..count {
+            let mut len = 0usize;
+            if unsafe { info_queue.GetMessage(i, None, &mut len) }.is_err() || len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; len];
+            let msg_ptr = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            if unsafe { info_queue.GetMessage(i, Some(msg_ptr), &mut len) }.is_err() {
+                continue;
+            }
+            let msg = unsafe { &*msg_ptr };
+            if matches!(
+                msg.Severity,
+                D3D12_MESSAGE_SEVERITY_CORRUPTION
+                    | D3D12_MESSAGE_SEVERITY_ERROR
+                    | D3D12_MESSAGE_SEVERITY_WARNING
+            ) {
+                let text = unsafe {
+                    let bytes = std::slice::from_raw_parts(msg.pDescription.cast::<u8>(), msg.DescriptionByteLength);
+                    String::from_utf8_lossy(bytes.split(|&b| b == 0).next().unwrap_or(bytes)).into_owned()
+                };
+                issues.push(format!("[sev={} id={}] {text}", msg.Severity.0, msg.ID.0));
+            }
+        }
+        eprintln!(
+            "live_b580_debug_layer_c4c_compute_psos: adapter={adapter_name} variants={} stored_msgs={count} issues={}",
+            cases.len(),
             issues.len()
         );
         assert!(

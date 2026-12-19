@@ -124,8 +124,12 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
             continue;
         }
         println!("cargo:rerun-if-changed={}", path.display());
-        // This private include is tracked only for the three users below.
-        if matches!(kind, "hlsli" | "h") && !path.ends_with("replace/matmul.hlsli") {
+        // These private includes are tracked only for their own users below.
+        if matches!(kind, "hlsli" | "h")
+            && !path.ends_with("replace/matmul.hlsli")
+            && !path.ends_with("replace/gather_classified.hlsli")
+            && !path.ends_with("replace/gather_secondary.hlsli")
+        {
             *newest = (*newest).max(modified(&path));
         }
     }
@@ -141,6 +145,25 @@ fn native_matmul(path: &Path) -> bool {
                 | "7de0f9db96ddd295.compute.hlsl"
         )
     )
+}
+
+/// Private include shared by the Intel-only gather replacements (`ArcVI 2744c809`).
+fn gather_include(path: &Path) -> Option<&'static str> {
+    match path.file_name().and_then(|s| s.to_str()) {
+        Some("915ed81ea580a276.compute.hlsl" | "87df99711607dd60.compute.hlsl") => {
+            Some("gather_classified.hlsli")
+        }
+        Some("8a7b68076089f7a8.compute.hlsl" | "bc6ca78d5425c179.compute.hlsl") => {
+            Some("gather_secondary.hlsli")
+        }
+        _ => None,
+    }
+}
+
+/// Replacements compiled solely into `intel/` (and `intel/heap-2097152/`) so
+/// non-Intel DXIL outputs remain byte-identical and non-Intel hosts keep the translation.
+fn intel_only(path: &Path) -> bool {
+    gather_include(path).is_some()
 }
 
 /// The compiler: a file's path wherever one can be told, so that it is
@@ -320,12 +343,16 @@ fn replacements() {
         let from = if native_matmul(path) {
             let shared = modified(&sources.join("matmul.hlsli")).expect("missing MatMul include");
             from.max(modified(Path::new("build.rs"))).max(Some(shared))
+        } else if let Some(inc) = gather_include(path) {
+            let shared = modified(&sources.join(inc)).expect("missing gather include");
+            from.max(modified(Path::new("build.rs"))).max(Some(shared))
         } else {
             from
         };
-        let uses_layout = source.lines().any(|line| {
-            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
-        });
+        let uses_layout = gather_include(path).is_some()
+            || source.lines().any(|line| {
+                line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+            });
         // Blackwell now uses the compact structured -O3 build. Keep both
         // heap sizes of the sidecar for explicit -Od and oversized packs.
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
@@ -334,26 +361,39 @@ fn replacements() {
         // with it into `intel/`, the builds an Intel card under Windows takes
         // (`larp-gpu` `shader_replace::host_build`). Without the define the source is what
         // it was, and so are the other folders' files.
-        let needs_intel = source.contains(INTEL_DEFINE)
+        let is_intel_only = intel_only(path);
+        let needs_intel = is_intel_only
+            || source.contains(INTEL_DEFINE)
             || source.lines().any(|line| {
                 line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli")
             });
-        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
-        ]
-        .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
-        .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
-        }))
-        .chain(needs_intel.then(|| {
-            (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", Some(INTEL_DEFINE))
-        }))
-        .chain((needs_intel && uses_layout).then(|| {
-            (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", Some(INTEL_DEFINE))
-        }))
-        .collect();
+        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = if is_intel_only {
+            [
+                (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", Some(INTEL_DEFINE)),
+            ]
+            .into_iter()
+            .chain(uses_layout.then(|| {
+                (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", Some(INTEL_DEFINE))
+            }))
+            .collect()
+        } else {
+            [
+                (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
+            ]
+            .into_iter()
+            .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
+            .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
+            .chain((needs_nvidia_od && uses_layout).then(|| {
+                (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
+            }))
+            .chain(needs_intel.then(|| {
+                (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", Some(INTEL_DEFINE))
+            }))
+            .chain((needs_intel && uses_layout).then(|| {
+                (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", Some(INTEL_DEFINE))
+            }))
+            .collect()
+        };
         for (dir, heap_size, opt_flag, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
