@@ -695,6 +695,33 @@ fn with_rect_fallback<T>(
     }
 }
 
+fn should_clear_gs(has_rect_gs: bool, with_gs: bool) -> bool {
+    has_rect_gs && !with_gs
+}
+
+fn with_tri_gs_standin_fallback<T, S>(
+    made: Fallback<T>,
+    has_tri_gs: bool,
+    translate_standin: impl FnOnce() -> Option<S>,
+    mut make_standin: impl FnMut(&S) -> windows::core::Result<T>,
+    passed_over: impl Fn() -> bool,
+    retrying: impl FnOnce(&windows::core::Error),
+) -> Fallback<T> {
+    let e = match made {
+        Fallback::Refused(e) if has_tri_gs => e,
+        other => return other,
+    };
+    let Some(standin) = translate_standin() else {
+        return Fallback::Refused(e);
+    };
+    retrying(&e);
+    match make_standin(&standin) {
+        Ok(pso) => Fallback::Made(pso, false),
+        Err(_) if passed_over() => Fallback::PassedOver,
+        Err(e2) => Fallback::Refused(e2),
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -1178,7 +1205,7 @@ impl HostPipeline {
         let made = with_rect_fallback(
             rect_gs.is_some(),
             |with_gs| {
-                if !with_gs {
+                if should_clear_gs(rect_gs.is_some(), with_gs) {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
                 make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
@@ -1186,6 +1213,30 @@ impl HostPipeline {
             super::blobs::passed_over,
             || {
                 tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
+                host.log_messages();
+            },
+        );
+        let made = with_tri_gs_standin_fallback(
+            made,
+            rect_gs.is_none() && tri_gs.is_some(),
+            || super::translated_with_triangles(stages[1].0, stages[1].2, 2),
+            |standin| {
+                desc.GS = D3D12_SHADER_BYTECODE::default();
+                desc.PS = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: standin.dxil.as_ptr().cast(),
+                    BytecodeLength: standin.dxil.len(),
+                };
+                let standin_name = super::blobs::name(
+                    "graphics barycentrics standin",
+                    &root_blob,
+                    &[dxil(0), &standin.dxil],
+                    &state,
+                );
+                make(&desc, &standin_name)
+            },
+            super::blobs::passed_over,
+            |e| {
+                tracing::warn!(error = %e, ?shaders, "host pipeline: refused with barycentrics geometry stage, retrying with stand-in pixel shader");
                 host.log_messages();
             },
         );
@@ -2173,5 +2224,116 @@ mod host_blend_tests {
             root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, SLOT_SHIFTS),
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
         );
+    }
+
+    #[test]
+    fn tri_gs_is_preserved_when_rect_gs_is_none() {
+        let sentinel = [0x11u8, 0x22, 0x33, 0x44];
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+        desc.GS = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: sentinel.as_ptr().cast(),
+            BytecodeLength: sentinel.len(),
+        };
+        let mut seen = Vec::new();
+        let made = with_rect_fallback(
+            false,
+            |with_gs| {
+                if should_clear_gs(false, with_gs) {
+                    desc.GS = D3D12_SHADER_BYTECODE::default();
+                }
+                seen.push((with_gs, desc.GS.BytecodeLength));
+                Ok(42u32)
+            },
+            || false,
+            || panic!("rect fallback must not retry when rect_gs is None"),
+        );
+        assert!(matches!(made, Fallback::Made(42, false)));
+        assert_eq!(seen, vec![(false, sentinel.len())]);
+    }
+
+    #[test]
+    fn rect_gs_kept_on_primary_and_cleared_on_fallback() {
+        let sentinel = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+        desc.GS = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: sentinel.as_ptr().cast(),
+            BytecodeLength: sentinel.len(),
+        };
+        let mut seen = Vec::new();
+        let mut retries = 0u32;
+        let made = with_rect_fallback(
+            true,
+            |with_gs| {
+                if should_clear_gs(true, with_gs) {
+                    desc.GS = D3D12_SHADER_BYTECODE::default();
+                }
+                seen.push((with_gs, desc.GS.BytecodeLength));
+                if with_gs {
+                    Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070057u32 as i32)))
+                } else {
+                    Ok(7u32)
+                }
+            },
+            || false,
+            || retries += 1,
+        );
+        assert!(matches!(made, Fallback::Made(7, false)));
+        assert_eq!(retries, 1);
+        assert_eq!(seen, vec![(true, sentinel.len()), (false, 0)]);
+    }
+
+    #[test]
+    fn tri_gs_refused_runs_standin_fallback_once_and_passed_over_never_retries() {
+        let err = || windows::core::Error::from_hresult(windows::core::HRESULT(0x80070057u32 as i32));
+        let mut translated = 0u32;
+        let mut made_calls = 0u32;
+        let mut retried = 0u32;
+        let res = with_tri_gs_standin_fallback(
+            Fallback::<u32>::Refused(err()),
+            true,
+            || {
+                translated += 1;
+                Some(b"standin-ps".to_vec())
+            },
+            |ps| {
+                made_calls += 1;
+                assert_eq!(ps.as_slice(), b"standin-ps");
+                Ok(99)
+            },
+            || false,
+            |_| retried += 1,
+        );
+        assert!(matches!(res, Fallback::Made(99, false)));
+        assert_eq!((translated, made_calls, retried), (1, 1, 1));
+
+        let mut translated_po = 0u32;
+        let mut made_po = 0u32;
+        let po = with_tri_gs_standin_fallback(
+            Fallback::<u32>::PassedOver,
+            true,
+            || {
+                translated_po += 1;
+                Some(b"standin-ps".to_vec())
+            },
+            |_| {
+                made_po += 1;
+                Ok(1)
+            },
+            || false,
+            |_| panic!("PassedOver must not retry with stand-in PS"),
+        );
+        assert!(matches!(po, Fallback::PassedOver));
+        assert_eq!((translated_po, made_po), (0, 0));
+
+        // When the stand-in itself is passed over, return PassedOver (not Refused).
+        let po2 = with_tri_gs_standin_fallback(
+            Fallback::<u32>::Refused(err()),
+            true,
+            || Some(b"standin-ps".to_vec()),
+            |_| Err(err()),
+            || true,
+            |_| {},
+        );
+        assert!(matches!(po2, Fallback::PassedOver));
     }
 }
