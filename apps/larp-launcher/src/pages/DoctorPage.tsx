@@ -206,13 +206,29 @@ export default function DoctorPage() {
               })
             }
           >
-            <MonitorDown size={14} /> Save Logs
+            <MonitorDown size={14} /> {uiT("doctor.bundleLogsBtn")}
+          </button>
+          <button
+            type="button"
+            className="l-btn"
+            onClick={() => void copyTesterReport()}
+          >
+            <Copy size={14} /> {uiT("doctor.copyTesterReport")}
           </button>
           <button type="button" className="l-btn l-btn-primary" disabled={busy} onClick={() => void run()}>
-            <RefreshCw size={14} /> Check my PC
+            <RefreshCw size={14} /> Re-run Check
           </button>
         </div>
       </div>
+
+      {!advOpen && diagOut && (
+        <pre
+          className="tnum text-xs p-3 rounded whitespace-pre-wrap break-all overflow-x-auto"
+          style={{ background: "var(--bg-card-2)", border: "1px solid var(--border)", color: "var(--text-muted)" }}
+        >
+          {diagOut}
+        </pre>
+      )}
 
       <div
         className="l-card-2 px-3.5 py-2.5 text-[12px] leading-relaxed"
@@ -340,20 +356,6 @@ export default function DoctorPage() {
         <div className="flex gap-2 flex-wrap">
           <button
             type="button"
-            className="l-btn l-btn-primary"
-            onClick={() => void copyTesterReport()}
-          >
-            <Copy size={14} /> {uiT("doctor.copyTesterReport")}
-          </button>
-          <button
-            type="button"
-            className="l-btn l-btn-primary"
-            onClick={() => void exportTesterBundle()}
-          >
-            <Package size={14} /> {uiT("doctor.exportTesterBundle")}
-          </button>
-          <button
-            type="button"
             className="l-btn"
             disabled={ctx.disabled}
             title={uiT("play.cardTimesOverheadWarn")}
@@ -383,43 +385,26 @@ export default function DoctorPage() {
           </button>
           <button
             type="button"
-            className="l-btn"
-            disabled={ctx.warming || ctx.starting || !ctx.resolved?.presentmonExe}
-            onClick={() =>
-              void diag("PresentMon", async () => {
-                const r = await ipc.startPresentmonCapture();
-                return uiT("doctor.diagPresentmonCapture", { pid: r.pid, csv: r.outputCsv });
-              })
-            }
+            className="l-btn l-btn-primary"
+            onClick={() => void exportTesterBundle()}
           >
-            <Zap size={14} /> {uiT("doctor.presentmonBtn")}
+            <Package size={14} /> {uiT("doctor.exportTesterBundle")}
           </button>
-          <button
-            type="button"
-            className="l-btn"
-            onClick={() =>
-              void diag(uiT("doctor.diagBundleLogsLabel"), async () => {
-                const r = await ipc.runZipLogs();
-                return r.archivePath
-                  ? uiT("doctor.diagZipLogsPath", { path: r.archivePath, code: r.exitCode ?? "?" })
-                  : uiT("doctor.diagZipLogsOut", { code: r.exitCode ?? "?", output: r.output });
-              })
-            }
-          >
-            <MonitorDown size={14} /> {uiT("doctor.bundleLogsBtn")}
-          </button>
-          <button
-            type="button"
-            className="l-btn"
-            onClick={() =>
-              void diag("larp recommend", async () => {
-                const r = await ipc.runLarpRecommend();
-                return `${uiT("doctor.diagExit", { code: r.exitCode ?? "?" })}${r.output ? `: ${r.output.slice(0, 300)}` : ""}`;
-              })
-            }
-          >
-            <Wrench size={14} /> {uiT("doctor.runRecommendBtn")}
-          </button>
+          {Boolean(ctx.resolved?.presentmonExe) && (
+            <button
+              type="button"
+              className="l-btn"
+              disabled={ctx.warming || ctx.starting}
+              onClick={() =>
+                void diag("PresentMon", async () => {
+                  const r = await ipc.startPresentmonCapture();
+                  return uiT("doctor.diagPresentmonCapture", { pid: r.pid, csv: r.outputCsv });
+                })
+              }
+            >
+              <Zap size={14} /> {uiT("doctor.presentmonBtn")}
+            </button>
+          )}
         </div>
         {diagOut && (
           <pre

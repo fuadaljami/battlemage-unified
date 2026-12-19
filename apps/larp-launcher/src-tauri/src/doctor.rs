@@ -1886,16 +1886,28 @@ pub fn create_tester_bundle_zip(
             }
         }
 
-        // 3. play.log & crashes.log (from logs_dir, fallback larp_root), tailed to 10 MiB
+        // 3. play.log (logs_dir, fallback larp_root) & crashes.log (data\<title_id>\ next to
+        //    settings.ini first, then logs_dir, fallback larp_root), tailed to 10 MiB.
         let larp_root = resolved.larp_root.as_deref().map(Path::new);
+        let settings_parent = resolved
+            .settings_ini
+            .as_deref()
+            .and_then(|p| Path::new(p).parent());
         for log_name in ["play.log", "crashes.log"] {
-            let candidate = [
-                Some(logs_dir.join(log_name)),
-                larp_root.map(|r| r.join(log_name)),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|p| p.is_file());
+            let candidates = if log_name == "crashes.log" {
+                [
+                    settings_parent.map(|d| d.join(log_name)),
+                    Some(logs_dir.join(log_name)),
+                    larp_root.map(|r| r.join(log_name)),
+                ]
+            } else {
+                [
+                    Some(logs_dir.join(log_name)),
+                    larp_root.map(|r| r.join(log_name)),
+                    None,
+                ]
+            };
+            let candidate = candidates.into_iter().flatten().find(|p| p.is_file());
             if let Some(p) = candidate {
                 let data = read_file_or_tail(&p, MAX_BUNDLE_LOG_BYTES)?;
                 writer
@@ -2482,5 +2494,45 @@ mod tests {
         let report = build_tester_report(&input);
         assert!(report.contains("- **Launcher:** Battlemage Unified (`v0.5.0`)"));
         assert!(!report.contains("Battlemage Unified v0.3"));
+    }
+
+    #[test]
+    fn tester_bundle_packages_crashes_log_from_title_data_dir_first() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-doctor-bundle-crashes-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let title_dir = base.join("data").join("7952987A");
+        let logs_dir = base.join("logs");
+        fs::create_dir_all(&title_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let settings_ini = title_dir.join("settings.ini");
+        fs::write(&settings_ini, "resolution=1920x1080\n").unwrap();
+        fs::write(title_dir.join("crashes.log"), "crash-from-title-data\n").unwrap();
+        fs::write(logs_dir.join("crashes.log"), "stale-crash-from-logs\n").unwrap();
+        fs::write(logs_dir.join("play.log"), "play-log-content\n").unwrap();
+
+        let resolved = ResolvedPaths {
+            settings_ini: Some(settings_ini.to_string_lossy().into_owned()),
+            logs_dir: Some(logs_dir.to_string_lossy().into_owned()),
+            ..ResolvedPaths::default()
+        };
+
+        let result = create_tester_bundle_zip(&resolved, &logs_dir, "# report\n").unwrap();
+        assert!(result.included_files.iter().any(|f| f == "crashes.log"));
+        assert!(result.included_files.iter().any(|f| f == "play.log"));
+
+        let f = fs::File::open(&result.archive_path).unwrap();
+        let mut archive = zip::ZipArchive::new(f).unwrap();
+        let mut entry = archive.by_name("crashes.log").unwrap();
+        let mut contents = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut contents).unwrap();
+        assert_eq!(contents, "crash-from-title-data\n");
+        drop(entry);
+        drop(archive);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

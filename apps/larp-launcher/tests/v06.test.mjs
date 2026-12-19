@@ -320,3 +320,44 @@ test("v0.6.1 launcher polish invariants hold across UI and backend", () => {
   const i18n = readSrc("lib/i18n.ts");
   assert.ok(i18n.includes('"shell.langLabel": "Language"'));
 });
+
+test("v0.6.1 Part C diagnostics, crashes.log bundle path, and Skip Intro toggle invariants", () => {
+  const srcRoot = path.join(repoRoot, "apps/larp-launcher/src");
+  const tauriRoot = path.join(repoRoot, "apps/larp-launcher/src-tauri/src");
+  const readSrc = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
+  const readRs = (rel) => fs.readFileSync(path.join(tauriRoot, rel), "utf8");
+
+  // 1. doctor.rs looks in settings_ini parent directory first for crashes.log
+  const doctorRs = readRs("doctor.rs");
+  assert.ok(doctorRs.includes('settings_parent = resolved'));
+  assert.ok(doctorRs.includes('if log_name == "crashes.log"'));
+
+  // 2. DoctorPage promoted header buttons + simplified Diagnostic tools card
+  const doctor = readSrc("pages/DoctorPage.tsx");
+  assert.ok(doctor.includes('uiT("doctor.bundleLogsBtn")'));
+  assert.ok(doctor.includes('uiT("doctor.copyTesterReport")'));
+  assert.ok(doctor.includes('Re-run Check'));
+  assert.ok(doctor.includes('{Boolean(ctx.resolved?.presentmonExe) && ('));
+  assert.ok(!doctor.includes('runLarpRecommend'));
+
+  const i18n = readSrc("lib/i18n.ts");
+  assert.ok(i18n.includes('"doctor.bundleLogsBtn": "Save Crash & Log ZIP"'));
+  assert.ok(i18n.includes('"doctor.copyTesterReport": "Copy System Info"'));
+  assert.ok(i18n.includes('"doctor.exportTesterBundle": "Export Full Support ZIP"'));
+  assert.ok(i18n.includes('"doctor.profileRunBtn": "Launch GPU Profiler (CARD_TIMES)"'));
+  assert.ok(i18n.includes('"doctor.debugDredBtn": "Launch Crash Debugger (Debug + DRED)"'));
+  assert.ok(i18n.includes('"doctor.presentmonBtn": "PresentMon Capture (30s)"'));
+
+  // 3. PlayPage Live Log quick buttons + Skip Intro Videos toggle in Play dropdown
+  const play = readSrc("pages/PlayPage.tsx");
+  assert.ok(play.includes('Save Log ZIP'));
+  assert.ok(play.includes('Open Logs'));
+  assert.ok(play.includes('role="menuitemcheckbox"'));
+  assert.ok(play.includes('ipc.saveLaunchPrefs'));
+  assert.ok(play.includes('ctx.uiT("play.skipIntroLabel")'));
+
+  // 4. CommandPalette Save Crash & Log ZIP beside Open Logs Folder
+  const palette = readSrc("components/CommandPalette.tsx");
+  assert.ok(palette.includes('label: "Save Crash & Log ZIP"'));
+  assert.ok(palette.includes('ipc\n            .runZipLogs()') || palette.includes('runZipLogs()'));
+});

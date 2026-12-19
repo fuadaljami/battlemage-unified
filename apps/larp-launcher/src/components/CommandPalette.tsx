@@ -7,6 +7,7 @@ import {
   Gamepad2,
   HeartPulse,
   History,
+  MonitorDown,
   Play,
   Puzzle,
   Search,
@@ -102,6 +103,26 @@ export function CommandPalette() {
         run: () => {
           close();
           void ipc.openFolder("logs").catch((e) => ctx.notify(errText(e)));
+        },
+      },
+      {
+        id: "a-zip-logs",
+        group: "Actions",
+        label: "Save Crash & Log ZIP",
+        meta: "Bug report",
+        icon: MonitorDown,
+        run: () => {
+          close();
+          void ipc
+            .runZipLogs()
+            .then((r) =>
+              ctx.notify(
+                r.archivePath
+                  ? `Saved log ZIP: ${r.archivePath}`
+                  : `zip-logs exit ${r.exitCode ?? "?"}: ${r.output}`,
+              ),
+            )
+            .catch((e) => ctx.notify(errText(e)));
         },
       },
     ];

@@ -11,6 +11,7 @@ import {
   FolderOpen,
   History,
   ImagePlus,
+  MonitorDown,
   Play,
   RotateCcw,
   Square,
@@ -78,6 +79,7 @@ const QUICK_PROFILES: { id: PresetId; label: string }[] = [
 export default function PlayPage() {
   const ctx = useLauncher();
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
+  const [savingSkipIntro, setSavingSkipIntro] = useState(false);
   const playMenuRef = useRef<HTMLDivElement>(null);
   const [warmMenuOpen, setWarmMenuOpen] = useState(false);
   const warmMenuRef = useRef<HTMLDivElement>(null);
@@ -111,6 +113,28 @@ export default function PlayPage() {
       presentmonExe: dirty.presentmonExe ? prev.presentmonExe : (r?.presentmonExe ?? p?.presentmonExe ?? ""),
     }));
   }, [ctx.state, ctx.resolved]);
+
+  const skipToIis = Boolean(ctx.state?.launch?.skipToIis);
+  const toggleSkipIntro = async () => {
+    if (savingSkipIntro) return;
+    const base = ctx.state?.launch ?? {
+      skipToIis: false,
+      consoleOverride: null,
+      streamBudgetOverride: null,
+      cardBudgetOverride: null,
+    };
+    const next = !base.skipToIis;
+    setSavingSkipIntro(true);
+    try {
+      await ipc.saveLaunchPrefs({ ...base, skipToIis: next });
+      await ctx.refreshBootstrap();
+      ctx.notify(`${ctx.uiT("play.skipIntroLabel")}: ${next ? "ON" : "OFF"}`);
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setSavingSkipIntro(false);
+    }
+  };
 
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
@@ -476,7 +500,7 @@ export default function PlayPage() {
                 {playMenuOpen && (
                   <div
                     role="menu"
-                    className="absolute left-0 top-full mt-1.5 z-40 w-56 rounded-lg p-1 flex flex-col"
+                    className="absolute left-0 top-full mt-1.5 z-40 w-64 rounded-lg p-1 flex flex-col"
                     style={{
                       background: "var(--bg-panel)",
                       border: "var(--border-width) solid var(--border-default)",
@@ -515,6 +539,42 @@ export default function PlayPage() {
                       }}
                     >
                       Open Game Folder
+                    </button>
+                    <div
+                      className="my-1 mx-2"
+                      style={{ borderTop: "var(--border-width) solid var(--border-subtle)" }}
+                    />
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={skipToIis}
+                      disabled={savingSkipIntro}
+                      title={ctx.uiT("play.skipIntroSub")}
+                      className="text-left px-3 py-2 rounded-md text-[12.5px] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-60 flex items-center justify-between gap-2"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void toggleSkipIntro();
+                      }}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={skipToIis}
+                          readOnly
+                          tabIndex={-1}
+                          className="pointer-events-none"
+                        />
+                        <span className="truncate">{ctx.uiT("play.skipIntroLabel")}</span>
+                      </span>
+                      <span
+                        className="mono-sm text-[10px] font-semibold px-1.5 py-0.5 rounded flex-none"
+                        style={{
+                          background: skipToIis ? "var(--accent-soft)" : "var(--bg-high)",
+                          color: skipToIis ? "var(--accent-2)" : "var(--text-faint)",
+                        }}
+                      >
+                        {skipToIis ? "ON" : "OFF"}
+                      </span>
                     </button>
                   </div>
                 )}
@@ -903,21 +963,52 @@ export default function PlayPage() {
               {ctx.logs.length} line(s)
             </span>
           </button>
-          {logOpen && (
-            <div className="flex items-center gap-2">
-              <label className="flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--text-muted)" }}>
-                <input
-                  type="checkbox"
-                  checked={autoScroll}
-                  onChange={(e) => setAutoScroll(e.target.checked)}
-                />
-                Auto-scroll
-              </label>
-              <button type="button" className="l-btn l-btn-ghost !min-h-[26px] !px-2 text-[11.5px]" onClick={ctx.clearLogs}>
-                <Trash2 size={12} /> Clear
-              </button>
-            </div>
-          )}
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              className="l-btn l-btn-ghost !min-h-[26px] !px-2 text-[11.5px]"
+              onClick={(e) => {
+                e.stopPropagation();
+                void ipc
+                  .runZipLogs()
+                  .then((r) =>
+                    ctx.notify(
+                      r.archivePath
+                        ? `Saved log ZIP: ${r.archivePath}`
+                        : `zip-logs exit ${r.exitCode ?? "?"}: ${r.output}`,
+                    ),
+                  )
+                  .catch((err) => ctx.notify(errText(err)));
+              }}
+            >
+              <MonitorDown size={12} /> Save Log ZIP
+            </button>
+            <button
+              type="button"
+              className="l-btn l-btn-ghost !min-h-[26px] !px-2 text-[11.5px]"
+              onClick={(e) => {
+                e.stopPropagation();
+                void ipc.openFolder("logs").catch((err) => ctx.notify(errText(err)));
+              }}
+            >
+              <FolderOpen size={12} /> Open Logs
+            </button>
+            {logOpen && (
+              <>
+                <label className="flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+                  <input
+                    type="checkbox"
+                    checked={autoScroll}
+                    onChange={(e) => setAutoScroll(e.target.checked)}
+                  />
+                  Auto-scroll
+                </label>
+                <button type="button" className="l-btn l-btn-ghost !min-h-[26px] !px-2 text-[11.5px]" onClick={ctx.clearLogs}>
+                  <Trash2 size={12} /> Clear
+                </button>
+              </>
+            )}
+          </div>
         </div>
         {logOpen && (
           <div
