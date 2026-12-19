@@ -51,3 +51,36 @@ fn tiled_shadows_without_cross_lane_code_are_lane_pairs() {
         );
     }
 }
+
+#[test]
+fn screen_space_fullres_uses_both_halves_for_the_tile_variance() {
+    const FULL: u64 = 0xeb9a_057a_81d1_8c42;
+    let rules: Vec<_> = WHOLE.iter().filter(|e| e.0 == FULL).map(|e| e.1).collect();
+    assert_eq!(rules, [Rule::LanePairs], "the tile leader needs both visibility sums over all 64 pixels");
+}
+
+/// Set LARP_TEST_CHECKERBOARD to the original 559d9f0184e15fe3 compute program.
+#[test]
+#[ignore = "needs the title's checkerboard shader and dxc on PATH"]
+fn checkerboard_depth_border_precedes_the_first_branch() {
+    let path = std::env::var_os("LARP_TEST_CHECKERBOARD").expect("set LARP_TEST_CHECKERBOARD to the .cdxil file");
+    let bytes = std::fs::read(path).expect("read checkerboard program");
+    let shader = larp_shader::emit::translate(&bytes).expect("translate checkerboard with native ray queries");
+    let tmp = std::env::temp_dir().join(format!("larp_checkerboard_{}.dxil", std::process::id()));
+    std::fs::write(&tmp, &shader.dxil).expect("write temp dxil");
+    let out = std::process::Command::new("dxc").args(["-dumpbin"]).arg(&tmp).output().expect("run dxc -dumpbin");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(out.status.success(), "dxc failed: {}", String::from_utf8_lossy(&out.stderr));
+    let code = String::from_utf8_lossy(&out.stdout);
+    assert!(code.contains("call void @dx.op.rayQuery_TraceRayInline("));
+    for offset in [2036, 2050] {
+        assert!(code.lines().any(|l| l.contains("add i32") && l.ends_with(&format!(", {offset}"))));
+    }
+    let (_, body) = code.split_once("define void ").expect("entry function");
+    let (entry, _) = body.split_once("  br ").expect("first branch");
+    let (before, after) = entry.split_once("atomicrmw xchg i32 addrspace(3)").expect("shared depth initialization");
+    assert!(before.lines().any(|l| l.contains("and i32") && (l.ends_with(", 3") || l.contains("and i32 3,"))));
+    assert!(before.lines().any(|l| l.contains("add i32") && (l.ends_with(", 509") || l.contains("add i32 509,"))));
+    assert!(after.lines().next().unwrap().contains(&format!("i32 {}", 0x7c00_7c00u32)));
+    assert!(after.contains("call void @dx.op.barrier(i32 80, i32 9)"), "fence the depths before divergence");
+}

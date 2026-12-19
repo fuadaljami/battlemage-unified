@@ -258,4 +258,9 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes. The leader of the 8x8 tile
+    // tests E[v²] - E[v]² before sharing one result through LDS word zero.
+    // On two independent waves a half-lit tile can have zero variance in
+    // each half. The checkerboard variant already fits in 32 lanes.
+    (0xeb9a_057a_81d1_8c42, Rule::LanePairs),
 ]

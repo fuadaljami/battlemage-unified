@@ -74,6 +74,28 @@ thread_local! {
 }
 
 impl<'a> Lower<'a> {
+    /// CS_TraceShadowRays_Checkerboard fills untraced pixels from four
+    /// neighbours. The reads at 0x297c and 0x2998 can reach 16 bytes below
+    /// the tile at LDS byte 2052. Only the removed traversal wrote there.
+    /// Match the replacement shader's half-float infinities so a finite
+    /// depth rejects these neighbours. This leaves the tile itself intact.
+    fn checkerboard_depth_border(&mut self) {
+        // Initialize in the entry block, even for lanes that skip the query.
+        // The 32 threads share four words. Exchange makes their identical
+        // writes atomic and the group fence precedes every possible read.
+        let entry = self.s.entry;
+        let thread = self.mesh_thread();
+        let mask = self.s.m.i32(3);
+        let offset = self.s.m.bin(entry, Bin::And, thread, mask);
+        let start = self.s.m.i32(2036 / 4);
+        let word = self.s.m.bin(entry, Bin::Add, start, offset);
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(entry, lds, word);
+        let depths = self.s.m.i32(0x7c00_7c00);
+        self.s.m.atomic(entry, super::super::bitcode::Rmw::Xchg, ptr, depths);
+        self.group_sync(entry);
+    }
+
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
         #[cfg(test)]
@@ -88,6 +110,9 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Kind::Query => {
+                if super::super::by_hash::current_hash() == 0x559d_9f01_84e1_5fe3 {
+                    self.checkerboard_depth_border();
+                }
                 let guard = self.guard(b, i)?;
                 let q = self.ray_query(inst, s, site, guard)?;
                 for &(reg, meaning) in site.outputs {
