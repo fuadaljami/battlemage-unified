@@ -113,7 +113,7 @@ const en = {
   "shell.scaleLabel": "Scale",
   "shell.scaleAria": "UI scale percent",
   "shell.scaleTitle": "UI scale",
-  "shell.langLabel": "Lang",
+  "shell.langLabel": "Language",
   "shell.langAria": "Launcher, in-game F10/F9 & settings language",
   "shell.langTitle": "Launcher, in-game F10/F9 & settings language",
   "shell.lockBanner": "Game or shader pre-compilation running — settings locked",

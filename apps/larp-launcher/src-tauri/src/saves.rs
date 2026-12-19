@@ -18,6 +18,7 @@ use crate::state::atomic_write;
 
 pub const MAX_ZIP_ENTRIES: usize = 4096;
 pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+pub const AUTO_SNAPSHOT_KEEP_LIMIT: usize = 20;
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -512,6 +513,10 @@ pub fn create_snapshot(
         return Err(e);
     }
 
+    if is_auto_snapshot_trigger(trigger) {
+        let _ = prune_auto_snapshots(history_root, title_id, AUTO_SNAPSHOT_KEEP_LIMIT);
+    }
+
     Ok(Some(SnapshotInfo {
         id,
         title_id: title_id.to_owned(),
@@ -553,6 +558,50 @@ pub fn list_snapshots(history_root: &Path, title_id: &str) -> Result<Vec<Snapsho
     }
     list.sort_by(|a, b| b.created_epoch.cmp(&a.created_epoch).then_with(|| b.id.cmp(&a.id)));
     Ok(list)
+}
+
+/// Returns true only for automatic lifecycle snapshot triggers (normalized with `_`).
+/// Never matches `manual`, `before_import`, `before_restore`, `profile_switch`, or custom labels.
+pub fn is_auto_snapshot_trigger(trigger: &str) -> bool {
+    matches!(
+        trigger.trim().to_ascii_lowercase().replace('-', "_").as_str(),
+        "live_commit" | "before_launch" | "after_clean_exit"
+    )
+}
+
+/// Keeps the newest `keep_limit` automatic snapshots for `title_id` and removes older
+/// automatic snapshot folders strictly inside `history_root`.
+/// Protected triggers (`manual`, `before_import`, `before_restore`, `profile_switch`, etc.)
+/// are never deleted.
+pub fn prune_auto_snapshots(
+    history_root: &Path,
+    title_id: &str,
+    keep_limit: usize,
+) -> Result<usize, String> {
+    validate_snapshot_id(title_id)?;
+    let title_dir = history_root.join(title_id);
+    if !plain_dir(&title_dir) {
+        return Ok(0);
+    }
+    let all = list_snapshots(history_root, title_id)?;
+    let mut deleted = 0usize;
+    for snap in all
+        .into_iter()
+        .filter(|s| is_auto_snapshot_trigger(&s.trigger))
+        .skip(keep_limit)
+    {
+        if validate_snapshot_id(&snap.id).is_err() {
+            continue;
+        }
+        let snap_path = title_dir.join(&snap.id);
+        if !snap_path.starts_with(&title_dir) || !plain_dir(&snap_path) {
+            continue;
+        }
+        fs::remove_dir_all(&snap_path)
+            .map_err(|e| format!("Failed pruning old snapshot '{}': {e}", snap.id))?;
+        deleted += 1;
+    }
+    Ok(deleted)
 }
 
 fn validate_snapshot_id(snapshot_id: &str) -> Result<(), String> {
@@ -1801,6 +1850,81 @@ mod tests {
         assert!(!c1_commit.exists(), "c1 commit should have been rolled back");
         assert!(!c1_stage.exists(), "c1 staging should have been cleaned up");
         assert!(!c2_stage.exists(), "c2 staging should have been cleaned up");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_fake_snapshot(history_root: &Path, title_id: &str, id: &str, trigger: &str, epoch: u64) {
+        let dir = history_root.join(title_id).join(id);
+        fs::create_dir_all(dir.join("files")).unwrap();
+        let idx = SnapshotIndex {
+            id: id.to_owned(),
+            title_id: title_id.to_owned(),
+            trigger: trigger.to_owned(),
+            created_epoch: epoch,
+            total_bytes: 16,
+            files: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&idx).unwrap();
+        fs::write(dir.join("index.json"), bytes).unwrap();
+    }
+
+    #[test]
+    fn prune_auto_snapshots_keeps_newest_20_and_never_deletes_protected_triggers() {
+        let root = temp_dir("prune_auto");
+        let history = root.join("history");
+        let tid = "7952987A";
+
+        // 25 automatic snapshots spanning hyphen/underscore variants
+        let auto_triggers = ["live_commit", "live-commit", "before_launch", "after_clean_exit"];
+        for i in 1..=25u64 {
+            let trig = auto_triggers[(i as usize) % auto_triggers.len()];
+            write_fake_snapshot(&history, tid, &format!("auto-{i:02}"), trig, 1_000 + i);
+        }
+
+        // Protected snapshots older than every automatic snapshot — MUST survive
+        let protected = [
+            ("prot-manual", "manual", 10),
+            ("prot-import", "before_import", 11),
+            ("prot-restore", "before_restore", 12),
+            ("prot-switch", "profile_switch", 13),
+            ("prot-custom", "pre-boss-fight", 14),
+        ];
+        for (id, trig, epoch) in protected {
+            write_fake_snapshot(&history, tid, id, trig, epoch);
+        }
+
+        assert!(is_auto_snapshot_trigger("live_commit"));
+        assert!(is_auto_snapshot_trigger("live-commit"));
+        assert!(is_auto_snapshot_trigger("before_launch"));
+        assert!(is_auto_snapshot_trigger("after-clean-exit"));
+        assert!(!is_auto_snapshot_trigger("manual"));
+        assert!(!is_auto_snapshot_trigger("before_import"));
+        assert!(!is_auto_snapshot_trigger("before_restore"));
+        assert!(!is_auto_snapshot_trigger("profile_switch"));
+
+        let removed = prune_auto_snapshots(&history, tid, 20).expect("prune succeeds");
+        assert_eq!(removed, 5);
+
+        let remaining = list_snapshots(&history, tid).expect("list succeeds");
+        let rem_ids: BTreeSet<String> = remaining.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(remaining.len(), 25); // 20 newest auto + 5 protected
+
+        // Oldest 5 auto snapshots removed
+        for i in 1..=5 {
+            assert!(!rem_ids.contains(&format!("auto-{i:02}")), "auto-{i:02} should be pruned");
+        }
+        // Newest 20 auto snapshots kept
+        for i in 6..=25 {
+            assert!(rem_ids.contains(&format!("auto-{i:02}")), "auto-{i:02} should remain");
+        }
+        // All 5 protected snapshots kept
+        for (id, _, _) in protected {
+            assert!(rem_ids.contains(id), "protected snapshot {id} must never be deleted");
+        }
+
+        // Second prune is a no-op
+        assert_eq!(prune_auto_snapshots(&history, tid, 20).unwrap(), 0);
 
         let _ = fs::remove_dir_all(&root);
     }

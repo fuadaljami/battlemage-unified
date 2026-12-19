@@ -19,7 +19,6 @@ use crate::state::atomic_write;
 pub enum SdkVendor {
     IntelXess,
     AmdFsr,
-    DittoSr,
     NvidiaDlss,
 }
 
@@ -48,7 +47,6 @@ impl SdkVendor {
         match self {
             Self::IntelXess => "xess",
             Self::AmdFsr => "fsr",
-            Self::DittoSr => "dittosr",
             Self::NvidiaDlss => "dlss",
         }
     }
@@ -57,13 +55,12 @@ impl SdkVendor {
         match self {
             // Explicitly excludes `libxess_dx11.dll` and any non-whitelisted DLLs.
             Self::IntelXess => &["libxess.dll", "libxess_fg.dll", "libxell.dll"],
+            // larp.exe (`crates/larp-gpu/src/ffx.rs`) strictly loads the modular loader + effect DLLs.
             Self::AmdFsr => &[
-                "amd_fidelityfx_dx12.dll",
                 "amd_fidelityfx_loader_dx12.dll",
                 "amd_fidelityfx_upscaler_dx12.dll",
                 "amd_fidelityfx_framegeneration_dx12.dll",
             ],
-            Self::DittoSr => &["amd_fidelityfx_dx12.dll", "dittosr.ini"],
             Self::NvidiaDlss => &[
                 "nvngx_dlss.dll",
                 "nvngx_dlssg.dll",
@@ -96,8 +93,8 @@ pub struct SdkScanResult {
     pub dlls: Vec<SdkDllInfo>,
     pub xess_sr_ready: bool,
     pub xess_fg_ready: bool,
-    pub fsr_ready: bool,
-    pub ditto_sr_ready: bool,
+    pub fsr_sr_ready: bool,
+    pub fsr_fg_ready: bool,
     pub dlss_sr_ready: bool,
     pub dlss_fg_ready: bool,
 }
@@ -194,8 +191,6 @@ fn search_dirs_for_vendor(vendor: SdkVendor, exe_dir: Option<&Path>) -> Vec<Path
     match vendor {
         SdkVendor::IntelXess => push_env_dir(&mut dirs, "LARP_XESS_PATH"),
         SdkVendor::AmdFsr => push_env_dir(&mut dirs, "LARP_FSR_PATH"),
-        // DittoSR scans strictly `<exe_dir>\dittosr\` so it never collides with FSR in `bin\fsr\`.
-        SdkVendor::DittoSr => {}
         SdkVendor::NvidiaDlss => {
             push_env_dir(&mut dirs, "LARP_STREAMLINE_DIR");
             push_env_dir(&mut dirs, "LARP_DLSS_PATH");
@@ -210,9 +205,6 @@ fn search_dirs_for_vendor(vendor: SdkVendor, exe_dir: Option<&Path>) -> Vec<Path
             SdkVendor::AmdFsr => {
                 dirs.push(base.join("fsr"));
                 dirs.push(base.to_path_buf());
-            }
-            SdkVendor::DittoSr => {
-                dirs.push(base.join("dittosr"));
             }
             SdkVendor::NvidiaDlss => {
                 dirs.push(base.join("dlss"));
@@ -230,12 +222,9 @@ pub fn sdk_scan(larp_exe: Option<&Path>, cache: &HashCache) -> SdkScanResult {
         (SdkVendor::IntelXess, "libxess.dll"),
         (SdkVendor::IntelXess, "libxess_fg.dll"),
         (SdkVendor::IntelXess, "libxell.dll"),
-        (SdkVendor::AmdFsr, "amd_fidelityfx_dx12.dll"),
         (SdkVendor::AmdFsr, "amd_fidelityfx_loader_dx12.dll"),
         (SdkVendor::AmdFsr, "amd_fidelityfx_upscaler_dx12.dll"),
         (SdkVendor::AmdFsr, "amd_fidelityfx_framegeneration_dx12.dll"),
-        (SdkVendor::DittoSr, "amd_fidelityfx_dx12.dll"),
-        (SdkVendor::DittoSr, "dittosr.ini"),
         (SdkVendor::NvidiaDlss, "nvngx_dlss.dll"),
         (SdkVendor::NvidiaDlss, "nvngx_dlssg.dll"),
         (SdkVendor::NvidiaDlss, "sl.interposer.dll"),
@@ -288,9 +277,11 @@ pub fn sdk_scan(larp_exe: Option<&Path>, cache: &HashCache) -> SdkScanResult {
     let xess_sr_ready = has_vendor(SdkVendor::IntelXess, "libxess.dll");
     let xess_fg_ready =
         has_vendor(SdkVendor::IntelXess, "libxess_fg.dll") && has_vendor(SdkVendor::IntelXess, "libxell.dll");
-    let fsr_ready = has_vendor(SdkVendor::AmdFsr, "amd_fidelityfx_loader_dx12.dll")
-        || has_vendor(SdkVendor::AmdFsr, "amd_fidelityfx_dx12.dll");
-    let ditto_sr_ready = has_vendor(SdkVendor::DittoSr, "amd_fidelityfx_dx12.dll");
+    let has_fsr_loader = has_vendor(SdkVendor::AmdFsr, "amd_fidelityfx_loader_dx12.dll");
+    let fsr_sr_ready =
+        has_fsr_loader && has_vendor(SdkVendor::AmdFsr, "amd_fidelityfx_upscaler_dx12.dll");
+    let fsr_fg_ready =
+        has_fsr_loader && has_vendor(SdkVendor::AmdFsr, "amd_fidelityfx_framegeneration_dx12.dll");
     let dlss_sr_ready = has("nvngx_dlss.dll");
     let streamline_ready = dlls
         .iter()
@@ -311,8 +302,8 @@ pub fn sdk_scan(larp_exe: Option<&Path>, cache: &HashCache) -> SdkScanResult {
         dlls,
         xess_sr_ready,
         xess_fg_ready,
-        fsr_ready,
-        ditto_sr_ready,
+        fsr_sr_ready,
+        fsr_fg_ready,
         dlss_sr_ready,
         dlss_fg_ready,
     }
@@ -803,55 +794,51 @@ mod tests {
     }
 
     #[test]
-    fn dittosr_slot_whitelists_dll_and_ini_and_isolates_from_fsr() {
-        let root = temp_dir("dittosr");
-        let src = root.join("dittosr_drop");
+    fn fsr_sr_and_fg_require_modular_loader_and_effect_dlls() {
+        let root = temp_dir("fsr-modular");
         let bin = root.join("bin");
         let fsr = bin.join("fsr");
-        fs::create_dir_all(&src).unwrap();
         fs::create_dir_all(&fsr).unwrap();
         let larp_exe = bin.join("larp.exe");
         fs::write(&larp_exe, b"stub").unwrap();
         let cache = HashCache::default();
 
-        // FSR DLL in bin\fsr\ MUST NOT mark DittoSR ready.
-        fs::write(fsr.join("amd_fidelityfx_dx12.dll"), b"fsr-only").unwrap();
-        let scan_before = sdk_scan(Some(&larp_exe), &cache);
-        assert!(scan_before.fsr_ready);
-        assert!(!scan_before.ditto_sr_ready);
+        // Monolithic amd_fidelityfx_dx12.dll is NOT whitelisted and MUST NOT mark FSR ready.
+        assert!(is_whitelisted_sdk_dll(SdkVendor::AmdFsr, "amd_fidelityfx_dx12.dll").is_none());
+        fs::write(fsr.join("amd_fidelityfx_dx12.dll"), b"legacy-mono").unwrap();
+        let scan_mono = sdk_scan(Some(&larp_exe), &cache);
+        assert!(!scan_mono.fsr_sr_ready);
+        assert!(!scan_mono.fsr_fg_ready);
 
-        // Whitelist accepts only amd_fidelityfx_dx12.dll and dittosr.ini.
-        assert_eq!(
-            is_whitelisted_sdk_dll(SdkVendor::DittoSr, "AMD_FIDELITYFX_DX12.DLL"),
-            Some("amd_fidelityfx_dx12.dll")
-        );
-        assert_eq!(
-            is_whitelisted_sdk_dll(SdkVendor::DittoSr, "DittoSR.ini"),
-            Some("dittosr.ini")
-        );
-        assert!(is_whitelisted_sdk_dll(SdkVendor::DittoSr, "random_hook.dll").is_none());
+        // Loader alone is not enough for SR or FG.
+        fs::write(fsr.join("amd_fidelityfx_loader_dx12.dll"), b"loader").unwrap();
+        let scan_loader = sdk_scan(Some(&larp_exe), &cache);
+        assert!(!scan_loader.fsr_sr_ready);
+        assert!(!scan_loader.fsr_fg_ready);
 
-        fs::write(src.join("amd_fidelityfx_dx12.dll"), b"dittosr-dll-payload").unwrap();
-        fs::write(src.join("dittosr.ini"), b"[dittosr]\nenabled=1\n").unwrap();
-        fs::write(src.join("random_hook.dll"), b"must-skip").unwrap();
+        // Loader + upscaler -> SR ready, FG still false.
+        fs::write(fsr.join("amd_fidelityfx_upscaler_dx12.dll"), b"upscaler").unwrap();
+        let scan_sr = sdk_scan(Some(&larp_exe), &cache);
+        assert!(scan_sr.fsr_sr_ready);
+        assert!(!scan_sr.fsr_fg_ready);
 
-        let imported = sdk_import_folder(SdkVendor::DittoSr, &src, &larp_exe, None)
-            .expect("dittosr import succeeds");
-        assert_eq!(imported.imported.len(), 2);
-        assert_eq!(imported.skipped, vec!["random_hook.dll"]);
-        assert!(bin.join("dittosr").join("amd_fidelityfx_dx12.dll").is_file());
-        assert!(bin.join("dittosr").join("dittosr.ini").is_file());
-        assert!(!bin.join("dittosr").join("random_hook.dll").exists());
+        // Add framegeneration -> both SR and FG ready.
+        fs::write(fsr.join("amd_fidelityfx_framegeneration_dx12.dll"), b"fg").unwrap();
+        let scan_both = sdk_scan(Some(&larp_exe), &cache);
+        assert!(scan_both.fsr_sr_ready);
+        assert!(scan_both.fsr_fg_ready);
 
-        let scan_after = sdk_scan(Some(&larp_exe), &cache);
-        assert!(scan_after.ditto_sr_ready);
-        let ini_entry = scan_after
-            .dlls
-            .iter()
-            .find(|d| d.vendor == SdkVendor::DittoSr && d.name == "dittosr.ini")
-            .expect("dittosr.ini scanned");
-        assert!(ini_entry.found);
-        assert!(ini_entry.sha256.is_some());
+        // Whitelist accepts only the 3 modular DLLs.
+        for name in [
+            "amd_fidelityfx_loader_dx12.dll",
+            "amd_fidelityfx_upscaler_dx12.dll",
+            "amd_fidelityfx_framegeneration_dx12.dll",
+        ] {
+            assert_eq!(
+                is_whitelisted_sdk_dll(SdkVendor::AmdFsr, &name.to_ascii_uppercase()),
+                Some(name)
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -9,7 +9,6 @@ import {
   ExternalLink,
   Flame,
   FolderOpen,
-  Info,
   RefreshCw,
   Upload,
   XCircle,
@@ -18,7 +17,7 @@ import { useLauncher } from "../context";
 import { ipc, type OpenFolderKind, type SdkOfficialLink, type SdkScanResult, type SdkVendor } from "../ipc-contract";
 import { errText, fmtBytes } from "../lib/format";
 import { WarmProgressCard } from "../components/WarmProgressCard";
-import { WarmSpeedSelect, resolveWarmJobs, type WarmSpeedId } from "../components/WarmSpeedSelect";
+import { WarmSpeedSelect, resolveWarmJobs } from "../components/WarmSpeedSelect";
 
 type BadgeTone = "ok" | "warn" | "neutral";
 
@@ -49,20 +48,13 @@ const VENDORS: VendorMeta[] = [
   {
     id: "amdFsr",
     title: "AMD FidelityFX FSR (3.1 / 4)",
-    subtitle: "bin\\fsr\\ — modular or monolithic FidelityFX DX12 DLLs",
+    subtitle: "bin\\fsr\\ — amd_fidelityfx_loader_dx12.dll + amd_fidelityfx_upscaler_dx12.dll (AMD SDK or user-supplied FSR 4 XMX drop-in)",
     folderKind: "fsr",
     officialLink: "amdFsr",
-    readyText: (s) => (s.fsrReady ? "FSR Ready" : "Missing"),
-    tone: (s) => (s.fsrReady ? "ok" : "neutral"),
-  },
-  {
-    id: "dittoSr",
-    title: "DittoSR (Optional Slot)",
-    subtitle: "bin\\dittosr\\ — user-supplied amd_fidelityfx_dx12.dll + dittosr.ini",
-    folderKind: "dittoSr",
-    note: "Isolated from bin\\fsr\\. Non-executing SHA-256 and PE version inspection only — zero proprietary DLLs are bundled with Battlemage Unified.",
-    readyText: (s) => (s.dittoSrReady ? "Ready" : "Not Installed"),
-    tone: (s) => (s.dittoSrReady ? "ok" : "neutral"),
+    readyText: (s) =>
+      `SR ${s.fsrSrReady ? "Ready" : "Missing"} · FG ${s.fsrFgReady ? "Ready" : "Missing"}`,
+    tone: (s) =>
+      s.fsrSrReady && s.fsrFgReady ? "ok" : s.fsrSrReady || s.fsrFgReady ? "warn" : "neutral",
   },
   {
     id: "nvidiaDlss",
@@ -95,12 +87,10 @@ const FOLDERS: { kind: OpenFolderKind; label: string }[] = [
 
 export default function SdkPage() {
   const ctx = useLauncher();
-  const [warmSpeed, setWarmSpeed] = useState<WarmSpeedId>("auto");
   const isIntel = ctx.hardware?.vendor === "intel";
   const [openVendors, setOpenVendors] = useState<Record<SdkVendor, boolean>>({
     intelXess: isIntel || !ctx.hardware,
     amdFsr: ctx.hardware?.vendor === "amd",
-    dittoSr: true,
     nvidiaDlss: ctx.hardware?.vendor === "nvidia",
   });
 
@@ -164,9 +154,6 @@ export default function SdkPage() {
   };
 
   const allDlls = ctx.sdkScan?.dlls ?? [];
-  const hasModularFsr = allDlls.some(
-    (d) => d.vendor === "amdFsr" && d.name === "amd_fidelityfx_loader_dx12.dll" && d.found,
-  );
   const keepPipesOn = (ctx.snap?.layer.keep_graphics_pipelines ?? "off").toLowerCase() === "on";
 
   return (
@@ -219,8 +206,8 @@ export default function SdkPage() {
               <ArrowUpRight size={13} />
             </button>
             <WarmSpeedSelect
-              value={warmSpeed}
-              onChange={setWarmSpeed}
+              value={ctx.warmSpeed}
+              onChange={ctx.setWarmSpeed}
               disabled={ctx.running || ctx.warming || !ctx.resolved?.larpExe}
               hardware={ctx.hardware}
               compact
@@ -229,7 +216,7 @@ export default function SdkPage() {
               type="button"
               className="l-btn l-btn-primary"
               disabled={ctx.running || ctx.warming || !ctx.resolved?.larpExe}
-              onClick={() => void ctx.startWarm(undefined, resolveWarmJobs(warmSpeed, ctx.hardware))}
+              onClick={() => void ctx.startWarm(undefined, resolveWarmJobs(ctx.warmSpeed, ctx.hardware))}
             >
               <Flame size={14} /> Pre-compile Shaders
             </button>
@@ -359,44 +346,38 @@ export default function SdkPage() {
                     </p>
                   ) : (
                     <ul className="l-divide-y">
-                      {dlls.map((d) => {
-                        const isOptionalLegacy =
-                          v.id === "amdFsr" && d.name === "amd_fidelityfx_dx12.dll" && hasModularFsr;
-                        return (
-                          <li key={`${d.vendor}:${d.name}`} className="py-2 flex items-start justify-between gap-3 flex-wrap">
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                {d.found ? (
-                                  <CheckCircle2 size={14} style={{ color: "var(--ok)" }} />
-                                ) : isOptionalLegacy ? (
-                                  <Info size={14} style={{ color: "var(--text-muted)" }} />
-                                ) : (
-                                  <XCircle size={14} style={{ color: "var(--text-faint)" }} />
-                                )}
-                                <span className="mono-sm font-semibold">{d.name}</span>
-                                <span className="l-badge text-[10px]" style={badgeStyle(d.found ? "ok" : "neutral")}>
-                                  {d.found ? "Found" : isOptionalLegacy ? "Optional" : "Missing"}
-                                </span>
-                                {d.fileVersion && <span className="l-badge mono-sm text-[10px]">v{d.fileVersion}</span>}
-                              </div>
-                              <div className="mono-sm text-[11px] mt-0.5 truncate" style={{ color: "var(--text-muted)" }}>
-                                {d.path ?? "Not installed"}
-                                {d.sizeBytes != null ? ` · ${fmtBytes(d.sizeBytes)}` : ""}
-                              </div>
+                      {dlls.map((d) => (
+                        <li key={`${d.vendor}:${d.name}`} className="py-2 flex items-start justify-between gap-3 flex-wrap">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {d.found ? (
+                                <CheckCircle2 size={14} style={{ color: "var(--ok)" }} />
+                              ) : (
+                                <XCircle size={14} style={{ color: "var(--text-faint)" }} />
+                              )}
+                              <span className="mono-sm font-semibold">{d.name}</span>
+                              <span className="l-badge text-[10px]" style={badgeStyle(d.found ? "ok" : "neutral")}>
+                                {d.found ? "Found" : "Missing"}
+                              </span>
+                              {d.fileVersion && <span className="l-badge mono-sm text-[10px]">v{d.fileVersion}</span>}
                             </div>
-                            {d.sha256 && (
-                              <button
-                                type="button"
-                                className="mono-sm text-[11px] inline-flex items-center gap-1 cursor-pointer hover:underline"
-                                style={{ color: "var(--text-muted)" }}
-                                onClick={() => void copySha(d.sha256!)}
-                              >
-                                {d.sha256.slice(0, 14)}… <Copy size={11} />
-                              </button>
-                            )}
-                          </li>
-                        );
-                      })}
+                            <div className="mono-sm text-[11px] mt-0.5 truncate" style={{ color: "var(--text-muted)" }}>
+                              {d.path ?? "Not installed"}
+                              {d.sizeBytes != null ? ` · ${fmtBytes(d.sizeBytes)}` : ""}
+                            </div>
+                          </div>
+                          {d.sha256 && (
+                            <button
+                              type="button"
+                              className="mono-sm text-[11px] inline-flex items-center gap-1 cursor-pointer hover:underline"
+                              style={{ color: "var(--text-muted)" }}
+                              onClick={() => void copySha(d.sha256!)}
+                            >
+                              {d.sha256.slice(0, 14)}… <Copy size={11} />
+                            </button>
+                          )}
+                        </li>
+                      ))}
                     </ul>
                   )}
                 </div>

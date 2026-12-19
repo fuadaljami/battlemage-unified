@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import type { ExtrasStatus, SavesSection } from "./lib/bootstrapHydration";
+import type { WarmSpeedId } from "./components/WarmSpeedSelect";
 import type { UiLocaleTag, UiTranslateFn } from "./lib/i18n";
 import type { VramEstimate } from "./lib/vram";
 import type {
@@ -63,6 +64,8 @@ export interface LauncherContextValue {
   running: boolean;
   warmProgress: WarmProgressPayload | null;
   warming: boolean;
+  warmSpeed: WarmSpeedId;
+  setWarmSpeed: (next: WarmSpeedId) => void;
   benchProgress: BenchProgressPayload | null;
   benching: boolean;
   benchReports: BenchReportDto[];

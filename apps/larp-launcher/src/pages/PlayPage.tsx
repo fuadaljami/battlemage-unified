@@ -21,7 +21,7 @@ import { useLauncher } from "../context";
 import { ipc, type ConfiguredPaths, type PathValidationKind, type PresetId } from "../ipc-contract";
 import { errText, fmtBytes, fmtEpoch } from "../lib/format";
 import { formatGb } from "../lib/vram";
-import { WarmSpeedSelect, resolveWarmJobs, type WarmSpeedId } from "../components/WarmSpeedSelect";
+import { isLowRamForMaxWarm, resolveWarmJobs, type WarmSpeedId } from "../components/WarmSpeedSelect";
 
 interface PathField {
   key: keyof ConfiguredPaths;
@@ -77,9 +77,10 @@ const QUICK_PROFILES: { id: PresetId; label: string }[] = [
 
 export default function PlayPage() {
   const ctx = useLauncher();
-  const [warmSpeed, setWarmSpeed] = useState<WarmSpeedId>("auto");
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
   const playMenuRef = useRef<HTMLDivElement>(null);
+  const [warmMenuOpen, setWarmMenuOpen] = useState(false);
+  const warmMenuRef = useRef<HTMLDivElement>(null);
 
   const pathsReady = Boolean(ctx.resolved?.larpExe && ctx.resolved?.gameDir && ctx.resolved?.gameExe);
   const [pathsOpen, setPathsOpen] = useState<boolean>(!pathsReady);
@@ -113,13 +114,28 @@ export default function PlayPage() {
 
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
-      if (playMenuRef.current && !playMenuRef.current.contains(e.target as Node)) {
+      if (playMenuOpen && playMenuRef.current && !playMenuRef.current.contains(e.target as Node)) {
         setPlayMenuOpen(false);
       }
+      if (warmMenuOpen && warmMenuRef.current && !warmMenuRef.current.contains(e.target as Node)) {
+        setWarmMenuOpen(false);
+      }
     };
-    if (playMenuOpen) window.addEventListener("pointerdown", onPointerDown);
-    return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [playMenuOpen]);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (playMenuOpen) setPlayMenuOpen(false);
+        if (warmMenuOpen) setWarmMenuOpen(false);
+      }
+    };
+    if (playMenuOpen || warmMenuOpen) {
+      window.addEventListener("pointerdown", onPointerDown);
+      window.addEventListener("keydown", onKeyDown);
+    }
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [playMenuOpen, warmMenuOpen]);
 
   useEffect(() => {
     if (logOpen && autoScroll && logRef.current) {
@@ -248,7 +264,7 @@ export default function PlayPage() {
   // Setup checklist completion (shown ONLY if user skipped wizard before finishing essentials)
   const stepHw = Boolean(pathsReady);
   const stepPreset = Boolean(ctx.snap?.settingsExists);
-  const stepSdk = Boolean(ctx.sdkScan?.xessSrReady || ctx.sdkScan?.fsrReady || ctx.sdkScan?.dlssSrReady);
+  const stepSdk = Boolean(ctx.sdkScan?.xessSrReady || ctx.sdkScan?.fsrSrReady || ctx.sdkScan?.dlssSrReady);
   const stepWarm = shadersReady || hasWarmHistory;
   const completedSteps = [stepHw, stepPreset, stepSdk, stepWarm].filter(Boolean).length;
   const showSetupChecklist =
@@ -329,29 +345,31 @@ export default function PlayPage() {
 
       {/* Hero Launch Card */}
       <section
-        className="relative rounded-xl overflow-hidden min-h-[240px] flex flex-col justify-between p-6"
+        className="relative rounded-xl min-h-[240px] flex flex-col justify-between p-6"
         style={{
           background: "var(--bg-lowest)",
           border: "var(--border-width) solid var(--border-subtle)",
         }}
       >
-        {heroBg && (
-          <img
-            src={heroBg}
-            alt="Custom hero backdrop"
-            className="absolute inset-0 w-full h-full object-cover object-center opacity-55 pointer-events-none"
+        {/* Clipped backdrop layer so z-40 CTA dropdowns render unclipped outside the Hero card */}
+        <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-xl" aria-hidden="true">
+          {heroBg && (
+            <img
+              src={heroBg}
+              alt=""
+              className="absolute inset-0 w-full h-full object-cover object-center opacity-55"
+            />
+          )}
+          {/* Atmospheric obsidian gradient scrim — ensures 100% crisp text contrast */}
+          <div
+            className="absolute inset-0"
+            style={{
+              background: heroBg
+                ? `linear-gradient(90deg, var(--scrim-from) 0%, var(--scrim-mid) 52%, var(--scrim-to) 100%)`
+                : `radial-gradient(ellipse 70% 90% at 88% 18%, rgba(37, 99, 235, 0.22), transparent 65%), linear-gradient(135deg, #101420 0%, #0c0e16 100%)`,
+            }}
           />
-        )}
-        {/* Atmospheric obsidian gradient scrim — ensures 100% crisp text contrast */}
-        <div
-          className="absolute inset-0 pointer-events-none"
-          style={{
-            background: heroBg
-              ? `linear-gradient(90deg, var(--scrim-from) 0%, var(--scrim-mid) 52%, var(--scrim-to) 100%)`
-              : `radial-gradient(ellipse 70% 90% at 88% 18%, rgba(37, 99, 235, 0.22), transparent 65%), linear-gradient(135deg, #101420 0%, #0c0e16 100%)`,
-          }}
-          aria-hidden="true"
-        />
+        </div>
 
         {/* Top row: Shader freshness badge + Customize Banner controls */}
         <div className="relative z-10 flex items-center justify-between gap-3 flex-wrap">
@@ -503,28 +521,126 @@ export default function PlayPage() {
               </div>
             )}
 
-            <button
-              type="button"
-              className="l-btn h-12 px-4"
-              style={{
-                background: "rgba(29,31,39,0.92)",
-                color: "#e1e2ed",
-                borderColor: "rgba(225,226,237,0.16)",
-              }}
-              disabled={ctx.running || ctx.benching || !ctx.resolved?.larpExe}
-              onClick={() =>
-                ctx.warming
-                  ? void ctx.stopWarm()
-                  : void ctx.startWarm(undefined, resolveWarmJobs(warmSpeed, ctx.hardware))
-              }
-            >
-              <Flame size={15} style={{ color: ctx.warming ? "var(--warn)" : "var(--accent-2)" }} />
-              <span>
-                {ctx.warming
-                  ? `Warming ${ctx.warmProgress?.done ?? 0}/${ctx.warmProgress?.total || "?"}…`
-                  : "Pre-compile Shaders"}
-              </span>
-            </button>
+            {(() => {
+              const cores = Math.max(
+                1,
+                ctx.hardware?.logicalCores ?? (typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 4) ?? 4,
+              );
+              const fastJobs = Math.max(1, Math.floor(cores * 0.75));
+              const warmOptions: { id: WarmSpeedId; label: string; shortLabel: string; detail: string }[] = [
+                { id: "auto", label: "Automatic", shortLabel: "Auto", detail: "Balanced default" },
+                { id: "quiet", label: "Quiet (4)", shortLabel: "Quiet", detail: "4 threads · cool & silent" },
+                { id: "fast", label: `Fast (${fastJobs})`, shortLabel: "Fast", detail: `75% of logical cores (${fastJobs}/${cores})` },
+                { id: "max", label: `Max (${cores})`, shortLabel: "Max", detail: `All ${cores} cores · highest RAM use` },
+              ];
+              const selectedOpt = warmOptions.find((o) => o.id === ctx.warmSpeed) ?? warmOptions[0];
+              const warmDisabled = ctx.running || ctx.benching || !ctx.resolved?.larpExe;
+              const lowRamWarn = isLowRamForMaxWarm(ctx.warmSpeed, ctx.hardware);
+              return (
+                <div ref={warmMenuRef} className="relative inline-flex h-12 rounded-lg">
+                  <button
+                    type="button"
+                    className="h-12 pl-4 pr-3.5 rounded-l-lg text-[13.5px] font-medium inline-flex items-center gap-2 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-100"
+                    style={{
+                      background: "rgba(29,31,39,0.92)",
+                      color: "#e1e2ed",
+                      border: "1px solid rgba(225,226,237,0.16)",
+                    }}
+                    disabled={warmDisabled}
+                    onClick={() =>
+                      ctx.warming
+                        ? void ctx.stopWarm()
+                        : void ctx.startWarm(undefined, resolveWarmJobs(ctx.warmSpeed, ctx.hardware))
+                    }
+                  >
+                    <Flame size={15} style={{ color: ctx.warming ? "var(--warn)" : "var(--accent-2)" }} />
+                    <span>
+                      {ctx.warming
+                        ? `Warming ${ctx.warmProgress?.done ?? 0}/${ctx.warmProgress?.total || "?"}…`
+                        : ctx.warmSpeed === "auto"
+                          ? "Pre-compile Shaders"
+                          : `Pre-compile · ${selectedOpt.shortLabel}`}
+                    </span>
+                    {lowRamWarn && !ctx.warming && (
+                      <AlertTriangle size={13} style={{ color: "var(--warn)" }} aria-label="Low RAM warning" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Shader Warm Mode"
+                    aria-expanded={warmMenuOpen}
+                    disabled={warmDisabled || ctx.warming}
+                    onClick={() => setWarmMenuOpen((o) => !o)}
+                    className="h-12 w-9 rounded-r-lg inline-flex items-center justify-center cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-100"
+                    style={{
+                      background: "rgba(29,31,39,0.92)",
+                      color: "#e1e2ed",
+                      borderTop: "1px solid rgba(225,226,237,0.16)",
+                      borderRight: "1px solid rgba(225,226,237,0.16)",
+                      borderBottom: "1px solid rgba(225,226,237,0.16)",
+                      borderLeft: "1px solid rgba(225,226,237,0.12)",
+                    }}
+                  >
+                    <ChevronDown size={14} />
+                  </button>
+                  {warmMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Shader Warm Mode"
+                      className="absolute left-0 top-full mt-1.5 z-40 w-64 rounded-lg p-1.5 flex flex-col gap-0.5"
+                      style={{
+                        background: "var(--bg-panel)",
+                        border: "var(--border-width) solid var(--border-default)",
+                        boxShadow: "var(--shadow)",
+                      }}
+                    >
+                      <div
+                        className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                        style={{ color: "var(--text-faint)" }}
+                      >
+                        Shader Warm Mode
+                      </div>
+                      {warmOptions.map((opt) => {
+                        const active = ctx.warmSpeed === opt.id;
+                        const optLowRam = isLowRamForMaxWarm(opt.id, ctx.hardware);
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            className="text-left px-2.5 py-2 rounded-md cursor-pointer hover:bg-[var(--bg-hover)] flex items-start justify-between gap-2"
+                            style={active ? { background: "var(--accent-soft)" } : undefined}
+                            onClick={() => {
+                              ctx.setWarmSpeed(opt.id);
+                              setWarmMenuOpen(false);
+                            }}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 text-[12.5px] font-semibold" style={{ color: active ? "var(--accent-2)" : "var(--text-primary)" }}>
+                                <span>{opt.label}</span>
+                                {optLowRam && (
+                                  <span
+                                    className="l-badge text-[10px] inline-flex items-center gap-1"
+                                    style={{ color: "var(--warn)", borderColor: "var(--warn-line)", background: "var(--warn-soft)" }}
+                                  >
+                                    <AlertTriangle size={10} /> Low RAM
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                {opt.detail}
+                              </div>
+                            </div>
+                            {active && <CheckCircle2 size={14} className="flex-none mt-0.5" style={{ color: "var(--accent-2)" }} />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <button
               type="button"
@@ -654,7 +770,7 @@ export default function PlayPage() {
           value={latestBenchAvg != null ? `${latestBenchAvg.toFixed(2)} FPS` : "—"}
           sub={
             latestBench && latestBenchLow != null
-              ? `${latestBenchLow.toFixed(2)} 1% low · ${latestBench.routeName}`
+              ? `1% low: ${latestBenchLow.toFixed(2)} · ${latestBench.routeName}`
               : "No runs yet · Ctrl+7"
           }
         />
@@ -762,19 +878,7 @@ export default function PlayPage() {
                   Resolved executable: {ctx.resolved.gameExe}
                 </div>
               )}
-              <div className="flex items-end justify-between gap-2 pt-1 flex-wrap">
-                <div className="flex flex-col gap-1">
-                  <span className="text-[11.5px] font-medium" style={{ color: "var(--text-primary)" }}>
-                    Shader Warm Mode
-                  </span>
-                  <WarmSpeedSelect
-                    value={warmSpeed}
-                    onChange={setWarmSpeed}
-                    disabled={ctx.running || ctx.warming}
-                    hardware={ctx.hardware}
-                    compact
-                  />
-                </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
                 <button type="button" className="l-btn l-btn-primary" onClick={() => void savePaths()}>
                   Save Paths
                 </button>

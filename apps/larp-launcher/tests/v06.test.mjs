@@ -221,10 +221,9 @@ test("v0.6.0-test P0/P1 UI audit invariants hold across launcher source", () => 
   const savesComp = read("components/Saves.tsx");
   assert.ok(savesComp.includes("Slot ${String(num).padStart(2, \"0\")} · "));
 
-  // P1-7 & P1-8: GraphicsPage hides 0 MB matrix, pins cobalt style, removes || 76 and Default: default
+  // P1-7 & P1-8: GraphicsPage hides 0 MB matrix, removes || 76 and Default: default
   const gfx = read("pages/GraphicsPage.tsx");
   assert.ok(gfx.includes("VRAM impact: None (0 MB across all values)"));
-  assert.ok(gfx.includes("bg-[#2563EB]/20"));
   assert.ok(!gfx.includes("activeSettingCount || 76"));
   assert.ok(!gfx.includes("Default: {row.defaultValue"));
   assert.ok(!gfx.includes("Reset to Default ({row.defaultValue"));
@@ -242,4 +241,82 @@ test("v0.6.0-test P0/P1 UI audit invariants hold across launcher source", () => 
   assert.ok(sdk.includes("NVIDIA GPU Only"));
   const doctor = read("pages/DoctorPage.tsx");
   assert.ok(doctor.includes("Configure Path"));
+});
+
+test("v0.6.1 launcher polish invariants hold across UI and backend", () => {
+  const srcRoot = path.join(repoRoot, "apps/larp-launcher/src");
+  const tauriRoot = path.join(repoRoot, "apps/larp-launcher/src-tauri/src");
+  const readSrc = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
+  const readRs = (rel) => fs.readFileSync(path.join(tauriRoot, rel), "utf8");
+
+  // 1. Hero dropdown unclipped + 2. Warm split button + 3. Latest Benchmark spacing
+  const play = readSrc("pages/PlayPage.tsx");
+  assert.ok(play.includes("pointer-events-none absolute inset-0 overflow-hidden rounded-xl"));
+  assert.ok(play.includes("ctx.warmSpeed"));
+  assert.ok(play.includes("1% low: ${latestBenchLow.toFixed(2)}"));
+  assert.ok(!play.includes("latestBenchLow.toFixed(2)} 1% low"));
+
+  // 2. Persisted WarmSpeed in App.tsx & synced in SdkPage.tsx
+  const app = readSrc("App.tsx");
+  assert.ok(app.includes("larp.warmSpeed"));
+  const sdkPage = readSrc("pages/SdkPage.tsx");
+  assert.ok(sdkPage.includes("value={ctx.warmSpeed}"));
+  assert.ok(sdkPage.includes("onChange={ctx.setWarmSpeed}"));
+
+  // 4. DittoSR removed from launcher UI/backend (Graphics hides unless active)
+  const sdkRs = readRs("sdk.rs");
+  const doctorRs = readRs("doctor.rs");
+  const ipc = readSrc("ipc-contract.ts");
+  const wizard = readSrc("components/SetupWizard.tsx");
+  const preview = readSrc("lib/devPreview.ts");
+  assert.ok(!sdkRs.includes("DittoSr"));
+  assert.ok(!doctorRs.includes("DittoSr"));
+  assert.ok(!ipc.includes("dittoSr"));
+  assert.ok(!sdkPage.includes("dittoSr"));
+  assert.ok(!wizard.includes("dittoSr"));
+  assert.ok(!preview.includes("dittoSr"));
+
+  // 5. AMD FSR strictly modular (loader + upscaler/fg)
+  assert.ok(sdkRs.includes("fsr_sr_ready"));
+  assert.ok(sdkRs.includes("fsr_fg_ready"));
+  assert.ok(!sdkRs.includes("amd_fidelityfx_dx12.dll") || sdkRs.includes("is_whitelisted_sdk_dll(SdkVendor::AmdFsr, \"amd_fidelityfx_dx12.dll\").is_none()"));
+  assert.ok(sdkPage.includes("amd_fidelityfx_loader_dx12.dll + amd_fidelityfx_upscaler_dx12.dll"));
+
+  // 6. SetupWizard official links on Intel, AMD, and NVIDIA
+  assert.ok(wizard.includes('officialLink: "intelXess"'));
+  assert.ok(wizard.includes('officialLink: "amdFsr"'));
+  assert.ok(wizard.includes('officialLink: "nvidiaDlss"'));
+
+  // 7. Saves cooldown, pruning, pagination, sticky left pane
+  const runnerRs = readRs("runner.rs");
+  const savesRs = readRs("saves.rs");
+  const savesComp = readSrc("components/Saves.tsx");
+  const savesPage = readSrc("pages/SavesPage.tsx");
+  assert.ok(runnerRs.includes("Duration::from_secs(300)"));
+  assert.ok(savesRs.includes("pub fn prune_auto_snapshots"));
+  assert.ok(savesComp.includes("Prune old auto ("));
+  assert.ok(savesComp.includes("Show all"));
+  assert.ok(savesPage.includes("lg:sticky lg:top-0"));
+
+  // 8, 9, 10. Graphics inspector click/keyboard-only, <1024 drawer, Ctrl+S guard
+  const gfx = readSrc("pages/GraphicsPage.tsx");
+  assert.ok(!gfx.includes("pinnedKey"));
+  assert.ok(!gfx.includes("hoveredKey"));
+  assert.ok(gfx.includes("window.innerWidth < 1024"));
+  assert.ok(gfx.includes("window.innerWidth >= 1024"));
+  assert.ok(gfx.includes("hideDittoChoice"));
+  assert.ok(gfx.includes("!applying && !ctx.disabled"));
+
+  // 11 & 12. Global modal shortcut block + Preset diff overhaul
+  assert.ok(app.includes('[role="dialog"]'));
+  assert.ok(app.includes("Changed only ("));
+  assert.ok(app.includes("Already matches this preset."));
+  assert.ok(app.includes("TAKES EFFECT"));
+  assert.ok(app.includes("headerActions="));
+  const ui = readSrc("components/ui.tsx");
+  assert.ok(ui.includes("headerActions?: ReactNode"));
+
+  // 13. Appearance popover Lang -> Language
+  const i18n = readSrc("lib/i18n.ts");
+  assert.ok(i18n.includes('"shell.langLabel": "Language"'));
 });

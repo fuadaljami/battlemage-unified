@@ -45,11 +45,13 @@ export function Modal({
   children,
   onClose,
   wide = false,
+  headerActions,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
   wide?: boolean;
+  headerActions?: ReactNode;
 }) {
   const ctx = useContext(LauncherContext);
   const closeLabel = ctx?.uiT("common.close") ?? "Close";
@@ -68,11 +70,14 @@ export function Modal({
         className={`l-card w-full ${wide ? "max-w-3xl" : "max-w-lg"} max-h-[86vh] flex flex-col p-5`}
         style={{ background: "var(--bg-card)", boxShadow: "var(--shadow)" }}
       >
-        <div className="flex items-center justify-between gap-3 mb-3">
+        <div className="flex items-center justify-between gap-3 mb-3 flex-none flex-wrap">
           <h2 className="font-bold text-lg">{title}</h2>
-          <button type="button" className="l-btn l-btn-ghost !px-2" onClick={onClose} aria-label={closeLabel}>
-            <X size={18} />
-          </button>
+          <div className="flex items-center gap-2 flex-none">
+            {headerActions}
+            <button type="button" className="l-btn l-btn-ghost !px-2" onClick={onClose} aria-label={closeLabel}>
+              <X size={18} />
+            </button>
+          </div>
         </div>
         <div className="overflow-y-auto min-h-0">{children}</div>
       </div>

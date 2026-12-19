@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import brandWordmark from "../assets/brand-wordmark.png";
 import { useLauncher } from "../context";
-import { ipc, type PresetId, type SdkVendor } from "../ipc-contract";
+import { ipc, type PresetId, type SdkOfficialLink, type SdkVendor } from "../ipc-contract";
 import { errText, fmtMib } from "../lib/format";
 
 type StarterChoice = "b580Smooth" | "medium" | "high" | "keep";
@@ -82,9 +82,9 @@ export function SetupWizard() {
     }
   };
 
-  const openOfficialXess = async () => {
+  const openOfficialSdk = async (link: SdkOfficialLink) => {
     try {
-      const url = await ipc.sdkOpenOfficialPage("intelXess");
+      const url = await ipc.sdkOpenOfficialPage(link);
       ctx.notify(`Opened ${url}`);
     } catch (e) {
       ctx.notify(errText(e));
@@ -412,6 +412,7 @@ export function SetupWizard() {
                   {
                     vendor: "intelXess" as SdkVendor,
                     name: "Intel XeSS 2.0 · XeSS-FG · XeLL",
+                    officialLink: "intelXess" as SdkOfficialLink,
                     ready: Boolean(sdk?.xessSrReady),
                     detail: sdk?.xessFgReady
                       ? "SR + FG + XeLL ready"
@@ -422,18 +423,18 @@ export function SetupWizard() {
                   {
                     vendor: "amdFsr" as SdkVendor,
                     name: "AMD FidelityFX FSR (3.1 / 4)",
-                    ready: Boolean(sdk?.fsrReady),
-                    detail: sdk?.fsrReady ? "Ready" : "Optional fallback",
-                  },
-                  {
-                    vendor: "dittoSr" as SdkVendor,
-                    name: "DittoSR (bin\\dittosr\\)",
-                    ready: Boolean(sdk?.dittoSrReady),
-                    detail: sdk?.dittoSrReady ? "Ready (user-supplied)" : "Optional (amd_fidelityfx_dx12.dll + dittosr.ini)",
+                    officialLink: "amdFsr" as SdkOfficialLink,
+                    ready: Boolean(sdk?.fsrSrReady),
+                    detail: sdk?.fsrFgReady
+                      ? "SR + FG ready"
+                      : sdk?.fsrSrReady
+                        ? "SR ready · FG missing"
+                        : "Requires loader + upscaler DLLs",
                   },
                   {
                     vendor: "nvidiaDlss" as SdkVendor,
                     name: "NVIDIA DLSS / Streamline",
+                    officialLink: "nvidiaDlss" as SdkOfficialLink,
                     ready: Boolean(sdk?.dlssSrReady),
                     nvidiaOnly: isIntel && !sdk?.dlssSrReady && !sdk?.dlssFgReady,
                     detail: sdk?.dlssSrReady ? "Ready" : "NVIDIA GPUs only",
@@ -471,11 +472,11 @@ export function SetupWizard() {
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 flex-none">
-                      {row.vendor === "intelXess" && (
+                      {row.officialLink && (
                         <button
                           type="button"
                           className="l-btn l-btn-ghost text-[12px]"
-                          onClick={() => void openOfficialXess()}
+                          onClick={() => void openOfficialSdk(row.officialLink)}
                         >
                           <ExternalLink size={13} /> Official SDK ↗
                         </button>

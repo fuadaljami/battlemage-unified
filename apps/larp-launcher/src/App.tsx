@@ -56,6 +56,7 @@ import { useGamepadNav } from "./hooks/useGamepadNav";
 import { errText, humanizeKey } from "./lib/format";
 import { createUiTranslator, resolveUiLocale, type UiKey } from "./lib/i18n";
 import { computeVramEstimate } from "./lib/vram";
+import type { WarmSpeedId } from "./components/WarmSpeedSelect";
 import {
   createBootstrapHydrator,
   formatExtrasStatusMessage,
@@ -196,6 +197,21 @@ function scaleFractionToPct(v: number | undefined): number {
   return nearestScalePct(Math.min(175, Math.max(75, Math.round(pct))));
 }
 
+const WARM_SPEED_STORAGE_KEY = "larp.warmSpeed";
+const VALID_WARM_SPEEDS: readonly WarmSpeedId[] = ["auto", "quiet", "fast", "max"];
+
+function readStoredWarmSpeed(): WarmSpeedId {
+  try {
+    const raw = window.localStorage.getItem(WARM_SPEED_STORAGE_KEY);
+    if (raw && (VALID_WARM_SPEEDS as readonly string[]).includes(raw)) {
+      return raw as WarmSpeedId;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "auto";
+}
+
 async function applyZoom(pct: number) {
   try {
     await getCurrentWebview().setZoom(pct / 100);
@@ -217,6 +233,15 @@ export default function App() {
   });
   const [warmProgress, setWarmProgress] = useState<WarmProgressPayload | null>(null);
   const warmDismissTimer = useRef<number | null>(null);
+  const [warmSpeed, setWarmSpeedState] = useState<WarmSpeedId>(readStoredWarmSpeed);
+  const setWarmSpeed = useCallback((next: WarmSpeedId) => {
+    setWarmSpeedState(next);
+    try {
+      window.localStorage.setItem(WARM_SPEED_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [benchProgress, setBenchProgress] = useState<BenchProgressPayload | null>(null);
   const [benchReports, setBenchReports] = useState<BenchReportDto[]>([]);
   const [customHeroBanner, setCustomHeroBanner] = useState<string | null>(null);
@@ -238,6 +263,7 @@ export default function App() {
   const [uiScale, setUiScaleState] = useState(100);
   const [locale, setLocaleState] = useState("auto");
   const [presetModal, setPresetModal] = useState<PresetModalState | null>(null);
+  const [presetShowAll, setPresetShowAll] = useState(false);
   const [closeModalOpen, setCloseModalOpen] = useState(false);
   const [slots, setSlots] = useState<SaveSlotInfo[]>([]);
   const [profiles, setProfiles] = useState<PlayerProfileInfo[]>([]);
@@ -849,6 +875,7 @@ export default function App() {
     async (id: PresetId) => {
       try {
         const rows = await ipc.presetPreview(id);
+        setPresetShowAll(false);
         setPresetModal({ id, rows });
       } catch (e) {
         notify(uiTRef.current("toast.presetPreviewFailed", { error: errText(e) }));
@@ -1049,6 +1076,15 @@ export default function App() {
         }
         return;
       }
+      const modalOpen = Boolean(
+        presetModal ||
+          closeModalOpen ||
+          wizardOpen ||
+          document.querySelector('[role="dialog"]'),
+      );
+      if (modalOpen) {
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key >= "1" && e.key <= "7") {
         e.preventDefault();
         setPage(PAGE_ORDER[Number(e.key) - 1]);
@@ -1073,7 +1109,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [commandPaletteOpen, presetModal, closeModalOpen, appearanceOpen, closeTopModal]);
+  }, [commandPaletteOpen, presetModal, closeModalOpen, wizardOpen, appearanceOpen, closeTopModal]);
 
   const vramEstimate = useMemo(
     () =>
@@ -1107,6 +1143,8 @@ export default function App() {
     running,
     warmProgress,
     warming,
+    warmSpeed,
+    setWarmSpeed,
     benchProgress,
     benching,
     benchReports,
@@ -1691,77 +1729,150 @@ export default function App() {
       )}
 
       {/* Preset diff modal */}
-      {presetModal && (
-        <Modal
-          title={uiT("modal.presetTitle", {
-            name:
-              presetModal.id === "b580Smooth"
-                ? "B580 12 GB Smooth"
-                : uiT(PRESET_TITLE_KEYS[presetModal.id]),
-          })}
-          onClose={closePreset}
-          wide
-        >
-          <p className="text-sm mb-3" style={{ color: "var(--text-muted)" }}>
-            {uiT("modal.presetLead")}
-          </p>
-          {presetModal.rows.length === 0 ? (
-            <p className="text-sm">{uiT("modal.presetNoChanges")}</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="text-left text-xs uppercase" style={{ color: "var(--text-faint)" }}>
-                    <th className="py-1.5 pr-3">{uiT("modal.colFile")}</th>
-                    <th className="py-1.5 pr-3">{uiT("modal.colKey")}</th>
-                    <th className="py-1.5 pr-3">{uiT("modal.colCurrent")}</th>
-                    <th className="py-1.5 pr-3">{uiT("modal.colTarget")}</th>
-                    <th className="py-1.5">{uiT("modal.colWhen")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {presetModal.rows.map((r, i) => (
-                    <tr key={`${r.file}:${r.key}:${i}`} className="border-t" style={{ borderColor: "var(--border-subtle)" }}>
-                      <td className="py-1.5 pr-3 mono-sm text-xs">{r.file}</td>
-                      <td className="py-1.5 pr-3 mono-sm font-semibold">{r.key}</td>
-                      <td className="py-1.5 pr-3 mono-sm">{r.current || uiT("common.defaultParen")}</td>
-                      <td className="py-1.5 pr-3 mono-sm" style={{ color: "var(--accent-2)" }}>
-                        {r.target || uiT("common.defaultParen")}
-                      </td>
-                      <td className="py-1.5">
-                        <span
-                          className={`l-badge ${
-                            r.when === "now"
-                              ? "l-pill-now"
-                              : r.when === "reset"
-                                ? "l-pill-reset"
-                                : "l-pill-start"
-                          }`}
-                        >
-                          {r.when === "now" ? uiT("common.whenNow") : r.when === "reset" ? uiT("common.whenReset") : uiT("common.whenStart")}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+      {presetModal && (() => {
+        const settingTitleMap = new Map<string, string>();
+        for (const s of schema?.settings ?? []) {
+          if (s.label) settingTitleMap.set(s.key, s.label);
+        }
+        const changedRows = presetModal.rows.filter(
+          (r) => (r.current ?? "").trim().toLowerCase() !== (r.target ?? "").trim().toLowerCase(),
+        );
+        const visiblePresetRows = presetShowAll ? presetModal.rows : changedRows;
+        return (
+          <Modal
+            title={uiT("modal.presetTitle", {
+              name:
+                presetModal.id === "b580Smooth"
+                  ? "B580 12 GB Smooth"
+                  : uiT(PRESET_TITLE_KEYS[presetModal.id]),
+            })}
+            onClose={closePreset}
+            wide
+            headerActions={
+              <>
+                <button type="button" className="l-btn !min-h-[32px]" onClick={closePreset}>
+                  {uiT("common.cancel")}
+                </button>
+                <button
+                  type="button"
+                  className="l-btn l-btn-primary !min-h-[32px]"
+                  disabled={ctxValue.disabled || changedRows.length === 0}
+                  onClick={() => void confirmPreset()}
+                >
+                  {uiT("modal.applyPreset")}
+                </button>
+              </>
+            }
+          >
+            <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
+              <div className="l-seg" role="group" aria-label="Preset diff filter">
+                <button
+                  type="button"
+                  className={`l-seg-btn ${!presetShowAll ? "l-seg-btn-active" : ""}`}
+                  aria-pressed={!presetShowAll}
+                  onClick={() => setPresetShowAll(false)}
+                >
+                  Changed only ({changedRows.length})
+                </button>
+                <button
+                  type="button"
+                  className={`l-seg-btn ${presetShowAll ? "l-seg-btn-active" : ""}`}
+                  aria-pressed={presetShowAll}
+                  onClick={() => setPresetShowAll(true)}
+                >
+                  All ({presetModal.rows.length})
+                </button>
+              </div>
+              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                {changedRows.length === 0
+                  ? "Already matches this preset."
+                  : `${changedRows.length} setting(s) will change on apply.`}
+              </p>
             </div>
-          )}
-          <div className="flex gap-2 justify-end mt-5">
-            <button type="button" className="l-btn" onClick={closePreset}>
-              {uiT("common.cancel")}
-            </button>
-            <button
-              type="button"
-              className="l-btn l-btn-primary"
-              disabled={ctxValue.disabled || presetModal.rows.length === 0}
-              onClick={() => void confirmPreset()}
-            >
-              {uiT("modal.applyPreset")}
-            </button>
-          </div>
-        </Modal>
-      )}
+            {visiblePresetRows.length === 0 ? (
+              <div
+                className="rounded-lg px-4 py-5 text-sm text-center"
+                style={{
+                  background: "var(--bg-card-2)",
+                  border: "var(--border-width) solid var(--border-subtle)",
+                  color: "var(--text-muted)",
+                }}
+              >
+                Already matches this preset.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left text-[11px] uppercase tracking-wider" style={{ color: "var(--text-faint)" }}>
+                      <th className="py-1.5 pr-3">Setting</th>
+                      <th className="py-1.5 pr-3">{uiT("modal.colCurrent")}</th>
+                      <th className="py-1.5 pr-3">{uiT("modal.colTarget")}</th>
+                      <th className="py-1.5">TAKES EFFECT</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visiblePresetRows.map((r, i) => {
+                      const isChanged =
+                        (r.current ?? "").trim().toLowerCase() !== (r.target ?? "").trim().toLowerCase();
+                      const title = settingTitleMap.get(r.key) ?? humanizeKey(r.key);
+                      const showFileBadge = Boolean(r.file && r.file !== "settings.ini");
+                      return (
+                        <tr
+                          key={`${r.file}:${r.key}:${i}`}
+                          className="border-t"
+                          style={{
+                            borderColor: "var(--border-subtle)",
+                            opacity: isChanged ? 1 : 0.62,
+                          }}
+                        >
+                          <td className="py-2 pr-3">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-semibold text-[13px]" style={{ color: "var(--text-primary)" }}>
+                                {title}
+                              </span>
+                              {showFileBadge && (
+                                <span className="l-badge mono-sm text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                  {r.file}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mono-sm text-[10.5px]" style={{ color: "var(--text-faint)" }}>
+                              {r.key}
+                            </div>
+                          </td>
+                          <td className="py-2 pr-3 mono-sm text-[12px]" style={{ color: "var(--text-muted)" }}>
+                            {r.current || uiT("common.defaultParen")}
+                          </td>
+                          <td
+                            className="py-2 pr-3 mono-sm text-[12px] font-medium"
+                            style={{ color: isChanged ? "var(--accent-2)" : "var(--text-muted)" }}
+                          >
+                            {r.target || uiT("common.defaultParen")}
+                          </td>
+                          <td className="py-2 whitespace-nowrap">
+                            <span
+                              className={`l-badge ${
+                                r.when === "now"
+                                  ? "l-pill-now"
+                                  : r.when === "reset"
+                                    ? "l-pill-reset"
+                                    : "l-pill-start"
+                              }`}
+                            >
+                              {r.when === "now" ? "Live" : r.when === "reset" ? "Renderer Reset" : "Next Launch"}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Modal>
+        );
+      })()}
     </LauncherContext.Provider>
   );
 }

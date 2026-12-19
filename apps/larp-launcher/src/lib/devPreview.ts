@@ -375,7 +375,6 @@ export function installDevPreviewIfNeeded(): void {
               { id: "ram", title: "System RAM / Commit", severity: "ok", detail: "32 GB RAM / 40 GB commit", action: null },
               { id: "cache", title: "Shader Cache", severity: "ok", detail: "13.0 GiB warm", action: null },
               { id: "agility_sdk", title: "D3D12 Agility SDK", severity: "problem", detail: "D3D12Core.dll missing from bin\\D3D12\\.", action: null },
-              { id: "dittosr", title: "Optional DittoSR Slot", severity: "warn", detail: "Not installed (bin\\dittosr\\)", action: null },
               { id: "power", title: "Power Plan", severity: "ok", detail: "High performance", action: null },
             ],
           };
@@ -385,15 +384,15 @@ export function installDevPreviewIfNeeded(): void {
               { name: "libxess.dll", vendor: "intelXess", found: true, path: "D:\\Runners\\bin\\xess\\libxess.dll", sizeBytes: 18500000, sha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90", fileVersion: "2.0.1.0", productName: "Intel XeSS" },
               { name: "libxess_fg.dll", vendor: "intelXess", found: true, path: "D:\\Runners\\bin\\xess\\libxess_fg.dll", sizeBytes: 12400000, sha256: "b2c3d4e5f60718293a4b5c6d7e8f90a1", fileVersion: "2.0.1.0", productName: "Intel XeSS-FG" },
               { name: "libxell.dll", vendor: "intelXess", found: true, path: "D:\\Runners\\bin\\xess\\libxell.dll", sizeBytes: 980000, sha256: "c3d4e5f60718293a4b5c6d7e8f90a1b2", fileVersion: "1.1.0.0", productName: "Intel XeLL" },
-              { name: "amd_fidelityfx_dx12.dll", vendor: "amdFsr", found: false, path: null, sizeBytes: null, sha256: null, fileVersion: null, productName: null },
-              { name: "amd_fidelityfx_dx12.dll", vendor: "dittoSr", found: false, path: null, sizeBytes: null, sha256: null, fileVersion: null, productName: null },
-              { name: "dittosr.ini", vendor: "dittoSr", found: false, path: null, sizeBytes: null, sha256: null, fileVersion: null, productName: null },
+              { name: "amd_fidelityfx_loader_dx12.dll", vendor: "amdFsr", found: false, path: null, sizeBytes: null, sha256: null, fileVersion: null, productName: null },
+              { name: "amd_fidelityfx_upscaler_dx12.dll", vendor: "amdFsr", found: false, path: null, sizeBytes: null, sha256: null, fileVersion: null, productName: null },
+              { name: "amd_fidelityfx_framegeneration_dx12.dll", vendor: "amdFsr", found: false, path: null, sizeBytes: null, sha256: null, fileVersion: null, productName: null },
               { name: "nvngx_dlss.dll", vendor: "nvidiaDlss", found: false, path: null, sizeBytes: null, sha256: null, fileVersion: null, productName: null },
             ],
             xessSrReady: true,
             xessFgReady: true,
-            fsrReady: false,
-            dittoSrReady: false,
+            fsrSrReady: false,
+            fsrFgReady: false,
             dlssSrReady: false,
             dlssFgReady: false,
           };
@@ -432,6 +431,8 @@ export function installDevPreviewIfNeeded(): void {
             { id: "snap-manual-1", titleId: "7952987A", trigger: "manual", createdEpoch: 1797600000, fileCount: 3, totalBytes: 4194304 },
             { id: "snap-auto-1", titleId: "7952987A", trigger: "before_launch", createdEpoch: 1797590000, fileCount: 3, totalBytes: 4194304 },
           ];
+        case "prune_old_auto_snapshots":
+          return 0;
         case "set_onboarding_state":
           if (args.firstRunCompleted != null) state.firstRunCompleted = args.firstRunCompleted;
           if (args.setupChecklistDismissed != null) state.setupChecklistDismissed = args.setupChecklistDismissed;

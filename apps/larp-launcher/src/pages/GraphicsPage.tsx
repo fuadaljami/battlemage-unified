@@ -7,8 +7,6 @@ import {
   Copy,
   Download,
   Info,
-  Pin,
-  PinOff,
   RotateCcw,
   RotateCw,
   Search,
@@ -235,8 +233,6 @@ export default function GraphicsPage() {
   const [showUnused, setShowUnused] = useState(false);
   const [resizeHintDismissed, setResizeHintDismissed] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string>("global_illumination_quality");
-  const [pinnedKey, setPinnedKey] = useState<string | null>(null);
-  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
 
@@ -253,8 +249,14 @@ export default function GraphicsPage() {
   const allRows = useMemo<UnifiedRow[]>(() => {
     const out: UnifiedRow[] = [];
     for (const s of ctx.schema?.settings ?? []) {
+      const savedLower = (ctx.snap?.settings[s.key] ?? "").trim().toLowerCase();
+      const hideDittoChoice =
+        (s.key === "upscaler" || s.key === "frame_generator") && savedLower !== "dittosr";
+      const filteredChoices = hideDittoChoice
+        ? s.choices.filter((c) => c.text.trim().toLowerCase() !== "dittosr")
+        : s.choices;
       const choices = s.choices.length
-        ? [{ value: "default", label: "Default" }, ...s.choices.map((c) => ({ value: c.text, label: c.text }))]
+        ? [{ value: "default", label: "Default" }, ...filteredChoices.map((c) => ({ value: c.text, label: c.text }))]
         : [{ value: "default", label: "Default" }, { value: "off", label: "Off" }, { value: "on", label: "On" }];
       out.push({
         key: s.key,
@@ -305,7 +307,7 @@ export default function GraphicsPage() {
       });
     }
     return out;
-  }, [ctx.schema]);
+  }, [ctx.schema, ctx.snap?.settings]);
 
   const rowByKey = useMemo(() => {
     const m = new Map<string, UnifiedRow>();
@@ -400,17 +402,45 @@ export default function GraphicsPage() {
     }
   };
 
-  // Ctrl+S applies staged drafts immediately
+  const applyDraftsRef = useRef(applyDrafts);
+  applyDraftsRef.current = applyDrafts;
+
+  // Ctrl+S applies staged drafts immediately and always suppresses webview Save-Page
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && dirtyCount > 0) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        void applyDrafts();
+        if (dirtyCount > 0 && !applying && !ctx.disabled) {
+          void applyDraftsRef.current();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, [dirtyCount, applying, ctx.disabled]);
+
+  // Auto-close inspector drawer when resizing back to desktop (>= 1024px)
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerWidth >= 1024) setDrawerOpen(false);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Close inspector drawer on Escape
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [drawerOpen]);
 
   // Live merged VRAM estimation (reflects unsaved drafts immediately!)
   const liveSettings = useMemo(() => ({ ...(ctx.snap?.settings ?? {}), ...draftSettings }), [ctx.snap, draftSettings]);
@@ -428,7 +458,6 @@ export default function GraphicsPage() {
     const hit = rowByKey.get(req.key);
     if (hit) {
       setSelectedKey(hit.key);
-      setPinnedKey(hit.key);
       if (hit.kind === "layer" || hit.key === "stream_budget") setActiveTab("advanced");
       else if (DISPLAY_KEYS.has(hit.key)) setActiveTab("display");
       else if (LIGHTING_KEYS.has(hit.key)) setActiveTab("lighting");
@@ -490,11 +519,8 @@ export default function GraphicsPage() {
       scrollByTabRef.current[activeTab] = listRef.current.scrollTop;
     }
     setActiveTab(next);
-    setHoveredKey(null);
-    if (!pinnedKey) {
-      const nextRows = rowsForTab(next);
-      if (nextRows.length > 0) setSelectedKey(nextRows[0].key);
-    }
+    const nextRows = rowsForTab(next);
+    if (nextRows.length > 0) setSelectedKey(nextRows[0].key);
     window.requestAnimationFrame(() => {
       if (listRef.current) {
         listRef.current.scrollTop = scrollByTabRef.current[next] ?? 0;
@@ -502,8 +528,38 @@ export default function GraphicsPage() {
     });
   };
 
-  const inspectKey = pinnedKey ?? hoveredKey ?? selectedKey;
+  const inspectKey = selectedKey;
   const inspectedRow = rowByKey.get(inspectKey) ?? visibleRows[0] ?? null;
+
+  const activePreset = useMemo<PresetId | "custom">(() => {
+    const s = ctx.snap?.settings ?? {};
+    const gi = (s.global_illumination_quality ?? "").toLowerCase();
+    const rtDyn = (s.rt_dynamic_shadows ?? "").toLowerCase();
+    const wx = s.water_reflection_res_x ?? "";
+    const vol = (s.volumetrics_quality ?? "").toLowerCase();
+    if (gi === "medium" && rtDyn === "off" && wx === "512" && vol === "low") return "b580Smooth";
+    if (gi === "low" && vol === "low") return "low";
+    if (gi === "medium" && vol === "medium") return "medium";
+    if (gi === "high" && vol === "high") return "high";
+    if (gi === "ultra" && vol === "ultra") return "ultra";
+    return "custom";
+  }, [ctx.snap]);
+
+  const moveSelection = (dir: -1 | 1) => {
+    if (visibleRows.length === 0) return;
+    const curIdx = visibleRows.findIndex((r) => r.key === selectedKey);
+    const nextIdx =
+      curIdx < 0
+        ? 0
+        : Math.max(0, Math.min(visibleRows.length - 1, curIdx + dir));
+    const nextKey = visibleRows[nextIdx].key;
+    setSelectedKey(nextKey);
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById(`gfx-row-${nextKey}`);
+      el?.focus();
+      el?.scrollIntoView({ block: "nearest" });
+    });
+  };
   const inspectedVal = inspectedRow ? effectiveValueFor(inspectedRow) : "default";
   const inspectedDeltaMb = inspectedRow ? Math.max(0, estimateSettingVramMb(inspectedRow.key, inspectedVal)) : 0;
 
@@ -573,11 +629,11 @@ export default function GraphicsPage() {
             </select>
             <button
               type="button"
-              className="l-btn !min-h-[30px] !py-0.5 text-[12px]"
+              className={`l-btn !min-h-[30px] !py-0.5 text-[12px] ${selectedPreset !== activePreset ? "l-btn-primary" : ""}`}
               disabled={ctx.disabled}
               onClick={() => void ctx.openPreset(selectedPreset)}
             >
-              Preview Diff
+              Apply
             </button>
           </div>
 
@@ -765,14 +821,11 @@ export default function GraphicsPage() {
                 value={effectiveValueFor(row)}
                 savedValue={savedValueFor(row)}
                 selected={selectedKey === row.key}
-                pinned={pinnedKey === row.key}
                 disabled={ctx.disabled}
-                onHover={() => setHoveredKey(row.key)}
-                onLeave={() => setHoveredKey((cur) => (cur === row.key ? null : cur))}
+                onNavigate={moveSelection}
                 onSelect={() => {
                   setSelectedKey(row.key);
-                  setPinnedKey((cur) => (cur === row.key ? null : row.key));
-                  if (window.innerWidth < 1180) setDrawerOpen(true);
+                  if (window.innerWidth < 1024) setDrawerOpen(true);
                 }}
                 onChange={(val) => {
                   setSelectedKey(row.key);
@@ -803,10 +856,8 @@ export default function GraphicsPage() {
                     value={effectiveValueFor(row)}
                     savedValue={savedValueFor(row)}
                     selected={selectedKey === row.key}
-                    pinned={pinnedKey === row.key}
                     disabled
-                    onHover={() => setHoveredKey(row.key)}
-                    onLeave={() => setHoveredKey((cur) => (cur === row.key ? null : cur))}
+                    onNavigate={moveSelection}
                     onSelect={() => setSelectedKey(row.key)}
                     onChange={() => {}}
                   />
@@ -815,7 +866,7 @@ export default function GraphicsPage() {
           )}
         </div>
 
-        {/* Right Sticky COD-MW Inspector Panel (desktop >= 1180px / drawer below) */}
+        {/* Right Sticky COD-MW Inspector Panel (desktop >= 1024px / drawer below) */}
         {inspectedRow && (
           <aside
             className={`${
@@ -831,9 +882,7 @@ export default function GraphicsPage() {
             <InspectorPanel
               row={inspectedRow}
               value={inspectedVal}
-              pinned={pinnedKey === inspectedRow.key}
               disabled={ctx.disabled}
-              onTogglePin={() => setPinnedKey((p) => (p === inspectedRow.key ? null : inspectedRow.key))}
               onCloseDrawer={() => setDrawerOpen(false)}
               onCopyKey={async () => {
                 try {
@@ -943,10 +992,8 @@ function StepperRow({
   value,
   savedValue,
   selected,
-  pinned,
   disabled,
-  onHover,
-  onLeave,
+  onNavigate,
   onSelect,
   onChange,
 }: {
@@ -954,10 +1001,8 @@ function StepperRow({
   value: string;
   savedValue: string;
   selected: boolean;
-  pinned: boolean;
   disabled: boolean;
-  onHover: () => void;
-  onLeave: () => void;
+  onNavigate: (dir: -1 | 1) => void;
   onSelect: () => void;
   onChange: (nextVal: string) => void;
 }) {
@@ -982,11 +1027,15 @@ function StepperRow({
       role="group"
       tabIndex={0}
       aria-label={row.label}
-      onMouseEnter={onHover}
-      onMouseLeave={onLeave}
       onClick={onSelect}
       onKeyDown={(e) => {
-        if (e.key === "ArrowLeft") {
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          onNavigate(-1);
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          onNavigate(1);
+        } else if (e.key === "ArrowLeft") {
           e.preventDefault();
           step(-1);
         } else if (e.key === "ArrowRight") {
@@ -1012,7 +1061,6 @@ function StepperRow({
           <span className="font-medium text-[13px] truncate" style={{ color: "var(--text-primary)" }}>
             {row.label}
           </span>
-          {pinned && <Pin size={11} style={{ color: "var(--accent-2)" }} className="flex-none" />}
           {row.noReader && (
             <span className="l-badge text-[10px]" style={{ color: "var(--text-faint)" }}>
               No effect in game
@@ -1072,9 +1120,7 @@ function StepperRow({
 function InspectorPanel({
   row,
   value,
-  pinned,
   disabled,
-  onTogglePin,
   onCloseDrawer,
   onCopyKey,
   onResetDefault,
@@ -1082,9 +1128,7 @@ function InspectorPanel({
 }: {
   row: UnifiedRow;
   value: string;
-  pinned: boolean;
   disabled: boolean;
-  onTogglePin: () => void;
   onCloseDrawer: () => void;
   onCopyKey: () => void;
   onResetDefault: () => void;
@@ -1114,19 +1158,6 @@ function InspectorPanel({
           </button>
         </div>
         <div className="flex items-center gap-1 flex-none">
-          <button
-            type="button"
-            onClick={onTogglePin}
-            aria-pressed={pinned}
-            title={pinned ? "Unpin inspector (follow hover)" : "Pin inspector to this setting"}
-            className={`l-btn !min-h-[26px] !px-1.5 ${
-              pinned
-                ? "text-[#B4C5FF] bg-[#2563EB]/20 border-[#2563EB]/45 hover:bg-[#2563EB]/30"
-                : "l-btn-ghost"
-            }`}
-          >
-            {pinned ? <PinOff size={13} /> : <Pin size={13} />}
-          </button>
           <button
             type="button"
             onClick={onCloseDrawer}

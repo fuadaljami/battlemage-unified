@@ -1389,9 +1389,12 @@ fn spawn_live_save_watcher(
     stop_flag: Arc<AtomicBool>,
     app: AppHandle,
 ) {
+    const LIVE_COMMIT_COOLDOWN: Duration = Duration::from_secs(300);
+
     thread::spawn(move || {
         let mut baseline = saves::scan_live_sarc_versions(&saves_dir);
         let mut pending_since: Option<Instant> = None;
+        let mut last_snapshot_at: Option<Instant> = None;
 
         while !stop_flag.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_secs(2));
@@ -1405,8 +1408,10 @@ fn spawn_live_save_watcher(
                 pending_since = Some(Instant::now());
             } else if let Some(since) = pending_since
                 && since.elapsed() >= Duration::from_secs(3)
+                && last_snapshot_at.is_none_or(|t| t.elapsed() >= LIVE_COMMIT_COOLDOWN)
             {
                 pending_since = None;
+                last_snapshot_at = Some(Instant::now());
                 let _ = emit_snapshot_or_warn(
                     &app,
                     "live_commit",

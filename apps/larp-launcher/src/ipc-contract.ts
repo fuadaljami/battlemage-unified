@@ -535,10 +535,9 @@ export type OpenFolderKind =
   | "saves"
   | "xess"
   | "fsr"
-  | "dittoSr"
   | "dlss";
 
-export type SdkVendor = "intelXess" | "amdFsr" | "dittoSr" | "nvidiaDlss";
+export type SdkVendor = "intelXess" | "amdFsr" | "nvidiaDlss";
 export type SdkOfficialLink = "intelXess" | "amdFsr" | "nvidiaDlss" | "nvidiaStreamline";
 
 export interface SdkDllInfo {
@@ -556,8 +555,8 @@ export interface SdkScanResult {
   dlls: SdkDllInfo[];
   xessSrReady: boolean;
   xessFgReady: boolean;
-  fsrReady: boolean;
-  dittoSrReady: boolean;
+  fsrSrReady: boolean;
+  fsrFgReady: boolean;
   dlssSrReady: boolean;
   dlssFgReady: boolean;
 }
@@ -659,6 +658,7 @@ export const ipc = {
     }),
   verifySnapshot: (snapshotId: string) =>
     invoke<SnapshotVerifyResult>("verify_snapshot", { snapshotId }),
+  pruneOldAutoSnapshots: () => invoke<number>("prune_old_auto_snapshots"),
   restoreSnapshot: (snapshotId: string) =>
     invoke<RestoreResult>("restore_snapshot", { snapshotId }),
   importSavesZip: (zipPath: string) =>

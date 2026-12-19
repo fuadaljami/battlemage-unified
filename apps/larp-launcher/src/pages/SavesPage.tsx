@@ -14,7 +14,7 @@ export default function SavesPage() {
       </div>
       <ProfilesPanel />
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        <div className="lg:col-span-5 min-w-0">
+        <div className="lg:col-span-5 min-w-0 lg:sticky lg:top-0">
           <SaveSlotsPanel />
         </div>
         <div className="lg:col-span-7 min-w-0">

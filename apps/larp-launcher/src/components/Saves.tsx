@@ -9,6 +9,7 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   Upload,
 } from "lucide-react";
 import { useLauncher } from "../context";
@@ -342,6 +343,14 @@ export function triggerLabel(trigger: string, uiT?: UiTranslateFn): string {
   return TRIGGER_LABELS_FALLBACK[trigger] ?? trigger;
 }
 
+const AUTO_SNAPSHOT_KEEP_LIMIT = 20;
+const PAGE_SIZE = 20;
+
+function isAutoSnapshotTrigger(trigger: string): boolean {
+  const norm = trigger.trim().toLowerCase().replaceAll("-", "_");
+  return norm === "live_commit" || norm === "before_launch" || norm === "after_clean_exit";
+}
+
 export function SnapshotsPanel() {
   const ctx = useLauncher();
   const { uiT } = ctx;
@@ -351,10 +360,36 @@ export function SnapshotsPanel() {
   const [verifiedIds, setVerifiedIds] = useState<string[]>([]);
   const [filterKind, setFilterKind] = useState<"all" | "manual" | "auto">("all");
   const [search, setSearch] = useState("");
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
   useEffect(() => {
     setVerifyMsg(null);
+    setVisibleCount(PAGE_SIZE);
   }, [ctx.state?.activeProfile]);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [filterKind, search]);
+
+  const autoCount = ctx.snapshots.filter((s) => isAutoSnapshotTrigger(s.trigger)).length;
+  const excessAutoCount = Math.max(0, autoCount - AUTO_SNAPSHOT_KEEP_LIMIT);
+
+  const pruneAuto = async () => {
+    setBusyId("prune");
+    try {
+      const removed = await ipc.pruneOldAutoSnapshots();
+      ctx.notify(
+        removed > 0
+          ? `Pruned ${removed} old automatic backup(s). Kept newest ${AUTO_SNAPSHOT_KEEP_LIMIT} and all manual/import/restore backups.`
+          : "No old automatic backups to prune.",
+      );
+      await ctx.refreshSaves();
+    } catch (e) {
+      ctx.notify(`Prune failed: ${errText(e)}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const manual = async () => {
     setBusyId("manual");
@@ -453,6 +488,17 @@ export function SnapshotsPanel() {
         subtitle="SHA-256 checked before restore; current saves backed up first."
         right={
           <>
+            {excessAutoCount > 0 && (
+              <button
+                type="button"
+                className="l-btn"
+                disabled={busyId !== null}
+                title={`Keep newest ${AUTO_SNAPSHOT_KEEP_LIMIT} automatic backups; never deletes manual, import, or restore backups`}
+                onClick={() => void pruneAuto()}
+              >
+                <Trash2 size={14} /> Prune old auto ({excessAutoCount})
+              </button>
+            )}
             <button type="button" className="l-btn" disabled={ctx.disabled || busyId !== null} onClick={() => void manual()}>
               <Plus size={14} /> {uiT("saves.manualSnapshotBtn")}
             </button>
@@ -540,41 +586,66 @@ export function SnapshotsPanel() {
             No snapshots match your filter.
           </p>
         ) : (
-          <ul className="flex flex-col l-divide-y">
-            {filteredSnapshots.map((s) => (
-              <li key={s.id} className="py-2.5 flex items-start justify-between gap-3 flex-wrap">
-                <div className="min-w-0">
-                  <div className="font-semibold text-[13px]">
-                    {triggerLabel(s.trigger, uiT)}
-                    <span className="tnum font-normal ml-2" style={{ color: "var(--text-muted)" }}>
-                      {fmtEpoch(s.createdEpoch, ctx.resolvedLocale)}
-                    </span>
+          <>
+            <ul className="flex flex-col l-divide-y">
+              {filteredSnapshots.slice(0, visibleCount).map((s) => (
+                <li key={s.id} className="py-2.5 flex items-start justify-between gap-3 flex-wrap">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[13px]">
+                      {triggerLabel(s.trigger, uiT)}
+                      <span className="tnum font-normal ml-2" style={{ color: "var(--text-muted)" }}>
+                        {fmtEpoch(s.createdEpoch, ctx.resolvedLocale)}
+                      </span>
+                    </div>
+                    <div className="text-xs truncate" style={{ color: "var(--text-muted)" }}>
+                      {uiT("saves.snapshotMeta", { id: s.id, files: s.fileCount, size: fmtBytes(s.totalBytes) })}
+                    </div>
                   </div>
-                  <div className="text-xs truncate" style={{ color: "var(--text-muted)" }}>
-                    {uiT("saves.snapshotMeta", { id: s.id, files: s.fileCount, size: fmtBytes(s.totalBytes) })}
+                  <div className="flex gap-2 flex-none">
+                    <button
+                      type="button"
+                      className="l-btn"
+                      disabled={busyId !== null}
+                      onClick={() => void verify(s)}
+                    >
+                      <CheckCircle2 size={14} /> {uiT("saves.verifyBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      className="l-btn"
+                      disabled={ctx.disabled || busyId !== null}
+                      onClick={() => setRestoreTarget(s)}
+                    >
+                      <RotateCcw size={14} /> {uiT("saves.restoreBtn")}
+                    </button>
                   </div>
-                </div>
-                <div className="flex gap-2 flex-none">
+                </li>
+              ))}
+            </ul>
+            {filteredSnapshots.length > visibleCount && (
+              <div className="flex items-center justify-between gap-2 pt-3 mt-1 border-t flex-wrap" style={{ borderColor: "var(--border-subtle)" }}>
+                <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  Showing {visibleCount} of {filteredSnapshots.length} snapshot(s)
+                </span>
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    className="l-btn"
-                    disabled={busyId !== null}
-                    onClick={() => void verify(s)}
+                    className="l-btn !min-h-[28px] text-xs"
+                    onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
                   >
-                    <CheckCircle2 size={14} /> {uiT("saves.verifyBtn")}
+                    Show {Math.min(PAGE_SIZE, filteredSnapshots.length - visibleCount)} more
                   </button>
                   <button
                     type="button"
-                    className="l-btn"
-                    disabled={ctx.disabled || busyId !== null}
-                    onClick={() => setRestoreTarget(s)}
+                    className="l-btn l-btn-ghost !min-h-[28px] text-xs"
+                    onClick={() => setVisibleCount(filteredSnapshots.length)}
                   >
-                    <RotateCcw size={14} /> {uiT("saves.restoreBtn")}
+                    Show all
                   </button>
                 </div>
-              </li>
-            ))}
-          </ul>
+              </div>
+            )}
+          </>
         )}
       </Card>
 

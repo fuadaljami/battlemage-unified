@@ -690,6 +690,23 @@ async fn verify_snapshot(
 }
 
 #[tauri::command]
+async fn prune_old_auto_snapshots(app: State<'_, AppState>) -> Reply<usize> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let resolved = st.resolved_paths();
+        let Some(tid) = resolved.title_id.as_deref() else {
+            return Ok(0);
+        };
+        saves::prune_auto_snapshots(
+            &save_history_root(&st.data_dir),
+            tid,
+            saves::AUTO_SNAPSHOT_KEEP_LIMIT,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
 async fn restore_snapshot(app: State<'_, AppState>, snapshot_id: String) -> Reply<RestoreResult> {
     let st = app.inner().clone();
     blocking(move || {
@@ -1339,6 +1356,7 @@ fn main() {
             list_snapshots,
             create_manual_snapshot,
             verify_snapshot,
+            prune_old_auto_snapshots,
             restore_snapshot,
             import_saves_zip,
             import_saves_folder,
