@@ -133,11 +133,30 @@ pub fn compute_stats(frame_times_ms: &[f64]) -> Option<FrameStats> {
     })
 }
 
+/// Computes GTA/RAGE Euler rotation `[pitch_deg, 0.0, yaw_deg]` aiming from `start` to `end`.
+///
+/// Matches the game's heading convention (`0° = +Y`, `+90° = -X`, `-90° = +X`, `±180° = -Y`).
+/// Returns `[0.0, 0.0, 0.0]` when `start` and `end` coincide.
+pub fn heading_rot(start: [f32; 3], end: [f32; 3]) -> [f32; 3] {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let dz = end[2] - start[2];
+    let horiz = (dx * dx + dy * dy).sqrt();
+    if horiz < 1e-4 && dz.abs() < 1e-4 {
+        return [0.0, 0.0, 0.0];
+    }
+    let pitch = dz.atan2(horiz).to_degrees();
+    let yaw = (-dx).atan2(dy).to_degrees();
+    [pitch, 0.0, yaw]
+}
+
 /// Host callbacks decoupling `BenchRunner` from native dispatch and capture.
 pub trait BenchHost {
     fn is_faded_in(&mut self) -> bool;
     fn setup_zone(&mut self, zone: &Zone, pos: [f32; 3]);
     fn set_camera(&mut self, pos: [f32; 3], rot: [f32; 3]);
+    /// Lightweight per-tick camera health check (re-assert / recreate if overridden).
+    fn maintain_camera(&mut self, _pos: [f32; 3], _rot: [f32; 3]) {}
     fn set_env(&mut self, hour: Option<i32>, weather: Option<u32>);
     fn capture_shot(&mut self, zone_name: &str);
     fn release_camera(&mut self);
@@ -200,8 +219,10 @@ impl BenchRunner {
                 }
             }
             Phase::Settle { zone: idx, elapsed_s } => {
+                let zone = &self.route.zones[idx];
+                host.maintain_camera(zone.start, zone.rot);
                 let next_s = elapsed_s + dt;
-                let settle_s = self.route.zones[idx].settle_s.max(0.0);
+                let settle_s = zone.settle_s.max(0.0);
                 if next_s >= settle_s {
                     self.zone_samples_ms.clear();
                     self.step_accum_ms = 0.0;
@@ -235,10 +256,13 @@ impl BenchRunner {
                     half_switched = true;
                 }
                 let frac = if zone.seconds > 0.0 { (next_s / zone.seconds).clamp(0.0, 1.0) } else { 1.0 };
+                let pos = zone.position_at(frac as f32);
                 self.step_accum_ms += dt * 1000.0;
                 if zone.step_ms == 0 || self.step_accum_ms >= zone.step_ms as f64 || next_s >= zone.seconds {
-                    host.set_camera(zone.position_at(frac as f32), zone.rot);
+                    host.set_camera(pos, zone.rot);
                     self.step_accum_ms = 0.0;
+                } else {
+                    host.maintain_camera(pos, zone.rot);
                 }
                 if next_s >= zone.seconds {
                     if let Some(stats) = compute_stats(&self.zone_samples_ms) {
@@ -372,7 +396,7 @@ pub fn parse_route_json(text: &str) -> Result<Route, String> {
                 settle_s: 2.0,
                 start,
                 end,
-                rot: [0.0, 0.0, 0.0],
+                rot: heading_rot(start, end),
                 hour: sget("FLIGHT_HOUR").and_then(|s| s.parse().ok()),
                 hour_after_half: sget("FLIGHT_HOUR_AFTER_HALF").and_then(|s| s.parse().ok()),
                 weather: sget("FLIGHT_WEATHER").and_then(|s| s.parse().ok()),
@@ -678,9 +702,68 @@ mod tests {
         assert_eq!(vr.zones[0].name, "island-road");
         assert_eq!(vr.zones[0].seconds, 60.0);
         assert_eq!(vr.zones[0].start, [-6322.322, -6898.066, 17.42]);
+        assert!((vr.zones[0].rot[0] - (-0.08)).abs() < 0.02, "pitch={}", vr.zones[0].rot[0]);
+        assert_eq!(vr.zones[0].rot[1], 0.0);
+        assert!((vr.zones[0].rot[2] - (-103.87)).abs() < 0.05, "yaw={}", vr.zones[0].rot[2]);
         assert_eq!(vr.zones[0].weather_after_half, Some(0));
         assert!(parse_route_json("{\"zones\": []}").is_ok());
         assert!(parse_route_json("{bad").is_err());
+    }
+
+    #[test]
+    fn heading_rot_matches_rage_yaw_and_pitch_convention() {
+        assert_eq!(heading_rot([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]), [0.0, 0.0, 0.0]);
+        assert!((heading_rot([0.0, 0.0, 0.0], [0.0, 10.0, 0.0])[2] - 0.0).abs() < 1e-4);
+        assert!((heading_rot([0.0, 0.0, 0.0], [-10.0, 0.0, 0.0])[2] - 90.0).abs() < 1e-4);
+        assert!((heading_rot([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])[2] - (-90.0)).abs() < 1e-4);
+        assert!((heading_rot([0.0, 0.0, 0.0], [0.0, -10.0, 0.0])[2].abs() - 180.0).abs() < 1e-4);
+        // `virage-reference.json` fast-drive initial segment moves (+4.07, +49.82, 0).
+        let fast = heading_rot([0.0, 0.0, 0.0], [4.07, 49.82, 0.0]);
+        assert!((fast[2] - (-4.67)).abs() < 0.05, "fast yaw={}", fast[2]);
+        let pitched = heading_rot([0.0, 0.0, 0.0], [0.0, 10.0, 10.0]);
+        assert!((pitched[0] - 45.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn runner_maintains_camera_every_tick_during_settle_and_throttled_measure() {
+        struct MaintainHost {
+            maintained: usize,
+            set_calls: usize,
+        }
+        impl BenchHost for MaintainHost {
+            fn is_faded_in(&mut self) -> bool { true }
+            fn setup_zone(&mut self, _zone: &Zone, _pos: [f32; 3]) {}
+            fn set_camera(&mut self, _pos: [f32; 3], _rot: [f32; 3]) { self.set_calls += 1; }
+            fn maintain_camera(&mut self, _pos: [f32; 3], _rot: [f32; 3]) { self.maintained += 1; }
+            fn set_env(&mut self, _hour: Option<i32>, _weather: Option<u32>) {}
+            fn capture_shot(&mut self, _zone_name: &str) {}
+            fn release_camera(&mut self) {}
+            fn log(&mut self, _line: &str) {}
+        }
+        let route = Route {
+            name: "maintain".to_owned(),
+            zones: vec![Zone {
+                name: "z0".to_owned(),
+                seconds: 1.0,
+                settle_s: 0.2,
+                start: [0.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+                rot: [0.0, 0.0, -90.0],
+                hour: None,
+                hour_after_half: None,
+                weather: None,
+                weather_after_half: None,
+                step_ms: 500,
+            }],
+        };
+        let mut runner = BenchRunner::new(route, false);
+        let mut host = MaintainHost { maintained: 0, set_calls: 0 };
+        runner.tick(0.05, &mut host); // WaitFadeIn -> Settle (set_camera #1)
+        runner.tick(0.10, &mut host); // Settle (maintain #1)
+        runner.tick(0.15, &mut host); // Settle -> Measure (maintain #2)
+        runner.tick(0.10, &mut host); // Measure throttled (maintain #3)
+        assert_eq!(host.set_calls, 1);
+        assert_eq!(host.maintained, 3);
     }
 
     #[test]

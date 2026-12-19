@@ -5,13 +5,19 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use larp_game::bench::{BenchConfig, BenchHost, BenchRunner, ScriptElection, Zone};
 use larp_game::bench_natives::{
     self, BUILD_1_0_2_1_PREFIX, Binding, GET_FRAME_COUNT_BINDING, GET_ID_OF_THIS_THREAD_BINDING,
     Native, PLAYER_PED_BINDING, PLAYER_PED_DISPLACED, SCRIPTED_CAMERA,
 };
+
+/// Re-assert camera ownership immediately when `IS_CAM_RENDERING` drops; if the
+/// title still refuses to show the camera after this window, destroy and remake
+/// it on the current script thread (matching `larc-linux` `route.rs`).
+const NOT_SHOWN: Duration = Duration::from_millis(500);
+const MAX_NOT_SHOWN_REMAKES: u32 = 3;
 
 #[repr(C)]
 struct ScriptContext {
@@ -32,6 +38,10 @@ struct ActiveBench {
     election: ScriptElection,
     last_wall: Instant,
     cam: u64,
+    cam_thread: i32,
+    unseen_since: Option<Instant>,
+    not_shown: u32,
+    cam_remakes: u32,
     ped: [u64; 2],
     last_pos: [f32; 3],
     fov: f32,
@@ -95,9 +105,24 @@ fn pack_vec3(v: [f32; 3]) -> [u64; 2] {
     ]
 }
 
+/// Converts Euler angles in degrees to radians and packs them into 2 script slots,
+/// matching `larc-linux` `route.rs` (`rot()`).
+fn pack_rot_rad(rot_deg: [f32; 3]) -> [u64; 2] {
+    pack_vec3([
+        rot_deg[0].to_radians(),
+        rot_deg[1].to_radians(),
+        rot_deg[2].to_radians(),
+    ])
+}
+
 struct NativeBenchHost<'a> {
     base: usize,
+    thread_id: i32,
     cam: &'a mut u64,
+    cam_thread: &'a mut i32,
+    unseen_since: &'a mut Option<Instant>,
+    not_shown: &'a mut u32,
+    cam_remakes: &'a mut u32,
     ped: &'a mut [u64; 2],
     last_pos: &'a mut [f32; 3],
     fov: f32,
@@ -115,34 +140,127 @@ impl NativeBenchHost<'_> {
         call_raw(self.base, b, input, 4, native == Native::PlayerPedId)
     }
 
-    fn ensure_cam(&mut self, pos: [f32; 3], rot_deg: [f32; 3]) {
-        if *self.cam != 0 {
-            let exists = self.call(Native::DoesCamExist, &[*self.cam])[0] & 0xff != 0;
-            if exists {
-                return;
-            }
-            *self.cam = 0;
-        }
-        let p = pack_vec3(pos);
-        let r = pack_vec3([
-            rot_deg[0].to_radians(),
-            rot_deg[1].to_radians(),
-            rot_deg[2].to_radians(),
-        ]);
-        let cam = self.call(
-            Native::CreateCameraWithParams,
-            &[SCRIPTED_CAMERA, p[0], p[1], r[0], r[1], pack_f32(self.fov), 1, 2],
-        )[0] & 0xffff_ffff;
-        if cam == 0 || cam == 0xffff_ffff {
-            tracing::warn!("LARP_BENCH_ROUTE: CREATE_CAMERA_WITH_PARAMS returned no camera");
+    fn apply_cam_transform(&self, pos: [f32; 3], rot_deg: [f32; 3]) {
+        if *self.cam == 0 {
             return;
         }
+        let p = pack_vec3(pos);
+        let r = pack_rot_rad(rot_deg);
+        self.call(Native::SetCamCoord, &[*self.cam, p[0], p[1], 0]);
+        self.call(Native::SetCamRot, &[*self.cam, r[0], r[1], 2, 0]);
+    }
+
+    fn create_cam(&mut self, pos: [f32; 3], rot_deg: [f32; 3]) -> bool {
+        let p = pack_vec3(pos);
+        let r = pack_rot_rad(rot_deg);
+        let raw_cam = self.call(
+            Native::CreateCameraWithParams,
+            &[SCRIPTED_CAMERA, p[0], p[1], r[0], r[1], pack_f32(self.fov), 1, 2],
+        )[0];
+        let cam = raw_cam & 0xffff_ffff;
+        if cam == 0 || cam == 0xffff_ffff {
+            tracing::warn!(
+                raw_cam = %format_args!("{raw_cam:#x}"),
+                thread_id = self.thread_id,
+                "LARP_BENCH_ROUTE: CREATE_CAMERA_WITH_PARAMS returned no camera"
+            );
+            return false;
+        }
         *self.cam = cam;
+        *self.cam_thread = self.thread_id;
+        *self.unseen_since = None;
         self.call(Native::SetCamActive, &[cam, 1]);
         self.call(Native::RenderScriptCams, &[1, 0, 0, 1, 0, 0]);
         if *self.ped != [0, 0] && !*self.ped_frozen {
             self.call(Native::FreezeEntityPosition, &[self.ped[0], self.ped[1], 1]);
             *self.ped_frozen = true;
+        }
+        let is_cam_rendering = self.call(Native::IsCamRendering, &[cam])[0] & 0xff != 0;
+        tracing::info!(
+            cam,
+            raw_cam = %format_args!("{raw_cam:#x}"),
+            thread_id = self.thread_id,
+            is_cam_rendering,
+            pos = ?pos,
+            rot_deg = ?rot_deg,
+            "LARP_BENCH_ROUTE: scripted camera created"
+        );
+        true
+    }
+
+    /// Mirrors `larc-linux` `route.rs` `check()`: detects thread switches,
+    /// missing cameras, and `IS_CAM_RENDERING == 0`, re-asserting immediately
+    /// and recreating on the current script thread after `NOT_SHOWN`.
+    fn check_cam(&mut self, pos: [f32; 3], rot_deg: [f32; 3]) {
+        if *self.cam == 0 {
+            self.create_cam(pos, rot_deg);
+            return;
+        }
+        if *self.cam_thread != 0 && *self.cam_thread != self.thread_id {
+            tracing::info!(
+                old_cam = *self.cam,
+                old_thread = *self.cam_thread,
+                new_thread = self.thread_id,
+                "LARP_BENCH_ROUTE: script thread changed; recreating camera on active thread"
+            );
+            *self.cam = 0;
+            *self.cam_thread = 0;
+            *self.unseen_since = None;
+            if self.create_cam(pos, rot_deg) {
+                *self.cam_remakes += 1;
+            }
+            return;
+        }
+        let exists = self.call(Native::DoesCamExist, &[*self.cam])[0] & 0xff != 0;
+        let shown = exists
+            && (*self.not_shown >= MAX_NOT_SHOWN_REMAKES
+                || self.call(Native::IsCamRendering, &[*self.cam])[0] & 0xff != 0);
+        if shown {
+            *self.unseen_since = None;
+            return;
+        }
+        let now = Instant::now();
+        let since = *self.unseen_since.get_or_insert(now);
+        if exists && now.duration_since(since) < NOT_SHOWN {
+            if since == now {
+                self.call(Native::SetCamActive, &[*self.cam, 1]);
+                self.call(Native::RenderScriptCams, &[1, 0, 0, 1, 0, 0]);
+                tracing::info!(
+                    cam = *self.cam,
+                    thread_id = self.thread_id,
+                    "LARP_BENCH_ROUTE: camera exists but not rendering; re-asserted SET_CAM_ACTIVE + RENDER_SCRIPT_CAMS"
+                );
+            }
+            return;
+        }
+        let old = *self.cam;
+        let old_thread = *self.cam_thread;
+        if exists {
+            self.call(Native::SetCamActive, &[old, 0]);
+            self.call(Native::DestroyCam, &[old, 0]);
+        }
+        *self.cam = 0;
+        *self.cam_thread = 0;
+        *self.unseen_since = None;
+        if self.create_cam(pos, rot_deg) {
+            *self.cam_remakes += 1;
+            if exists {
+                *self.not_shown += 1;
+                if *self.not_shown == MAX_NOT_SHOWN_REMAKES {
+                    tracing::warn!(
+                        remakes = *self.cam_remakes,
+                        "LARP_BENCH_ROUTE: camera reported not rendering 3 times; keeping camera unless it disappears"
+                    );
+                }
+            }
+            tracing::warn!(
+                old_cam = old,
+                old_thread,
+                reason = if exists { "not rendering" } else { "gone" },
+                new_cam = *self.cam,
+                new_thread = self.thread_id,
+                "LARP_BENCH_ROUTE: recreated scripted camera"
+            );
         }
     }
 }
@@ -160,23 +278,30 @@ impl BenchHost for NativeBenchHost<'_> {
     }
 
     fn setup_zone(&mut self, zone: &Zone, pos: [f32; 3]) {
-        self.ensure_cam(pos, zone.rot);
+        self.check_cam(pos, zone.rot);
+        self.apply_cam_transform(pos, zone.rot);
+        let is_cam_rendering = *self.cam != 0
+            && (self.call(Native::IsCamRendering, &[*self.cam])[0] & 0xff != 0);
+        tracing::info!(
+            zone = %zone.name,
+            cam = *self.cam,
+            cam_thread = *self.cam_thread,
+            thread_id = self.thread_id,
+            is_cam_rendering,
+            start = ?pos,
+            rot_deg = ?zone.rot,
+            "LARP_BENCH_ROUTE: zone camera ready"
+        );
         *self.last_pos = pos;
     }
 
     fn set_camera(&mut self, pos: [f32; 3], rot_deg: [f32; 3]) {
-        self.ensure_cam(pos, rot_deg);
-        let p = pack_vec3(pos);
-        let r = pack_vec3([
-            rot_deg[0].to_radians(),
-            rot_deg[1].to_radians(),
-            rot_deg[2].to_radians(),
-        ]);
-        if *self.cam != 0 {
-            self.call(Native::SetCamCoord, &[*self.cam, p[0], p[1], 0]);
-            self.call(Native::SetCamRot, &[*self.cam, r[0], r[1], 2, 0]);
-            let _ = self.call(Native::IsCamRendering, &[*self.cam]);
+        if *self.cam == 0 {
+            self.create_cam(pos, rot_deg);
         }
+        self.apply_cam_transform(pos, rot_deg);
+        self.check_cam(pos, rot_deg);
+        let p = pack_vec3(pos);
         let dt = self.dt_s as f32;
         let vel = if dt > 0.0 && dt < 1.0 {
             let v = [
@@ -195,6 +320,10 @@ impl BenchHost for NativeBenchHost<'_> {
         let v = pack_vec3(vel);
         self.call(Native::SetFocusPosAndVel, &[p[0], p[1], v[0], v[1]]);
         *self.last_pos = pos;
+    }
+
+    fn maintain_camera(&mut self, pos: [f32; 3], rot_deg: [f32; 3]) {
+        self.check_cam(pos, rot_deg);
     }
 
     fn set_env(&mut self, hour: Option<i32>, weather: Option<u32>) {
@@ -226,6 +355,8 @@ impl BenchHost for NativeBenchHost<'_> {
             self.call(Native::SetCamActive, &[*self.cam, 0]);
             self.call(Native::DestroyCam, &[*self.cam, 0]);
             *self.cam = 0;
+            *self.cam_thread = 0;
+            *self.unseen_since = None;
         }
         self.call(Native::ClearFocus, &[]);
         if *self.weather_frozen {
@@ -300,7 +431,12 @@ unsafe extern "win64" fn player_ped_hook(ctx: *mut ScriptContext) {
                 };
                 let mut host = NativeBenchHost {
                     base: state.base,
+                    thread_id,
                     cam: &mut state.cam,
+                    cam_thread: &mut state.cam_thread,
+                    unseen_since: &mut state.unseen_since,
+                    not_shown: &mut state.not_shown,
+                    cam_remakes: &mut state.cam_remakes,
                     ped: &mut state.ped,
                     last_pos: &mut state.last_pos,
                     fov: state.fov,
@@ -394,6 +530,10 @@ pub unsafe fn install(
                 election: ScriptElection::default(),
                 last_wall: Instant::now(),
                 cam: 0,
+                cam_thread: 0,
+                unseen_since: None,
+                not_shown: 0,
+                cam_remakes: 0,
                 ped: [0, 0],
                 last_pos: [0.0; 3],
                 fov: 50.0,
@@ -419,5 +559,20 @@ mod tests {
         assert!(!is_active());
         assert_eq!(ORIGINAL.load(Ordering::Acquire), 0);
         assert!(STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none());
+    }
+
+    #[test]
+    fn packs_vec3_and_radians_matching_larc_linux_slots() {
+        let p = pack_vec3([1.5, -2.25, 17.0]);
+        assert_eq!(f32::from_bits(p[0] as u32), 1.5);
+        assert_eq!(f32::from_bits((p[0] >> 32) as u32), -2.25);
+        assert_eq!(f32::from_bits(p[1] as u32), 17.0);
+        assert_eq!(p[1] >> 32, 0);
+
+        let r = pack_rot_rad([-6.0, 0.0, 90.0]);
+        assert!((f32::from_bits(r[0] as u32) - (-6.0f32).to_radians()).abs() < 1e-6);
+        assert_eq!(f32::from_bits((r[0] >> 32) as u32), 0.0);
+        assert!((f32::from_bits(r[1] as u32) - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(r[1] >> 32, 0);
     }
 }
