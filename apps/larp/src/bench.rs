@@ -58,6 +58,8 @@ struct ActiveBench {
     weather_frozen: bool,
     ped_frozen: bool,
     out_path: Option<PathBuf>,
+    run_stamp: String,
+    run_timestamp_utc: String,
     last_hud_push: Option<Instant>,
     last_hud_phase: Option<RunnerPhaseKind>,
 }
@@ -93,8 +95,12 @@ fn publish_hud(runner: &BenchRunner) {
     });
 }
 
-fn export_report(runner: &BenchRunner, out_path: Option<&std::path::Path>) {
-    let (stamp, timestamp_utc) = utc_now_stamp_and_iso();
+fn export_report(
+    runner: &BenchRunner,
+    out_path: Option<&std::path::Path>,
+    run_stamp: &str,
+    run_timestamp_utc: &str,
+) {
     let commit_sha = crate::header::commit().to_owned();
     let (adapter_name, driver_version) = larp_gpu::adapter_info();
     let console_profile = match larp_gpu::console::current() {
@@ -103,7 +109,7 @@ fn export_report(runner: &BenchRunner, out_path: Option<&std::path::Path>) {
     }
     .to_owned();
     let report = runner.build_report(ReportMeta {
-        timestamp_utc,
+        timestamp_utc: run_timestamp_utc.to_owned(),
         commit_sha: commit_sha.clone(),
         adapter_name,
         driver_version,
@@ -112,7 +118,7 @@ fn export_report(runner: &BenchRunner, out_path: Option<&std::path::Path>) {
     let path = resolve_report_path(
         out_path,
         &default_logs_dir(),
-        &stamp,
+        run_stamp,
         &commit_sha,
         runner.route_name(),
     );
@@ -541,7 +547,12 @@ unsafe extern "win64" fn player_ped_hook(ctx: *mut ScriptContext) {
                     state.last_hud_phase = Some(phase_kind);
                 }
                 if finished {
-                    export_report(&state.runner, state.out_path.as_deref());
+                    export_report(
+                        &state.runner,
+                        state.out_path.as_deref(),
+                        &state.run_stamp,
+                        &state.run_timestamp_utc,
+                    );
                 }
             }
         }
@@ -621,12 +632,12 @@ pub unsafe fn install(
         )
     } {
         Ok(()) => {
+            let (run_stamp, run_timestamp_utc) = utc_now_stamp_and_iso();
             if cfg.shots {
-                let (stamp, _) = utc_now_stamp_and_iso();
                 let shots_dir = resolve_shots_dir(
                     cfg.shots_dir.as_deref(),
                     &default_logs_dir(),
-                    &stamp,
+                    &run_stamp,
                     &route.name,
                 );
                 larp_gpu::capture::set_bench_shots_dir(shots_dir.clone());
@@ -651,6 +662,8 @@ pub unsafe fn install(
                 weather_frozen: false,
                 ped_frozen: false,
                 out_path: cfg.out_path,
+                run_stamp,
+                run_timestamp_utc,
                 last_hud_push: Some(Instant::now()),
                 last_hud_phase: Some(RunnerPhaseKind::WaitFadeIn),
             });
@@ -687,5 +700,28 @@ mod tests {
         assert_eq!(f32::from_bits((r[0] >> 32) as u32), 0.0);
         assert!((f32::from_bits(r[1] as u32) - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
         assert_eq!(r[1] >> 32, 0);
+    }
+
+    #[test]
+    fn report_stem_and_shots_dir_share_run_start_stamp_prefix() {
+        let logs_dir = PathBuf::from("logs");
+        let run_stamp = "20261220-001530";
+        let report_path = resolve_report_path(
+            None,
+            &logs_dir,
+            run_stamp,
+            "6de0aefaf2d283e1a18bfb218aa86b11ff7d613e",
+            "B580 Core Route",
+        );
+        let shots_dir = resolve_shots_dir(None, &logs_dir, run_stamp, "B580 Core Route");
+        let report_stem = report_path.file_stem().and_then(|s| s.to_str()).unwrap();
+        let shots_name = shots_dir.file_name().and_then(|s| s.to_str()).unwrap();
+        let stamp_prefix = |s: &str| {
+            let mut parts = s.splitn(3, '-');
+            format!("{}-{}", parts.next().unwrap(), parts.next().unwrap())
+        };
+        assert_eq!(stamp_prefix(report_stem), run_stamp);
+        assert_eq!(stamp_prefix(shots_name), run_stamp);
+        assert_eq!(stamp_prefix(report_stem), stamp_prefix(shots_name));
     }
 }
