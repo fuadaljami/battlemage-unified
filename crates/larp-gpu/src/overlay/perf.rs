@@ -81,6 +81,49 @@ pub fn live_summary() -> (Option<f64>, Option<(u64, u64)>) {
     (fps, vram)
 }
 
+/// Full live telemetry and adapter metadata for the F10 header capsule and
+/// VRAM guardrails. Reads atomics/memory query only when F10 rebuilds a view.
+#[derive(Clone, Debug, Default)]
+pub struct LiveTelemetry {
+    pub fps: Option<f64>,
+    pub gpu_busy: Option<f32>,
+    pub vram_used: u64,
+    pub vram_budget: u64,
+    pub shared_used: u64,
+    pub dedicated_bytes: u64,
+    pub adapter_name: Option<String>,
+    pub is_intel: bool,
+}
+
+/// Captures [`LiveTelemetry`] for the F10 settings menu.
+pub fn live_telemetry() -> LiveTelemetry {
+    let fps = ring_stats().fps_1s;
+    let busy_raw = f32::from_bits(BUSY.load(Ordering::Relaxed));
+    let gpu_busy = (!busy_raw.is_nan()).then_some(busy_raw.clamp(0.0, 100.0));
+    let (vram_used, vram_budget, shared_used, dedicated_bytes) = crate::host::host()
+        .map(|h| {
+            let g = h.video_memory_groups();
+            let ded = h.adapter_memory();
+            match g {
+                Some(groups) => (groups[0][1], groups[0][0], groups[1][1], ded),
+                None => (0, 0, 0, ded),
+            }
+        })
+        .unwrap_or((0, 0, 0, 0));
+    let (adapter_name, _) = crate::host::adapter_info();
+    let is_intel = crate::host::is_intel() || crate::host::is_intel_vendor();
+    LiveTelemetry {
+        fps,
+        gpu_busy,
+        vram_used,
+        vram_budget,
+        shared_used,
+        dedicated_bytes,
+        adapter_name,
+        is_intel,
+    }
+}
+
 /// Whether F9 is held, as last seen.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

@@ -1691,6 +1691,75 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     })
 }
 
+/// Default binding text displayed for a control under the default Classic PC
+/// layout (`CLASSIC_PRESET` first, else `meta.default_text`; `"(unbound)"` when `"none"`).
+pub(crate) fn default_binding_display(control_key: &str) -> String {
+    let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
+        return "(unknown)".to_owned();
+    };
+    let raw = CLASSIC_PRESET
+        .iter()
+        .find(|(k, _)| *k == control_key)
+        .map_or(meta.default_text, |(_, v)| *v);
+    if raw.eq_ignore_ascii_case("none") {
+        "(unbound)".to_owned()
+    } else {
+        raw.split(',')
+            .filter_map(|p| parse_vk(p.trim()).map(vk_name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Whether `control_key` currently differs from its default Classic PC binding.
+pub(crate) fn binding_is_modified(control_key: &str) -> bool {
+    !format_binding(control_key).eq_ignore_ascii_case(&default_binding_display(control_key))
+}
+
+/// Restores a single control to its default Classic PC binding and saves `controls.ini` live.
+pub(crate) fn reset_control(control_key: &str) -> Result<(String, PathBuf), String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    let val = CLASSIC_PRESET
+        .iter()
+        .find(|(k, _)| *k == control_key)
+        .map_or(meta.default_text, |(_, v)| *v);
+    let val = if val.eq_ignore_ascii_case("none") {
+        "none".to_owned()
+    } else {
+        val.to_owned()
+    };
+    let path = mutate_and_save(|s| {
+        for &alias in meta.aliases {
+            s.entries.remove(alias);
+        }
+        s.entries.insert(meta.key.to_owned(), val.clone());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &val);
+        mark_custom(s);
+    })?;
+    let shown = if val == "none" { "(unbound)".to_owned() } else { val };
+    Ok((shown, path))
+}
+
+/// Labels of other controls that currently include the key name `bound_name`.
+pub(crate) fn conflicting_controls(control_key: &str, bound_name: &str) -> Vec<&'static str> {
+    if bound_name.is_empty() || bound_name.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    CONTROLS
+        .iter()
+        .filter(|m| m.key != control_key)
+        .filter(|m| {
+            format_binding(m.key)
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(bound_name))
+        })
+        .map(|m| m.label)
+        .collect()
+}
+
 /// The key text of a control as the F10 Controls tab has it now, for the
 /// settings export: key names joined by `, `, or `none` when unbound.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {

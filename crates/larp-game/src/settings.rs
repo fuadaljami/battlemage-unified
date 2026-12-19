@@ -871,7 +871,7 @@ pub const STARTS: &[Start] = &[
     Start {
         key: "sensitivity",
         store: Store::Controls,
-        values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
+        values: &[("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
         first: Some("LARP_MOUSE_SENS"),
     },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
@@ -1042,13 +1042,13 @@ pub const STARTS: &[Start] = &[
 ];
 
 /// The value index a start option has when the file has none: the first (`0`),
-/// except for `panel_scale`, whose default (`"100"`) sits in the middle so that
-/// smaller sizes come before it.
+/// except for `panel_scale` (`"100"`) and `sensitivity` (`"1"`), whose defaults
+/// sit inside sorted ascending slider ranges.
 pub fn default_start_index(s: &Start) -> usize {
-    if s.key == "panel_scale" {
-        s.values.iter().position(|(v, _)| *v == "100").unwrap_or(0)
-    } else {
-        0
+    match s.key {
+        "panel_scale" => s.values.iter().position(|(v, _)| *v == "100").unwrap_or(0),
+        "sensitivity" => s.values.iter().position(|(v, _)| *v == "1").unwrap_or(0),
+        _ => 0,
     }
 }
 

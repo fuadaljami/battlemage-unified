@@ -26,10 +26,12 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// Not the menu's: F7 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
-/// The row picked back to its default (X on a pad, Space).
+/// The row picked back to its default (X on a pad, Backspace / Space).
 pub const RESET: u32 = 0x400;
-/// Every option of the tab back to its default, asked first (Y on a pad, F / R).
+/// Every option of the tab back to its default, asked first (Y on a pad, R).
 pub const RESET_ALL: u32 = 0x800;
+/// Toggle the All / Modified filter pill (`F`).
+pub const FILTER: u32 = 0x1000;
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -450,17 +452,18 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             } else {
                 match mouse::rebind_control(meta.key, vk) {
                     Ok((name, path)) => {
+                        let conflicts = mouse::conflicting_controls(meta.key, &name);
                         println!(
                             "controls       rebound {} -> {} (written to {})",
                             meta.key,
                             name,
                             path.display()
                         );
-                        s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                        s.menu.note = Some(if let Some(other) = conflicts.first() {
+                            format!("Bound to {name} (also used by {other}).")
+                        } else {
+                            format!("Bound to {name}.")
+                        });
                     }
                     Err(e) => {
                         s.menu.note = Some(format!(
@@ -853,6 +856,61 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
 /// Changes keyboard driving from either menu style. It applies at once.
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
+}
+
+/// Begins live keyboard/mouse capture for `mouse::CONTROLS[control_idx]`.
+pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
+    if control_idx >= mouse::CONTROLS.len() {
+        return;
+    }
+    mouse::set_capturing_rebind(true);
+    s.menu.look.hover = None;
+    s.menu.rebind = Some(Rebind {
+        control_idx,
+        wait_release: true,
+    });
+    s.menu.note = Some("Press any key or mouse button (Esc cancel, Del unbind).".to_owned());
+}
+
+/// Returns the active keybind index being captured, if any.
+pub(super) fn rebind_active_control(s: &State) -> Option<usize> {
+    s.menu.rebind.map(|rb| rb.control_idx)
+}
+
+/// Cancels any active keybind capture cleanly.
+#[cfg(test)]
+pub(super) fn cancel_rebind(s: &mut State) {
+    s.menu.rebind = None;
+    s.menu.note = None;
+    mouse::set_capturing_rebind(false);
+}
+
+/// Resets all keyboard/mouse bindings back to Classic PC defaults immediately.
+pub(super) fn reset_all_controls(s: &mut State) {
+    match mouse::reset_defaults() {
+        Ok(p) => {
+            println!("controls       menu: reset all defaults ({})", p.display());
+            s.menu.note = Some("All keybinds reset to defaults.".to_owned());
+        }
+        Err(e) => {
+            s.menu.note = Some(format!("Reset live, but could not save controls.ini ({e})."));
+        }
+    }
+}
+
+/// Resets one keyboard/mouse binding back to its default immediately.
+pub(super) fn reset_single_control(s: &mut State, control_idx: usize) {
+    let Some(meta) = mouse::CONTROLS.get(control_idx) else {
+        return;
+    };
+    match mouse::reset_control(meta.key) {
+        Ok((name, _)) => {
+            s.menu.note = Some(format!("Reset {} to {name}.", meta.label));
+        }
+        Err(e) => {
+            s.menu.note = Some(format!("Could not reset {} ({e}).", meta.label));
+        }
+    }
 }
 
 fn act_on_controls(s: &mut State, act: u32) {
