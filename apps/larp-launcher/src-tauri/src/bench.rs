@@ -392,14 +392,36 @@ pub fn validate_bench_route(path: &Path) -> Result<BenchRouteInfo, String> {
     let obj = val
         .as_object()
         .ok_or_else(|| "Route JSON root must be an object.".to_owned())?;
-    let name = obj
+    let route_obj = if obj.get("zones").is_some() {
+        obj
+    } else if let Some(first) = obj
+        .get("routes")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_object())
+    {
+        first
+    } else {
+        return Err(
+            "Route JSON must contain a 'zones' array or non-empty 'routes' array.".to_owned(),
+        );
+    };
+    fn non_empty_str(v: &serde_json::Value) -> Option<&str> {
+        v.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let name = route_obj
         .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(non_empty_str)
+        .or_else(|| obj.get("name").and_then(non_empty_str))
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("unnamed-route")
         .to_owned();
-    let zones_arr = obj
+    let zones_arr = route_obj
         .get("zones")
         .and_then(|v| v.as_array())
         .ok_or_else(|| "Route JSON must contain a 'zones' array.".to_owned())?;
@@ -411,9 +433,8 @@ pub fn validate_bench_route(path: &Path) -> Result<BenchRouteInfo, String> {
         .enumerate()
         .map(|(i, z)| {
             z.get("name")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .and_then(non_empty_str)
+                .or_else(|| z.get("part").and_then(non_empty_str))
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("zone-{}", i + 1))
         })
@@ -697,6 +718,55 @@ mod tests {
         assert_eq!(info.name, "virage-reference");
         assert_eq!(info.zone_count, 2);
         assert_eq!(info.zone_names, vec!["downtown", "coast"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_kelvaroq_virage_tracks_route_json() {
+        let root = temp_dir("route-virage-tracks");
+        let p = root.join("virage-reference.json");
+        fs::write(
+            &p,
+            r#"{
+                "format": "kelvaroq-virage-tracks",
+                "version": 1,
+                "routes": [
+                    {
+                        "name": "virage-reference",
+                        "zones": [
+                            { "part": "island-road", "pass": "day-night", "seconds": 60 },
+                            { "part": "downtown", "pass": "day-night", "seconds": 60 },
+                            { "name": "named-override", "part": "ignored-part" },
+                            { "pass": "day-night" }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let info = validate_bench_route(&p).expect("valid kelvaroq-virage-tracks route");
+        assert_eq!(info.name, "virage-reference");
+        assert_eq!(info.zone_count, 4);
+        assert_eq!(
+            info.zone_names,
+            vec!["island-road", "downtown", "named-override", "zone-4"]
+        );
+
+        let fallback = root.join("my-custom-route.json");
+        fs::write(
+            &fallback,
+            r#"{"format":"kelvaroq-virage-tracks","routes":[{"name":"  ","zones":[{"part":"coast"}]}]}"#,
+        )
+        .unwrap();
+        let info = validate_bench_route(&fallback).expect("valid route with file-stem fallback");
+        assert_eq!(info.name, "my-custom-route");
+        assert_eq!(info.zone_count, 1);
+        assert_eq!(info.zone_names, vec!["coast"]);
+
+        let empty_routes = root.join("empty-routes.json");
+        fs::write(&empty_routes, r#"{"format":"kelvaroq-virage-tracks","routes":[]}"#).unwrap();
+        assert!(validate_bench_route(&empty_routes).is_err());
+
         let _ = fs::remove_dir_all(&root);
     }
 }
