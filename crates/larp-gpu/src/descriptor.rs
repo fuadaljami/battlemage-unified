@@ -1461,9 +1461,9 @@ pub(crate) fn records_line(frames: f64) {
 static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Entries [`ENDED`] keeps: 16x the original 16,384 so bursts between heap
-/// buffer views passes rarely overflow into full heap scans.
-const ENDED_LOG: usize = 1 << 18;
+/// Entries [`ENDED`] keeps: after more releases than this between two asks,
+/// the asker is told that it does not have them all.
+const ENDED_LOG: usize = 1 << 14;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.

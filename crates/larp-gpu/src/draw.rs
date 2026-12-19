@@ -1904,11 +1904,6 @@ struct Picks<T = crate::shadow::Shadow> {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
-    /// Keys of `by_watch` sorted by address, separated at [`PASS_WATCH_WIDE_BYTES`]
-    /// so change notifications query only overlapping windows instead of scanning
-    /// every watched range.
-    watch_order: std::collections::BTreeSet<(u64, u64)>,
-    watch_wide: std::collections::BTreeSet<(u64, u64)>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1934,8 +1929,6 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
-            watch_order: Default::default(),
-            watch_wide: Default::default(),
             spans: Default::default(),
             views: 0,
             published: None,
@@ -1990,10 +1983,6 @@ fn forget_heap_at(host_ptr: usize) {
         .and_then(|kept| kept.remove(&host_ptr));
     drop(gone);
 }
-
-/// Watched ranges wider than this stay in `Picks::watch_wide` and are checked
-/// directly; narrower ranges use `Picks::watch_order` window lookups.
-const PASS_WATCH_WIDE_BYTES: u64 = 256 << 10;
 
 fn span_add<T>(
     spans: &mut crate::host::FastMap<usize, Span<T>>,
@@ -2071,58 +2060,6 @@ fn span_remove<T>(
 }
 
 impl<T> Picks<T> {
-    fn watch_in(&mut self, watch: (u64, u64), slot: u32) {
-        let at = self.by_watch.entry(watch).or_default();
-        let added = at.is_empty();
-        at.insert(slot);
-        if added {
-            self.watch_index_mut(watch).insert(watch);
-        }
-    }
-
-    fn watch_out(&mut self, watch: (u64, u64), slot: u32) {
-        let empty = if let Some(at) = self.by_watch.get_mut(&watch) {
-            at.remove(&slot);
-            at.is_empty()
-        } else {
-            false
-        };
-        if empty {
-            self.by_watch.remove(&watch);
-            self.watch_index_mut(watch).remove(&watch);
-        }
-    }
-
-    fn watch_index_mut(&mut self, (from, to): (u64, u64)) -> &mut std::collections::BTreeSet<(u64, u64)> {
-        if to.saturating_sub(from) > PASS_WATCH_WIDE_BYTES {
-            &mut self.watch_wide
-        } else {
-            &mut self.watch_order
-        }
-    }
-
-    /// Extends `slots` with every slot whose watched range meets `changes`
-    /// (sorted, disjoint intervals), using the sorted address index for ranges
-    /// up to [`PASS_WATCH_WIDE_BYTES`] and checking `watch_wide` directly.
-    fn watch_named(&self, changes: &[(u64, u64)], slots: &mut Vec<u32>) {
-        let mut name = |watch: &(u64, u64)| {
-            if meets(changes, *watch)
-                && let Some(at) = self.by_watch.get(watch)
-            {
-                slots.extend(at.iter().copied());
-            }
-        };
-        self.watch_wide.iter().for_each(&mut name);
-        let mut done = 0u64;
-        for &(start, end) in changes {
-            let from = start.saturating_sub(PASS_WATCH_WIDE_BYTES).max(done);
-            if from < end {
-                self.watch_order.range((from, 0)..(end, 0)).for_each(&mut name);
-            }
-            done = done.max(end);
-        }
-    }
-
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -2131,7 +2068,12 @@ impl<T> Picks<T> {
         if let Some(copy) = &was.copy {
             span_remove(&mut self.spans, &mut self.views, &mut self.published, copy);
         }
-        self.watch_out(was.watch, slot);
+        if let Some(at) = self.by_watch.get_mut(&was.watch) {
+            at.remove(&slot);
+            if at.is_empty() {
+                self.by_watch.remove(&was.watch);
+            }
+        }
         Some(was)
     }
 
@@ -2142,7 +2084,7 @@ impl<T> Picks<T> {
         if let Some(copy) = &picked.copy {
             span_add(&mut self.spans, &mut self.views, &mut self.published, copy);
         }
-        self.watch_in(picked.watch, slot);
+        self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -2184,8 +2126,13 @@ impl<T> Picks<T> {
         }
         *was = now;
         if let Some((old, new)) = watches {
-            self.watch_out(old, slot);
-            self.watch_in(new, slot);
+            if let Some(at) = self.by_watch.get_mut(&old) {
+                at.remove(&slot);
+                if at.is_empty() {
+                    self.by_watch.remove(&old);
+                }
+            }
+            self.by_watch.entry(new).or_default().insert(slot);
         }
     }
 
@@ -4763,7 +4710,7 @@ impl State {
         // its slots at the next pass.
         let seq = crate::descriptor::stage::seq();
         let ended = crate::descriptor::ended_count();
-        let changes = crate::descriptor::stage::pass_changes_in(picks.seq, seq);
+        let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
@@ -4776,7 +4723,11 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    picks.watch_named(&changes, &mut slots);
+                    for (watch, at) in &picks.by_watch {
+                        if meets(&changes, *watch) {
+                            slots.extend(at.iter().copied());
+                        }
+                    }
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -9852,59 +9803,5 @@ mod picks_tests {
         assert!(log.ops.lock().unwrap().is_empty());
         assert!(host_list.untouched());
         assert_eq!(state.pipeline, fake_pipeline as usize);
-    }
-
-    #[test]
-    fn picks_watch_index_matches_linear_scan_including_wide_and_edges() {
-        let wide = super::PASS_WATCH_WIDE_BYTES;
-        let mut picks: Picks<u32> = Picks::default();
-        let copy = std::sync::Arc::new(0u32);
-        let ranges = [
-            (0u64, 64),
-            (64, 4096),
-            (wide, wide + 16),
-            (wide * 2, wide * 2 + wide),         // exact threshold -> watch_order
-            (wide * 4, wide * 4 + wide + 1),     // wide -> watch_wide
-            (0, wide * 8),                        // huge -> watch_wide
-            (u64::MAX - 32, u64::MAX),
-        ];
-        for (slot, &watch) in ranges.iter().enumerate() {
-            picks.update(slot as u32, Some(Picked { copy: Some((copy.clone(), watch.0, watch.1)), watch, entry: Some(slot as u32) }));
-        }
-        let queries: [&[(u64, u64)]; 6] = [
-            &[(0, 1)],
-            &[(64, 65)],
-            &[(wide + 15, wide + 20)],
-            &[(wide * 2 + 100, wide * 2 + 101)],
-            &[(wide * 5, wide * 5 + 1)],
-            &[(10, 20), (wide * 3, wide * 3 + 1), (u64::MAX - 1, u64::MAX)],
-        ];
-        for changes in queries {
-            let mut indexed = Vec::new();
-            picks.watch_named(changes, &mut indexed);
-            indexed.sort_unstable();
-            indexed.dedup();
-            let mut linear = Vec::new();
-            for (watch, at) in &picks.by_watch {
-                if super::meets(changes, *watch) {
-                    linear.extend(at.iter().copied());
-                }
-            }
-            linear.sort_unstable();
-            linear.dedup();
-            assert_eq!(indexed, linear, "mismatch for changes={changes:?}");
-        }
-        // Moving a slot from narrow to wide and back keeps both indices in sync.
-        picks.update(1, Some(Picked { copy: Some((copy.clone(), 0, wide * 3)), watch: (0, wide * 3), entry: Some(1) }));
-        assert!(picks.watch_wide.contains(&(0, wide * 3)));
-        assert!(!picks.watch_order.contains(&(64, 4096)));
-        picks.update(1, None);
-        assert!(!picks.watch_wide.contains(&(0, wide * 3)));
-        for slot in 0..ranges.len() {
-            picks.update(slot as u32, None);
-        }
-        assert!(picks.by_watch.is_empty());
-        assert!(picks.watch_order.is_empty());
-        assert!(picks.watch_wide.is_empty());
     }
 }
