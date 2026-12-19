@@ -1740,6 +1740,136 @@ pub(crate) fn take_snapshot() -> bool {
     SNAPSHOT_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+static BENCH_SHOTS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static BENCH_SHOT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BENCH_SHOT_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Registers the directory where opt-in `LARP_BENCH_SHOTS=1` PNG captures are written.
+pub fn set_bench_shots_dir(dir: PathBuf) {
+    let _ = BENCH_SHOTS_DIR.set(dir);
+}
+
+/// Queues one clean per-zone PNG screenshot on the next host present (pre-overlay).
+/// `filename` should be a sanitized basename such as `01-island-road.png`.
+pub fn request_bench_shot(filename: String) {
+    let safe = sanitize_shot_filename(&filename);
+    *BENCH_SHOT_NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(safe);
+    BENCH_SHOT_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Consumes a queued bench screenshot filename once per frame on the present thread.
+/// Single atomic check when no shot is pending (zero lock overhead).
+pub(crate) fn take_bench_shot() -> Option<String> {
+    if !BENCH_SHOT_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
+    BENCH_SHOT_NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+}
+
+fn sanitize_shot_filename(name: &str) -> String {
+    let trimmed = name.trim();
+    let stem = trimmed.strip_suffix(".png").unwrap_or(trimmed);
+    let mut out = String::with_capacity(stem.len() + 4);
+    let mut prev_dash = false;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str("zone");
+    }
+    out.push_str(".png");
+    out
+}
+
+/// Maps the fenced readback buffer, copies raw bytes immediately, and spawns a
+/// background thread to encode and atomically write a full-resolution 8-bit RGB PNG.
+/// Never blocks or fails the benchmark state machine.
+pub(crate) fn save_bench_shot_read_back(
+    frame: u64,
+    filename: String,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let Some(dir) = BENCH_SHOTS_DIR.get().cloned() else {
+        tracing::warn!(frame, filename = %filename, "bench: shots directory not registered; skipping shot");
+        return;
+    };
+    let f = footprint.Footprint;
+    let offset = footprint.Offset as usize;
+    let pitch = f.RowPitch as usize;
+    let height = f.Height as usize;
+    let Some(len) = pitch.checked_mul(height) else {
+        return;
+    };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: `Host::present` executed the copy list synchronously (`slot = None`)
+    // and waited on the GPU fence before calling this function.
+    let raw = unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            tracing::warn!(frame, filename = %filename, "bench: failed to map readback buffer for shot");
+            return;
+        }
+        let bytes = std::slice::from_raw_parts(data.cast::<u8>().add(offset), len).to_vec();
+        buffer.Unmap(0, None);
+        bytes
+    };
+    let width = f.Width;
+    let format = f.Format;
+    let hdr_active = crate::hdr::hdr_active();
+    let paper_white = crate::hdr::paper_white();
+
+    let _ = std::thread::Builder::new()
+        .name("larp-bench-shot".to_owned())
+        .spawn(move || {
+            if let Err(e) = larp_core::ensure_outside_repo(&dir) {
+                tracing::warn!(path = %dir.display(), error = %e, "bench: refusing to write shot inside repo");
+                return;
+            }
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                tracing::warn!(path = %dir.display(), error = %e, "bench: failed to create shots directory");
+                return;
+            }
+            let Some(png) = encode_snapshot_png(
+                width,
+                f.Height,
+                pitch,
+                format,
+                hdr_active,
+                paper_white,
+                &raw,
+            ) else {
+                tracing::warn!(
+                    frame,
+                    format = format.0,
+                    filename = %filename,
+                    "bench: unsupported swapchain format for PNG shot"
+                );
+                return;
+            };
+            let dest = dir.join(&filename);
+            let tmp = dir.join(format!(".{filename}.tmp"));
+            if let Err(e) = std::fs::write(&tmp, &png) {
+                tracing::warn!(path = %dest.display(), error = %e, "bench: failed to write temp PNG shot");
+                return;
+            }
+            if let Err(e) = std::fs::rename(&tmp, &dest) {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!(path = %dest.display(), error = %e, "bench: failed to finalize PNG shot");
+                return;
+            }
+            tracing::info!(frame, path = %dest.display(), bytes = png.len(), "bench: shot saved");
+        });
+}
+
 struct SnapshotTelemetry {
     utc: (i32, u32, u32, u32, u32, u32),
     frame: u64,
@@ -1982,6 +2112,109 @@ fn f16_to_f32(bits: u16) -> f32 {
         _ => sign | ((u32::from(exp) + 112) << 23) | (mant << 13),
     };
     f32::from_bits(f_bits)
+}
+
+/// Converts raw readback rows in any of the 4 swapchain formats into a full-resolution
+/// top-down 8-bit RGB PNG using the crate's existing `zlib-rs` deflate path.
+fn encode_snapshot_png(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    format: DXGI_FORMAT,
+    hdr_active: bool,
+    paper_white: f32,
+    raw: &[u8],
+) -> Option<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let src_bpp: usize = match format {
+        DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R10G10B10A2_UNORM => 4,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+        _ => return None,
+    };
+    if pitch < w.checked_mul(src_bpp)? || raw.len() < pitch.checked_mul(h)? {
+        return None;
+    }
+
+    let row_bytes = w.checked_mul(3)?.checked_add(1)?;
+    let mut scanlines = Vec::with_capacity(row_bytes.checked_mul(h)?);
+    let pw = paper_white.max(1.0);
+    let scrgb_scale = 80.0 / paper_white.max(80.0);
+
+    for y in 0..h {
+        scanlines.push(0u8); // filter type 0 (None)
+        let src_row = &raw[y * pitch..y * pitch + w * src_bpp];
+        match format {
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                for s in src_row.chunks_exact(4) {
+                    scanlines.extend_from_slice(&[s[2], s[1], s[0]]);
+                }
+            }
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                for s in src_row.chunks_exact(4) {
+                    scanlines.extend_from_slice(&[s[0], s[1], s[2]]);
+                }
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM if hdr_active => {
+                for s in src_row.chunks_exact(4) {
+                    let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                    let r2020 = pq_to_nits((v & 0x3FF) as f32 / 1023.0);
+                    let g2020 = pq_to_nits(((v >> 10) & 0x3FF) as f32 / 1023.0);
+                    let b2020 = pq_to_nits(((v >> 20) & 0x3FF) as f32 / 1023.0);
+                    let [r709, g709, b709] = bt2020_to_bt709(r2020, g2020, b2020);
+                    scanlines.extend_from_slice(&[
+                        linear_to_srgb_u8(reinhard_rolloff((r709 / pw).max(0.0))),
+                        linear_to_srgb_u8(reinhard_rolloff((g709 / pw).max(0.0))),
+                        linear_to_srgb_u8(reinhard_rolloff((b709 / pw).max(0.0))),
+                    ]);
+                }
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM => {
+                for s in src_row.chunks_exact(4) {
+                    let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                    let r = (((v & 0x3FF) * 255 + 511) / 1023) as u8;
+                    let g = ((((v >> 10) & 0x3FF) * 255 + 511) / 1023) as u8;
+                    let b = ((((v >> 20) & 0x3FF) * 255 + 511) / 1023) as u8;
+                    scanlines.extend_from_slice(&[r, g, b]);
+                }
+            }
+            DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                for s in src_row.chunks_exact(8) {
+                    let r = f16_to_f32(u16::from_le_bytes([s[0], s[1]])) * scrgb_scale;
+                    let g = f16_to_f32(u16::from_le_bytes([s[2], s[3]])) * scrgb_scale;
+                    let b = f16_to_f32(u16::from_le_bytes([s[4], s[5]])) * scrgb_scale;
+                    scanlines.extend_from_slice(&[
+                        linear_to_srgb_u8(reinhard_rolloff(if r.is_finite() { r.max(0.0) } else { 0.0 })),
+                        linear_to_srgb_u8(reinhard_rolloff(if g.is_finite() { g.max(0.0) } else { 0.0 })),
+                        linear_to_srgb_u8(reinhard_rolloff(if b.is_finite() { b.max(0.0) } else { 0.0 })),
+                    ]);
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::with_capacity(13);
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(scanlines.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &scanlines, zlib_rs::DeflateConfig::new(3));
+    if rc != zlib_rs::ReturnCode::Ok {
+        return None;
+    }
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    Some(png)
 }
 
 /// Converts raw readback rows in any of the 4 swapchain formats into a bottom-up
@@ -2265,6 +2498,28 @@ mod snapshot_tests {
         snapshot_key(true);
         assert!(take_snapshot());
         snapshot_key(false);
+    }
+
+    #[test]
+    fn bench_shot_png_encodes_valid_signature_and_sanitizes_names() {
+        assert_eq!(sanitize_shot_filename("01-Island Road!.png"), "01-island-road.png");
+        assert_eq!(sanitize_shot_filename("///"), "zone.png");
+        let rgba: Vec<u8> = [
+            255u8, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ]
+        .to_vec();
+        let png = encode_snapshot_png(2, 2, 8, DXGI_FORMAT_R8G8B8A8_UNORM, false, 150.0, &rgba)
+            .expect("png");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        assert!(take_bench_shot().is_none());
+        request_bench_shot("01-Island Road.png".to_owned());
+        assert_eq!(take_bench_shot().as_deref(), Some("01-island-road.png"));
+        assert!(take_bench_shot().is_none());
     }
 
     #[test]

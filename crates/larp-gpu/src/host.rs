@@ -128,6 +128,14 @@ fn intel_host_features_enabled(vendor: u32, native: bool) -> bool {
     vendor == INTEL && native
 }
 
+/// Returns `(adapter_name, driver_version)` captured when the host D3D12 device initialized,
+/// or `(None, None)` before initialization / when unavailable. Never fabricates placeholders.
+pub fn adapter_info() -> (Option<String>, Option<String>) {
+    ADAPTER_INFO.get().cloned().unwrap_or((None, None))
+}
+
+static ADAPTER_INFO: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+
 /// A driver package version as Windows shows it (`32.0.101.9175`), from the value
 /// `IDXGIAdapter::CheckInterfaceSupport` gives: four 16-bit parts, the first highest.
 fn driver_version_text(umd: u64) -> String {
@@ -4158,10 +4166,17 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::set_host_native_f16(native_16bit);
         // The driver package's version, for a report of a device removal or a compiler
         // crash (under Wine the value is not the Vulkan driver's: not asked).
-        let driver = native
+        let driver_opt = native
             .then(|| adapter.as_ref().and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok()))
             .flatten()
-            .map_or_else(|| "unknown".to_owned(), |umd| driver_version_text(umd as u64));
+            .map(|umd| driver_version_text(umd as u64));
+        let adapter_name = adapter_desc.as_ref().and_then(|d| {
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let name = String::from_utf16_lossy(&d.Description[..end]).trim().to_owned();
+            (!name.is_empty()).then_some(name)
+        });
+        let _ = ADAPTER_INFO.set((adapter_name, driver_opt.clone()));
+        let driver = driver_opt.unwrap_or_else(|| "unknown".to_owned());
         tracing::info!(
             vendor = format_args!("{vendor:#06x}"),
             device = format_args!("{device_id:#06x}"),
@@ -21433,7 +21448,9 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let want_capture = crate::capture::wanted(frame);
         let want_snapshot = crate::capture::take_snapshot();
-        let read_now = want_capture || crate::capture::listed(frame) || want_snapshot;
+        let bench_shot_name = crate::capture::take_bench_shot();
+        let want_bench_shot = bench_shot_name.is_some();
+        let read_now = want_capture || crate::capture::listed(frame) || want_snapshot || want_bench_shot;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Single swap-chain owner: Intel XeFG (`crate::xefg`) or Streamline (`crate::slfg`)
         // generates at our present; larp's own `dlssfg` stays out while either owns it.
@@ -21671,7 +21688,7 @@ impl Host {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = (want_capture || want_snapshot)
+            let capture = (want_capture || want_snapshot || want_bench_shot)
                 .then(|| {
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -21730,6 +21747,9 @@ impl Host {
                 }
                 if want_snapshot {
                     crate::capture::save_snapshot_read_back(frame, &buffer, &footprint);
+                }
+                if let Some(filename) = bench_shot_name {
+                    crate::capture::save_bench_shot_read_back(frame, filename, &buffer, &footprint);
                 }
             }
             {

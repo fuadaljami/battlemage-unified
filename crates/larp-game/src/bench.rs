@@ -12,11 +12,14 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// Runtime configuration parsed from `LARP_BENCH_ROUTE` and `LARP_BENCH_SHOTS`.
+/// Runtime configuration parsed from `LARP_BENCH_ROUTE`, `LARP_BENCH_SHOTS`,
+/// `LARP_BENCH_SHOTS_DIR`, and `LARP_BENCH_OUT`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BenchConfig {
     pub route_path: PathBuf,
     pub shots: bool,
+    pub shots_dir: Option<PathBuf>,
+    pub out_path: Option<PathBuf>,
 }
 
 fn parse_shots(value: Option<&OsStr>) -> bool {
@@ -26,22 +29,149 @@ fn parse_shots(value: Option<&OsStr>) -> bool {
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
-/// Pure env-var parser so disabled-by-default invariance is directly unit-testable.
-pub fn parse_config(route: Option<&OsStr>, shots: Option<&OsStr>) -> Option<BenchConfig> {
-    let route_path = route
+fn parse_optional_path(value: Option<&OsStr>) -> Option<PathBuf> {
+    value
         .and_then(OsStr::to_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)?;
-    Some(BenchConfig { route_path, shots: parse_shots(shots) })
+        .map(PathBuf::from)
 }
 
-/// Reads `LARP_BENCH_ROUTE` / `LARP_BENCH_SHOTS`; returns `None` when disabled.
+/// Pure env-var parser so disabled-by-default invariance is directly unit-testable.
+pub fn parse_config(route: Option<&OsStr>, shots: Option<&OsStr>) -> Option<BenchConfig> {
+    parse_config_with_paths(route, shots, None, None)
+}
+
+/// Full env-var parser including optional `LARP_BENCH_SHOTS_DIR` and `LARP_BENCH_OUT`.
+pub fn parse_config_with_paths(
+    route: Option<&OsStr>,
+    shots: Option<&OsStr>,
+    shots_dir: Option<&OsStr>,
+    out_path: Option<&OsStr>,
+) -> Option<BenchConfig> {
+    let route_path = parse_optional_path(route)?;
+    Some(BenchConfig {
+        route_path,
+        shots: parse_shots(shots),
+        shots_dir: parse_optional_path(shots_dir),
+        out_path: parse_optional_path(out_path),
+    })
+}
+
+/// Reads `LARP_BENCH_*`; returns `None` when `LARP_BENCH_ROUTE` is unset or empty.
 pub fn config_from_env() -> Option<BenchConfig> {
-    parse_config(
+    parse_config_with_paths(
         std::env::var_os("LARP_BENCH_ROUTE").as_deref(),
         std::env::var_os("LARP_BENCH_SHOTS").as_deref(),
+        std::env::var_os("LARP_BENCH_SHOTS_DIR").as_deref(),
+        std::env::var_os("LARP_BENCH_OUT").as_deref(),
     )
+}
+
+/// Sanitizes a zone or route name for safe, deterministic filenames.
+pub fn sanitize_filename_segment(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() { "zone".to_owned() } else { out }
+}
+
+/// Builds a sanitized per-zone screenshot filename (e.g. `01-island-road.png`).
+pub fn zone_shot_filename(zone_index_1based: usize, zone_name: &str) -> String {
+    format!("{zone_index_1based:02}-{}.png", sanitize_filename_segment(zone_name))
+}
+
+/// Converts Unix epoch seconds into `("YYYYMMDD-HHMMSS", "YYYY-MM-DDTHH:MM:SSZ")`.
+pub fn utc_stamp_and_iso(secs: u64) -> (String, String) {
+    let days = (secs / 86_400) as i64;
+    let rem = (secs % 86_400) as u32;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (
+        format!("{year:04}{m:02}{d:02}-{hour:02}{min:02}{sec:02}"),
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z"),
+    )
+}
+
+/// Returns the current UTC `(compact_stamp, iso8601_utc)`.
+pub fn utc_now_stamp_and_iso() -> (String, String) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    utc_stamp_and_iso(secs)
+}
+
+/// Resolves the output path for the structured benchmark JSON report.
+///
+/// If `out_env` is set and looks like a `.json` file (not an existing directory),
+/// it is used verbatim; if it is a directory, the default filename is placed
+/// inside it. Otherwise defaults to `<logs_dir>/bench-results/<stamp>-<shortsha>-<route>.json`.
+pub fn resolve_report_path(
+    out_env: Option<&Path>,
+    logs_dir: &Path,
+    stamp: &str,
+    commit_sha: &str,
+    route_name: &str,
+) -> PathBuf {
+    let short_sha: String = commit_sha
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(7)
+        .collect();
+    let short_sha = if short_sha.is_empty() { "unknown" } else { short_sha.as_str() };
+    let fname = format!(
+        "{stamp}-{short_sha}-{}.json",
+        sanitize_filename_segment(route_name)
+    );
+    match out_env {
+        Some(p) => {
+            let is_json_file = !p.is_dir()
+                && p.extension()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            if is_json_file { p.to_path_buf() } else { p.join(fname) }
+        }
+        None => logs_dir.join("bench-results").join(fname),
+    }
+}
+
+/// Resolves the directory where opt-in `LARP_BENCH_SHOTS=1` PNG captures are saved.
+pub fn resolve_shots_dir(
+    shots_dir_env: Option<&Path>,
+    logs_dir: &Path,
+    stamp: &str,
+    route_name: &str,
+) -> PathBuf {
+    match shots_dir_env {
+        Some(p) => p.to_path_buf(),
+        None => logs_dir
+            .join("bench-shots")
+            .join(format!("{stamp}-{}", sanitize_filename_segment(route_name))),
+    }
 }
 
 /// A parsed benchmark route consisting of sequential camera zones/flights.
@@ -97,6 +227,235 @@ impl FrameStats {
             self.samples, self.avg_fps, self.low_1pct_fps, self.median_ms, self.p99_ms, self.min_ms, self.max_ms
         )
     }
+
+    fn write_json(&self, out: &mut String, indent: &str) {
+        use std::fmt::Write;
+        let _ = writeln!(out, "{{");
+        let _ = writeln!(out, "{indent}  \"samples\": {},", self.samples);
+        let _ = writeln!(out, "{indent}  \"avg_fps\": {:.2},", self.avg_fps);
+        let _ = writeln!(out, "{indent}  \"low_1pct_fps\": {:.2},", self.low_1pct_fps);
+        let _ = writeln!(out, "{indent}  \"median_ms\": {:.3},", self.median_ms);
+        let _ = writeln!(out, "{indent}  \"p99_ms\": {:.3},", self.p99_ms);
+        let _ = writeln!(out, "{indent}  \"min_ms\": {:.3},", self.min_ms);
+        let _ = writeln!(out, "{indent}  \"max_ms\": {:.3}", self.max_ms);
+        let _ = write!(out, "{indent}}}");
+    }
+}
+
+/// Per-zone benchmark statistics stored in [`BenchReport`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZoneReport {
+    pub name: String,
+    pub stats: FrameStats,
+}
+
+/// Runtime metadata attached when serializing a completed [`BenchReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportMeta {
+    pub timestamp_utc: String,
+    pub commit_sha: String,
+    pub adapter_name: Option<String>,
+    pub driver_version: Option<String>,
+    pub console_profile: String,
+}
+
+/// Structured JSON benchmark report (`schema_version: 1`) consumed by the Launcher.
+///
+/// Schema fields (`snake_case`):
+/// - `schema_version`: `1`
+/// - `timestamp_utc`: ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`)
+/// - `commit_sha`: git SHA baked into the binary (or `"unknown"`)
+/// - `route_name`: route name from the route JSON
+/// - `adapter_name`: host D3D12 adapter description string, or `null`
+/// - `driver_version`: host driver package version string, or `null`
+/// - `console_profile`: `"series-s"` or `"series-x"`
+/// - `shots_enabled`: bool
+/// - `zones`: `[{ name, samples, avg_fps, low_1pct_fps, median_ms, p99_ms, min_ms, max_ms }]`
+/// - `total`: `{ samples, avg_fps, low_1pct_fps, median_ms, p99_ms, min_ms, max_ms } | null`
+#[derive(Clone, Debug, PartialEq)]
+pub struct BenchReport {
+    pub schema_version: u32,
+    pub timestamp_utc: String,
+    pub commit_sha: String,
+    pub route_name: String,
+    pub adapter_name: Option<String>,
+    pub driver_version: Option<String>,
+    pub console_profile: String,
+    pub shots_enabled: bool,
+    pub zones: Vec<ZoneReport>,
+    pub total: Option<FrameStats>,
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_opt_json_str(out: &mut String, val: Option<&str>) {
+    match val {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+impl BenchReport {
+    /// Serializes this report as clean, deterministic UTF-8 JSON.
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(512 + self.zones.len() * 192);
+        let _ = writeln!(out, "{{");
+        let _ = writeln!(out, "  \"schema_version\": {},", self.schema_version);
+        out.push_str("  \"timestamp_utc\": ");
+        push_json_str(&mut out, &self.timestamp_utc);
+        out.push_str(",\n  \"commit_sha\": ");
+        push_json_str(&mut out, &self.commit_sha);
+        out.push_str(",\n  \"route_name\": ");
+        push_json_str(&mut out, &self.route_name);
+        out.push_str(",\n  \"adapter_name\": ");
+        push_opt_json_str(&mut out, self.adapter_name.as_deref());
+        out.push_str(",\n  \"driver_version\": ");
+        push_opt_json_str(&mut out, self.driver_version.as_deref());
+        out.push_str(",\n  \"console_profile\": ");
+        push_json_str(&mut out, &self.console_profile);
+        let _ = writeln!(out, ",\n  \"shots_enabled\": {},", self.shots_enabled);
+        out.push_str("  \"zones\": [");
+        for (i, z) in self.zones.iter().enumerate() {
+            if i == 0 {
+                out.push('\n');
+            } else {
+                out.push_str(",\n");
+            }
+            out.push_str("    {\n      \"name\": ");
+            push_json_str(&mut out, &z.name);
+            let _ = writeln!(out, ",");
+            let _ = writeln!(out, "      \"samples\": {},", z.stats.samples);
+            let _ = writeln!(out, "      \"avg_fps\": {:.2},", z.stats.avg_fps);
+            let _ = writeln!(out, "      \"low_1pct_fps\": {:.2},", z.stats.low_1pct_fps);
+            let _ = writeln!(out, "      \"median_ms\": {:.3},", z.stats.median_ms);
+            let _ = writeln!(out, "      \"p99_ms\": {:.3},", z.stats.p99_ms);
+            let _ = writeln!(out, "      \"min_ms\": {:.3},", z.stats.min_ms);
+            let _ = writeln!(out, "      \"max_ms\": {:.3}", z.stats.max_ms);
+            out.push_str("    }");
+        }
+        if !self.zones.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("],\n  \"total\": ");
+        match &self.total {
+            Some(total) => total.write_json(&mut out, "  "),
+            None => out.push_str("null"),
+        }
+        out.push_str("\n}\n");
+        out
+    }
+
+    /// Parses a JSON report written by [`Self::to_json`].
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let root = Json::parse(text)?;
+        let obj = root.as_obj().ok_or("report root must be an object")?;
+        let req_str = |k: &str| {
+            obj.get(k)
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("missing string field {k}"))
+        };
+        let opt_str = |k: &str| match obj.get(k) {
+            Some(Json::Str(s)) => Ok(Some(s.clone())),
+            Some(Json::Null) | None => Ok(None),
+            _ => Err(format!("field {k} must be string or null")),
+        };
+        let parse_stats = |o: &BTreeMap<String, Json>| -> Result<FrameStats, String> {
+            let num = |k: &str| {
+                o.get(k)
+                    .and_then(Json::as_f64)
+                    .ok_or_else(|| format!("missing numeric field {k}"))
+            };
+            Ok(FrameStats {
+                samples: num("samples")? as usize,
+                avg_fps: num("avg_fps")?,
+                low_1pct_fps: num("low_1pct_fps")?,
+                median_ms: num("median_ms")?,
+                p99_ms: num("p99_ms")?,
+                min_ms: num("min_ms")?,
+                max_ms: num("max_ms")?,
+            })
+        };
+        let zones_arr = obj
+            .get("zones")
+            .and_then(Json::as_arr)
+            .ok_or("missing zones array")?;
+        let mut zones = Vec::with_capacity(zones_arr.len());
+        for (i, z) in zones_arr.iter().enumerate() {
+            let zo = z
+                .as_obj()
+                .ok_or_else(|| format!("zones[{i}] must be an object"))?;
+            let name = zo
+                .get("name")
+                .and_then(Json::as_str)
+                .ok_or_else(|| format!("zones[{i}] missing name"))?
+                .to_owned();
+            zones.push(ZoneReport {
+                name,
+                stats: parse_stats(zo)?,
+            });
+        }
+        let total = match obj.get("total") {
+            Some(Json::Obj(o)) => Some(parse_stats(o)?),
+            Some(Json::Null) | None => None,
+            _ => return Err("total must be object or null".to_owned()),
+        };
+        let shots_enabled = match obj.get("shots_enabled") {
+            Some(Json::Bool(b)) => *b,
+            _ => return Err("missing bool field shots_enabled".to_owned()),
+        };
+        Ok(Self {
+            schema_version: obj
+                .get("schema_version")
+                .and_then(Json::as_f64)
+                .ok_or("missing schema_version")? as u32,
+            timestamp_utc: req_str("timestamp_utc")?,
+            commit_sha: req_str("commit_sha")?,
+            route_name: req_str("route_name")?,
+            adapter_name: opt_str("adapter_name")?,
+            driver_version: opt_str("driver_version")?,
+            console_profile: req_str("console_profile")?,
+            shots_enabled,
+            zones,
+            total,
+        })
+    }
+}
+
+/// Atomically writes `contents` to `path` via a sibling temporary file + rename.
+pub fn write_report_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, contents.as_bytes())
+        .map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {}: {e}", tmp.display(), path.display()));
+    }
+    Ok(())
 }
 
 /// Computes `median_ms`, `p99_ms`, `low_1pct_fps`, and `avg_fps` from positive finite frame times.
@@ -159,6 +518,10 @@ pub trait BenchHost {
     fn maintain_camera(&mut self, _pos: [f32; 3], _rot: [f32; 3]) {}
     fn set_env(&mut self, hour: Option<i32>, weather: Option<u32>);
     fn capture_shot(&mut self, zone_name: &str);
+    /// Per-zone capture callback including 1-based zone index for sanitized filenames.
+    fn capture_shot_at(&mut self, _zone_index_1based: usize, zone_name: &str) {
+        self.capture_shot(zone_name);
+    }
     fn release_camera(&mut self);
     fn log(&mut self, line: &str);
 }
@@ -171,13 +534,35 @@ pub enum Phase {
     Done,
 }
 
+/// Snapshot of [`BenchRunner`] state for the live in-game HUD pill.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunnerStatus {
+    pub route_name: String,
+    pub zone_index: usize,
+    pub zone_count: usize,
+    pub zone_name: String,
+    pub phase_kind: RunnerPhaseKind,
+    pub progress_pct: f32,
+    pub running_fps: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunnerPhaseKind {
+    WaitFadeIn,
+    Settle,
+    Sampling,
+    Done,
+}
+
 /// Deterministic settle/hold/fly benchmark state machine.
 pub struct BenchRunner {
     route: Route,
     shots: bool,
     phase: Phase,
     zone_samples_ms: Vec<f64>,
+    zone_samples_sum_ms: f64,
     all_samples_ms: Vec<f64>,
+    completed_zones: Vec<ZoneReport>,
     step_accum_ms: f64,
 }
 
@@ -189,7 +574,9 @@ impl BenchRunner {
             shots,
             phase,
             zone_samples_ms: Vec::new(),
+            zone_samples_sum_ms: 0.0,
             all_samples_ms: Vec::new(),
+            completed_zones: Vec::new(),
             step_accum_ms: 0.0,
         }
     }
@@ -200,6 +587,87 @@ impl BenchRunner {
 
     pub fn is_done(&self) -> bool {
         matches!(self.phase, Phase::Done)
+    }
+
+    pub fn route_name(&self) -> &str {
+        &self.route.name
+    }
+
+    /// Returns a lightweight HUD snapshot reflecting the active zone, phase, progress, and FPS.
+    pub fn status_snapshot(&self) -> RunnerStatus {
+        let zone_count = self.route.zones.len();
+        match &self.phase {
+            Phase::WaitFadeIn => RunnerStatus {
+                route_name: self.route.name.clone(),
+                zone_index: 0,
+                zone_count,
+                zone_name: String::new(),
+                phase_kind: RunnerPhaseKind::WaitFadeIn,
+                progress_pct: 0.0,
+                running_fps: None,
+            },
+            Phase::Settle { zone, elapsed_s } => {
+                let z = &self.route.zones[*zone];
+                let pct = if z.settle_s > 0.0 {
+                    ((*elapsed_s / z.settle_s) * 100.0).clamp(0.0, 100.0) as f32
+                } else {
+                    100.0
+                };
+                RunnerStatus {
+                    route_name: self.route.name.clone(),
+                    zone_index: *zone + 1,
+                    zone_count,
+                    zone_name: z.name.clone(),
+                    phase_kind: RunnerPhaseKind::Settle,
+                    progress_pct: pct,
+                    running_fps: None,
+                }
+            }
+            Phase::Measure { zone, elapsed_s, .. } => {
+                let z = &self.route.zones[*zone];
+                let pct = if z.seconds > 0.0 {
+                    ((*elapsed_s / z.seconds) * 100.0).clamp(0.0, 100.0) as f32
+                } else {
+                    100.0
+                };
+                let running_fps = (!self.zone_samples_ms.is_empty() && self.zone_samples_sum_ms > 0.0)
+                    .then(|| 1000.0 * self.zone_samples_ms.len() as f64 / self.zone_samples_sum_ms);
+                RunnerStatus {
+                    route_name: self.route.name.clone(),
+                    zone_index: *zone + 1,
+                    zone_count,
+                    zone_name: z.name.clone(),
+                    phase_kind: RunnerPhaseKind::Sampling,
+                    progress_pct: pct,
+                    running_fps,
+                }
+            }
+            Phase::Done => RunnerStatus {
+                route_name: self.route.name.clone(),
+                zone_index: zone_count,
+                zone_count,
+                zone_name: self.route.zones.last().map(|z| z.name.clone()).unwrap_or_default(),
+                phase_kind: RunnerPhaseKind::Done,
+                progress_pct: 100.0,
+                running_fps: compute_stats(&self.all_samples_ms).map(|s| s.avg_fps),
+            },
+        }
+    }
+
+    /// Builds a structured [`BenchReport`] from the completed zones and total samples.
+    pub fn build_report(&self, meta: ReportMeta) -> BenchReport {
+        BenchReport {
+            schema_version: 1,
+            timestamp_utc: meta.timestamp_utc,
+            commit_sha: meta.commit_sha,
+            route_name: self.route.name.clone(),
+            adapter_name: meta.adapter_name,
+            driver_version: meta.driver_version,
+            console_profile: meta.console_profile,
+            shots_enabled: self.shots,
+            zones: self.completed_zones.clone(),
+            total: compute_stats(&self.all_samples_ms),
+        }
     }
 
     /// Advances the runner by one frame (`dt_s` in seconds).
@@ -225,6 +693,7 @@ impl BenchRunner {
                 let settle_s = zone.settle_s.max(0.0);
                 if next_s >= settle_s {
                     self.zone_samples_ms.clear();
+                    self.zone_samples_sum_ms = 0.0;
                     self.step_accum_ms = 0.0;
                     self.phase = Phase::Measure {
                         zone: idx,
@@ -239,12 +708,13 @@ impl BenchRunner {
             Phase::Measure { zone: idx, elapsed_s, mut half_switched, mut shot_taken } => {
                 let zone = self.route.zones[idx].clone();
                 if self.shots && !shot_taken {
-                    host.capture_shot(&zone.name);
+                    host.capture_shot_at(idx + 1, &zone.name);
                     shot_taken = true;
                 }
                 if dt > 0.0 {
                     let ms = dt * 1000.0;
                     self.zone_samples_ms.push(ms);
+                    self.zone_samples_sum_ms += ms;
                     self.all_samples_ms.push(ms);
                 }
                 let next_s = elapsed_s + dt;
@@ -267,6 +737,10 @@ impl BenchRunner {
                 if next_s >= zone.seconds {
                     if let Some(stats) = compute_stats(&self.zone_samples_ms) {
                         host.log(&stats.format_summary(&zone.name));
+                        self.completed_zones.push(ZoneReport {
+                            name: zone.name.clone(),
+                            stats,
+                        });
                     }
                     let next_idx = idx + 1;
                     if next_idx < self.route.zones.len() {
@@ -458,7 +932,7 @@ fn parse_vec3_json(v: &Json) -> Result<[f32; 3], String> {
 #[derive(Debug)]
 enum Json {
     Null,
-    Bool,
+    Bool(bool),
     Num(f64),
     Str(String),
     Arr(Vec<Json>),
@@ -518,8 +992,8 @@ impl<'a> Parser<'a> {
             b'"' => self.string().map(Json::Str),
             b'[' => self.array(),
             b'{' => self.object(),
-            b't' => self.lit(b"true", Json::Bool),
-            b'f' => self.lit(b"false", Json::Bool),
+            b't' => self.lit(b"true", Json::Bool(true)),
+            b'f' => self.lit(b"false", Json::Bool(false)),
             b'n' => self.lit(b"null", Json::Null),
             b'-' | b'0'..=b'9' => self.number(),
             c => Err(format!("unexpected byte 0x{c:02x} at offset {}", self.pos)),
@@ -644,12 +1118,92 @@ mod tests {
         assert_eq!(parse_config(Some(OsStr::new("   ")), None), None);
         assert_eq!(
             parse_config(Some(OsStr::new("route.json")), None),
-            Some(BenchConfig { route_path: PathBuf::from("route.json"), shots: false })
+            Some(BenchConfig {
+                route_path: PathBuf::from("route.json"),
+                shots: false,
+                shots_dir: None,
+                out_path: None,
+            })
         );
         assert_eq!(
             parse_config(Some(OsStr::new("route.json")), Some(OsStr::new("1"))),
-            Some(BenchConfig { route_path: PathBuf::from("route.json"), shots: true })
+            Some(BenchConfig {
+                route_path: PathBuf::from("route.json"),
+                shots: true,
+                shots_dir: None,
+                out_path: None,
+            })
         );
+        assert_eq!(
+            parse_config_with_paths(
+                Some(OsStr::new("route.json")),
+                Some(OsStr::new("false")),
+                Some(OsStr::new("  ")),
+                Some(OsStr::new("out/r.json")),
+            ),
+            Some(BenchConfig {
+                route_path: PathBuf::from("route.json"),
+                shots: false,
+                shots_dir: None,
+                out_path: Some(PathBuf::from("out/r.json")),
+            })
+        );
+    }
+
+    #[test]
+    fn sanitize_and_shot_filename_are_deterministic() {
+        assert_eq!(sanitize_filename_segment("Island Road / North!"), "island-road-north");
+        assert_eq!(sanitize_filename_segment("  ...  "), "zone");
+        assert_eq!(zone_shot_filename(1, "Island Road"), "01-island-road.png");
+        assert_eq!(zone_shot_filename(12, "Downtown_Loop"), "12-downtown_loop.png");
+    }
+
+    #[test]
+    fn report_json_round_trips_and_writes_atomically() {
+        let stats = compute_stats(&[10.0, 20.0, 15.0, 15.0]).expect("stats");
+        let report = BenchReport {
+            schema_version: 1,
+            timestamp_utc: "2026-12-19T12:00:00Z".to_owned(),
+            commit_sha: "d0ccde035729eaba25d37bbfd3ce5561c9d2aed2".to_owned(),
+            route_name: "virage \"test\"".to_owned(),
+            adapter_name: Some("Intel(R) Arc(TM) B580 Graphics".to_owned()),
+            driver_version: None,
+            console_profile: "series-x".to_owned(),
+            shots_enabled: true,
+            zones: vec![ZoneReport {
+                name: "island-road".to_owned(),
+                stats: stats.clone(),
+            }],
+            total: Some(stats),
+        };
+        let json = report.to_json();
+        let parsed = BenchReport::from_json(&json).expect("round-trip parse");
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.route_name, "virage \"test\"");
+        assert_eq!(parsed.adapter_name.as_deref(), Some("Intel(R) Arc(TM) B580 Graphics"));
+        assert_eq!(parsed.driver_version, None);
+        assert_eq!(parsed.console_profile, "series-x");
+        assert!(parsed.shots_enabled);
+        assert_eq!(parsed.zones.len(), 1);
+        assert_eq!(parsed.zones[0].name, "island-road");
+        assert_eq!(parsed.zones[0].stats.samples, 4);
+        assert!(parsed.total.is_some());
+
+        let (stamp, iso) = utc_stamp_and_iso(0);
+        assert_eq!(stamp, "19700101-000000");
+        assert_eq!(iso, "1970-01-01T00:00:00Z");
+
+        let dir = std::env::temp_dir().join(format!("larp-bench-report-test-{}", std::process::id()));
+        let default_path = resolve_report_path(None, &dir, "20261219-120000", "d0ccde035729", "Coast Run");
+        assert!(default_path.ends_with(Path::new("bench-results").join("20261219-120000-d0ccde0-coast-run.json")));
+        let explicit_file = dir.join("custom.json");
+        assert_eq!(
+            resolve_report_path(Some(&explicit_file), &dir, "s", "abc", "r"),
+            explicit_file
+        );
+        write_report_atomic(&explicit_file, &json).expect("atomic write");
+        assert_eq!(std::fs::read_to_string(&explicit_file).expect("read back"), json);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

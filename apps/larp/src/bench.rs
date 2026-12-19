@@ -3,15 +3,24 @@
 //! Strictly inert when `LARP_BENCH_ROUTE` is unset or empty: no detour is
 //! installed, no memory is allocated, and no per-frame code runs.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use larp_game::bench::{BenchConfig, BenchHost, BenchRunner, ScriptElection, Zone};
+use larp_game::bench::{
+    BenchConfig, BenchHost, BenchRunner, ReportMeta, RunnerPhaseKind, ScriptElection, Zone,
+    resolve_report_path, resolve_shots_dir, utc_now_stamp_and_iso, write_report_atomic,
+    zone_shot_filename,
+};
 use larp_game::bench_natives::{
     self, BUILD_1_0_2_1_PREFIX, Binding, GET_FRAME_COUNT_BINDING, GET_ID_OF_THIS_THREAD_BINDING,
     Native, PLAYER_PED_BINDING, PLAYER_PED_DISPLACED, SCRIPTED_CAMERA,
 };
+use larp_gpu::overlay::bench::{BenchHudPhase, BenchHudSnapshot};
+
+/// Throttle HUD pill updates to ~5 Hz (plus immediate push on phase changes).
+const HUD_REFRESH: Duration = Duration::from_millis(200);
 
 /// Re-assert camera ownership immediately when `IS_CAM_RENDERING` drops; if the
 /// title still refuses to show the camera after this window, destroy and remake
@@ -48,6 +57,69 @@ struct ActiveBench {
     clock_paused: bool,
     weather_frozen: bool,
     ped_frozen: bool,
+    out_path: Option<PathBuf>,
+    last_hud_push: Option<Instant>,
+    last_hud_phase: Option<RunnerPhaseKind>,
+}
+
+fn default_logs_dir() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("..").join("logs")
+}
+
+fn hud_phase(kind: RunnerPhaseKind) -> BenchHudPhase {
+    match kind {
+        RunnerPhaseKind::WaitFadeIn => BenchHudPhase::WaitFadeIn,
+        RunnerPhaseKind::Settle => BenchHudPhase::Settle,
+        RunnerPhaseKind::Sampling => BenchHudPhase::Sampling,
+        RunnerPhaseKind::Done => BenchHudPhase::Done,
+    }
+}
+
+fn publish_hud(runner: &BenchRunner) {
+    let s = runner.status_snapshot();
+    larp_gpu::overlay::bench::update(BenchHudSnapshot {
+        route_name: s.route_name,
+        zone_index: s.zone_index,
+        zone_count: s.zone_count,
+        zone_name: s.zone_name,
+        phase: hud_phase(s.phase_kind),
+        progress_pct: s.progress_pct,
+        running_fps: s.running_fps,
+    });
+}
+
+fn export_report(runner: &BenchRunner, out_path: Option<&std::path::Path>) {
+    let (stamp, timestamp_utc) = utc_now_stamp_and_iso();
+    let commit_sha = crate::header::commit().to_owned();
+    let (adapter_name, driver_version) = larp_gpu::adapter_info();
+    let console_profile = match larp_gpu::console::current() {
+        larp_gpu::console::Console::SeriesS => "series-s",
+        larp_gpu::console::Console::SeriesX => "series-x",
+    }
+    .to_owned();
+    let report = runner.build_report(ReportMeta {
+        timestamp_utc,
+        commit_sha: commit_sha.clone(),
+        adapter_name,
+        driver_version,
+        console_profile,
+    });
+    let path = resolve_report_path(
+        out_path,
+        &default_logs_dir(),
+        &stamp,
+        &commit_sha,
+        runner.route_name(),
+    );
+    match write_report_atomic(&path, &report.to_json()) {
+        Ok(()) => tracing::info!("bench: report written path={}", path.display()),
+        Err(e) => tracing::warn!(path = %path.display(), error = %e, "bench: failed to write JSON report"),
+    }
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -346,7 +418,17 @@ impl BenchHost for NativeBenchHost<'_> {
     }
 
     fn capture_shot(&mut self, zone_name: &str) {
-        tracing::info!(zone = zone_name, "LARP_BENCH_SHOTS: capture point reached");
+        self.capture_shot_at(1, zone_name);
+    }
+
+    fn capture_shot_at(&mut self, zone_index_1based: usize, zone_name: &str) {
+        let filename = zone_shot_filename(zone_index_1based, zone_name);
+        tracing::info!(
+            zone = zone_name,
+            file = %filename,
+            "LARP_BENCH_SHOTS: queueing zone PNG capture"
+        );
+        larp_gpu::capture::request_bench_shot(filename);
     }
 
     fn release_camera(&mut self) {
@@ -446,6 +528,21 @@ unsafe extern "win64" fn player_ped_hook(ctx: *mut ScriptContext) {
                     ped_frozen: &mut state.ped_frozen,
                 };
                 state.runner.tick(dt_s, &mut host);
+                let finished = state.runner.is_done();
+                let phase_kind = state.runner.status_snapshot().phase_kind;
+                let hud_due = finished
+                    || state.last_hud_phase != Some(phase_kind)
+                    || state
+                        .last_hud_push
+                        .is_none_or(|t| now.duration_since(t) >= HUD_REFRESH);
+                if hud_due {
+                    publish_hud(&state.runner);
+                    state.last_hud_push = Some(now);
+                    state.last_hud_phase = Some(phase_kind);
+                }
+                if finished {
+                    export_report(&state.runner, state.out_path.as_deref());
+                }
             }
         }
         // Keep the reentrancy lock held through the forwarded call.
@@ -524,9 +621,22 @@ pub unsafe fn install(
         )
     } {
         Ok(()) => {
+            if cfg.shots {
+                let (stamp, _) = utc_now_stamp_and_iso();
+                let shots_dir = resolve_shots_dir(
+                    cfg.shots_dir.as_deref(),
+                    &default_logs_dir(),
+                    &stamp,
+                    &route.name,
+                );
+                larp_gpu::capture::set_bench_shots_dir(shots_dir.clone());
+                tracing::info!(path = %shots_dir.display(), "LARP_BENCH_SHOTS: enabled");
+            }
+            let runner = BenchRunner::new(route, cfg.shots);
+            publish_hud(&runner);
             *STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ActiveBench {
                 base,
-                runner: BenchRunner::new(route, cfg.shots),
+                runner,
                 election: ScriptElection::default(),
                 last_wall: Instant::now(),
                 cam: 0,
@@ -540,6 +650,9 @@ pub unsafe fn install(
                 clock_paused: false,
                 weather_frozen: false,
                 ped_frozen: false,
+                out_path: cfg.out_path,
+                last_hud_push: Some(Instant::now()),
+                last_hud_phase: Some(RunnerPhaseKind::WaitFadeIn),
             });
             ENABLED.store(true, Ordering::Release);
             tracing::info!("LARP_BENCH_ROUTE: installed 1.0.2.1 script-tick hook");

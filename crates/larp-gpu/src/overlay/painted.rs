@@ -125,6 +125,20 @@ pub(super) fn render_strip(frame: &HudFrame) -> Option<Arc<PaintedStrip>> {
     Some(Arc::new(strip))
 }
 
+/// Renders the obsidian/cobalt benchmark HUD pill into a straight-alpha [`PaintedStrip`].
+pub(crate) fn render_bench_strip(
+    snap: &super::bench::BenchHudSnapshot,
+    output: (u32, u32),
+) -> Option<Arc<PaintedStrip>> {
+    let canvas = small::paint_bench_pill(snap, output);
+    if canvas.w == 0 || canvas.h == 0 {
+        return None;
+    }
+    Some(Arc::new(
+        PaintedStrip::new(canvas.w, canvas.h, straight(&canvas.px)).centered_x(true),
+    ))
+}
+
 /// Premultiplied RGBA bytes as straight-alpha pixels (exact blend-pass upload convention).
 fn straight(px: &[u8]) -> Vec<[u8; 4]> {
     px.chunks_exact(4)

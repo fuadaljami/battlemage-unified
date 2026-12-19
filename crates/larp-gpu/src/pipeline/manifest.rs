@@ -51,10 +51,12 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, UI/input/overlay/present
 /// menu settings, and this switch itself.
-const RUNTIME_ONLY: [&str; 46] = [
+const RUNTIME_ONLY: [&str; 48] = [
     "LARP_SHADOW_RADIX",
     "LARP_BENCH_ROUTE",
     "LARP_BENCH_SHOTS",
+    "LARP_BENCH_SHOTS_DIR",
+    "LARP_BENCH_OUT",
     "LARP_CARD_COMPACT",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -1307,7 +1309,12 @@ mod tests {
 
     #[test]
     fn bench_route_and_shots_preserve_the_warm_manifest() {
-        for var in ["LARP_BENCH_ROUTE", "LARP_BENCH_SHOTS"] {
+        for var in [
+            "LARP_BENCH_ROUTE",
+            "LARP_BENCH_SHOTS",
+            "LARP_BENCH_SHOTS_DIR",
+            "LARP_BENCH_OUT",
+        ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} should not affect blobs");
         }
         let base = parts();
@@ -1317,11 +1324,13 @@ mod tests {
             [
                 (OsString::from("LARP_BENCH_ROUTE"), OsString::from("route.json")),
                 (OsString::from("LARP_BENCH_SHOTS"), OsString::from("1")),
+                (OsString::from("LARP_BENCH_SHOTS_DIR"), OsString::from("shots")),
+                (OsString::from("LARP_BENCH_OUT"), OsString::from("out.json")),
             ]
             .into_iter(),
         ));
         let entries = decode(&bytes, &tuned.identity())
-            .expect("LARP_BENCH_ROUTE/SHOTS invalidated the manifest");
+            .expect("LARP_BENCH_* invalidated the manifest");
         assert_eq!(entries.get(&name(1)), Some(&name(2)));
     }
 }

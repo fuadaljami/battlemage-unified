@@ -458,3 +458,130 @@ pub(super) fn paint_bar(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
 
     c
 }
+
+/// Paints the live benchmark HUD pill in obsidian/cobalt restraint:
+/// `BENCH  3/6 coast  ·  SAMPLING 62%  ·  61.4 FPS`
+pub(super) fn paint_bench_pill(
+    snap: &super::super::bench::BenchHudSnapshot,
+    output: (u32, u32),
+) -> Canvas {
+    use super::super::bench::{
+        BenchHudPhase, format_fps_label, format_phase_label, format_zone_label,
+    };
+    use super::paint::O_AMBER;
+
+    // Fixed obsidian/cobalt restraint matching the project theme regardless of vendor auto-tint.
+    let cobalt_theme = panels::Theme {
+        key: panels::COLOURS[0].0,
+        background: panels::COLOURS[0].1,
+        accent: panels::ACCENTS[0].1,
+    };
+    let phase_color = match snap.phase {
+        BenchHudPhase::WaitFadeIn | BenchHudPhase::Settle | BenchHudPhase::Warmup => O_AMBER,
+        BenchHudPhase::Sampling => cobalt_theme.accent,
+        BenchHudPhase::Done => O_FG,
+    };
+    let zone_text = format_zone_label(snap);
+    let phase_text = format_phase_label(snap);
+    let fps_text = format_fps_label(snap.running_fps);
+    let max_w = (output.0 as f32 * 0.92).max(200.0);
+
+    let mut k = ui_scale(output.1);
+    let build_tokens = |k: f32| -> Vec<Token> {
+        vec![
+            Token {
+                text: "BENCH".into(),
+                face: Face::Ui,
+                size: 11.0 * k,
+                weight: 700,
+                color: cobalt_theme.accent,
+                gap_before: 0.0,
+            },
+            Token {
+                text: zone_text.clone(),
+                face: Face::Ui,
+                size: 12.0 * k,
+                weight: 600,
+                color: O_WHITE,
+                gap_before: 9.0 * k,
+            },
+            Token {
+                text: "\u{00b7}".into(),
+                face: Face::Ui,
+                size: 12.0 * k,
+                weight: 700,
+                color: O_LABEL,
+                gap_before: 8.0 * k,
+            },
+            Token {
+                text: phase_text.clone(),
+                face: Face::Mono,
+                size: 11.5 * k,
+                weight: 700,
+                color: phase_color,
+                gap_before: 8.0 * k,
+            },
+            Token {
+                text: "\u{00b7}".into(),
+                face: Face::Ui,
+                size: 12.0 * k,
+                weight: 700,
+                color: O_LABEL,
+                gap_before: 8.0 * k,
+            },
+            Token {
+                text: fps_text.clone(),
+                face: Face::Mono,
+                size: 13.0 * k,
+                weight: 700,
+                color: O_WHITE,
+                gap_before: 8.0 * k,
+            },
+            Token {
+                text: "FPS".into(),
+                face: Face::Ui,
+                size: 10.5 * k,
+                weight: 600,
+                color: O_LABEL,
+                gap_before: 3.5 * k,
+            },
+        ]
+    };
+
+    let measure_total = |tokens: &[Token], k: f32| -> (f32, Vec<(f32, f32)>) {
+        let mut dims = Vec::with_capacity(tokens.len());
+        let mut content_w = 0.0f32;
+        for t in tokens {
+            let d = Canvas::measure(t.face, t.size, t.weight, &t.text);
+            content_w += t.gap_before + d.0;
+            dims.push(d);
+        }
+        (12.0 * k + content_w + 11.0 * k, dims)
+    };
+
+    let mut tokens = build_tokens(k);
+    let (mut total_w, mut dims) = measure_total(&tokens, k);
+    if total_w > max_w {
+        k *= (max_w / total_w).clamp(0.45, 1.0);
+        tokens = build_tokens(k);
+        (total_w, dims) = measure_total(&tokens, k);
+    }
+
+    let w = total_w.ceil().min(output.0.max(1) as f32) as u32;
+    let h = (28.0 * k).ceil().max(20.0) as u32;
+    let wf = w as f32;
+    let hf = h as f32;
+    let radius = (8.0 * k).min(hf * 0.45);
+
+    let mut c = Canvas::new(w, h);
+    paint_glass_backdrop(&mut c, wf, hf, radius, cobalt_theme, 0.88);
+    c.fill_left_accent_stripe(0.0, 0.0, wf, hf, radius, (3.0 * k).max(2.5), phase_color, 0.94);
+
+    let mut x = 12.0 * k;
+    for (t, &(_tw, th)) in tokens.iter().zip(&dims) {
+        x += t.gap_before;
+        let y = (hf - th) * 0.5;
+        x += c.text(t.face, x, y, t.size, t.weight, t.color, 1.0, Align::Left, false, &t.text);
+    }
+    c
+}
