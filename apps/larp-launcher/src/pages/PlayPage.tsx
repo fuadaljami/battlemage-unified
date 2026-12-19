@@ -86,6 +86,7 @@ export default function PlayPage() {
   const [logOpen, setLogOpen] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const logRef = useRef<HTMLDivElement>(null);
+  const pathsCardRef = useRef<HTMLDivElement>(null);
 
   const [paths, setPaths] = useState<ConfiguredPaths>({
     gameDir: "",
@@ -125,6 +126,16 @@ export default function PlayPage() {
       logRef.current.scrollTop = logRef.current.scrollHeight;
     }
   }, [ctx.logs, logOpen, autoScroll]);
+
+  useEffect(() => {
+    if (ctx.jumpRequest?.page === "play" && ctx.jumpRequest.key === "paths") {
+      setPathsOpen(true);
+      window.requestAnimationFrame(() => {
+        pathsCardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+        ctx.clearJumpRequest();
+      });
+    }
+  }, [ctx.jumpRequest, ctx]);
 
   const pickBanner = async () => {
     try {
@@ -244,6 +255,20 @@ export default function PlayPage() {
     Boolean(ctx.state?.firstRunCompleted) &&
     !ctx.state?.setupChecklistDismissed &&
     completedSteps < 4;
+
+  const ctaDisabledReason = !ctx.resolved?.larpExe && !ctx.resolved?.gameExe
+    ? "Set Game Folder & bin\\larp.exe in Paths Setup to enable."
+    : !ctx.resolved?.larpExe
+      ? "Set bin\\larp.exe in Paths Setup to enable."
+      : !ctx.resolved?.gameExe
+        ? "Set Game Folder in Paths Setup to enable."
+        : ctx.benching
+          ? "Benchmark in progress — controls locked until completion."
+          : ctx.warming
+            ? "Shader pre-compilation in progress — Play & Benchmark wait until done."
+            : ctx.running
+              ? "Game is currently running."
+              : null;
 
   const rebarOff = Boolean(ctx.hardware && ctx.hardware.rebarStatus === "Disabled");
   const vramHigh = ctx.vramEstimate.status === "over";
@@ -509,6 +534,7 @@ export default function PlayPage() {
                 color: "#e1e2ed",
                 borderColor: "rgba(225,226,237,0.16)",
               }}
+              disabled={!pathsReady || ctx.running || ctx.warming || ctx.benching || ctx.starting}
               onClick={() => ctx.setPage("benchmark")}
             >
               <Activity size={15} style={{ color: "var(--accent-2)" }} />
@@ -551,6 +577,12 @@ export default function PlayPage() {
               )}
             </div>
           </div>
+          {!ctx.running && ctaDisabledReason && (
+            <div className="text-[11.5px] flex items-center gap-1.5" style={{ color: "var(--warn)" }}>
+              <AlertTriangle size={13} className="flex-none" />
+              <span>{ctaDisabledReason}</span>
+            </div>
+          )}
         </div>
       </section>
 
@@ -600,11 +632,11 @@ export default function PlayPage() {
         />
         <TelemetryCard
           label="VRAM Headroom"
-          value={`Est. ${formatGb(ctx.vramEstimate.estimatedMb)} / ${formatGb(ctx.vramEstimate.budgetMb)}`}
+          value={`${formatGb(ctx.vramEstimate.estimatedMb)} / ${formatGb(ctx.vramEstimate.budgetMb)}`}
           sub={
             ctx.vramEstimate.headroomMb >= 0
-              ? `${formatGb(ctx.vramEstimate.headroomMb)} headroom · Dynamic DXGI`
-              : `${formatGb(Math.abs(ctx.vramEstimate.headroomMb))} over budget`
+              ? `Est. · ${formatGb(ctx.vramEstimate.headroomMb)} headroom · DXGI`
+              : `Est. · ${formatGb(Math.abs(ctx.vramEstimate.headroomMb))} over budget`
           }
           tone={ctx.vramEstimate.status === "over" ? "danger" : ctx.vramEstimate.status === "warn" ? "warn" : "ok"}
         />
@@ -619,17 +651,11 @@ export default function PlayPage() {
         />
         <TelemetryCard
           label="Latest Benchmark"
-          value={
-            latestBenchAvg != null
-              ? `${latestBenchAvg.toFixed(2)} FPS`
-              : ctx.state?.telemetry.lastSessionFps != null
-                ? `${ctx.state.telemetry.lastSessionFps.toFixed(1)} FPS`
-                : "No runs yet"
-          }
+          value={latestBenchAvg != null ? `${latestBenchAvg.toFixed(2)} FPS` : "—"}
           sub={
             latestBench && latestBenchLow != null
               ? `${latestBenchLow.toFixed(2)} 1% low · ${latestBench.routeName}`
-              : "Run Ctrl+7 Benchmark"
+              : "No runs yet · Ctrl+7"
           }
         />
       </section>
@@ -679,7 +705,7 @@ export default function PlayPage() {
         </div>
 
         {/* Truthful Collapsible Paths Setup */}
-        <div className="l-card lg:col-span-7 overflow-hidden">
+        <div ref={pathsCardRef} className="l-card lg:col-span-7 overflow-hidden">
           <button
             type="button"
             aria-expanded={pathsOpen}
@@ -736,14 +762,19 @@ export default function PlayPage() {
                   Resolved executable: {ctx.resolved.gameExe}
                 </div>
               )}
-              <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
-                <WarmSpeedSelect
-                  value={warmSpeed}
-                  onChange={setWarmSpeed}
-                  disabled={ctx.running || ctx.warming}
-                  hardware={ctx.hardware}
-                  compact
-                />
+              <div className="flex items-end justify-between gap-2 pt-1 flex-wrap">
+                <div className="flex flex-col gap-1">
+                  <span className="text-[11.5px] font-medium" style={{ color: "var(--text-primary)" }}>
+                    Shader Warm Mode
+                  </span>
+                  <WarmSpeedSelect
+                    value={warmSpeed}
+                    onChange={setWarmSpeed}
+                    disabled={ctx.running || ctx.warming}
+                    hardware={ctx.hardware}
+                    compact
+                  />
+                </div>
                 <button type="button" className="l-btn l-btn-primary" onClick={() => void savePaths()}>
                   Save Paths
                 </button>

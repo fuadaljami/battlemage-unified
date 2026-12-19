@@ -41,10 +41,10 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "essentials", label: "Essentials (Top 15)" },
   { id: "display", label: "Display & Upscaling" },
   { id: "lighting", label: "Lighting & RT" },
-  { id: "shadows", label: "Shadows & Volumetrics" },
-  { id: "world", label: "Textures & World Detail" },
+  { id: "shadows", label: "Shadows & Fog" },
+  { id: "world", label: "Textures & World" },
   { id: "water", label: "Water & Post-FX" },
-  { id: "advanced", label: "Memory, Layer & Advanced" },
+  { id: "advanced", label: "Memory & Advanced" },
 ];
 
 const ESSENTIALS_KEYS = [
@@ -210,6 +210,23 @@ function tierColor(t: CostTier): string {
   }
 }
 
+function sanitizeSettingAbout(key: string, about: string): string {
+  const cleaned = about.replace(/no control of its reaches it/gi, "not exposed in the in-game menu");
+  if (
+    key === "global_illumination_quality" &&
+    (!cleaned.trim() || /^quality of the global illumination\.?$/i.test(cleaned.trim()))
+  ) {
+    return "Controls indirect bounce lighting and diffuse probe quality across outdoor and interior scenes. Keep at Medium or higher on Arc B580 to avoid lighting flash artifacts.";
+  }
+  return cleaned || "Engine-controlled graphics option.";
+}
+
+function formatDefaultLabel(defaultValue: string): string {
+  const trimmed = defaultValue.trim();
+  if (!trimmed || trimmed.toLowerCase() === "default") return "Auto";
+  return trimmed;
+}
+
 export default function GraphicsPage() {
   const ctx = useLauncher();
   const [activeTab, setActiveTab] = useState<TabId>("essentials");
@@ -242,7 +259,7 @@ export default function GraphicsPage() {
       out.push({
         key: s.key,
         label: s.label || humanizeKey(s.key),
-        about: s.about || "Engine-controlled graphics option.",
+        about: sanitizeSettingAbout(s.key, s.about || ""),
         kind: "setting",
         choices,
         defaultValue: s.defaultValue ?? "default",
@@ -427,6 +444,28 @@ export default function GraphicsPage() {
     });
   }, [ctx.jumpRequest, rowByKey, ctx]);
 
+  const rowsForTab = (tab: TabId): UnifiedRow[] => {
+    const active = allRows.filter((r) => !r.noReader);
+    if (tab === "essentials") {
+      return ESSENTIALS_KEYS.map((k) => rowByKey.get(k)).filter(
+        (r): r is UnifiedRow => Boolean(r && !r.noReader),
+      );
+    }
+    if (tab === "display") return active.filter((r) => DISPLAY_KEYS.has(r.key));
+    if (tab === "lighting") return active.filter((r) => LIGHTING_KEYS.has(r.key));
+    if (tab === "shadows") return active.filter((r) => SHADOW_KEYS.has(r.key));
+    if (tab === "world") return active.filter((r) => WORLD_KEYS.has(r.key));
+    if (tab === "water") return active.filter((r) => WATER_KEYS.has(r.key));
+    return active.filter(
+      (r) =>
+        !DISPLAY_KEYS.has(r.key) &&
+        !LIGHTING_KEYS.has(r.key) &&
+        !SHADOW_KEYS.has(r.key) &&
+        !WORLD_KEYS.has(r.key) &&
+        !WATER_KEYS.has(r.key),
+    );
+  };
+
   // Filter rows per tab (or search across all active keys when filterText is non-empty!)
   const visibleRows = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -440,25 +479,8 @@ export default function GraphicsPage() {
           r.about.toLowerCase().includes(q),
       );
     }
-    if (activeTab === "essentials") {
-      return ESSENTIALS_KEYS.map((k) => rowByKey.get(k)).filter(
-        (r): r is UnifiedRow => Boolean(r && !r.noReader),
-      );
-    }
-    if (activeTab === "display") return active.filter((r) => DISPLAY_KEYS.has(r.key));
-    if (activeTab === "lighting") return active.filter((r) => LIGHTING_KEYS.has(r.key));
-    if (activeTab === "shadows") return active.filter((r) => SHADOW_KEYS.has(r.key));
-    if (activeTab === "world") return active.filter((r) => WORLD_KEYS.has(r.key));
-    if (activeTab === "water") return active.filter((r) => WATER_KEYS.has(r.key));
-    // Memory, Layer & Advanced catches everything remaining
-    return active.filter(
-      (r) =>
-        !DISPLAY_KEYS.has(r.key) &&
-        !LIGHTING_KEYS.has(r.key) &&
-        !SHADOW_KEYS.has(r.key) &&
-        !WORLD_KEYS.has(r.key) &&
-        !WATER_KEYS.has(r.key),
-    );
+    return rowsForTab(activeTab);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, allRows, filterText, rowByKey, showUnused]);
 
   const activeSettingCount = allRows.filter((r) => r.kind === "setting" && !r.noReader).length;
@@ -468,6 +490,11 @@ export default function GraphicsPage() {
       scrollByTabRef.current[activeTab] = listRef.current.scrollTop;
     }
     setActiveTab(next);
+    setHoveredKey(null);
+    if (!pinnedKey) {
+      const nextRows = rowsForTab(next);
+      if (nextRows.length > 0) setSelectedKey(nextRows[0].key);
+    }
     window.requestAnimationFrame(() => {
       if (listRef.current) {
         listRef.current.scrollTop = scrollByTabRef.current[next] ?? 0;
@@ -559,7 +586,7 @@ export default function GraphicsPage() {
             <input
               type="text"
               className="l-input !min-h-[30px] !py-0.5 !pl-7 !pr-7 w-[205px] text-[12px]"
-              placeholder={`Filter ${activeSettingCount || 76} settings…`}
+              placeholder={activeSettingCount > 0 ? `Filter ${activeSettingCount} settings…` : "Filter settings…"}
               aria-label="Filter graphics settings"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
@@ -705,7 +732,7 @@ export default function GraphicsPage() {
                 if (filterText) setFilterText("");
                 switchTab(tab.id);
               }}
-              className="relative px-3 py-2 text-[12px] font-medium whitespace-nowrap cursor-pointer transition-colors duration-100"
+              className="relative px-2.5 py-2 text-[12px] font-medium whitespace-nowrap cursor-pointer transition-colors duration-100"
               style={{
                 color: active ? "var(--accent-2)" : "var(--text-muted)",
               }}
@@ -876,7 +903,7 @@ export default function GraphicsPage() {
                 <th className="py-1.5">Applies</th>
               </tr>
             </thead>
-            <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+            <tbody className="l-divide-y">
               {dirtyEntries.map((d) => (
                 <tr key={d.row.key}>
                   <td className="py-1.5 pr-3 mono-sm font-semibold">{d.row.key}</td>
@@ -1066,6 +1093,9 @@ function InspectorPanel({
   const impact = getSettingImpact(row.key);
   const vramMb = estimateSettingVramMb(row.key, value);
   const vramLevel = vramMb >= 700 ? 5 : vramMb >= 400 ? 4 : vramMb >= 180 ? 3 : vramMb > 0 ? 2 : 1;
+  const resolvedDefault = formatDefaultLabel(row.defaultValue);
+  const choiceList = row.choices.slice(0, 8);
+  const hasNonZeroVramDelta = choiceList.some((c) => estimateSettingVramMb(row.key, c.value) !== 0);
 
   return (
     <div className="flex flex-col h-full min-h-0 overflow-y-auto p-4 gap-3.5">
@@ -1087,10 +1117,15 @@ function InspectorPanel({
           <button
             type="button"
             onClick={onTogglePin}
+            aria-pressed={pinned}
             title={pinned ? "Unpin inspector (follow hover)" : "Pin inspector to this setting"}
-            className="l-btn l-btn-ghost !min-h-[26px] !px-1.5"
+            className={`l-btn !min-h-[26px] !px-1.5 ${
+              pinned
+                ? "text-[#B4C5FF] bg-[#2563EB]/20 border-[#2563EB]/45 hover:bg-[#2563EB]/30"
+                : "l-btn-ghost"
+            }`}
           >
-            {pinned ? <PinOff size={13} style={{ color: "var(--accent-2)" }} /> : <Pin size={13} />}
+            {pinned ? <PinOff size={13} /> : <Pin size={13} />}
           </button>
           <button
             type="button"
@@ -1117,7 +1152,7 @@ function InspectorPanel({
           {row.whenKind === "now" ? "Live" : row.whenKind === "reset" ? "Renderer Reset" : "New Session"}
         </span>
         <span className="mono-sm text-[11px]" style={{ color: "var(--text-faint)" }}>
-          Default: {row.defaultValue || "auto"}
+          Default ({resolvedDefault})
         </span>
       </div>
 
@@ -1140,37 +1175,50 @@ function InspectorPanel({
         />
       </div>
 
-      {/* Value Impact Matrix */}
-      <div className="flex flex-col gap-1.5">
-        <div className="text-[10.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--text-faint)" }}>
-          Value Impact Matrix
+      {/* Value Impact Matrix (hidden when every option has 0 MB VRAM delta) */}
+      {hasNonZeroVramDelta ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="text-[10.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--text-faint)" }}>
+            Value Impact Matrix
+          </div>
+          <div className="flex flex-col gap-1">
+            {choiceList.map((c) => {
+              const active = c.value.toLowerCase() === value.toLowerCase();
+              const mb = estimateSettingVramMb(row.key, c.value);
+              return (
+                <button
+                  key={c.value}
+                  type="button"
+                  disabled={disabled || row.noReader}
+                  onClick={() => onPickValue(c.value)}
+                  className="px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 text-[12px] cursor-pointer disabled:opacity-50"
+                  style={{
+                    background: active ? "var(--accent-soft)" : "var(--bg-card-2)",
+                    border: `1px solid ${active ? "var(--accent-line)" : "var(--border-subtle)"}`,
+                    color: active ? "var(--accent-2)" : "var(--text-primary)",
+                  }}
+                >
+                  <span className="truncate font-medium">{c.label}</span>
+                  <span className="mono-sm text-[11px] flex-none" style={{ color: active ? "var(--accent-2)" : "var(--text-muted)" }}>
+                    {formatDeltaMb(mb)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
-        <div className="flex flex-col gap-1">
-          {row.choices.slice(0, 8).map((c) => {
-            const active = c.value.toLowerCase() === value.toLowerCase();
-            const mb = estimateSettingVramMb(row.key, c.value);
-            return (
-              <button
-                key={c.value}
-                type="button"
-                disabled={disabled || row.noReader}
-                onClick={() => onPickValue(c.value)}
-                className="px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 text-[12px] cursor-pointer disabled:opacity-50"
-                style={{
-                  background: active ? "var(--accent-soft)" : "var(--bg-card-2)",
-                  border: `1px solid ${active ? "var(--accent-line)" : "var(--border-subtle)"}`,
-                  color: active ? "var(--accent-2)" : "var(--text-primary)",
-                }}
-              >
-                <span className="truncate font-medium">{c.label}</span>
-                <span className="mono-sm text-[11px] flex-none" style={{ color: active ? "var(--accent-2)" : "var(--text-muted)" }}>
-                  {formatDeltaMb(mb)}
-                </span>
-              </button>
-            );
-          })}
+      ) : (
+        <div
+          className="rounded-md px-3 py-2 text-[11.5px] mono-sm"
+          style={{
+            background: "var(--bg-card-2)",
+            border: "var(--border-width) solid var(--border-subtle)",
+            color: "var(--text-muted)",
+          }}
+        >
+          VRAM impact: None (0 MB across all values)
         </div>
-      </div>
+      )}
 
       {/* B580 Hardware Advisory */}
       {impact.b580Advisory && (
@@ -1194,7 +1242,7 @@ function InspectorPanel({
           disabled={disabled || row.noReader || value === row.defaultValue}
           onClick={onResetDefault}
         >
-          <RotateCcw size={13} /> Reset to Default ({row.defaultValue || "auto"})
+          <RotateCcw size={13} /> Reset to Default
         </button>
       </div>
     </div>

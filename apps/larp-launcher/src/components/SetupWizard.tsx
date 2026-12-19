@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
+  ExternalLink,
   Flame,
   FolderOpen,
   ShieldCheck,
@@ -49,6 +50,42 @@ export function SetupWizard() {
       };
       await ctx.savePathsNow({ ...cur, gameDir: picked });
       ctx.notify("Game folder updated.");
+    } catch (e) {
+      ctx.notify(errText(e));
+    }
+  };
+
+  const pickLarpExe = async () => {
+    try {
+      const picked = await openDialog({
+        directory: false,
+        multiple: false,
+        filters: [{ name: "Executable", extensions: ["exe"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const check = await ipc.validatePathInput("larpExe", picked);
+      if (!check.ok) {
+        ctx.notify(check.error ?? "Invalid larp.exe path.");
+        return;
+      }
+      const cur = ctx.state?.paths ?? {
+        gameDir: null,
+        larpExe: null,
+        dataDir: null,
+        cacheDir: null,
+        presentmonExe: null,
+      };
+      await ctx.savePathsNow({ ...cur, larpExe: picked });
+      ctx.notify("larp.exe runtime updated.");
+    } catch (e) {
+      ctx.notify(errText(e));
+    }
+  };
+
+  const openOfficialXess = async () => {
+    try {
+      const url = await ipc.sdkOpenOfficialPage("intelXess");
+      ctx.notify(`Opened ${url}`);
     } catch (e) {
       ctx.notify(errText(e));
     }
@@ -102,6 +139,10 @@ export function SetupWizard() {
   };
 
   const gameExe = ctx.resolved?.gameExe;
+  const larpExe = ctx.resolved?.larpExe;
+  const step1Valid = Boolean(gameExe && larpExe);
+  const activeSettingCount = (ctx.schema?.settings ?? []).filter((s) => !s.noReader).length;
+  const isIntel = ctx.hardware?.vendor === "intel";
   const hw = ctx.hardware;
   const sdk = ctx.sdkScan;
 
@@ -132,7 +173,8 @@ export function SetupWizard() {
         >
           {STEPS.map((label, idx) => {
             const active = idx === step;
-            const done = idx < step;
+            const stepWarn = idx === 0 && idx < step && !step1Valid;
+            const done = idx < step && (idx !== 0 || step1Valid);
             return (
               <button
                 key={label}
@@ -140,9 +182,29 @@ export function SetupWizard() {
                 onClick={() => setStep(idx)}
                 className="px-2.5 py-1.5 rounded-md mono-sm text-[11px] text-left truncate cursor-pointer transition-colors duration-100"
                 style={{
-                  background: active ? "var(--bg-high)" : done ? "var(--ok-soft)" : "var(--bg-low)",
-                  border: `1px solid ${active ? "var(--accent-line)" : done ? "var(--ok-line)" : "var(--border-subtle)"}`,
-                  color: active ? "var(--accent-2)" : done ? "var(--ok)" : "var(--text-muted)",
+                  background: active
+                    ? "var(--bg-high)"
+                    : stepWarn
+                      ? "var(--warn-soft)"
+                      : done
+                        ? "var(--ok-soft)"
+                        : "var(--bg-low)",
+                  border: `1px solid ${
+                    active
+                      ? "var(--accent-line)"
+                      : stepWarn
+                        ? "var(--warn-line)"
+                        : done
+                          ? "var(--ok-line)"
+                          : "var(--border-subtle)"
+                  }`,
+                  color: active
+                    ? "var(--accent-2)"
+                    : stepWarn
+                      ? "var(--warn)"
+                      : done
+                        ? "var(--ok)"
+                        : "var(--text-muted)",
                 }}
               >
                 {label}
@@ -177,11 +239,10 @@ export function SetupWizard() {
               </div>
 
               <div
-                className="rounded-lg overflow-hidden divide-y"
+                className="rounded-lg overflow-hidden l-divide-y"
                 style={{
                   background: "var(--bg-panel)",
                   border: "var(--border-width) solid var(--border-subtle)",
-                  borderColor: "var(--border-subtle)",
                 }}
               >
                 <div className="px-4 py-3 flex items-center justify-between gap-4">
@@ -223,6 +284,31 @@ export function SetupWizard() {
                   </button>
                 </div>
 
+                <div className="px-4 py-3 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    {larpExe ? (
+                      <CheckCircle2 size={16} style={{ color: "var(--ok)" }} className="flex-none" />
+                    ) : (
+                      <XCircle size={16} style={{ color: "var(--warn)" }} className="flex-none" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-[13px]" style={larpExe ? undefined : { color: "var(--warn)" }}>
+                        {larpExe ? "larp.exe runtime detected" : "larp.exe runtime missing"}
+                      </div>
+                      <div className="mono-sm truncate" style={{ color: larpExe ? "var(--text-muted)" : "var(--warn)" }}>
+                        {larpExe ?? "Select bin\\larp.exe (not larp-launcher.exe) to enable launch, warm & benchmark"}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="l-btn flex-none"
+                    onClick={() => void pickLarpExe()}
+                  >
+                    <FolderOpen size={13} /> Browse…
+                  </button>
+                </div>
+
                 <div className="px-4 py-3 flex items-center justify-between gap-4">
                   <div className="flex items-center gap-2.5">
                     <ShieldCheck size={16} style={{ color: "var(--ok)" }} className="flex-none" />
@@ -243,7 +329,8 @@ export function SetupWizard() {
                   Choose a Starter Preset
                 </h1>
                 <p className="text-[13px] mt-1" style={{ color: "var(--text-muted)" }}>
-                  Every preset writes only validated engine keys — never display labels or frame_rate=30. You can fine-tune all 76 settings anytime on Graphics.
+                  Every preset writes only validated engine keys — never display labels or frame_rate=30. You can fine-tune{" "}
+                  {activeSettingCount > 0 ? `all ${activeSettingCount} settings` : "all active settings"} anytime on Graphics.
                 </p>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -348,6 +435,7 @@ export function SetupWizard() {
                     vendor: "nvidiaDlss" as SdkVendor,
                     name: "NVIDIA DLSS / Streamline",
                     ready: Boolean(sdk?.dlssSrReady),
+                    nvidiaOnly: isIntel && !sdk?.dlssSrReady && !sdk?.dlssFgReady,
                     detail: sdk?.dlssSrReady ? "Ready" : "NVIDIA GPUs only",
                   },
                 ].map((row) => (
@@ -366,20 +454,41 @@ export function SetupWizard() {
                         <XCircle size={16} style={{ color: "var(--text-faint)" }} className="flex-none" />
                       )}
                       <div className="min-w-0">
-                        <div className="font-semibold text-[13px] truncate">{row.name}</div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-semibold text-[13px] truncate">{row.name}</span>
+                          {"nvidiaOnly" in row && row.nvidiaOnly && (
+                            <span
+                              className="l-badge text-[10px]"
+                              style={{ color: "var(--text-muted)", borderColor: "var(--border-default)", background: "var(--bg-high)" }}
+                            >
+                              NVIDIA GPU Only
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>
                           {row.detail}
                         </div>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="l-btn flex-none"
-                      disabled={busy || ctx.disabled}
-                      onClick={() => void importSdk(row.vendor)}
-                    >
-                      <Upload size={13} /> Import Folder
-                    </button>
+                    <div className="flex items-center gap-1.5 flex-none">
+                      {row.vendor === "intelXess" && (
+                        <button
+                          type="button"
+                          className="l-btn l-btn-ghost text-[12px]"
+                          onClick={() => void openOfficialXess()}
+                        >
+                          <ExternalLink size={13} /> Official SDK ↗
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="l-btn flex-none"
+                        disabled={busy || ctx.disabled}
+                        onClick={() => void importSdk(row.vendor)}
+                      >
+                        <Upload size={13} /> Import Folder
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -413,7 +522,18 @@ export function SetupWizard() {
                         ? "Keep existing settings.ini"
                         : presetChoice.toUpperCase()}
                   </div>
-                  You can finish now and launch Warm later from the Play page or Command Palette (`Ctrl+K`).
+                  You can finish now and launch Warm later from the Play page or Command Palette (
+                  <kbd
+                    className="mono-sm px-1.5 py-0.5 rounded text-[11px]"
+                    style={{
+                      background: "var(--bg-high)",
+                      border: "1px solid var(--border-default)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    Ctrl+K
+                  </kbd>
+                  ).
                 </div>
               </div>
             </>
@@ -422,67 +542,76 @@ export function SetupWizard() {
 
         {/* Footer */}
         <footer
-          className="flex items-center justify-between gap-3 px-6 py-3.5 flex-none"
+          className="flex flex-col gap-2 px-6 py-3.5 flex-none"
           style={{
             background: "var(--bg-lowest)",
             borderTop: "var(--border-width) solid var(--border-subtle)",
           }}
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              className="l-btn"
-              disabled={busy}
-              onClick={() => void skipWizard()}
-            >
-              Skip for now
-            </button>
-            <span className="text-[12px] truncate" style={{ color: "var(--text-muted)" }}>
-              An inline setup checklist stays on Play.
-            </span>
-          </div>
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              {step < 3 && (
+                <button
+                  type="button"
+                  className="l-btn flex-none"
+                  disabled={busy}
+                  onClick={() => void skipWizard()}
+                >
+                  Skip for now
+                </button>
+              )}
+              <span className="text-[12px]" style={{ color: "var(--text-muted)" }}>
+                An inline setup checklist stays on Play.
+              </span>
+            </div>
 
-          <div className="flex items-center gap-2 flex-none">
-            {step > 0 && (
-              <button
-                type="button"
-                className="l-btn"
-                disabled={busy}
-                onClick={() => setStep((s) => s - 1)}
-              >
-                <ArrowLeft size={14} /> Back
-              </button>
-            )}
-            {step < 3 ? (
-              <button
-                type="button"
-                className="l-btn l-btn-primary"
-                disabled={busy}
-                onClick={() => setStep((s) => s + 1)}
-              >
-                Continue <ArrowRight size={14} />
-              </button>
-            ) : (
-              <>
+            <div className="flex items-center gap-2 flex-none">
+              {step > 0 && (
                 <button
                   type="button"
                   className="l-btn"
                   disabled={busy}
-                  onClick={() => void finishWizard(false)}
+                  onClick={() => setStep((s) => s - 1)}
                 >
-                  Finish & Warm Later
+                  <ArrowLeft size={14} /> Back
                 </button>
+              )}
+              {step < 3 ? (
                 <button
                   type="button"
                   className="l-btn l-btn-primary"
-                  disabled={busy || !ctx.resolved?.larpExe}
-                  onClick={() => void finishWizard(true)}
+                  disabled={busy}
+                  onClick={() => setStep((s) => s + 1)}
                 >
-                  <Flame size={14} /> Build Shaders Now
+                  Continue <ArrowRight size={14} />
                 </button>
-              </>
-            )}
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="l-btn"
+                    disabled={busy}
+                    onClick={() => void finishWizard(false)}
+                  >
+                    Finish &amp; Warm Later
+                  </button>
+                  <button
+                    type="button"
+                    className="l-btn l-btn-primary"
+                    disabled={busy || !larpExe}
+                    onClick={() => void finishWizard(true)}
+                  >
+                    <Flame size={14} /> Build Shaders Now
+                  </button>
+                </>
+              )}
+            </div>
           </div>
+          {step === 3 && !larpExe && (
+            <div className="text-right text-[11.5px]" style={{ color: "var(--warn)" }}>
+              Set bin\larp.exe in Step 1 / Paths Setup to enable Build Shaders Now.
+            </div>
+          )}
         </footer>
       </section>
     </div>

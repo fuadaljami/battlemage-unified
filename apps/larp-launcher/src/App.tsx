@@ -89,6 +89,16 @@ const FONTS = [
   { id: "geist", label: "Geist" },
 ] as const;
 
+function shortGpuName(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw
+    .replace(/\(R\)/gi, "")
+    .replace(/\(TM\)/gi, "")
+    .replace(/\s+Graphics$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 const SCALE_OPTIONS = [75, 85, 90, 100, 110, 125, 150, 175] as const;
 
 function nearestScalePct(pct: number): number {
@@ -1077,10 +1087,13 @@ export default function App() {
   );
 
   const extrasLoading = useMemo(() => isAnyExtrasLoading(extrasStatus), [extrasStatus]);
-  const extrasStatusMessage = useMemo(
-    () => formatExtrasStatusMessage(extrasStatus, uiT),
-    [extrasStatus, uiT]
-  );
+  const extrasStatusMessage = useMemo(() => {
+    const effective =
+      cacheInfo !== null && extrasStatus.cache === "loading"
+        ? { ...extrasStatus, cache: "ready" as const }
+        : extrasStatus;
+    return formatExtrasStatusMessage(effective, uiT);
+  }, [cacheInfo, extrasStatus, uiT]);
 
   const ctxValue: LauncherContextValue = {
     page,
@@ -1433,11 +1446,11 @@ export default function App() {
                 {sidebarCollapsed ? (
                   <span
                     className={`l-dot ${
-                      !runtimeReady
+                      fatalError || extrasStatus.hardware === "error"
                         ? "l-dot-bad"
-                        : hardware
-                          ? "l-dot-ok"
-                          : "l-dot-warn"
+                        : !runtimeReady
+                          ? "l-dot-warn"
+                          : "l-dot-ok"
                     }`}
                   />
                 ) : (
@@ -1457,7 +1470,7 @@ export default function App() {
                       />
                     </div>
                     <div className="mono-sm text-[11px] font-semibold truncate" style={{ color: "var(--text-primary)" }}>
-                      {hardware?.gpuName ?? (extrasStatus.hardware === "loading" ? "Detecting GPU…" : "No GPU reported")}
+                      {shortGpuName(hardware?.gpuName) || (extrasStatus.hardware === "loading" ? "Detecting GPU…" : "No GPU reported")}
                     </div>
                     <div className="mono-sm text-[10.5px] truncate" style={{ color: "var(--text-muted)" }}>
                       {hardware

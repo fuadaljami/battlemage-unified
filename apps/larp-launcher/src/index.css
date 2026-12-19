@@ -107,6 +107,10 @@ body {
   border-radius: 10px;
 }
 
+.l-divide-y > :not([hidden]) ~ :not([hidden]) {
+  border-top: 1px solid var(--border-subtle);
+}
+
 .l-input,
 .l-select {
   background: var(--bg-input);

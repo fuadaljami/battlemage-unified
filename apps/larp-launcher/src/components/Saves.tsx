@@ -142,10 +142,15 @@ export function ProfilesPanel() {
   );
 }
 
-function friendlySaveLabel(s: SaveSlotInfo, uiT: UiTranslateFn): string {
+function friendlySaveLabel(s: SaveSlotInfo, uiT: UiTranslateFn, sarcIndex?: number): string {
   const lower = s.containerName.toLowerCase();
   if (lower === "player") return uiT("saves.labelPlayer");
-  if (s.isSarc || lower.startsWith("sarc")) return uiT("saves.labelSarc");
+  if (s.isSarc || lower.startsWith("sarc")) {
+    const slotMatch = (s.label || s.containerName).match(/\d+/);
+    const num = sarcIndex != null ? sarcIndex + 1 : slotMatch ? Number(slotMatch[0]) + 1 : null;
+    const prefix = num != null ? `Slot ${String(num).padStart(2, "0")} · ` : "";
+    return `${prefix}${uiT("saves.labelSarc")}`;
+  }
   if (lower === "settingsprofilesettings") return uiT("saves.labelSettings");
   return s.label || s.displayName || s.containerName;
 }
@@ -225,23 +230,21 @@ export function SaveSlotsPanel() {
     <Card
       title={uiT("saves.filesTitle")}
       subtitle={uiT("saves.filesSub")}
-      right={
-        <>
-          <button type="button" className="l-btn" disabled={busy} onClick={() => void ctx.refreshSaves()}>
-            <RefreshCw size={14} /> {uiT("common.refresh")}
-          </button>
-          <button type="button" className="l-btn" disabled={ctx.disabled || busy} onClick={() => void importZip()}>
-            <Upload size={14} /> {uiT("saves.importZipBtn")}
-          </button>
-          <button type="button" className="l-btn" disabled={ctx.disabled || busy} onClick={() => void importFolder()}>
-            <FolderOpen size={14} /> {uiT("saves.importFolderBtn")}
-          </button>
-          <button type="button" className="l-btn" disabled={ctx.disabled || busy} onClick={() => void exportZip()}>
-            <Download size={14} /> {uiT("saves.exportZipBtn")}
-          </button>
-        </>
-      }
     >
+      <div className="flex items-center gap-1.5 flex-wrap mb-3">
+        <button type="button" className="l-btn !min-h-[28px] !px-2.5 text-[12px]" disabled={busy} onClick={() => void ctx.refreshSaves()}>
+          <RefreshCw size={13} /> {uiT("common.refresh")}
+        </button>
+        <button type="button" className="l-btn !min-h-[28px] !px-2.5 text-[12px]" disabled={ctx.disabled || busy} onClick={() => void importZip()}>
+          <Upload size={13} /> {uiT("saves.importZipBtn")}
+        </button>
+        <button type="button" className="l-btn !min-h-[28px] !px-2.5 text-[12px]" disabled={ctx.disabled || busy} onClick={() => void importFolder()}>
+          <FolderOpen size={13} /> {uiT("saves.importFolderBtn")}
+        </button>
+        <button type="button" className="l-btn !min-h-[28px] !px-2.5 text-[12px]" disabled={ctx.disabled || busy} onClick={() => void exportZip()}>
+          <Download size={13} /> {uiT("saves.exportZipBtn")}
+        </button>
+      </div>
       {ctx.slots.length === 0 ? (
         ctx.extrasStatus.saves === "loading" ? (
           <div className="flex flex-col gap-2 py-1" aria-busy="true">
@@ -257,35 +260,42 @@ export function SaveSlotsPanel() {
           </p>
         )
       ) : (
-        <ul className="flex flex-col divide-y" style={{ borderColor: "var(--border)" }}>
-          {ctx.slots.map((s) => (
-            <li key={`${s.xuid}:${s.scid}:${s.containerName}`} className="py-2.5 flex items-start justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <div className="font-semibold text-[13px] truncate">
-                  {friendlySaveLabel(s, uiT)}
-                </div>
-                <details className="mt-1">
-                  <summary
-                    className="text-xs cursor-pointer select-none inline-block hover:underline"
-                    style={{ color: "var(--text-muted)" }}
-                  >
-                    {uiT("saves.technicalDetails")}
-                  </summary>
-                  <div className="text-xs tnum mt-1 break-all leading-relaxed" style={{ color: "var(--text-faint)" }}>
-                    {s.isSarc ? "SARC · " : ""}
-                    {s.containerName} · v{s.version} · {s.xuid}/{s.scid}
-                    {s.containerDir ? ` · ${s.containerDir}` : ""}
+        <ul className="flex flex-col l-divide-y">
+          {(() => {
+            let sarcCounter = 0;
+            return ctx.slots.map((s) => {
+              const isSarcSlot = s.isSarc || s.containerName.toLowerCase().startsWith("sarc");
+              const idx = isSarcSlot ? sarcCounter++ : undefined;
+              return (
+                <li key={`${s.xuid}:${s.scid}:${s.containerName}`} className="py-2.5 flex items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-[13px] truncate">
+                      {friendlySaveLabel(s, uiT, idx)}
+                    </div>
+                    <details className="mt-0.5">
+                      <summary
+                        className="mono-sm text-[11px] cursor-pointer select-none inline-block hover:underline truncate max-w-full"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {s.containerName}
+                      </summary>
+                      <div className="text-xs tnum mt-1 break-all leading-relaxed" style={{ color: "var(--text-faint)" }}>
+                        {s.isSarc ? "SARC · " : ""}
+                        {s.containerName} · v{s.version} · {s.xuid}/{s.scid}
+                        {s.containerDir ? ` · ${s.containerDir}` : ""}
+                      </div>
+                    </details>
                   </div>
-                </details>
-              </div>
-              <div className="text-right flex-none">
-                <div className="tnum text-[13px] font-semibold">{fmtKb(s.sizeKib)}</div>
-                <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
-                  {fmtEpoch(s.modifiedEpoch, ctx.resolvedLocale)}
-                </div>
-              </div>
-            </li>
-          ))}
+                  <div className="text-right flex-none">
+                    <div className="tnum text-[13px] font-semibold">{fmtKb(s.sizeKib)}</div>
+                    <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
+                      {fmtEpoch(s.modifiedEpoch, ctx.resolvedLocale)}
+                    </div>
+                  </div>
+                </li>
+              );
+            });
+          })()}
         </ul>
       )}
     </Card>
@@ -438,19 +448,9 @@ export function SnapshotsPanel() {
 
   return (
     <>
-      <div className="l-card-2 px-3.5 py-2.5 text-xs leading-relaxed" style={{ color: "var(--text-muted)" }}>
-        <div className="font-semibold mb-1" style={{ color: "var(--text)" }}>
-          {uiT("saves.howBackupsTitle")}
-        </div>
-        <ul className="list-disc pl-4 flex flex-col gap-0.5">
-          <li>{uiT("saves.howBackupsCheck")}</li>
-          <li>{uiT("saves.howBackupsRestore")}</li>
-        </ul>
-      </div>
-
       <Card
         title={uiT("saves.historyTitle")}
-        subtitle={uiT("saves.historySub")}
+        subtitle="SHA-256 checked before restore; current saves backed up first."
         right={
           <>
             <button type="button" className="l-btn" disabled={ctx.disabled || busyId !== null} onClick={() => void manual()}>
@@ -540,7 +540,7 @@ export function SnapshotsPanel() {
             No snapshots match your filter.
           </p>
         ) : (
-          <ul className="flex flex-col divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+          <ul className="flex flex-col l-divide-y">
             {filteredSnapshots.map((s) => (
               <li key={s.id} className="py-2.5 flex items-start justify-between gap-3 flex-wrap">
                 <div className="min-w-0">

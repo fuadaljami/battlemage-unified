@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   Bug,
   CheckCircle2,
   ChevronDown,
@@ -58,6 +59,21 @@ function formatDoctorAction(action: string, uiT: UiTranslateFn): string {
     default:
       return action;
   }
+}
+
+function isPathOrSdkCheck(id: string, title: string): boolean {
+  const hay = `${id} ${title}`.toLowerCase();
+  return (
+    hay.includes("agility") ||
+    hay.includes("d3d12") ||
+    hay.includes("larp") ||
+    hay.includes("path") ||
+    hay.includes("game") ||
+    hay.includes("cache") ||
+    hay.includes("sdk") ||
+    hay.includes("dll") ||
+    hay.includes("dittosr")
+  );
 }
 
 export default function DoctorPage() {
@@ -211,40 +227,50 @@ export default function DoctorPage() {
       <Card title={uiT("doctor.checksTitle")} subtitle={uiT("doctor.checksSub")}>
         {report ? (
           <div className="flex flex-col">
-            {report.checks.map((c) => (
-              <div
-                key={c.id}
-                className="flex items-start justify-between gap-4 py-2.5 border-b last:border-b-0 flex-wrap"
-                style={{ borderColor: "var(--border)" }}
-              >
-                <div className="min-w-[240px] flex-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-semibold text-[13px]">{c.title}</span>
+            {report.checks.map((c) => {
+              const showConfigurePath = c.severity !== "ok" && isPathOrSdkCheck(c.id, c.title);
+              return (
+                <div
+                  key={c.id}
+                  className="flex items-start justify-between gap-4 py-2.5 border-b last:border-b-0 flex-wrap"
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  <div className="min-w-[240px] flex-1">
+                    <div className="font-semibold text-[13px]">{c.title}</div>
+                    <p className="text-xs mt-1 leading-snug" style={{ color: "var(--text-muted)" }}>
+                      {c.detail}
+                      {c.action ? (
+                        <span className="block mt-0.5">
+                          {uiT("doctor.suggested", { action: formatDoctorAction(c.action, uiT) })}
+                        </span>
+                      ) : null}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 flex-none justify-end min-w-[110px]">
+                    {c.id === "dev_mode" && !report.devModeEnabled && (
+                      <button type="button" className="l-btn l-btn-primary !min-h-[28px] text-xs" disabled={busy} onClick={() => void enableDevMode()}>
+                        <Wrench size={13} /> {uiT("doctor.enableDevMode")}
+                      </button>
+                    )}
+                    {c.id === "nv_shader_heap" && hw?.vendor === "nvidia" && (
+                      <button type="button" className="l-btn l-btn-primary !min-h-[28px] text-xs" disabled={busy} onClick={() => void fixHeap()}>
+                        <Wrench size={13} /> {uiT("doctor.set2048Mb")}
+                      </button>
+                    )}
+                    {showConfigurePath && (
+                      <button
+                        type="button"
+                        className="l-btn !min-h-[28px] text-xs"
+                        onClick={() => ctx.jumpTo("paths", "play", "start")}
+                      >
+                        Configure Path <ArrowRight size={12} />
+                      </button>
+                    )}
                     {severityBadge(c.severity, uiT)}
                   </div>
-                  <p className="text-xs mt-1 leading-snug" style={{ color: "var(--text-muted)" }}>
-                    {c.detail}
-                    {c.action ? (
-                      <span className="block mt-0.5">
-                        {uiT("doctor.suggested", { action: formatDoctorAction(c.action, uiT) })}
-                      </span>
-                    ) : null}
-                  </p>
                 </div>
-                <div className="flex gap-2 flex-none">
-                  {c.id === "dev_mode" && !report.devModeEnabled && (
-                    <button type="button" className="l-btn l-btn-primary" disabled={busy} onClick={() => void enableDevMode()}>
-                      <Wrench size={14} /> {uiT("doctor.enableDevMode")}
-                    </button>
-                  )}
-                  {c.id === "nv_shader_heap" && hw?.vendor === "nvidia" && (
-                    <button type="button" className="l-btn l-btn-primary" disabled={busy} onClick={() => void fixHeap()}>
-                      <Wrench size={14} /> {uiT("doctor.set2048Mb")}
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
+              );
+            })}
             {report.proxyDllsFound.length > 0 && (
               <p className="text-xs mt-2 tnum" style={{ color: "var(--text-muted)" }}>
                 {uiT("doctor.proxyDllsFound", { list: report.proxyDllsFound.join(", ") })}

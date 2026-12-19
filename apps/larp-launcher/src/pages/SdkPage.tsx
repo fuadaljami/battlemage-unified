@@ -272,6 +272,16 @@ export default function SdkPage() {
           const isOpen = openVendors[v.id];
           const dlls = allDlls.filter((d) => d.vendor === v.id);
           const tone = ctx.sdkScan ? v.tone(ctx.sdkScan) : "neutral";
+          const isNvidiaOnIntel =
+            v.id === "nvidiaDlss" &&
+            isIntel &&
+            Boolean(ctx.sdkScan && !ctx.sdkScan.dlssSrReady && !ctx.sdkScan.dlssFgReady);
+          const badgeText = isNvidiaOnIntel
+            ? "NVIDIA GPU Only"
+            : ctx.sdkScan
+              ? v.readyText(ctx.sdkScan)
+              : "";
+          const badgeTone: BadgeTone = isNvidiaOnIntel ? "neutral" : tone;
           return (
             <section key={v.id} className="l-card overflow-hidden">
               <div className="px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
@@ -286,8 +296,8 @@ export default function SdkPage() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-semibold text-[14px]">{v.title}</span>
                       {ctx.sdkScan && (
-                        <span className="l-badge" style={badgeStyle(tone)}>
-                          {v.readyText(ctx.sdkScan)}
+                        <span className="l-badge" style={badgeStyle(badgeTone)}>
+                          {badgeText}
                         </span>
                       )}
                     </div>
@@ -348,7 +358,7 @@ export default function SdkPage() {
                       {ctx.extrasStatus.sdk === "loading" ? "Scanning folders…" : "No files scanned yet."}
                     </p>
                   ) : (
-                    <ul className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+                    <ul className="l-divide-y">
                       {dlls.map((d) => {
                         const isOptionalLegacy =
                           v.id === "amdFsr" && d.name === "amd_fidelityfx_dx12.dll" && hasModularFsr;

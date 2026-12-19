@@ -176,3 +176,70 @@ test("B580 12 GB Smooth preset in backend never writes frame_rate=30 or display 
   assert.ok(block.includes('"shadow_soft_shadows".into(), "low".into()'));
   assert.ok(!block.includes('"frame_rate".into(), "30"'));
 });
+
+test("v0.6.0-test P0/P1 UI audit invariants hold across launcher source", () => {
+  const srcRoot = path.join(repoRoot, "apps/larp-launcher/src");
+  const read = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
+
+  // Global .l-divide-y helper replaces all bare Tailwind divide-y utilities
+  const css = read("index.css");
+  assert.ok(css.includes(".l-divide-y > :not([hidden]) ~ :not([hidden])"));
+  for (const rel of [
+    "pages/SdkPage.tsx",
+    "pages/GraphicsPage.tsx",
+    "components/SetupWizard.tsx",
+    "pages/BenchmarkPage.tsx",
+    "components/Saves.tsx",
+  ]) {
+    const content = read(rel);
+    assert.ok(!/(^|[\s"'])divide-y([\s"']|$)/m.test(content), `${rel} still contains raw divide-y`);
+  }
+
+  // P0-1 & P0-2: PlayPage disables Quick Benchmark without paths, no lastSessionFps fallback
+  const play = read("pages/PlayPage.tsx");
+  assert.ok(!play.includes("lastSessionFps"), "PlayPage Latest Benchmark must not fall back to lastSessionFps");
+  assert.ok(play.includes("No runs yet · Ctrl+7"));
+  assert.ok(play.includes("Shader Warm Mode"));
+
+  // P0-3 & P0-1: SetupWizard has larp.exe row, <kbd>Ctrl+K</kbd>, no hardcoded 76, no duplicate skip on Step 4
+  const wizard = read("components/SetupWizard.tsx");
+  assert.ok(wizard.includes("larp.exe runtime missing"));
+  assert.ok(!wizard.includes("(`Ctrl+K`)"));
+  assert.ok(wizard.includes("Ctrl+K"));
+  assert.ok(!wizard.includes("all 76 settings"));
+  assert.ok(wizard.includes("step < 3 &&"));
+  assert.ok(wizard.includes("NVIDIA GPU Only"));
+  assert.ok(wizard.includes("Official SDK ↗"));
+
+  // P0-4: ControlsPage shows explicit Xbox button + INI key subtext
+  const controls = read("pages/ControlsPage.tsx");
+  assert.ok(controls.includes("INI key: {b.key}"));
+
+  // P1-6: SavesPage uses 2-column lg split; Saves prefixes SARC slots
+  const savesPage = read("pages/SavesPage.tsx");
+  assert.ok(savesPage.includes("lg:grid-cols-12"));
+  const savesComp = read("components/Saves.tsx");
+  assert.ok(savesComp.includes("Slot ${String(num).padStart(2, \"0\")} · "));
+
+  // P1-7 & P1-8: GraphicsPage hides 0 MB matrix, pins cobalt style, removes || 76 and Default: default
+  const gfx = read("pages/GraphicsPage.tsx");
+  assert.ok(gfx.includes("VRAM impact: None (0 MB across all values)"));
+  assert.ok(gfx.includes("bg-[#2563EB]/20"));
+  assert.ok(!gfx.includes("activeSettingCount || 76"));
+  assert.ok(!gfx.includes("Default: {row.defaultValue"));
+  assert.ok(!gfx.includes("Reset to Default ({row.defaultValue"));
+  assert.ok(gfx.includes("not exposed in the in-game menu"));
+
+  // P1-8: BenchmarkPage copy cleanup
+  const bench = read("pages/BenchmarkPage.tsx");
+  assert.ok(!bench.includes("Step 4A"));
+  assert.ok(!bench.includes("schema_version: 1"));
+
+  // P1-9: App.tsx shortens GPU name & uses amber dot for Setup required; SdkPage NVIDIA GPU Only
+  const app = read("App.tsx");
+  assert.ok(app.includes("shortGpuName"));
+  const sdk = read("pages/SdkPage.tsx");
+  assert.ok(sdk.includes("NVIDIA GPU Only"));
+  const doctor = read("pages/DoctorPage.tsx");
+  assert.ok(doctor.includes("Configure Path"));
+});

@@ -134,6 +134,12 @@ export function installDevPreviewIfNeeded(): void {
     ]),
     makeSetting("tree_quality", "Tree Quality", "Foliage canopy draw quality."),
     makeSetting("motion_blur", "Motion Blur", "Per-object and camera blur.", SWITCH, { kind: "now" }),
+    makeSetting("exposure", "Exposure (EV)", "Global scene exposure bias.", [
+      { text: "-1.0", value: -1 },
+      { text: "0.0", value: 0 },
+      { text: "1.0", value: 1 },
+    ], { kind: "now" }),
+    makeSetting("first_person", "First-person view", "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.", SWITCH, { kind: "now" }),
     // 5 legacy/unwired keys
     makeSetting("texture_quality", "Texture Quality (Legacy)", "Unwired key kept for INI compatibility.", QUALITY, { kind: "now" }, "default", true),
     makeSetting("desired_fps", "Desired FPS (Legacy)", "Unwired key.", QUALITY, { kind: "now" }, "default", true),
@@ -321,6 +327,10 @@ export function installDevPreviewIfNeeded(): void {
               starts: [
                 { key: "console", store: "menu", values: [{ value: "series-s", labelKey: "s" }, { value: "series-x", labelKey: "x" }], defaultIndex: 0, defaultValue: "series-s", first: null },
                 { key: "stream_budget", store: "menu", values: [], defaultIndex: 0, defaultValue: "", first: null },
+                { key: "prompts", store: "controls", values: [{ value: "auto", labelKey: "p.auto" }, { value: "xbox", labelKey: "p.xbox" }, { value: "playstation", labelKey: "p.ps" }, { value: "keyboard", labelKey: "p.kb" }], defaultIndex: 0, defaultValue: "auto", first: null },
+                { key: "ds_triggers", store: "controls", values: [{ value: "off", labelKey: "dt.off" }, { value: "on", labelKey: "dt.on" }], defaultIndex: 0, defaultValue: "off", first: null },
+                { key: "ds_trigger_strength", store: "controls", values: [{ value: "strong", labelKey: "ds.strong" }, { value: "medium", labelKey: "ds.med" }, { value: "weak", labelKey: "ds.weak" }, { value: "off", labelKey: "ds.off" }], defaultIndex: 0, defaultValue: "strong", first: null },
+                { key: "ds_haptics", store: "controls", values: [{ value: "off", labelKey: "dh.off" }, { value: "on", labelKey: "dh.on" }], defaultIndex: 0, defaultValue: "off", first: null },
               ],
               renamedKeys: [],
               layout: [],
@@ -364,6 +374,7 @@ export function installDevPreviewIfNeeded(): void {
               { id: "rebar", title: "Resizable BAR", severity: "ok", detail: "Enabled (GPUUploadHeapSupported)", action: null },
               { id: "ram", title: "System RAM / Commit", severity: "ok", detail: "32 GB RAM / 40 GB commit", action: null },
               { id: "cache", title: "Shader Cache", severity: "ok", detail: "13.0 GiB warm", action: null },
+              { id: "agility_sdk", title: "D3D12 Agility SDK", severity: "problem", detail: "D3D12Core.dll missing from bin\\D3D12\\.", action: null },
               { id: "dittosr", title: "Optional DittoSR Slot", severity: "warn", detail: "Not installed (bin\\dittosr\\)", action: null },
               { id: "power", title: "Power Plan", severity: "ok", detail: "High performance", action: null },
             ],
@@ -410,7 +421,10 @@ export function installDevPreviewIfNeeded(): void {
             { file: "settings.ini", key: "rt_dynamic_shadows", current: "on", target: "off", when: "now" },
           ];
         case "list_save_slots":
-          return [{ xuid: "0001", scid: "0001", containerDir: "", containerName: "Slot0", displayName: "Story Save 1", label: "Slot 1", version: 12, sizeKib: 4096, modifiedEpoch: 1797600000, isSarc: true }];
+          return [
+            { xuid: "0001", scid: "0001", containerDir: "", containerName: "Slot0", displayName: "Story Save 1", label: "Slot 1", version: 12, sizeKib: 4096, modifiedEpoch: 1797600000, isSarc: true },
+            { xuid: "0001", scid: "0001", containerDir: "", containerName: "Slot1", displayName: "Story Save 2", label: "Slot 2", version: 12, sizeKib: 4288, modifiedEpoch: 1797595000, isSarc: true },
+          ];
         case "list_profiles":
           return [{ name: "default", active: true, slotCount: 1, lastModifiedEpoch: 1797600000 }];
         case "list_snapshots":

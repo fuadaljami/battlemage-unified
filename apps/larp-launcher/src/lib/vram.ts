@@ -240,7 +240,7 @@ export const SETTING_IMPACT: Record<string, SettingImpactMeta> = {
     gpuCost: "minimal",
     cpuCost: "low",
     vramByValue: { default: 0 },
-    b580Advisory: "Leave blank (Auto) on 12 GB Arc B580 so the engine uses its native 3,977 MB pool. Never cap to 3400.",
+    b580Advisory: "Leave blank (Auto) on 12 GB Arc B580 so the engine uses its native 3,977 MB pool — avoid capping below the native pool.",
   },
 };
 

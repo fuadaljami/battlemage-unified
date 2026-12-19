@@ -258,7 +258,7 @@ export default function BenchmarkPage() {
           <span className="flex items-center gap-2">
             <Info size={14} style={{ color: "var(--accent-2)" }} className="flex-none" />
             <span>
-              Close web browsers and keep <code className="mono-sm">LARP_CARD_TIMES</code> off for clean apples-to-apples FPS. Benchmark runs unset <code className="mono-sm">LARP_CARD_TIMES</code> automatically.
+              Close web browsers for clean apples-to-apples FPS (frame-time tracing is disabled automatically during benchmarks).
             </span>
           </span>
           <button
@@ -386,7 +386,7 @@ export default function BenchmarkPage() {
           <Route size={28} style={{ color: "var(--text-faint)" }} />
           <div className="font-semibold text-[15px]">No benchmark reports found</div>
           <p className="text-[12.5px] max-w-md" style={{ color: "var(--text-muted)" }}>
-            Run a benchmark above to generate a Step 4A <code className="mono-sm">schema_version: 1</code> JSON report under <code className="mono-sm">logs/bench-results/</code>, or drop existing report JSONs there and click Refresh.
+            Run a benchmark above to generate a JSON report under <code className="mono-sm">logs/bench-results/</code>, or drop existing report JSONs there and click Refresh.
           </p>
         </section>
       ) : (
@@ -438,7 +438,7 @@ export default function BenchmarkPage() {
                     <th className="py-2.5 pl-3 pr-4 text-right font-semibold">P99 ms</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+                <tbody className="l-divide-y">
                   {zoneRows.map((row) => {
                     const expanded = expandedZoneKey === row.key;
                     const barA = Math.min(100, (row.a.avgFps / maxFpsForBars) * 100);

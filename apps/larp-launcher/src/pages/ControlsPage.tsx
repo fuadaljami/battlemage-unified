@@ -683,9 +683,12 @@ export default function ControlsPage() {
                         <div className="font-semibold text-[13px] truncate cursor-help" title={iniTooltip}>
                           {toTitleCaseBinding(b.key, uiT(b.labelKey))}
                         </div>
-                        <div className="text-[11px] mono-sm flex items-center gap-2 flex-wrap" style={{ color: "var(--text-faint)" }} title={iniTooltip}>
-                          <span>{b.key}</span>
-                          <span>· {uiT("controls.defaultVal", { pad: b.padButton, def })}</span>
+                        <div className="text-[11px] mono-sm flex items-center gap-1.5 flex-wrap" style={{ color: "var(--text-faint)" }} title={iniTooltip}>
+                          <span>{b.padButton}</span>
+                          <span>·</span>
+                          <span>INI key: {b.key}</span>
+                          <span>·</span>
+                          <span>{uiT("controls.defaultVal", { pad: "", def }).replace(/^\s*·\s*/, "")}</span>
                         </div>
                         {conflictLabels && conflictLabels.length > 0 && (
                           <div className="text-xs flex items-center gap-1 mt-0.5" style={{ color: "var(--warn)" }}>

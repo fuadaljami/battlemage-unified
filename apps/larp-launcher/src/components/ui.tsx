@@ -23,8 +23,8 @@ export function Card({
   return (
     <section id={id} className={`l-card p-4 scroll-mt-14 ${className}`}>
       {(title || right) && (
-        <div className="flex items-start justify-between gap-3 mb-3">
-          <div className="min-w-0">
+        <div className="flex items-start justify-between gap-3 mb-3 flex-wrap">
+          <div className="min-w-0 flex-1">
             {title && <h3 className="font-bold text-[15px] leading-tight">{title}</h3>}
             {subtitle && (
               <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
@@ -32,7 +32,7 @@ export function Card({
               </p>
             )}
           </div>
-          {right && <div className="flex items-center gap-2 flex-none flex-wrap justify-end">{right}</div>}
+          {right && <div className="flex items-center gap-2 flex-wrap">{right}</div>}
         </div>
       )}
       {children}
@@ -537,6 +537,18 @@ function formatSettingSliderLabel(key: string, value: string, uiT: UiTranslateFn
   return value;
 }
 
+const START_CHOICE_LABELS: Record<string, string> = {
+  off: "Off",
+  on: "On",
+  auto: "Auto",
+  xbox: "Xbox",
+  playstation: "PlayStation",
+  keyboard: "Keyboard",
+  strong: "Strong",
+  medium: "Medium",
+  weak: "Weak",
+};
+
 function formatStartChoiceLabel(
   start: StartDto,
   choice: { value: string; labelKey: string },
@@ -550,13 +562,23 @@ function formatStartChoiceLabel(
     return uiT("common.auto");
   }
   const translated = t(choice.labelKey);
-  if (translated !== choice.labelKey) return translated;
+  if (translated !== choice.labelKey) {
+    const tLow = translated.trim().toLowerCase();
+    return START_CHOICE_LABELS[tLow] ?? translated;
+  }
   if (choice.labelKey === "look.fg_backend.larp") return uiT("common.builtInNgx");
   if (start.key === "haptics_gain") {
     const n = Number(choice.value);
     return Number.isFinite(n) ? (n > 0 ? `+${n} dB` : `${n} dB`) : choice.value;
   }
-  return choice.value || uiT("common.auto");
+  const raw = choice.value.trim();
+  if (!raw) return uiT("common.auto");
+  const low = raw.toLowerCase();
+  if (low === "off") return uiT("common.off");
+  if (low === "on") return uiT("common.on");
+  if (low === "auto") return uiT("common.auto");
+  if (START_CHOICE_LABELS[low]) return START_CHOICE_LABELS[low];
+  return raw;
 }
 
 function canUseSegmented(options: SegOption[], key: string): boolean {
