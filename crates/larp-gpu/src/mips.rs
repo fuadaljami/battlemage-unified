@@ -359,8 +359,8 @@ struct Change {
     /// Its buffers not yet landed and detiled.
     open: u32,
     issued: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    /// One mask per slice, with a bit set for each detiled mip level.
+    done: PieceMasks,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -604,6 +604,87 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
+// Layouts have at most 16 mip levels. Keep a mask of completed title
+// levels per slice, with up to four slices inline (zero extra crate deps).
+// A volume uses slice 0.
+#[derive(Clone, Debug)]
+enum PieceMasks {
+    Inline { bits: [u16; 4], len: u8 },
+    Heap(Vec<u16>),
+}
+
+impl PieceMasks {
+    fn new() -> Self {
+        Self::Inline { bits: [0; 4], len: 0 }
+    }
+
+    fn as_slice(&self) -> &[u16] {
+        match self {
+            Self::Inline { bits, len } => &bits[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    fn mark(&mut self, level: u32, slice: u32) {
+        let Some(bit) = 1u16.checked_shl(level) else {
+            return;
+        };
+        let slice = slice as usize;
+        match self {
+            Self::Inline { bits, len } if slice < 4 => {
+                if slice >= usize::from(*len) {
+                    *len = (slice + 1) as u8;
+                }
+                bits[slice] |= bit;
+            }
+            Self::Inline { bits, len } => {
+                let mut v = Vec::with_capacity(slice + 1);
+                v.extend_from_slice(&bits[..usize::from(*len)]);
+                v.resize(slice + 1, 0);
+                v[slice] |= bit;
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => {
+                if slice >= v.len() {
+                    v.resize(slice + 1, 0);
+                }
+                v[slice] |= bit;
+            }
+        }
+    }
+}
+
+fn mark_pieces(done: &mut PieceMasks, pieces: impl IntoIterator<Item = (u32, u32)>) {
+    for (level, slice) in pieces {
+        done.mark(level, slice);
+    }
+}
+
+// The title can request a range extending past the layout. In particular,
+// an exclusive end of 16 must include the top bit without wrapping to 0.
+fn level_mask((start, end): (u32, u32)) -> u16 {
+    let from = |level| u16::MAX.checked_shl(level).unwrap_or(0);
+    from(start) & !from(end)
+}
+
+fn missing_in_range(done: &[u16], levels: (u32, u32), slices: u32) -> usize {
+    let mask = level_mask(levels);
+    let expected = levels.1.saturating_sub(levels.0) as usize * slices as usize;
+    let present: usize = done
+        .iter()
+        .take(slices as usize)
+        .map(|bits| (bits & mask).count_ones() as usize)
+        .sum();
+    expected - present
+}
+
+fn missing_pieces(shape: &Shape, new: (u32, u32), done: &[u16]) -> usize {
+    let layout = shape.layout();
+    let volume = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let slices = if volume { 1 } else { layout.slices };
+    missing_in_range(done, (new.0, new.1.min(layout.desc.mips)), slices)
+}
+
 fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
@@ -635,7 +716,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: PieceMasks::new(),
         name,
         found,
         found_hashes,
@@ -1161,7 +1242,9 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        let layout = shape.layout();
+        let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+        mark_pieces(&mut c.done, d.done.into_iter().filter(|&(_, slice)| slice < slices));
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1289,6 +1372,47 @@ fn relocated(
     r
 }
 
+// A CPU reader needs tight element rows (block rows for BC). Detile once
+// into cached memory, then stream the same rows to the upload footprint.
+// The existing CPU image represents one plane only. Leave volumes and
+// incompatible footprints to the regular detile path.
+fn cpu_mip0(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [std::mem::MaybeUninit<u8>],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = m.width as usize * layout.desc.element_bytes as usize;
+    if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1
+        || f.Depth != 1
+        || part.rows != m.height
+        || row_bytes != row as u64
+        || pitch < row
+    {
+        return None;
+    }
+    // GetCopyableFootprints need not include padding after the last row.
+    let rows = m.height as usize;
+    let span = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
+    let dst = upload.get_mut(..span)?;
+    let len = row.checked_mul(rows)?;
+    let mut image = vec![0; len];
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        dst.write_copy_of_slice(&image);
+    } else {
+        for (out, src) in dst.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            out[..row].write_copy_of_slice(src);
+        }
+    }
+    Some(image)
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1369,7 +1493,7 @@ fn detile(
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes));
+        parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
         return d;
@@ -1392,17 +1516,29 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        let mut cpu_image = None;
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 && shift == 0 {
+                // SAFETY: `upload_memory(total)` mapped `total` writable bytes starting at `data`.
+                let upload = unsafe {
+                    std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize).cast(), n as usize)
+                };
+                cpu_image = cpu_mip0(r, bytes, &part, row_bytes, upload);
+                if cpu_image.is_some() {
+                    continue;
+                }
+            }
+            detile_parts.push(part);
+        }
+        if !detile_parts.is_empty() && !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -1414,8 +1550,10 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // Publish only after all the other levels in this slice succeeded.
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -1490,10 +1628,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let missing = missing_pieces(&shape, c.new, c.done.as_slice());
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -3399,5 +3534,123 @@ mod kept_deficit_tests {
         assert_eq!(free_block_bytes(true, heaps), Some(64 << 20));
         assert_eq!(free_block_bytes(false, heaps), Some(0));
         assert_eq!(free_block_bytes(true, || None), None);
+    }
+}
+
+#[cfg(test)]
+mod piece_mask_tests {
+    use super::*;
+
+    #[test]
+    fn completion_masks_count_each_requested_piece_once() {
+        let mut done = PieceMasks::new();
+        let mut reference = BTreeSet::new();
+        // Cross the inline-4 limit with a gap, then fill holes out of order.
+        for batch in [
+            &[(15, 3), (15, 3), (0, 0), (1, 2)][..],
+            &[(15, 4), (16, 0), (0, 2047), (15, 2047)],
+            &[(1, 0), (1, 1), (1, 3)],
+        ] {
+            mark_pieces(&mut done, batch.iter().copied());
+            for &(level, slice) in batch {
+                if level < 16 {
+                    reference.insert((level, slice));
+                }
+            }
+            for levels in [(0, 1), (0, 2), (1, 2), (15, 16), (0, 16), (2, 16), (5, 5)] {
+                let slices = 2048;
+                let expected = (levels.0..levels.1)
+                    .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+                    .filter(|p| !reference.contains(p))
+                    .count();
+                assert_eq!(missing_in_range(done.as_slice(), levels, slices), expected);
+            }
+        }
+        assert_eq!(level_mask((15, 16)), 1u16 << 15);
+        assert_eq!(level_mask((0, 16)), u16::MAX);
+        assert_eq!(level_mask((16, 20)), 0);
+        assert_eq!(missing_in_range(done.as_slice(), (0, 16), 2048), 2048 * 16 - 9);
+    }
+}
+
+#[cfg(test)]
+mod cpu_mip_tests {
+    use super::*;
+    use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use std::mem::MaybeUninit;
+
+    fn layout(block: u32, element_bytes: u32, dimension: Dimension) -> Layout {
+        Layout::new(&Desc {
+            dimension,
+            width: 67,
+            height: 19,
+            depth: 3,
+            mips: 2,
+            element_bytes,
+            block,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap()
+    }
+
+    fn part(slice: u32, rows: u32, pitch: u32) -> crate::texture::Part {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        footprint.Footprint.RowPitch = pitch;
+        footprint.Footprint.Depth = 1;
+        crate::texture::Part { mip: 0, slice, footprint, rows }
+    }
+
+    #[test]
+    fn tight_and_padded_uploads_match_array_and_relocated_block_rows() {
+        for (block, element_bytes) in [(1, 4), (4, 8), (4, 16)] {
+            let layout = layout(block, element_bytes, Dimension::Tex2d);
+            let m = layout.mips[0];
+            let row = (m.width * element_bytes) as usize;
+            let len = row * m.height as usize;
+            let image: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut tiled = vec![0; layout.size as usize];
+            layout.tile(&mut tiled, 0, 2, &image, row, len).unwrap();
+            let (start, end) = place(&layout, 0, 2);
+            let moved = relocated(&layout, 2, start, end - start, &[(0, 2)], 0);
+            let bytes = &tiled[start as usize..end as usize];
+            for (r, src, slice) in [(&layout, tiled.as_slice(), 2), (&moved, bytes, 0)] {
+                for pitch in [row, row.next_multiple_of(256)] {
+                    let span = pitch * (m.height as usize - 1) + row;
+                    let mut upload = vec![MaybeUninit::new(0xcd); span + 1];
+                    let p = part(slice, m.height, pitch as u32);
+                    let cpu = cpu_mip0(r, src, &p, row as u64, &mut upload[..span]).unwrap();
+                    assert_eq!(cpu, image);
+                    for (i, byte) in upload.into_iter().enumerate() {
+                        let expected = if i < span && i % pitch < row {
+                            image[i / pitch * row + i % pitch]
+                        } else {
+                            0xcd
+                        };
+                        // SAFETY: every byte started initialized, including padding.
+                        assert_eq!(unsafe { byte.assume_init() }, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incompatible_or_incomplete_mip_zero_leaves_upload_for_fallback() {
+        let r = layout(1, 4, Dimension::Tex2d);
+        let volume = layout(1, 4, Dimension::Tex3d);
+        let tiled = vec![0; r.size.max(volume.size) as usize];
+        let mut upload = vec![MaybeUninit::new(0xcd); 512 * 19];
+        let mut p = part(0, 19, 512);
+        assert!(cpu_mip0(&r, &[], &p, 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &p, 267, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload[..512 * 18 + 267]).is_none());
+        assert!(cpu_mip0(&volume, &tiled, &p, 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &part(0, 19, 267), 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &part(0, 18, 512), 268, &mut upload).is_none());
+        p.footprint.Footprint.Depth = 2;
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload).is_none());
+        // SAFETY: the entire upload was initialized above.
+        assert!(upload.iter().all(|b| unsafe { b.assume_init() } == 0xcd));
     }
 }
