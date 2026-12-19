@@ -5662,4 +5662,399 @@ mod gpu {
         }
         eprintln!("Commit 1 B580 live 32-lane parity PASS: flat_wave16 (2 cases x 32 lanes) + own_wave16 WaveActiveBitOr (5 cases x 32 lanes), 0 bit diffs, 0 D3D12 Debug Layer errors/warnings");
     }
+
+    /// Builds a `(32, 1, 1)` GFX10 compute shader modeling `cb6adcc6da2613ff`:
+    /// - `s0..s3`: root constants `[active_mask, base_val, lane_step, group_step]`.
+    /// - `s4`: UAV view table (`s[8:11]`), `s5`: `groupId.x` (`rsrc2` bit 7).
+    /// - Divergent branch on `((active_mask >> tid) & 1) != 0`:
+    ///   - Atomic #1 (uniform addr `(global_id >> 7) * 4`, fire-and-forget): adds
+    ///     `val = base_val + tid * lane_step + groupId * group_step`.
+    ///   - Atomic #2 (lane-varying addr `64 + tid * 4`, fire-and-forget): adds `val`.
+    fn build_uniform_atomic_cs(forms: u32, glc: bool) -> HostShader {
+        let _guard = IntelFormsGuard::set(Some(forms));
+        let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | sdst << 16 | op << 8 | ssrc0;
+        let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+            0x8000_0000 | op << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
+        };
+        let sopp = |op: u32, imm: i16| 0xBF80_0000 | op << 16 | (imm as u16 as u32);
+        let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| {
+            op << 25 | vdst << 17 | vsrc1 << 9 | src0
+        };
+        let vop3 = |op: u32, vdst: u32, src0: u32, src1: u32| -> [u32; 2] {
+            [(0x35 << 26) | (op << 16) | vdst, (src1 << 9) | src0]
+        };
+
+        let mut words: Vec<u32> = Vec::new();
+        // Save groupId.x (s5) into s12 before zeroing s5 for 64-bit table pointer s[4:5].
+        words.push(sop1(0x03, 12, 5)); // s_mov_b32 s12, s5
+        words.push(s_mov_b32(5, 0x80)); // s5 = 0
+        words.extend(s_load_dwordx4(8, 4)); // s[8:11] = UAV descriptor
+
+        // global_id = (s12 << 5) + v0; uniform byte offset v2 = (global_id >> 7) << 2
+        words.push(sop2(0x1E, 13, 12, 133)); // s13 = s12 << 5
+        words.push(vop2(0x25, 1, 13, 0)); // v1 = s13 + v0
+        words.push(vop2(0x18, 2, 135, 1)); // v2 = v1 >> 7
+        words.push(vop2(0x1A, 2, 130, 2)); // v2 = v2 << 2
+
+        // Divergent lane guard: active = ((s0 >> v0) & 1) != 0
+        words.push(vop1(0x001, 4, sgpr(0))); // v4 = s0
+        words.push(vop2(0x18, 3, 256 + 0, 4)); // v3 = v4 >> v0
+        words.push(vop2(0x1B, 3, 129, 3)); // v3 = v3 & 1
+        words.push(0x7C00_0000 | (0xC5 << 17) | (3 << 9) | 128); // v_cmp_ne_u32 vcc_lo, 0, v3
+        words.push(sop1(0x3C, 20, 106)); // s_and_saveexec_b32 s20, vcc_lo
+        let skip_idx = words.len();
+        words.push(sopp(0x08, 0)); // s_cbranch_execz -> end (patched below)
+
+        // val v5 = s1 + v0 * s2 + s12 * s3
+        words.push(sop2(0x26, 14, 12, 3)); // s14 = s12 * s3
+        words.push(sop2(0x00, 14, 14, 1)); // s14 = s14 + s1
+        words.extend(vop3(0x169, 5, 2, 256 + 0)); // v5 = v_mul_lo_u32(s2, v0)
+        words.push(vop2(0x25, 5, 14, 5)); // v5 = s14 + v5
+
+        // Atomic #1: uniform byte offset v2 (`buffer_atomic_add` op 0x32, offen=1)
+        let [a1_w0, a1_w1] = buffer_atomic(0x32, 5, 2, 8, false, glc);
+        words.extend([a1_w0 | (1 << 12), a1_w1]);
+        // If `glc`, make the returned value live by writing it to slot 48 + tid*4.
+        if glc {
+            words.push(vop2(0x1A, 6, 130, 0)); // v6 = v0 << 2
+            words.push(vop2(0x25, 6, 192, 6)); // v6 = v6 + 64
+            words.push(vop2(0x25, 6, 192, 6)); // v6 = v6 + 64 (128)
+            words.push(vop2(0x25, 6, 192, 6)); // v6 = v6 + 64 (192 = dword 48)
+            words.push(0x38 << 26 | 0x1C << 18 | 1 << 12);
+            words.push(0x80 << 24 | (8u32 >> 2) << 16 | 5u32 << 8 | 6u32);
+        } else {
+            // Atomic #2: lane-varying byte offset 64 + (v0 << 2) (`offen=1`)
+            words.push(vop2(0x1A, 6, 130, 0)); // v6 = v0 << 2
+            words.push(vop2(0x25, 6, 192, 6)); // v6 = v6 + 64
+            let [a2_w0, a2_w1] = buffer_atomic(0x32, 5, 6, 8, false, false);
+            words.extend([a2_w0 | (1 << 12), a2_w1]);
+        }
+
+        let end_idx = words.len();
+        let skip_off = (end_idx as isize - (skip_idx as isize + 1)) as i16;
+        words[skip_idx] = sopp(0x08, skip_off);
+        words.push(sop1(0x03, 126, 20)); // s_mov_b32 exec_lo, s20
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (5 << 1) | (1 << 7), // 5 user SGPRs + tgid_x in s5
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            static_samplers: Vec::new(),
+            samplers: l.samplers,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: res.root_indexed_views.clone(),
+            half_views: l.half_views,
+            half_accesses: l.half_accesses,
+            lds_meetings: l.lds_meetings,
+            constant_reads: l.constant_reads,
+            slot_views: l.slot_views,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    fn run_atomic_cs(
+        host: &Host,
+        shader: &HostShader,
+        groups_x: u32,
+        ud: [u32; 4],
+        out_dwords: usize,
+    ) -> Result<Vec<u32>, String> {
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        let bytes = (out_dwords * 4).max(256) as u64;
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| e.to_string())?;
+            let target = buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = buffer(device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let zeros = buffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut zp = std::ptr::null_mut();
+            zeros.Map(0, None, Some(&mut zp)).map_err(|e| e.to_string())?;
+            std::ptr::write_bytes(zp.cast::<u8>(), 0, bytes as usize);
+            zeros.Unmap(0, None);
+
+            list.CopyBufferRegion(&target, 0, &zeros, 0, bytes);
+            list.ResourceBarrier(&[transition(
+                &target,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 4,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: (bytes / 4) as u32,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateUnorderedAccessView(&target, None, Some(&uav_desc), heap.GetCPUDescriptorHandleForHeapStart());
+
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs.iter().map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            let zero_va = zeros.GetGPUVirtualAddress();
+            for (k, &(_, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                    1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    _ => list.SetComputeRootUnorderedAccessView(param, target.GetGPUVirtualAddress()),
+                }
+            }
+            let dwords = shader.user_data_dwords().max(1) as usize;
+            let mut constants = vec![0u32; dwords];
+            for u in &shader.user_data {
+                constants[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => ud[u.dword as usize],
+                    _ => 0,
+                };
+            }
+            list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            list.Dispatch(groups_x, 1, 1);
+            list.ResourceBarrier(&[transition(
+                &target,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&back, 0, &target, 0, (out_dwords * 4) as u64);
+            list.Close().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {e}"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut out = vec![0u32; out_dwords];
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            std::ptr::copy_nonoverlapping(p.cast::<u32>(), out.as_mut_ptr(), out_dwords);
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn xe2_atomic_add_reduce_end_to_end_unit() {
+        let has = lower::dxil_has_op;
+        let off = build_uniform_atomic_cs(0, false);
+        assert!(!has(&off.dxil, b"dx.op.waveActiveOp"));
+        assert!(!has(&off.dxil, b"dx.op.waveIsFirstLane"));
+
+        // WaveSize=none (zero prior wave ops) must reduce AND set WAVE_OPS cleanly (dxil.dll valid).
+        let on_none = build_uniform_atomic_cs(lower::INTEL_ATOMIC_ADD_REDUCE, false);
+        assert_eq!(lower::dxil_wave_tag(&on_none.dxil), None);
+        assert!(has(&on_none.dxil, b"dx.op.waveActiveOp"));
+        assert!(has(&on_none.dxil, b"dx.op.waveIsFirstLane"));
+
+        // WaveSize=16 (matching cb6adcc6da2613ff) must also reduce cleanly.
+        let on_w16 = build_uniform_atomic_cs(
+            lower::INTEL_WAVE16_AGNOSTIC | lower::INTEL_ATOMIC_ADD_REDUCE,
+            false,
+        );
+        assert_eq!(lower::dxil_wave_tag(&on_w16.dxil), Some(16));
+        assert!(has(&on_w16.dxil, b"dx.op.waveActiveOp"));
+        assert!(has(&on_w16.dxil, b"dx.op.waveIsFirstLane"));
+
+        // Returning atomic (glc=true, live return value) must NOT be reduced.
+        let glc_off = build_uniform_atomic_cs(0, true);
+        let glc_on = build_uniform_atomic_cs(lower::INTEL_ATOMIC_ADD_REDUCE, true);
+        assert_eq!(glc_off.dxil, glc_on.dxil, "live-return atomic must not be reduced");
+        assert!(!has(&glc_on.dxil, b"dx.op.waveIsFirstLane"));
+
+        // Pixel shaders must NEVER run atomic wave reduction (helper lanes participate in WaveActiveSum).
+        let _guard = IntelFormsGuard::set(Some(lower::INTEL_ATOMIC_ADD_REDUCE));
+        let mut ps = super::super::shader::Shader::new(true);
+        let uav = ps.root_uav_handle(0);
+        let (k0, k1, undef) = (ps.m.i32(0), ps.m.i32(1), ps.m.undef(ps.t.i32));
+        let b = ps.entry;
+        ps.op(b, "atomicBinOp.i32", super::super::bitcode::Attr::NoUnwind, ps.t.i32, 78, &[uav, k0, k0, undef, undef, k1]);
+        ps.m.terminate(b, super::super::bitcode::Term::Ret);
+        let ps_dxil = ps.finish();
+        assert!(!has(&ps_dxil, b"dx.op.waveActiveOp"), "pixel shader must not wave-reduce atomics");
+        assert!(!has(&ps_dxil, b"dx.op.waveIsFirstLane"), "pixel shader must not wave-reduce atomics");
+    }
+
+    /// Live Intel Arc B580 compute parity test for Commit 2 (`INTEL_ATOMIC_ADD_REDUCE`):
+    /// verifies 0 bit diffs vs original unreduced shader AND exact CPU reference across:
+    /// 1. Uniform active mask (all 32 lanes active),
+    /// 2. Divergent half active masks (`0x0000_FFFF`, `0xFFFF_0000`, `0x0000_00FF`, `0xFF00_FF00`)
+    ///    and sparse active masks (`0x2222_2222`, `0x5555_5555`, `0x0000_0001`, `0x8000_0000`, `0`),
+    /// 3. Negative and wraparound `i32` values (`0x7FFF_FFFF`, `0x8000_0000`, `-1`, `-100_000`,
+    ///    large multi-wrap steps),
+    /// 4. Multi-wave contention (`Dispatch(64, 1, 1)` = 2,048 threads / 128 Wave16 waves writing to
+    ///    16 shared uniform slots + 32 lane-varying slots), with 0 D3D12 Debug Layer errors/warnings.
+    ///
+    /// Run with:
+    /// `LARP_D3D12_DEBUG=1 cargo test -p larp-shader --lib --features host xe2_atomic_add_reduce_live_b580_parity -- --ignored --nocapture`
+    #[test]
+    #[ignore = "B580 hardware parity check: uniform atomicBinOp(Add) wave reduction"]
+    fn xe2_atomic_add_reduce_live_b580_parity() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("SM 6.6 hardware D3D12 device");
+        clear_debug_messages(&host);
+
+        let orig = build_uniform_atomic_cs(0, false);
+        let red_w16 = build_uniform_atomic_cs(
+            lower::INTEL_WAVE16_AGNOSTIC | lower::INTEL_ATOMIC_ADD_REDUCE,
+            false,
+        );
+        let red_none = build_uniform_atomic_cs(lower::INTEL_ATOMIC_ADD_REDUCE, false);
+        assert!(!lower::dxil_has_op(&orig.dxil, b"dx.op.waveIsFirstLane"));
+        assert!(lower::dxil_has_op(&red_w16.dxil, b"dx.op.waveIsFirstLane"));
+        assert!(lower::dxil_has_op(&red_none.dxil, b"dx.op.waveIsFirstLane"));
+
+        let cpu_ref = |groups_x: u32, ud: [u32; 4]| -> Vec<u32> {
+            let mut mem = vec![0u32; 48];
+            for g in 0..groups_x {
+                for tid in 0..32u32 {
+                    if (ud[0] >> tid) & 1 != 0 {
+                        let global_id = (g << 5) + tid;
+                        let val = ud[1]
+                            .wrapping_add(tid.wrapping_mul(ud[2]))
+                            .wrapping_add(g.wrapping_mul(ud[3]));
+                        let u_slot = (global_id >> 7) as usize;
+                        mem[u_slot] = mem[u_slot].wrapping_add(val);
+                        let v_slot = 16 + tid as usize;
+                        mem[v_slot] = mem[v_slot].wrapping_add(val);
+                    }
+                }
+            }
+            mem
+        };
+
+        let cases: &[(&str, u32, [u32; 4])] = &[
+            // Uniform active mask, single group + multi-wave contention (64 groups = 2048 threads)
+            ("uniform_1g", 1, [0xFFFF_FFFF, 7, 3, 11]),
+            ("uniform_64g_contention", 64, [0xFFFF_FFFF, 13, 5, 17]),
+            // Divergent half masks
+            ("div_low16_64g", 64, [0x0000_FFFF, 100, 7, 3]),
+            ("div_high16_64g", 64, [0xFFFF_0000, 100, 7, 3]),
+            ("div_low8_64g", 64, [0x0000_00FF, 42, 19, 29]),
+            ("div_hi8_each_half_64g", 64, [0xFF00_FF00, 1, 2, 3]),
+            // Sparse active masks (incl. single lane & zero lanes)
+            ("sparse_mod4_64g", 64, [0x2222_2222, 9, 13, 23]),
+            ("sparse_alt_64g", 64, [0x5555_5555, 1, 1000, 7]),
+            ("sparse_lane0_64g", 64, [0x0000_0001, 0x1234_5678, 99, 17]),
+            ("sparse_lane31_64g", 64, [0x8000_0000, 0xDEAD_BEEF, 99, 17]),
+            ("sparse_zero_64g", 64, [0x0000_0000, 0x7FFF_FFFF, 0xFFFF_FFFF, 123]),
+            // Negative & wraparound i32 edge cases
+            ("neg_i32_max_wrap_64g", 64, [0xFFFF_FFFF, 0x7FFF_FFFF, 1, 0x0100_0001]),
+            ("neg_i32_min_wrap_64g", 64, [0xA5A5_5A5A, 0x8000_0000, 0xFFFF_FFFF, 0x8000_0001]),
+            ("neg_minus_one_64g", 64, [0xFFFF_FFFF, (-1i32) as u32, (-100_000i32) as u32, (-7i32) as u32]),
+            ("neg_mixed_sparse_64g", 64, [0x1041_0411, (-100_000i32) as u32, 0x4000_0003, (-999_999i32) as u32]),
+        ];
+
+        for &(label, groups_x, ud) in cases {
+            let expected = cpu_ref(groups_x, ud);
+            let r_orig = run_atomic_cs(&host, &orig, groups_x, ud, 48).expect("run orig");
+            let r_w16 = run_atomic_cs(&host, &red_w16, groups_x, ud, 48).expect("run red_w16");
+            let r_none = run_atomic_cs(&host, &red_none, groups_x, ud, 48).expect("run red_none");
+            assert_eq!(r_orig, expected, "{label}: orig vs CPU ref");
+            assert_eq!(r_w16, r_orig, "{label}: reduced Wave16 vs orig mismatch");
+            assert_eq!(r_none, r_orig, "{label}: reduced WaveSize=none vs orig mismatch");
+        }
+
+        if let Ok(msgs) = debug_messages(&host) {
+            let bad: Vec<_> = msgs.into_iter().filter(|(sev, _)| *sev <= 2).collect();
+            assert!(bad.is_empty(), "D3D12 Debug Layer errors/warnings: {bad:?}");
+        }
+        eprintln!(
+            "Commit 2 B580 live parity PASS: {} cases x (Wave16 + WaveSize=none) vs orig & CPU ref (up to 64 groups = 2048 threads / 128 waves), 0 bit diffs, 0 D3D12 Debug Layer errors/warnings",
+            cases.len()
+        );
+    }
 }

@@ -2647,12 +2647,19 @@ const INTEL_MESH_ALLOC_COUNTS: u32 = 262144;
 /// compute groups, (2) proven-uniform `v_readfirstlane_b32` in `wide_skip`, and (3) `own_bits`-proven
 /// `WaveActiveBitOr` loops using direct `flattenedThreadIdInGroup`.
 pub const INTEL_WAVE16_EXTENDED: u32 = 524288;
+/// Wave-reduce fire-and-forget `atomicBinOp.i32(Add)` writes whose resource handle and
+/// coordinates/offsets are formally proven wave-uniform on native Windows Intel compute shaders.
+pub const INTEL_ATOMIC_ADD_REDUCE: u32 = 1048576;
 
 pub(super) fn xe2_forms(intel: bool, wine: bool, min_wave: u32) -> u32 {
     if !cfg!(windows) || !intel || wine {
         return 0;
     }
-    let mut forms = INTEL_SIZE_UNIFORM | INTEL_BARRIER_GROUP | INTEL_LEGACY_MUL_CONST | INTEL_MESH_ALLOC_COUNTS;
+    let mut forms = INTEL_SIZE_UNIFORM
+        | INTEL_BARRIER_GROUP
+        | INTEL_LEGACY_MUL_CONST
+        | INTEL_MESH_ALLOC_COUNTS
+        | INTEL_ATOMIC_ADD_REDUCE;
     // Zero means the capability probe did not succeed.
     if (1..=16).contains(&min_wave) {
         forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP | INTEL_WAVE16_EXTENDED;
@@ -18908,7 +18915,11 @@ mod intel_form_tests {
     #[test]
     fn xe2_platform_gates() {
         use super::*;
-        let base = INTEL_SIZE_UNIFORM | INTEL_BARRIER_GROUP | INTEL_LEGACY_MUL_CONST | INTEL_MESH_ALLOC_COUNTS;
+        let base = INTEL_SIZE_UNIFORM
+            | INTEL_BARRIER_GROUP
+            | INTEL_LEGACY_MUL_CONST
+            | INTEL_MESH_ALLOC_COUNTS
+            | INTEL_ATOMIC_ADD_REDUCE;
         assert_eq!(xe2_forms(false, false, 16), 0);
         assert_eq!(xe2_forms(true, true, 16), 0);
         for min in [0, 32, 64] {

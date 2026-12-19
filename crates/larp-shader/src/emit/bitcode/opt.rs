@@ -3323,6 +3323,760 @@ impl Module {
             }
         }
     }
+
+    /// Blocks belonging to any cycle in the reachable CFG (including self-loops and
+    /// irreducible loops), found via iterative Tarjan SCC.
+    fn loop_blocks(&self, rpo: &[usize]) -> Vec<bool> {
+        let n = self.blocks.len();
+        let mut in_loop = vec![false; n];
+        let mut index = vec![u32::MAX; n];
+        let mut low = vec![0u32; n];
+        let mut on_stack = vec![false; n];
+        let mut tarjan_stack = Vec::new();
+        let mut dfs = Vec::new();
+        let mut next_index = 0u32;
+
+        for &start in rpo {
+            if index[start] != u32::MAX {
+                continue;
+            }
+            index[start] = next_index;
+            low[start] = next_index;
+            next_index += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+            dfs.push((start, 0usize));
+
+            while let Some((v, k)) = dfs.last_mut() {
+                let v = *v;
+                let succs = successors(self.blocks[v].term);
+                if *k < succs.len() {
+                    let w = succs[*k];
+                    *k += 1;
+                    if w == v {
+                        in_loop[v] = true;
+                    }
+                    if index[w] == u32::MAX {
+                        index[w] = next_index;
+                        low[w] = next_index;
+                        next_index += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        dfs.push((w, 0));
+                    } else if on_stack[w] {
+                        low[v] = low[v].min(index[w]);
+                    }
+                } else {
+                    dfs.pop();
+                    if let Some(&(parent, _)) = dfs.last() {
+                        low[parent] = low[parent].min(low[v]);
+                    }
+                    if low[v] == index[v] {
+                        let mut scc = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            scc.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        if scc.len() > 1 {
+                            for w in scc {
+                                in_loop[w] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        in_loop
+    }
+
+    /// Wave-reduce fire-and-forget `dx.op.atomicBinOp.i32(Add)` calls whose resource
+    /// handle and coordinates/offsets are formally proven wave-uniform across every active
+    /// lane of a compute shader with declared `[numthreads(tx, ty, tz)]`.
+    ///
+    /// Replaces each matching atomic with:
+    /// `sum = dx.op.waveActiveOp.i32(119, val, 0, 1)` +
+    /// `if (dx.op.waveIsFirstLane(110)) { atomicBinOp(handle, Add, ..., sum) }`.
+    pub(crate) fn reduce_uniform_atomic_adds(&mut self, threads: [u32; 3]) -> bool {
+        let Some(&atomic_fn) = self.func_ids.get("dx.op.atomicBinOp.i32") else {
+            return false;
+        };
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let is_atomic_add = |inst: &Inst| -> bool {
+            let Op::Call(f, args) = &inst.op else {
+                return false;
+            };
+            *f == atomic_fn
+                && args.len() == 7
+                && self.int_k(args[0]) == Some((32, 78))
+                && self.int_k(args[2]) == Some((32, 0))
+        };
+        if !self.blocks.iter().any(|blk| blk.body.iter().any(|&i| is_atomic_add(&self.insts[i as usize]))) {
+            return false;
+        }
+
+        // Reverse postorder from entry block 0.
+        let n_blocks = self.blocks.len();
+        let mut seen = vec![false; n_blocks];
+        let mut rpo = Vec::with_capacity(n_blocks);
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    rpo.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        rpo.reverse();
+
+        // Count instruction uses across all reachable blocks (phis, body, terminators).
+        let mut use_count = vec![0u32; self.insts.len()];
+        let mut has_unused_add = false;
+        for &b in &rpo {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        use_count[u as usize] = use_count[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                use_count[u as usize] = use_count[u as usize].saturating_add(1);
+            }
+        }
+        for &b in &rpo {
+            for &i in &self.blocks[b].body {
+                if use_count[i as usize] == 0 && is_atomic_add(&self.insts[i as usize]) {
+                    has_unused_add = true;
+                    break;
+                }
+            }
+            if has_unused_add {
+                break;
+            }
+        }
+        if !has_unused_add {
+            return false;
+        }
+
+        let in_loop = self.loop_blocks(&rpo);
+        let ff = self.fixed_funcs();
+        let mut infos = vec![UniformInfo::BOT; self.insts.len()];
+
+        let val_info = |this: &Self, infos: &[UniformInfo], v: V| -> UniformInfo {
+            match v {
+                V::Inst(i) => infos[i as usize],
+                V::Const(c) => match &this.consts[c as usize] {
+                    (ty, Const::Int(x)) => {
+                        if this.types[ty.0 as usize] == TypeDef::Int(32) {
+                            UniformInfo::from_const_i32(*x as u32)
+                        } else {
+                            UniformInfo::UNIFORM
+                        }
+                    }
+                    (_, Const::Float(_)) => UniformInfo::UNIFORM,
+                    (_, Const::Aggregate(fields)) => {
+                        if fields
+                            .iter()
+                            .all(|&f| !matches!(this.consts[f as usize].1, Const::Undef))
+                        {
+                            UniformInfo::UNIFORM
+                        } else {
+                            UniformInfo::BOT
+                        }
+                    }
+                    (_, Const::Undef) => UniformInfo::BOT,
+                },
+                V::Global(_) | V::Func(_) => UniformInfo::UNIFORM,
+            }
+        };
+
+        // Single RPO pass computes exact fixed point since every Op::Phi is conservatively BOT.
+        for &b in &rpo {
+            for &i in &self.blocks[b].body {
+                let inst = &self.insts[i as usize];
+                let is_i32 = self.types[inst.ty.0 as usize] == TypeDef::Int(32);
+                let info = match &inst.op {
+                    Op::Bin(op, a, b_val) => {
+                        let ia = val_info(self, &infos, *a);
+                        let ib = val_info(self, &infos, *b_val);
+                        if !is_i32 {
+                            if ia.is_uniform() && ib.is_uniform() {
+                                UniformInfo::UNIFORM
+                            } else {
+                                UniformInfo::BOT
+                            }
+                        } else {
+                            match op {
+                                Bin::Add => {
+                                    let z = ia.z.min(ib.z);
+                                    let max = ia.max.checked_add(ib.max).unwrap_or(u32::MAX);
+                                    let u_both = ia.u.min(ib.u);
+                                    let k_need = 32 - u_both;
+                                    let u_cf = if ia.z >= k_need || ib.z >= k_need {
+                                        u_both
+                                    } else {
+                                        0
+                                    };
+                                    let u = u_cf.max(max.leading_zeros() as u8);
+                                    UniformInfo { u, z: if max == 0 { 32 } else { z }, max }
+                                }
+                                Bin::Sub => {
+                                    if ia.is_uniform() && ib.is_uniform() {
+                                        UniformInfo { u: 32, z: ia.z.min(ib.z), max: u32::MAX }
+                                    } else {
+                                        UniformInfo::BOT
+                                    }
+                                }
+                                Bin::Mul => {
+                                    let z = ia.z.saturating_add(ib.z).min(32);
+                                    let max = ia.max.checked_mul(ib.max).unwrap_or(u32::MAX);
+                                    let u = if ia.is_uniform() && ib.is_uniform() {
+                                        32
+                                    } else {
+                                        max.leading_zeros() as u8
+                                    };
+                                    UniformInfo { u, z: if max == 0 { 32 } else { z }, max }
+                                }
+                                Bin::Shl => {
+                                    if let Some((32, k)) = self.int_k(*b_val)
+                                        && k < 32
+                                    {
+                                        let k = k as u32;
+                                        let u = if ia.is_uniform() {
+                                            32
+                                        } else {
+                                            ia.u.saturating_sub(k as u8)
+                                        };
+                                        let z = ia.z.saturating_add(k as u8).min(32);
+                                        let max = if k == 0 {
+                                            ia.max
+                                        } else if ia.max.leading_zeros() >= k {
+                                            ia.max << k
+                                        } else {
+                                            u32::MAX
+                                        };
+                                        UniformInfo {
+                                            u: u.max(max.leading_zeros() as u8),
+                                            z: if max == 0 { 32 } else { z },
+                                            max,
+                                        }
+                                    } else if ia.is_uniform() && ib.is_uniform() {
+                                        UniformInfo::UNIFORM
+                                    } else {
+                                        UniformInfo::BOT
+                                    }
+                                }
+                                Bin::LShr => {
+                                    if let Some((32, k)) = self.int_k(*b_val)
+                                        && k < 32
+                                    {
+                                        let k = k as u32;
+                                        let max = ia.max >> k;
+                                        let u = ia
+                                            .u
+                                            .saturating_add(k as u8)
+                                            .min(32)
+                                            .max(max.leading_zeros() as u8);
+                                        let z = if max == 0 {
+                                            32
+                                        } else {
+                                            ia.z.saturating_sub(k as u8)
+                                        };
+                                        UniformInfo { u, z, max }
+                                    } else if ia.is_uniform() && ib.is_uniform() {
+                                        UniformInfo::UNIFORM
+                                    } else {
+                                        UniformInfo::BOT
+                                    }
+                                }
+                                Bin::AShr => {
+                                    if let Some((32, k)) = self.int_k(*b_val)
+                                        && k < 32
+                                    {
+                                        let k = k as u32;
+                                        let u = if ia.u >= 1 {
+                                            ia.u.saturating_add(k as u8).min(32)
+                                        } else {
+                                            0
+                                        };
+                                        let max = if ia.max < 0x8000_0000 {
+                                            ia.max >> k
+                                        } else {
+                                            u32::MAX
+                                        };
+                                        let z = if ia.z == 32 {
+                                            32
+                                        } else {
+                                            ia.z.saturating_sub(k as u8)
+                                        };
+                                        UniformInfo { u: u.max(max.leading_zeros() as u8), z, max }
+                                    } else if ia.is_uniform() && ib.is_uniform() {
+                                        UniformInfo::UNIFORM
+                                    } else {
+                                        UniformInfo::BOT
+                                    }
+                                }
+                                Bin::And => {
+                                    let z = ia.z.max(ib.z);
+                                    let max = ia.max.min(ib.max);
+                                    let mut u = ia.u.min(ib.u).max(max.leading_zeros() as u8);
+                                    if let Some((32, m)) = self.int_k(*b_val)
+                                        && (m as u32).trailing_zeros() >= u32::from(32 - ia.u)
+                                    {
+                                        u = 32;
+                                    }
+                                    if let Some((32, m)) = self.int_k(*a)
+                                        && (m as u32).trailing_zeros() >= u32::from(32 - ib.u)
+                                    {
+                                        u = 32;
+                                    }
+                                    UniformInfo { u, z: if max == 0 { 32 } else { z }, max }
+                                }
+                                Bin::Or | Bin::Xor => {
+                                    let z = ia.z.min(ib.z);
+                                    let or_max = ia.max | ib.max;
+                                    let max = if or_max == 0 {
+                                        0
+                                    } else {
+                                        u32::MAX >> or_max.leading_zeros()
+                                    };
+                                    let u = ia.u.min(ib.u).max(max.leading_zeros() as u8);
+                                    UniformInfo { u, z: if max == 0 { 32 } else { z }, max }
+                                }
+                                Bin::UDiv => {
+                                    if let Some((32, k)) = self.int_k(*b_val)
+                                        && k > 0
+                                    {
+                                        let k = k as u32;
+                                        if k.is_power_of_two() {
+                                            let sh = k.trailing_zeros() as u8;
+                                            let max = ia.max >> sh;
+                                            UniformInfo {
+                                                u: ia
+                                                    .u
+                                                    .saturating_add(sh)
+                                                    .min(32)
+                                                    .max(max.leading_zeros() as u8),
+                                                z: if max == 0 {
+                                                    32
+                                                } else {
+                                                    ia.z.saturating_sub(sh)
+                                                },
+                                                max,
+                                            }
+                                        } else {
+                                            let max = ia.max / k;
+                                            let u = if ia.is_uniform() {
+                                                32
+                                            } else {
+                                                max.leading_zeros() as u8
+                                            };
+                                            UniformInfo { u, z: if max == 0 { 32 } else { 0 }, max }
+                                        }
+                                    } else if ia.is_uniform() && ib.is_uniform() {
+                                        UniformInfo::UNIFORM
+                                    } else {
+                                        UniformInfo::BOT
+                                    }
+                                }
+                                Bin::URem => {
+                                    if let Some((32, k)) = self.int_k(*b_val)
+                                        && k > 0
+                                    {
+                                        let k = k as u32;
+                                        let max = ia.max.min(k - 1);
+                                        if ia.is_uniform() {
+                                            UniformInfo {
+                                                u: 32,
+                                                z: if max == 0 { 32 } else { 0 },
+                                                max,
+                                            }
+                                        } else {
+                                            UniformInfo::from_bounded(max)
+                                        }
+                                    } else if ia.is_uniform() && ib.is_uniform() {
+                                        UniformInfo::UNIFORM
+                                    } else {
+                                        UniformInfo::BOT
+                                    }
+                                }
+                                Bin::SDiv => {
+                                    if ia.is_uniform() && ib.is_uniform() {
+                                        UniformInfo::UNIFORM
+                                    } else {
+                                        UniformInfo::BOT
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::Cast(cast, v) => {
+                        let iv = val_info(self, &infos, *v);
+                        if iv.is_uniform() {
+                            UniformInfo::UNIFORM
+                        } else if *cast == Cast::ZExt
+                            && is_i32
+                            && let TypeDef::Int(bits) = self.types[self.type_of(*v).0 as usize]
+                            && bits < 32
+                        {
+                            UniformInfo::from_bounded((1u32 << bits) - 1)
+                        } else {
+                            UniformInfo::BOT
+                        }
+                    }
+                    Op::Cmp(_, a, b_val) => {
+                        if val_info(self, &infos, *a).is_uniform()
+                            && val_info(self, &infos, *b_val).is_uniform()
+                        {
+                            UniformInfo::UNIFORM
+                        } else {
+                            UniformInfo::BOT
+                        }
+                    }
+                    Op::Select(c, t, f_val) => {
+                        let ic = val_info(self, &infos, *c);
+                        if !ic.is_uniform() {
+                            UniformInfo::BOT
+                        } else {
+                            let it = val_info(self, &infos, *t);
+                            let if_ = val_info(self, &infos, *f_val);
+                            if is_i32 {
+                                let max = it.max.max(if_.max);
+                                UniformInfo {
+                                    u: it.u.min(if_.u).max(max.leading_zeros() as u8),
+                                    z: if max == 0 { 32 } else { it.z.min(if_.z) },
+                                    max,
+                                }
+                            } else if it.is_uniform() && if_.is_uniform() {
+                                UniformInfo::UNIFORM
+                            } else {
+                                UniformInfo::BOT
+                            }
+                        }
+                    }
+                    Op::Extract(agg, _) => {
+                        if val_info(self, &infos, *agg).is_uniform() {
+                            UniformInfo::UNIFORM
+                        } else {
+                            UniformInfo::BOT
+                        }
+                    }
+                    Op::Gep(_, base, indices) => {
+                        if let V::Global(g) = *base
+                            && self.globals[g as usize].init.is_some()
+                            && indices.iter().all(|&idx| val_info(self, &infos, idx).is_uniform())
+                        {
+                            UniformInfo::UNIFORM
+                        } else {
+                            UniformInfo::BOT
+                        }
+                    }
+                    Op::Load(p) => {
+                        let const_global = match *p {
+                            V::Global(g) => self.globals[g as usize].init.is_some(),
+                            V::Inst(g) => matches!(
+                                self.insts[g as usize].op,
+                                Op::Gep(_, V::Global(id), _) if self.globals[id as usize].init.is_some()
+                            ),
+                            _ => false,
+                        };
+                        if const_global && val_info(self, &infos, *p).is_uniform() {
+                            UniformInfo::UNIFORM
+                        } else {
+                            UniformInfo::BOT
+                        }
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        match name {
+                            "dx.op.groupId.i32" | "dx.op.waveGetLaneCount" => UniformInfo::UNIFORM,
+                            "dx.op.threadIdInGroup.i32" => {
+                                match args.get(1).and_then(|&c| self.int_k(c)) {
+                                    Some((32, c @ 0..=2)) => UniformInfo::from_bounded(
+                                        threads[c as usize].saturating_sub(1),
+                                    ),
+                                    _ => UniformInfo::BOT,
+                                }
+                            }
+                            "dx.op.flattenedThreadIdInGroup.i32" => {
+                                let total = threads[0]
+                                    .saturating_mul(threads[1])
+                                    .saturating_mul(threads[2]);
+                                UniformInfo::from_bounded(total.saturating_sub(1))
+                            }
+                            "dx.op.threadId.i32" => {
+                                match args.get(1).and_then(|&c| self.int_k(c)) {
+                                    Some((32, c @ 0..=2))
+                                        if threads[c as usize].is_power_of_two() =>
+                                    {
+                                        let k = threads[c as usize].trailing_zeros() as u8;
+                                        UniformInfo { u: 32 - k, z: 0, max: u32::MAX }
+                                    }
+                                    _ => UniformInfo::BOT,
+                                }
+                            }
+                            "dx.op.createHandleFromBinding"
+                            | "dx.op.createHandleFromHeap"
+                            | "dx.op.annotateHandle" => {
+                                if args[1..].iter().all(|&a| val_info(self, &infos, a).is_uniform())
+                                {
+                                    UniformInfo::UNIFORM
+                                } else {
+                                    UniformInfo::BOT
+                                }
+                            }
+                            "dx.op.getDimensions" => {
+                                if args.len() >= 3
+                                    && val_info(self, &infos, args[1]).is_uniform()
+                                    && (self.is_undef(args[2])
+                                        || val_info(self, &infos, args[2]).is_uniform())
+                                {
+                                    UniformInfo::UNIFORM
+                                } else {
+                                    UniformInfo::BOT
+                                }
+                            }
+                            _ if name.starts_with("dx.op.cbufferLoadLegacy.") => {
+                                if args.len() >= 3
+                                    && val_info(self, &infos, args[1]).is_uniform()
+                                    && val_info(self, &infos, args[2]).is_uniform()
+                                {
+                                    UniformInfo::UNIFORM
+                                } else {
+                                    UniformInfo::BOT
+                                }
+                            }
+                            _ if name.starts_with("dx.op.rawBufferLoad.") => {
+                                if self.fixed_read(i, false, &ff)
+                                    && args.len() >= 4
+                                    && val_info(self, &infos, args[1]).is_uniform()
+                                    && val_info(self, &infos, args[2]).is_uniform()
+                                    && (self.is_undef(args[3])
+                                        || val_info(self, &infos, args[3]).is_uniform())
+                                {
+                                    UniformInfo::UNIFORM
+                                } else {
+                                    UniformInfo::BOT
+                                }
+                            }
+                            _ if self.match_umin_args(*f, args).is_some() => {
+                                let ia = val_info(self, &infos, args[1]);
+                                let ib = val_info(self, &infos, args[2]);
+                                let max = ia.max.min(ib.max);
+                                if ia.is_uniform() && ib.is_uniform() {
+                                    UniformInfo {
+                                        u: 32,
+                                        z: if max == 0 { 32 } else { ia.z.min(ib.z) },
+                                        max,
+                                    }
+                                } else {
+                                    UniformInfo::from_bounded(max)
+                                }
+                            }
+                            _ if name.starts_with("dx.op.binary.")
+                                || name.starts_with("dx.op.unary.")
+                                || name.starts_with("dx.op.tertiary.")
+                                || name.starts_with("dx.op.unaryBits.")
+                                || name.starts_with("dx.op.isSpecialFloat.") =>
+                            {
+                                if args[1..].iter().all(|&a| val_info(self, &infos, a).is_uniform())
+                                {
+                                    UniformInfo::UNIFORM
+                                } else {
+                                    UniformInfo::BOT
+                                }
+                            }
+                            _ if !in_loop[b]
+                                && (name.starts_with("dx.op.waveReadLaneFirst.")
+                                    || name.starts_with("dx.op.waveActiveOp.")
+                                    || name.starts_with("dx.op.waveActiveBit.")
+                                    || name == "dx.op.waveAllTrue"
+                                    || name == "dx.op.waveAnyTrue"
+                                    || name == "dx.op.waveActiveBallot"
+                                    || name.starts_with("dx.op.waveActiveAllEqual.")) =>
+                            {
+                                UniformInfo::UNIFORM
+                            }
+                            _ => UniformInfo::BOT,
+                        }
+                    }
+                    Op::Phi(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                        UniformInfo::BOT
+                    }
+                };
+                infos[i as usize] = info;
+            }
+        }
+
+        // Collect every qualifying fire-and-forget uniform atomicBinOp.i32(Add).
+        let mut is_cand = vec![false; self.insts.len()];
+        let mut blocks_to_split = Vec::new();
+        for &b in &rpo {
+            let mut hit = false;
+            for &i in &self.blocks[b].body {
+                if use_count[i as usize] != 0 {
+                    continue;
+                }
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if *f != atomic_fn
+                    || args.len() != 7
+                    || self.int_k(args[0]) != Some((32, 78))
+                    || self.int_k(args[2]) != Some((32, 0))
+                {
+                    continue;
+                }
+                if val_info(self, &infos, args[1]).is_uniform()
+                    && val_info(self, &infos, args[3]).is_uniform()
+                    && (self.is_undef(args[4]) || val_info(self, &infos, args[4]).is_uniform())
+                    && (self.is_undef(args[5]) || val_info(self, &infos, args[5]).is_uniform())
+                    && !self.is_undef(args[6])
+                    && self.types[self.type_of(args[6]).0 as usize] == TypeDef::Int(32)
+                {
+                    is_cand[i as usize] = true;
+                    hit = true;
+                }
+            }
+            if hit {
+                blocks_to_split.push(b);
+            }
+        }
+        if blocks_to_split.is_empty() {
+            return false;
+        }
+
+        // Lazily declare waveActiveOp.i32 and waveIsFirstLane only when at least one site matches.
+        let i1t = self.int(1);
+        let i8t = self.int(8);
+        let i32t = self.int(32);
+        let decl_dx = |m: &mut Self, name: &str, ret: Ty, params: &[Ty]| -> u32 {
+            let mut all = Vec::with_capacity(1 + params.len());
+            all.push(i32t);
+            all.extend_from_slice(params);
+            let fty = m.func_ty(ret, all);
+            m.ptr(fty);
+            let V::Func(f) = m.function(&format!("dx.op.{name}"), fty, Some(Attr::NoUnwind), false) else {
+                unreachable!()
+            };
+            f
+        };
+        let wave_op_fn = decl_dx(self, "waveActiveOp.i32", i32t, &[i32t, i8t, i8t]);
+        let first_fn = decl_dx(self, "waveIsFirstLane", i1t, &[]);
+        let k119 = self.i32(119);
+        let k0_i8 = self.i8(0);
+        let k1_i8 = self.i8(1);
+        let k110 = self.i32(110);
+
+        let orig_blocks = self.blocks.len();
+        let mut end_block: Vec<usize> = (0..orig_blocks).collect();
+
+        for b in blocks_to_split {
+            let orig_body = std::mem::take(&mut self.blocks[b].body);
+            let orig_term = self.blocks[b].term.take();
+            let mut cur_blk = b;
+            let mut cur_body = Vec::new();
+
+            for id in orig_body {
+                if !is_cand[id as usize] {
+                    cur_body.push(id);
+                    continue;
+                }
+                let val = match &self.insts[id as usize].op {
+                    Op::Call(_, args) => args[6],
+                    _ => unreachable!(),
+                };
+                let sum_id = self.insts.len() as u32;
+                self.insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Call(wave_op_fn, vec![k119, val, k0_i8, k1_i8]),
+                });
+                let first_id = self.insts.len() as u32;
+                self.insts.push(Inst {
+                    ty: i1t,
+                    op: Op::Call(first_fn, vec![k110]),
+                });
+                cur_body.push(sum_id);
+                cur_body.push(first_id);
+
+                let do_blk = self.new_block();
+                let cont_blk = self.new_block();
+                self.blocks[cur_blk].body = std::mem::take(&mut cur_body);
+                self.blocks[cur_blk].term = Some(Term::CondBr(V::Inst(first_id), do_blk, cont_blk));
+
+                if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
+                    args[6] = V::Inst(sum_id);
+                }
+                self.blocks[do_blk].body = vec![id];
+                self.blocks[do_blk].term = Some(Term::Br(cont_blk));
+                cur_blk = cont_blk;
+            }
+            self.blocks[cur_blk].body = cur_body;
+            self.blocks[cur_blk].term = orig_term;
+            end_block[b] = cur_blk;
+        }
+
+        // Rewrite incoming predecessor blocks on every phi whose predecessor was split.
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                if let Op::Phi(ref mut incoming) = self.insts[p as usize].op {
+                    for (_, pred_blk) in incoming.iter_mut() {
+                        if *pred_blk < end_block.len() {
+                            *pred_blk = end_block[*pred_blk];
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Bitwise/range uniformity abstract value for [`Module::reduce_uniform_atomic_adds`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UniformInfo {
+    /// Count of top bits (`32-u..32`) proven wave-uniform (`32` = entire value is uniform).
+    u: u8,
+    /// Count of low bits (`0..z`) proven identically zero across all lanes (`i32` only).
+    z: u8,
+    /// Unsigned upper bound (`v <= max`) for `i32` (`u32::MAX` if unknown or non-`i32`).
+    max: u32,
+}
+
+impl UniformInfo {
+    const BOT: Self = Self { u: 0, z: 0, max: u32::MAX };
+    const UNIFORM: Self = Self { u: 32, z: 0, max: u32::MAX };
+
+    fn from_const_i32(k: u32) -> Self {
+        Self { u: 32, z: k.trailing_zeros() as u8, max: k }
+    }
+
+    fn from_bounded(max: u32) -> Self {
+        if max == 0 {
+            Self::from_const_i32(0)
+        } else {
+            Self { u: max.leading_zeros() as u8, z: 0, max }
+        }
+    }
+
+    fn is_uniform(self) -> bool {
+        self.u == 32
+    }
 }
 
 #[cfg(test)]
@@ -5641,5 +6395,354 @@ mod tests {
         let b1 = k_only.m.write();
         k_only.m.optimise(RAW_FUSE);
         assert_eq!(k_only.m.write(), b1, "RAW_FUSE must be idempotent");
+    }
+
+    #[test]
+    fn reduce_uniform_atomic_adds_unit() {
+        // Helper: build a module with groupId, threadIdInGroup, cbufferLoadLegacy,
+        // host-table SLOT_TABLES rawBufferLoad, createHandleFromHeap, annotateHandle,
+        // and atomicBinOp.i32.
+        struct AtomicKit {
+            m: Module,
+            i1t: Ty,
+            i8t: Ty,
+            i32t: Ty,
+            f32t: Ty,
+            handle_ty: Ty,
+            f_gid: V,
+            f_tid: V,
+            f_bind: V,
+            f_heap: V,
+            f_ann: V,
+            f_cbuf: V,
+            f_raw: V,
+            f_atom: V,
+            f_rfl: V,
+            f_sink: V,
+            b0: usize,
+            uav_uniform: V,
+            title_srv: V,
+            cbuf_handle: V,
+        }
+
+        fn make_kit() -> AtomicKit {
+            let mut m = Module::default();
+            let void = m.void();
+            let i1t = m.int(1);
+            let i8t = m.int(8);
+            let i32t = m.int(32);
+            let f32t = m.float();
+            let i8p = m.ptr(i8t);
+            let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+            let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let cbuf_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
+            let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+
+            let main_ty = m.func_ty(void, vec![]);
+            m.ptr(main_ty);
+            m.function("main", main_ty, None, true);
+            let b0 = m.new_block();
+
+            let mut decl = |name: &str, ret: Ty, params: Vec<Ty>, attr: Attr| -> V {
+                let fty = m.func_ty(ret, params);
+                m.ptr(fty);
+                m.function(name, fty, Some(attr), false)
+            };
+            let f_gid = decl("dx.op.groupId.i32", i32t, vec![i32t, i32t], Attr::ReadNone);
+            let f_tid = decl("dx.op.threadIdInGroup.i32", i32t, vec![i32t, i32t], Attr::ReadNone);
+            let f_bind = decl(
+                "dx.op.createHandleFromBinding",
+                handle_ty,
+                vec![i32t, bind_ty, i32t, i1t],
+                Attr::ReadNone,
+            );
+            let f_heap = decl(
+                "dx.op.createHandleFromHeap",
+                handle_ty,
+                vec![i32t, i32t, i1t, i1t],
+                Attr::ReadNone,
+            );
+            let f_ann = decl(
+                "dx.op.annotateHandle",
+                handle_ty,
+                vec![i32t, handle_ty, props_ty],
+                Attr::ReadNone,
+            );
+            let f_cbuf = decl(
+                "dx.op.cbufferLoadLegacy.i32",
+                cbuf_ret,
+                vec![i32t, handle_ty, i32t],
+                Attr::ReadOnly,
+            );
+            let f_raw = decl(
+                "dx.op.rawBufferLoad.f32",
+                res_ret,
+                vec![i32t, handle_ty, i32t, i32t, i8t, i32t],
+                Attr::ReadOnly,
+            );
+            let f_atom = decl(
+                "dx.op.atomicBinOp.i32",
+                i32t,
+                vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t],
+                Attr::NoUnwind,
+            );
+            let f_rfl = decl(
+                "dx.op.waveReadLaneFirst.i32",
+                i32t,
+                vec![i32t, i32t],
+                Attr::NoUnwind,
+            );
+            let f_sink = decl("dx.op.rawBufferStore.i32", void, vec![i32t], Attr::NoUnwind);
+
+            let (k217, k216, k218) = (m.i32(217), m.i32(216), m.i32(218));
+            let (k0, k_false) = (m.i32(0), m.bool(false));
+
+            // User-data CBV handle (b0, space0)
+            let k2_i8 = m.i8(2);
+            let k0_i8 = m.i8(0);
+            let k13 = m.i32(13);
+            let k32 = m.i32(32);
+            let k11 = m.i32(11);
+            let k4107 = m.i32(4107);
+            let cb_bind = m.aggregate(bind_ty, &[k0, k0, k0, k2_i8]);
+            let cb_raw = m.call(b0, f_bind, vec![k217, cb_bind, k0, k_false]);
+            let cb_props = m.aggregate(props_ty, &[k13, k32]);
+            let cbuf_handle = m.call(b0, f_ann, vec![k216, cb_raw, cb_props]);
+
+            // Host SLOT_TABLES SRV handle (t252, space1, class 0) -> heap UAV handle
+            let t_slot = m.i32(u32::from(SLOT_TABLES));
+            let t_space = m.i32(ROOT_CBV_SPACE);
+            let t_bind = m.aggregate(bind_ty, &[t_slot, t_slot, t_space, k0_i8]);
+            let t_raw = m.call(b0, f_bind, vec![k217, t_bind, t_slot, k_false]);
+            let srv_props = m.aggregate(props_ty, &[k11, k0]);
+            let host_tbl = m.call(b0, f_ann, vec![k216, t_raw, srv_props]);
+
+            // Title SRV handle (t0, space0, class 0) — NOT an immutable host table!
+            let u_bind = m.aggregate(bind_ty, &[k0, k0, k0, k0_i8]);
+            let u_raw = m.call(b0, f_bind, vec![k217, u_bind, k0, k_false]);
+            let title_srv = m.call(b0, f_ann, vec![k216, u_raw, srv_props]);
+
+            // Uniform heap UAV derived from host SLOT_TABLES rawBufferLoad
+            let u_undef = m.undef(i32t);
+            let k139 = m.i32(139);
+            let k1_i8 = m.i8(1);
+            let k4 = m.i32(4);
+            let slot_res = m.call(b0, f_raw, vec![k139, host_tbl, k0, u_undef, k1_i8, k4]);
+            let slot_f = m.extract(b0, slot_res, 0);
+            let slot_i = m.cast(b0, Cast::Bitcast, slot_f, i32t);
+            let uav_h = m.call(b0, f_heap, vec![k218, slot_i, k_false, k_false]);
+            let uav_props = m.aggregate(props_ty, &[k4107, k0]);
+            let uav_uniform = m.call(b0, f_ann, vec![k216, uav_h, uav_props]);
+
+            AtomicKit {
+                m,
+                i1t,
+                i8t,
+                i32t,
+                f32t,
+                handle_ty,
+                f_gid,
+                f_tid,
+                f_bind,
+                f_heap,
+                f_ann,
+                f_cbuf,
+                f_raw,
+                f_atom,
+                f_rfl,
+                f_sink,
+                b0,
+                uav_uniform,
+                title_srv,
+                cbuf_handle,
+            }
+        }
+
+        let count_calls = |m: &Module, name: &str| -> usize {
+            let Some(&fid) = m.func_ids.get(name) else { return 0 };
+            m.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if f == fid))
+                .count()
+        };
+
+        // 1. Positive: cb6adcc6da2613ff provenance `((gid + cbuf) << 5 + tid) >> 7 * 4` on [32,1,1]
+        //    reduces the uniform atomic while leaving a lane-varying atomic untouched.
+        {
+            let mut k = make_kit();
+            let (k94, k95, k59, k78, k0, k1, k4, k5, k7) = (
+                k.m.i32(94), k.m.i32(95), k.m.i32(59), k.m.i32(78),
+                k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(5), k.m.i32(7),
+            );
+            let undef = k.m.undef(k.i32t);
+            let gid = k.m.call(k.b0, k.f_gid, vec![k94, k0]);
+            let tid = k.m.call(k.b0, k.f_tid, vec![k95, k0]);
+            let cb = k.m.call(k.b0, k.f_cbuf, vec![k59, k.cbuf_handle, k1]);
+            let cb_z = k.m.extract(k.b0, cb, 2);
+            let g_off = k.m.bin(k.b0, Bin::Add, gid, cb_z);
+            let g_shl = k.m.bin(k.b0, Bin::Shl, g_off, k5);
+            let global_id = k.m.bin(k.b0, Bin::Add, g_shl, tid);
+            let bucket = k.m.bin(k.b0, Bin::LShr, global_id, k7);
+            let uniform_addr = k.m.bin(k.b0, Bin::Mul, bucket, k4);
+            let k2 = k.m.i32(2);
+            let varying_addr = k.m.bin(k.b0, Bin::Shl, tid, k2);
+            // Site 1 (uniform): reduced.
+            k.m.call(k.b0, k.f_atom, vec![k78, k.uav_uniform, k0, uniform_addr, undef, undef, tid]);
+            // Site 2 (varying): untouched.
+            k.m.call(k.b0, k.f_atom, vec![k78, k.uav_uniform, k0, varying_addr, undef, undef, k1]);
+            k.m.terminate(k.b0, Term::Ret);
+
+            assert!(k.m.reduce_uniform_atomic_adds([32, 1, 1]));
+            assert_eq!(count_calls(&k.m, "dx.op.waveActiveOp.i32"), 1);
+            assert_eq!(count_calls(&k.m, "dx.op.waveIsFirstLane"), 1);
+            assert_eq!(count_calls(&k.m, "dx.op.atomicBinOp.i32"), 2);
+            assert!(k.m.usage().wave_ops);
+            k.m.write();
+        }
+
+        // 2. Positive: multiple uniform atomics in the same block + successor Phi + self-loop Phi fixup.
+        {
+            let mut k = make_kit();
+            let (k94, k95, k78, k0, k1, k4) = (
+                k.m.i32(94), k.m.i32(95), k.m.i32(78), k.m.i32(0), k.m.i32(1), k.m.i32(4),
+            );
+            let undef = k.m.undef(k.i32t);
+            let gid = k.m.call(k.b0, k.f_gid, vec![k94, k0]);
+            let tid = k.m.call(k.b0, k.f_tid, vec![k95, k0]);
+            let loop_b = k.m.new_block();
+            let exit_b = k.m.new_block();
+            k.m.terminate(k.b0, Term::Br(loop_b));
+
+            let p_loop = k.m.phi(loop_b, k.i32t);
+            k.m.call(loop_b, k.f_atom, vec![k78, k.uav_uniform, k0, gid, undef, undef, tid]);
+            k.m.call(loop_b, k.f_atom, vec![k78, k.uav_uniform, k0, k4, undef, undef, k1]);
+            let next_i = k.m.bin(loop_b, Bin::Add, p_loop, k1);
+            let cond = k.m.cmp(loop_b, pred::IULT, next_i, k4);
+            k.m.terminate(loop_b, Term::CondBr(cond, loop_b, exit_b));
+            k.m.set_phi(p_loop, vec![(k0, k.b0), (next_i, loop_b)]);
+
+            let p_exit = k.m.phi(exit_b, k.i32t);
+            k.m.set_phi(p_exit, vec![(next_i, loop_b)]);
+            k.m.call(exit_b, k.f_sink, vec![p_exit]);
+            k.m.terminate(exit_b, Term::Ret);
+
+            assert!(k.m.reduce_uniform_atomic_adds([32, 1, 1]));
+            assert_eq!(count_calls(&k.m, "dx.op.waveActiveOp.i32"), 2);
+            assert_eq!(count_calls(&k.m, "dx.op.waveIsFirstLane"), 2);
+            // Both p_loop (self-loop backedge) and p_exit must now name the tail continuation block,
+            // NOT `loop_b`!
+            let V::Inst(p_loop_id) = p_loop else { unreachable!() };
+            let V::Inst(p_exit_id) = p_exit else { unreachable!() };
+            let Op::Phi(ref loop_inc) = k.m.insts[p_loop_id as usize].op else { unreachable!() };
+            let Op::Phi(ref exit_inc) = k.m.insts[p_exit_id as usize].op else { unreachable!() };
+            assert_eq!(loop_inc[0].1, k.b0);
+            assert_ne!(loop_inc[1].1, loop_b);
+            assert_eq!(exit_inc[0].1, loop_inc[1].1);
+            k.m.write();
+        }
+
+        // 3. Negative: return value used -> MUST NOT reduce.
+        {
+            let mut k = make_kit();
+            let (k78, k0, k1) = (k.m.i32(78), k.m.i32(0), k.m.i32(1));
+            let undef = k.m.undef(k.i32t);
+            let old = k.m.call(k.b0, k.f_atom, vec![k78, k.uav_uniform, k0, k0, undef, undef, k1]);
+            k.m.call(k.b0, k.f_sink, vec![old]);
+            k.m.terminate(k.b0, Term::Ret);
+            assert!(!k.m.reduce_uniform_atomic_adds([32, 1, 1]));
+        }
+
+        // 4. Negative: non-Add atomic opcodes (And=1, Or=2, Xor=3, IMin=4, IMax=5, UMin=6, UMax=7, Xchg=8) -> MUST NOT reduce.
+        for op_code in 1..=8u32 {
+            let mut k = make_kit();
+            let (k78, kop, k0, k1) = (k.m.i32(78), k.m.i32(op_code), k.m.i32(0), k.m.i32(1));
+            let undef = k.m.undef(k.i32t);
+            k.m.call(k.b0, k.f_atom, vec![k78, k.uav_uniform, kop, k0, undef, undef, k1]);
+            k.m.terminate(k.b0, Term::Ret);
+            assert!(!k.m.reduce_uniform_atomic_adds([32, 1, 1]), "op {op_code} must not reduce");
+        }
+
+        // 5. Negative: carry-risk / insufficient shift on `add(shl(gid, 5), tid)`:
+        //    - on [32,1,1] shifted right by only 4 (bit 4 of tid survives!) -> MUST NOT reduce.
+        //    - on [64,1,1] shifted right by 5 (`tid` in 0..63 carries into bit 5!) -> MUST NOT reduce.
+        for (threads, shift) in [([32, 1, 1], 4u32), ([64, 1, 1], 5u32)] {
+            let mut k = make_kit();
+            let (k94, k95, k78, k0, k1, k5, ksh) = (
+                k.m.i32(94), k.m.i32(95), k.m.i32(78), k.m.i32(0), k.m.i32(1), k.m.i32(5), k.m.i32(shift),
+            );
+            let undef = k.m.undef(k.i32t);
+            let gid = k.m.call(k.b0, k.f_gid, vec![k94, k0]);
+            let tid = k.m.call(k.b0, k.f_tid, vec![k95, k0]);
+            let g_shl = k.m.bin(k.b0, Bin::Shl, gid, k5);
+            let sum = k.m.bin(k.b0, Bin::Add, g_shl, tid);
+            let addr = k.m.bin(k.b0, Bin::LShr, sum, ksh);
+            k.m.call(k.b0, k.f_atom, vec![k78, k.uav_uniform, k0, addr, undef, undef, k1]);
+            k.m.terminate(k.b0, Term::Ret);
+            assert!(!k.m.reduce_uniform_atomic_adds(threads), "threads={threads:?} shift={shift} must not reduce");
+        }
+
+        // 6. Positive vs Negative for `waveReadLaneFirst`: outside loop reduces; inside loop MUST NOT reduce.
+        {
+            let mut k = make_kit();
+            let (k95, k118, k78, k0, k1) = (k.m.i32(95), k.m.i32(118), k.m.i32(78), k.m.i32(0), k.m.i32(1));
+            let undef = k.m.undef(k.i32t);
+            let tid = k.m.call(k.b0, k.f_tid, vec![k95, k0]);
+            let rfl = k.m.call(k.b0, k.f_rfl, vec![k118, tid]);
+            k.m.call(k.b0, k.f_atom, vec![k78, k.uav_uniform, k0, rfl, undef, undef, k1]);
+            k.m.terminate(k.b0, Term::Ret);
+            assert!(k.m.reduce_uniform_atomic_adds([32, 1, 1]));
+        }
+        {
+            let mut k = make_kit();
+            let (k95, k118, k78, k0, k1) = (k.m.i32(95), k.m.i32(118), k.m.i32(78), k.m.i32(0), k.m.i32(1));
+            let undef = k.m.undef(k.i32t);
+            let tid = k.m.call(k.b0, k.f_tid, vec![k95, k0]);
+            let lp = k.m.new_block();
+            let ex = k.m.new_block();
+            k.m.terminate(k.b0, Term::Br(lp));
+            let rfl = k.m.call(lp, k.f_rfl, vec![k118, tid]);
+            k.m.call(lp, k.f_atom, vec![k78, k.uav_uniform, k0, rfl, undef, undef, k1]);
+            let c = k.m.cmp(lp, pred::EQ, tid, k0);
+            k.m.terminate(lp, Term::CondBr(c, lp, ex));
+            k.m.terminate(ex, Term::Ret);
+            assert!(!k.m.reduce_uniform_atomic_adds([32, 1, 1]), "waveReadLaneFirst in loop must not reduce");
+        }
+
+        // 7. Negative: rawBufferLoad on a title SRV (non-host-table) AND divergent Phi of constants MUST NOT reduce.
+        {
+            let mut k = make_kit();
+            let (k139, k78, k0, k1, k4) = (k.m.i32(139), k.m.i32(78), k.m.i32(0), k.m.i32(1), k.m.i32(4));
+            let undef = k.m.undef(k.i32t);
+            let k1_i8 = k.m.i8(1);
+            let r = k.m.call(k.b0, k.f_raw, vec![k139, k.title_srv, k0, undef, k1_i8, k4]);
+            let f = k.m.extract(k.b0, r, 0);
+            let addr = k.m.cast(k.b0, Cast::Bitcast, f, k.i32t);
+            k.m.call(k.b0, k.f_atom, vec![k78, k.uav_uniform, k0, addr, undef, undef, k1]);
+            k.m.terminate(k.b0, Term::Ret);
+            assert!(!k.m.reduce_uniform_atomic_adds([32, 1, 1]), "title SRV load must not be assumed uniform");
+        }
+        {
+            let mut k = make_kit();
+            let (k95, k78, k0, k1, k4) = (k.m.i32(95), k.m.i32(78), k.m.i32(0), k.m.i32(1), k.m.i32(4));
+            let undef = k.m.undef(k.i32t);
+            let tid = k.m.call(k.b0, k.f_tid, vec![k95, k0]);
+            let c = k.m.cmp(k.b0, pred::IULT, tid, k4);
+            let b_t = k.m.new_block();
+            let b_f = k.m.new_block();
+            let b_m = k.m.new_block();
+            k.m.terminate(k.b0, Term::CondBr(c, b_t, b_f));
+            k.m.terminate(b_t, Term::Br(b_m));
+            k.m.terminate(b_f, Term::Br(b_m));
+            let p = k.m.phi(b_m, k.i32t);
+            k.m.set_phi(p, vec![(k0, b_t), (k4, b_f)]);
+            k.m.call(b_m, k.f_atom, vec![k78, k.uav_uniform, k0, p, undef, undef, k1]);
+            k.m.terminate(b_m, Term::Ret);
+            assert!(!k.m.reduce_uniform_atomic_adds([32, 1, 1]), "phi from divergent branch must not reduce");
+        }
+
+        // Silence unused field warnings on test kit.
+        let _ = (make_kit().i1t, make_kit().i8t, make_kit().f32t, make_kit().handle_ty, make_kit().f_bind, make_kit().f_heap, make_kit().f_ann);
     }
 }

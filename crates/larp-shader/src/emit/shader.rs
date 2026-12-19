@@ -869,6 +869,15 @@ impl Shader {
         if let Some((count, allow_uniform_first_read)) = wide_votes {
             self.m.prove_wide_skips(count, allow_uniform_first_read)?;
         }
+        let mut reduced_atomics = false;
+        if passes != 0
+            && !self.pixel
+            && self.mesh.is_none()
+            && super::intel_forms() & super::INTEL_ATOMIC_ADD_REDUCE != 0
+            && let Some(threads) = self.host_threads()
+        {
+            reduced_atomics = self.m.reduce_uniform_atomic_adds(threads);
+        }
         let used = self.m.usage();
         if passes != 0 {
             for (flag, used) in [
@@ -882,6 +891,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if reduced_atomics && used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         if used.native_16bit {
