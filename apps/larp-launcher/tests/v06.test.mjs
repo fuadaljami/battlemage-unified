@@ -1,0 +1,178 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { computeVramEstimate, formatDeltaMb, formatGb } from "../src/lib/vram.ts";
+import {
+  compareReportZones,
+  computeEnvParity,
+  computeKpiDeltas,
+  formatDiscordMarkdown,
+} from "../src/lib/bench.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "../../..");
+
+test("dynamic DXGI VRAM estimator computes safe headroom for B580 12 GB Smooth and flags over-budget Ultra", () => {
+  const b580 = {
+    gpuName: "Intel(R) Arc(TM) B580 Graphics",
+    vendor: "intel",
+    vendorId: 0x8086,
+    deviceId: 0xe20b,
+    vramMb: 12288,
+    isUma: false,
+    localBudgetMb: 11059,
+    driverVersion: "32.0.101.9175",
+    rebarStatus: "Enabled",
+    logicalCores: 16,
+    totalRamMb: 32768,
+    commitLimitMb: 40960,
+    osVersion: "Windows 11",
+  };
+  const smooth = computeVramEstimate(
+    b580,
+    {
+      resolution: "1920x1080",
+      upscaler: "xess",
+      upscaler_mode: "balanced",
+      frame_generation: "2x",
+      texture_detail: "full",
+      global_illumination_quality: "medium",
+      water_reflection_res_x: "512",
+      water_reflection_res_y: "256",
+      rt_dynamic_shadows: "off",
+      rt_lod_light_shadows: "off",
+      volumetrics_lighting_quality: "low",
+      volumetrics_quality: "low",
+      local_shadow_quality: "low",
+      hair_simulation_quality: "low",
+      shadow_soft_shadows: "low",
+    },
+    { keep_graphics_pipelines: "off" },
+    { console: "series-s" },
+  );
+  assert.equal(smooth.totalMb, 12288);
+  assert.equal(smooth.budgetMb, 11059);
+  assert.equal(smooth.status, "ok");
+  assert.ok(smooth.headroomMb > 2000, `expected >2 GB headroom, got ${smooth.headroomMb}`);
+  assert.equal(formatGb(smooth.budgetMb), "10.8 GB");
+  assert.equal(formatDeltaMb(640), "+640 MB");
+  assert.equal(formatDeltaMb(0), "0 MB");
+
+  const overloaded = computeVramEstimate(
+    b580,
+    {
+      resolution: "3840x2160",
+      upscaler_mode: "native",
+      frame_generation: "4x",
+      texture_detail: "full",
+      global_illumination_quality: "ultra",
+      directional_shadow_quality: "ultra",
+      local_shadow_quality: "ultra",
+      rt_local_shadows: "ultra",
+      rt_directional_shadows: "ultra",
+      rt_dynamic_shadows: "on",
+      rt_lod_light_shadows: "on",
+      reflection_quality: "ultra",
+      volumetrics_quality: "ultra",
+    },
+    { keep_graphics_pipelines: "on" },
+    { console: "series-x" },
+  );
+  assert.equal(overloaded.status, "over");
+  assert.ok(overloaded.headroomMb < 0);
+
+  // Dynamically scales for an 8 GB adapter too
+  const gpu8 = { ...b580, vramMb: 8192, localBudgetMb: 7372 };
+  const est8 = computeVramEstimate(gpu8, { texture_detail: "full" }, {}, { console: "series-s" });
+  assert.equal(est8.totalMb, 8192);
+  assert.equal(est8.budgetMb, 7372);
+});
+
+test("benchmark comparator computes env parity, 1% low deltas, and Discord markdown", () => {
+  const base = {
+    id: "base.json",
+    fileName: "base.json",
+    path: "D:/logs/bench-results/base.json",
+    schemaVersion: 1,
+    timestampUtc: "2026-12-18T10:00:00Z",
+    commitSha: "1111111",
+    routeName: "virage-reference",
+    adapterName: "Intel(R) Arc(TM) B580 Graphics",
+    driverVersion: "32.0.101.9175",
+    consoleProfile: "series-s",
+    shotsEnabled: false,
+    shotsDir: null,
+    zones: [
+      { index: 1, name: "coast", samples: 300, avgFps: 25.0, low1pctFps: 14.0, medianMs: 40.0, p99Ms: 71.4, minMs: 30.0, maxMs: 90.0, shotFile: null },
+      { index: 2, name: "downtown", samples: 300, avgFps: 22.0, low1pctFps: 12.5, medianMs: 45.45, p99Ms: 80.0, minMs: 32.0, maxMs: 95.0, shotFile: null },
+    ],
+    total: { samples: 600, avgFps: 23.5, low1pctFps: 13.2, medianMs: 42.5, p99Ms: 76.0, minMs: 30.0, maxMs: 95.0 },
+  };
+  const runA = {
+    ...base,
+    id: "runA.json",
+    fileName: "runA.json",
+    commitSha: "8425938",
+    zones: [
+      { index: 1, name: "coast", samples: 300, avgFps: 27.5, low1pctFps: 16.8, medianMs: 36.36, p99Ms: 59.5, minMs: 28.0, maxMs: 70.0, shotFile: null },
+      { index: 2, name: "downtown", samples: 300, avgFps: 24.2, low1pctFps: 14.0, medianMs: 41.32, p99Ms: 71.4, minMs: 30.0, maxMs: 82.0, shotFile: null },
+    ],
+    total: { samples: 600, avgFps: 25.85, low1pctFps: 15.4, medianMs: 38.7, p99Ms: 65.0, minMs: 28.0, maxMs: 82.0 },
+  };
+
+  assert.deepEqual(computeEnvParity(runA, base), { match: true, mismatches: [] });
+  const mismatch = computeEnvParity(runA, { ...base, driverVersion: "32.0.101.9000", consoleProfile: "series-x" });
+  assert.equal(mismatch.match, false);
+  assert.equal(mismatch.mismatches.length, 2);
+
+  const kpi = computeKpiDeltas(runA, base);
+  assert.ok(Math.abs(kpi.avgDeltaPct - 10.0) < 0.01);
+  assert.ok(kpi.low1DeltaPct > 16.0);
+  assert.ok(kpi.medianDeltaMs < 0);
+  assert.ok(kpi.p99DeltaMs < 0);
+
+  const z = compareReportZones(runA, base);
+  assert.equal(z.length, 2);
+  assert.ok(Math.abs(z[0].avgDeltaPct - 10.0) < 0.01);
+
+  const md = formatDiscordMarkdown(runA, base);
+  assert.ok(md.includes("8425938"));
+  assert.ok(md.includes("1111111"));
+  assert.ok(md.includes("+10.0%"));
+  assert.ok(md.includes("TOTAL"));
+});
+
+test("all 11 repo-root locales/*.json files are valid UTF-8 JSON", () => {
+  const localesDir = path.join(repoRoot, "locales");
+  const files = fs.readdirSync(localesDir).filter((f) => f.endsWith(".json")).sort();
+  assert.equal(files.length, 11);
+  for (const f of files) {
+    const raw = fs.readFileSync(path.join(localesDir, f), "utf8");
+    const parsed = JSON.parse(raw);
+    assert.ok(typeof parsed.tag === "string" && parsed.tag.length > 0, `${f} missing tag`);
+    assert.ok(parsed.messages && typeof parsed.messages === "object", `${f} missing messages`);
+  }
+});
+
+test("B580 12 GB Smooth preset in backend never writes frame_rate=30 or display labels", () => {
+  const src = fs.readFileSync(
+    path.join(repoRoot, "apps/larp-launcher/src-tauri/src/settings_io.rs"),
+    "utf8",
+  );
+  const blockStart = src.indexOf("PresetId::B580Smooth =>");
+  assert.ok(blockStart > 0, "PresetId::B580Smooth arm missing");
+  const block = src.slice(blockStart, blockStart + 2200);
+  assert.ok(block.includes('"global_illumination_quality".into(), "medium".into()'));
+  assert.ok(block.includes('"water_reflection_res_x".into(), "512".into()'));
+  assert.ok(block.includes('"water_reflection_res_y".into(), "256".into()'));
+  assert.ok(block.includes('"rt_dynamic_shadows".into(), "off".into()'));
+  assert.ok(block.includes('"rt_lod_light_shadows".into(), "off".into()'));
+  assert.ok(block.includes('"volumetrics_lighting_quality".into(), "low".into()'));
+  assert.ok(block.includes('"volumetrics_quality".into(), "low".into()'));
+  assert.ok(block.includes('"local_shadow_quality".into(), "low".into()'));
+  assert.ok(block.includes('"hair_simulation_quality".into(), "low".into()'));
+  assert.ok(block.includes('"shadow_soft_shadows".into(), "low".into()'));
+  assert.ok(!block.includes('"frame_rate".into(), "30"'));
+});

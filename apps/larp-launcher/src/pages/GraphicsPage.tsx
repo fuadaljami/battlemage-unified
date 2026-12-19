@@ -1,751 +1,908 @@
-import { useEffect, useMemo, useState } from "react";
-import { save as saveDialog, open } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, CheckCircle2, Download, FolderOpen, RotateCcw, Upload, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import {
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  Info,
+  Pin,
+  PinOff,
+  RotateCcw,
+  RotateCw,
+  Search,
+  Upload,
+  X,
+} from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type PresetId, type SettingDto, type StartDto } from "../ipc-contract";
-import { computeResReadout, errText, humanizeKey } from "../lib/format";
-import type { UiKey } from "../lib/i18n";
-import { Card, Modal, RowShell, SegmentedControl, SettingControl, StartControl, StreamBudgetControl } from "../components/ui";
+import { errText, humanizeKey } from "../lib/format";
+import {
+  computeVramEstimate,
+  estimateSettingVramMb,
+  formatDeltaMb,
+  formatGb,
+  getSettingImpact,
+  type CostTier,
+} from "../lib/vram";
+import { Modal } from "../components/ui";
+
+type TabId =
+  | "essentials"
+  | "display"
+  | "lighting"
+  | "shadows"
+  | "world"
+  | "water"
+  | "advanced";
+
+const TABS: { id: TabId; label: string }[] = [
+  { id: "essentials", label: "Essentials (Top 15)" },
+  { id: "display", label: "Display & Upscaling" },
+  { id: "lighting", label: "Lighting & RT" },
+  { id: "shadows", label: "Shadows & Volumetrics" },
+  { id: "world", label: "Textures & World Detail" },
+  { id: "water", label: "Water & Post-FX" },
+  { id: "advanced", label: "Memory, Layer & Advanced" },
+];
+
+const ESSENTIALS_KEYS = [
+  "resolution",
+  "upscaler",
+  "upscaler_mode",
+  "upscaler_sharpening",
+  "frame_generation",
+  "frame_generator",
+  "frame_rate",
+  "texture_detail",
+  "global_illumination_quality",
+  "directional_shadow_quality",
+  "local_shadow_quality",
+  "rt_dynamic_shadows",
+  "rt_local_shadows",
+  "volumetrics_quality",
+  "water_reflection_res_x",
+];
+
+const DISPLAY_KEYS = new Set([
+  "resolution",
+  "frame_rate",
+  "sync_interval",
+  "upscaler",
+  "scaling_mode",
+  "upscaler_mode",
+  "upscaler_sharpening",
+  "frame_generation",
+  "frame_generator",
+  "taa",
+  "reflex",
+  "antilag2",
+  "hdr",
+  "hdr_paper_white",
+  "hdr_peak_nits",
+  "gamma",
+  "exposure",
+]);
+
+const LIGHTING_KEYS = new Set([
+  "global_illumination_quality",
+  "lighting_quality",
+  "reflection_quality",
+  "mirror_quality",
+  "rt_directional_shadows",
+  "rt_local_shadows",
+  "rt_dynamic_shadows",
+  "rt_lod_light_shadows",
+  "subsurface_scatter_quality",
+]);
+
+const SHADOW_KEYS = new Set([
+  "directional_shadow_quality",
+  "local_shadow_quality",
+  "shadow_soft_shadows",
+  "shadow_grass_shadows",
+  "shadow_long_shadows",
+  "shadow_particle_shadows",
+  "volumetrics_quality",
+  "volumetrics_lighting_quality",
+  "volumetrics_raymarch_resolution_unclamped",
+]);
+
+const WORLD_KEYS = new Set([
+  "texture_detail",
+  "tessellation",
+  "pom_quality",
+  "grass_lod",
+  "object_detail_distance",
+  "tree_quality",
+  "particle_quality",
+  "decal_quality",
+  "hair_simulation_quality",
+]);
+
+const WATER_KEYS = new Set([
+  "water_quality",
+  "water_lighting_quality",
+  "water_reflection_res_x",
+  "water_reflection_res_y",
+  "water_reflection_ssr",
+  "fov_third_on_foot",
+  "fov_third_vehicle",
+  "fov_first_on_foot",
+  "fov_first_vehicle",
+  "first_person",
+  "vignette",
+  "film_grain",
+  "lens_flares",
+  "motion_blur",
+  "motion_blur_limit",
+  "motion_blur_scale",
+]);
 
 const DEAD_START_KEYS = new Set(["panel_shown", "graphics_preset"]);
 
-const PRESET_FALLBACKS: { id: PresetId; titleKey: UiKey; descKey: UiKey }[] = [
-  { id: "recommended", titleKey: "preset.recommended", descKey: "preset.recommendedDesc" },
-  { id: "low", titleKey: "preset.low", descKey: "preset.lowDesc" },
-  { id: "medium", titleKey: "preset.medium", descKey: "preset.mediumDesc" },
-  { id: "high", titleKey: "preset.high", descKey: "preset.highDesc" },
-  { id: "ultra", titleKey: "preset.ultra", descKey: "preset.ultraDesc" },
+const PRESETS: { id: PresetId; label: string }[] = [
+  { id: "b580Smooth", label: "B580 12 GB Smooth" },
+  { id: "recommended", label: "Recommended (This PC)" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "ultra", label: "Ultra (16 GB+ warning)" },
 ];
 
-interface Category {
-  id: string;
-  shortLabelKey: UiKey;
-  titleKey: UiKey;
-  subtitleKey: UiKey;
-  settings?: string[];
-  starts?: string[];
-  layer?: boolean;
+type EntryKind = "setting" | "start" | "layer";
+
+interface UnifiedRow {
+  key: string;
+  label: string;
+  about: string;
+  kind: EntryKind;
+  choices: { value: string; label: string }[];
+  defaultValue: string;
+  whenKind: "now" | "reset" | "start";
+  noReader: boolean;
+  settingDto?: SettingDto;
+  startDto?: StartDto;
 }
 
-const CATEGORIES: Category[] = [
-  {
-    id: "cat-output",
-    shortLabelKey: "graphics.jumpOutput",
-    titleKey: "graphics.catOutputTitle",
-    subtitleKey: "graphics.catOutputSub",
-    settings: ["resolution", "frame_rate", "sync_interval"],
-    starts: ["display_mode", "stretch"],
-  },
-  {
-    id: "cat-upscaling",
-    shortLabelKey: "graphics.jumpUpscaling",
-    titleKey: "graphics.catUpscalingTitle",
-    subtitleKey: "graphics.catUpscalingSub",
-    settings: [
-      "upscaler",
-      "scaling_mode",
-      "upscaler_mode",
-      "upscaler_sharpening",
-      "frame_generation",
-      "frame_generator",
-      "taa",
-      "reflex",
-      "antilag2",
-    ],
-    starts: ["fg_backend", "mfg_unlocker"],
-  },
-  {
-    id: "cat-hdr",
-    shortLabelKey: "graphics.jumpHdr",
-    titleKey: "graphics.catHdrTitle",
-    subtitleKey: "graphics.catHdrSub",
-    settings: ["hdr", "hdr_paper_white", "hdr_peak_nits", "gamma", "exposure"],
-  },
-  {
-    id: "cat-memory",
-    shortLabelKey: "graphics.jumpMemory",
-    titleKey: "graphics.catMemoryTitle",
-    subtitleKey: "graphics.catMemorySub",
-    settings: ["texture_detail", "nvapi_cvv"],
-    starts: ["stream_budget", "card_budget"],
-  },
-  {
-    id: "cat-camera",
-    shortLabelKey: "graphics.jumpCamera",
-    titleKey: "graphics.catCameraTitle",
-    subtitleKey: "graphics.catCameraSub",
-    settings: [
-      "fov_third_on_foot",
-      "fov_third_vehicle",
-      "fov_first_on_foot",
-      "fov_first_vehicle",
-      "first_person",
-      "vignette",
-      "film_grain",
-      "lens_flares",
-      "motion_blur",
-      "motion_blur_limit",
-      "motion_blur_scale",
-    ],
-  },
-  {
-    id: "cat-overlay",
-    shortLabelKey: "graphics.jumpOverlay",
-    titleKey: "graphics.catOverlayTitle",
-    subtitleKey: "graphics.catOverlaySub",
-    starts: [
-      "perf_overlay",
-      "panel_corner",
-      "panel_scale",
-      "panel_opacity",
-      "panel_color",
-      "panel_graph",
-      "panel_vram",
-      "panel_fg",
-      "panel_small_detail",
-      "advisor",
-    ],
-  },
-  {
-    id: "cat-layer",
-    shortLabelKey: "graphics.jumpLayer",
-    titleKey: "graphics.catLayerTitle",
-    subtitleKey: "graphics.catLayerSub",
-    settings: ["weather_fix"],
-    layer: true,
-  },
-];
+function tierLevel(t: CostTier): number {
+  switch (t) {
+    case "minimal":
+      return 1;
+    case "low":
+      return 2;
+    case "med":
+      return 3;
+    case "high":
+      return 4;
+    case "ultra":
+      return 5;
+  }
+}
 
-const QUICK_JUMPS: { id: string; labelKey: UiKey }[] = [
-  { id: "cat-presets", labelKey: "graphics.jumpPresets" },
-  { id: "cat-output", labelKey: "graphics.jumpOutput" },
-  { id: "cat-upscaling", labelKey: "graphics.jumpUpscaling" },
-  { id: "cat-hdr", labelKey: "graphics.jumpHdr" },
-  { id: "cat-memory", labelKey: "graphics.jumpMemory" },
-  { id: "cat-camera", labelKey: "graphics.jumpCamera" },
-  { id: "cat-overlay", labelKey: "graphics.jumpOverlay" },
-  { id: "cat-layer", labelKey: "graphics.jumpLayer" },
-  { id: "cat-advanced", labelKey: "graphics.jumpAdvanced" },
-];
+function tierLabel(t: CostTier): string {
+  switch (t) {
+    case "minimal":
+      return "Min";
+    case "low":
+      return "Low";
+    case "med":
+      return "Med";
+    case "high":
+      return "High";
+    case "ultra":
+      return "Ultra";
+  }
+}
+
+function tierColor(t: CostTier): string {
+  switch (t) {
+    case "minimal":
+    case "low":
+      return "var(--ok)";
+    case "med":
+      return "var(--info)";
+    case "high":
+      return "var(--warn)";
+    case "ultra":
+      return "var(--danger)";
+  }
+}
 
 export default function GraphicsPage() {
   const ctx = useLauncher();
-  const { uiT } = ctx;
-  const [untestedOpen, setUntestedOpen] = useState(false);
-  const [untestedTab, setUntestedTab] = useState(0);
+  const [activeTab, setActiveTab] = useState<TabId>("essentials");
+  const [selectedPreset, setSelectedPreset] = useState<PresetId>("b580Smooth");
+  const [filterText, setFilterText] = useState("");
   const [showUnused, setShowUnused] = useState(false);
-  const [extrasOpen, setExtrasOpen] = useState(false);
-  const [resetModalOpen, setResetModalOpen] = useState(false);
-  const [resetIncludeOther, setResetIncludeOther] = useState(false);
-  const [resetIncludeUntested, setResetIncludeUntested] = useState(false);
+  const [resizeHintDismissed, setResizeHintDismissed] = useState(false);
+  const [selectedKey, setSelectedKey] = useState<string>("global_illumination_quality");
+  const [pinnedKey, setPinnedKey] = useState<string | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [diffModalOpen, setDiffModalOpen] = useState(false);
 
-  const presets = useMemo(() => {
-    const qpMap = new Map(
-      (ctx.schema?.qualityPresets ?? []).map((qp) => [qp.id.toLowerCase(), qp])
-    );
-    return PRESET_FALLBACKS.map((fb) => {
-      const qp = qpMap.get(fb.id);
-      const fbTitle = uiT(fb.titleKey);
-      const fbDesc = uiT(fb.descKey);
-      if (!qp) return { id: fb.id, title: fbTitle, desc: fbDesc };
-      const tLabel = ctx.t(qp.labelKey);
-      const tAbout = ctx.t(qp.aboutKey);
-      return {
-        id: fb.id,
-        title: tLabel !== qp.labelKey ? tLabel : fbTitle,
-        desc: tAbout !== qp.aboutKey ? tAbout : fbDesc,
-      };
+  // Local staged drafts for COD-MW live preview before Apply to settings.ini
+  const [draftSettings, setDraftSettings] = useState<Record<string, string>>({});
+  const [draftLayer, setDraftLayer] = useState<Record<string, string>>({});
+  const [draftMenu, setDraftMenu] = useState<Record<string, string>>({});
+  const [applying, setApplying] = useState(false);
+
+  const listRef = useRef<HTMLDivElement>(null);
+  const scrollByTabRef = useRef<Record<string, number>>({});
+
+  // Build unified rows covering ALL 76 active + 5 unused settings + layer keys + graphics starts
+  const allRows = useMemo<UnifiedRow[]>(() => {
+    const out: UnifiedRow[] = [];
+    for (const s of ctx.schema?.settings ?? []) {
+      const choices = s.choices.length
+        ? [{ value: "default", label: "Default" }, ...s.choices.map((c) => ({ value: c.text, label: c.text }))]
+        : [{ value: "default", label: "Default" }, { value: "off", label: "Off" }, { value: "on", label: "On" }];
+      out.push({
+        key: s.key,
+        label: s.label || humanizeKey(s.key),
+        about: s.about || "Engine-controlled graphics option.",
+        kind: "setting",
+        choices,
+        defaultValue: s.defaultValue ?? "default",
+        whenKind: s.when.kind,
+        noReader: s.noReader,
+        settingDto: s,
+      });
+    }
+    // Layer keys (`keep_graphics_pipelines`, `pipeline_cache_dir`)
+    out.push({
+      key: "keep_graphics_pipelines",
+      label: "Keep Graphics Pipelines",
+      about: "Retains driver pipeline objects in resident memory after creation. Leave OFF by default on 12 GB GPUs to save ~640 MB VRAM.",
+      kind: "layer",
+      choices: [
+        { value: "off", label: "Off" },
+        { value: "on", label: "On" },
+      ],
+      defaultValue: "off",
+      whenKind: "start",
+      noReader: false,
     });
-  }, [ctx.schema, ctx.t, uiT]);
+    // Key menu_style starts (`console`, `stream_budget`)
+    const menuKeys = new Set(["console", "stream_budget", "card_budget", "display_mode", "stretch", "fg_backend", "perf_overlay", "advisor"]);
+    for (const st of ctx.schema?.starts ?? []) {
+      if (DEAD_START_KEYS.has(st.key) || st.store !== "menu" || !menuKeys.has(st.key)) continue;
+      out.push({
+        key: st.key,
+        label: humanizeKey(st.key),
+        about: st.key === "stream_budget"
+          ? "Texture streaming memory pool (MiB). Leave blank (Auto) on 12 GB Arc B580 for the native 3,977 MB pool."
+          : st.key === "console"
+            ? "Target console hardware profile (Series S recommended on 12 GB GPUs for VRAM headroom)."
+            : "Launcher/runtime startup option stored in menu_style.ini.",
+        kind: "start",
+        choices: st.values.length
+          ? st.values.map((v) => ({ value: v.value, label: humanizeKey(v.value) }))
+          : [{ value: "", label: "Auto" }],
+        defaultValue: st.defaultValue,
+        whenKind: "start",
+        noReader: false,
+        startDto: st,
+      });
+    }
+    return out;
+  }, [ctx.schema]);
 
-  const settingByKey = useMemo(() => {
-    const m = new Map<string, SettingDto>();
-    ctx.schema?.settings.forEach((s) => m.set(s.key, s));
+  const rowByKey = useMemo(() => {
+    const m = new Map<string, UnifiedRow>();
+    allRows.forEach((r) => m.set(r.key, r));
     return m;
-  }, [ctx.schema]);
+  }, [allRows]);
 
-  const startByKey = useMemo(() => {
-    const m = new Map<string, StartDto>();
-    ctx.schema?.starts.forEach((s) => m.set(s.key, s));
-    return m;
-  }, [ctx.schema]);
+  const unusedRows = useMemo(() => allRows.filter((r) => r.noReader), [allRows]);
 
-  const covered = useMemo(() => {
-    const set = new Set<string>();
-    CATEGORIES.forEach((c) => {
-      (c.settings ?? []).forEach((k) => set.add(k));
-      (c.starts ?? []).forEach((k) => set.add(k));
-    });
-    (ctx.schema?.layerKeys ?? []).forEach((k) => set.add(k));
-    return set;
-  }, [ctx.schema]);
+  const savedValueFor = (row: UnifiedRow): string => {
+    if (row.kind === "layer") return (ctx.snap?.layer[row.key] ?? row.defaultValue).trim();
+    if (row.kind === "start") return (ctx.snap?.menu[row.key] ?? row.defaultValue).trim();
+    return (ctx.snap?.settings[row.key] ?? "default").trim();
+  };
 
-  const unusedSettings = (ctx.schema?.settings ?? []).filter((s) => s.noReader);
+  const effectiveValueFor = (row: UnifiedRow): string => {
+    if (row.kind === "layer" && row.key in draftLayer) return draftLayer[row.key];
+    if (row.kind === "start" && row.key in draftMenu) return draftMenu[row.key];
+    if (row.kind === "setting" && row.key in draftSettings) return draftSettings[row.key];
+    return savedValueFor(row);
+  };
 
-  const pictureExtras = (ctx.schema?.settings ?? []).filter(
-    (s) => s.page === "picture" && !s.noReader && !covered.has(s.key)
+  const stageValue = (row: UnifiedRow, nextVal: string) => {
+    if (ctx.disabled || row.noReader) return;
+    const saved = savedValueFor(row);
+    const same = nextVal === saved;
+    if (row.kind === "layer") {
+      setDraftLayer((prev) => {
+        const copy = { ...prev };
+        if (same) delete copy[row.key];
+        else copy[row.key] = nextVal;
+        return copy;
+      });
+    } else if (row.kind === "start") {
+      setDraftMenu((prev) => {
+        const copy = { ...prev };
+        if (same) delete copy[row.key];
+        else copy[row.key] = nextVal;
+        return copy;
+      });
+    } else {
+      setDraftSettings((prev) => {
+        const copy = { ...prev };
+        if (same) delete copy[row.key];
+        else copy[row.key] = nextVal;
+        return copy;
+      });
+    }
+  };
+
+  const dirtyEntries = useMemo(() => {
+    const rows: { row: UnifiedRow; from: string; to: string }[] = [];
+    for (const [k, to] of Object.entries(draftSettings)) {
+      const r = rowByKey.get(k);
+      if (r) rows.push({ row: r, from: savedValueFor(r), to });
+    }
+    for (const [k, to] of Object.entries(draftLayer)) {
+      const r = rowByKey.get(k);
+      if (r) rows.push({ row: r, from: savedValueFor(r), to });
+    }
+    for (const [k, to] of Object.entries(draftMenu)) {
+      const r = rowByKey.get(k);
+      if (r) rows.push({ row: r, from: savedValueFor(r), to });
+    }
+    return rows;
+  }, [draftSettings, draftLayer, draftMenu, rowByKey, ctx.snap]);
+
+  const dirtyCount = dirtyEntries.length;
+  const restartRequiredCount = dirtyEntries.filter((e) => e.row.whenKind !== "now").length;
+
+  const discardDrafts = () => {
+    setDraftSettings({});
+    setDraftLayer({});
+    setDraftMenu({});
+  };
+
+  const applyDrafts = async () => {
+    if (dirtyCount === 0 || ctx.disabled) return;
+    setApplying(true);
+    try {
+      await ctx.patch({
+        settings: Object.keys(draftSettings).length ? draftSettings : undefined,
+        layer: Object.keys(draftLayer).length ? draftLayer : undefined,
+        menu: Object.keys(draftMenu).length ? draftMenu : undefined,
+      });
+      discardDrafts();
+      ctx.notify(`Applied ${dirtyCount} change(s) to settings.ini.`);
+    } catch (e) {
+      ctx.notify(`Apply failed: ${errText(e)}`);
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  // Ctrl+S applies staged drafts immediately
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && dirtyCount > 0) {
+        e.preventDefault();
+        void applyDrafts();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  // Live merged VRAM estimation (reflects unsaved drafts immediately!)
+  const liveSettings = useMemo(() => ({ ...(ctx.snap?.settings ?? {}), ...draftSettings }), [ctx.snap, draftSettings]);
+  const liveLayer = useMemo(() => ({ ...(ctx.snap?.layer ?? {}), ...draftLayer }), [ctx.snap, draftLayer]);
+  const liveMenu = useMemo(() => ({ ...(ctx.snap?.menu ?? {}), ...draftMenu }), [ctx.snap, draftMenu]);
+  const vram = useMemo(
+    () => computeVramEstimate(ctx.hardware, liveSettings, liveLayer, liveMenu),
+    [ctx.hardware, liveSettings, liveLayer, liveMenu],
   );
-  const startExtras = (ctx.schema?.starts ?? []).filter(
-    (s) => !DEAD_START_KEYS.has(s.key) && !covered.has(s.key)
-  );
 
-  const untested = (ctx.schema?.settings ?? []).filter(
-    (s) => s.page === "untested" && !s.noReader
-  );
-  const untestedForTab = untested.filter((s) => (s.untestedTab ?? 0) === untestedTab);
-
+  // Jump request handler (from Command Palette / Graphics Tools link)
   useEffect(() => {
     const req = ctx.jumpRequest;
     if (!req || req.page !== "graphics") return;
-
-    const isExtra =
-      pictureExtras.some((s) => s.key === req.key) ||
-      startExtras.some((s) => s.key === req.key);
-    if (isExtra && !extrasOpen) {
-      setExtrasOpen(true);
-      return;
+    const hit = rowByKey.get(req.key);
+    if (hit) {
+      setSelectedKey(hit.key);
+      setPinnedKey(hit.key);
+      if (hit.kind === "layer" || hit.key === "stream_budget") setActiveTab("advanced");
+      else if (DISPLAY_KEYS.has(hit.key)) setActiveTab("display");
+      else if (LIGHTING_KEYS.has(hit.key)) setActiveTab("lighting");
+      else if (SHADOW_KEYS.has(hit.key)) setActiveTab("shadows");
+      else if (WORLD_KEYS.has(hit.key)) setActiveTab("world");
+      else if (WATER_KEYS.has(hit.key)) setActiveTab("water");
+      else setActiveTab("advanced");
     }
-
-    const untestedHit = untested.find((s) => s.key === req.key);
-    if (untestedHit) {
-      const targetTab = untestedHit.untestedTab ?? 0;
-      if (!untestedOpen || untestedTab !== targetTab) {
-        if (!untestedOpen) setUntestedOpen(true);
-        if (untestedTab !== targetTab) setUntestedTab(targetTab);
-        return;
-      }
-    }
-
-    const raf = window.requestAnimationFrame(() => {
-      const prefix = req.kind === "setting" ? "setting-" : req.kind === "start" ? "start-" : "control-";
-      const el =
-        document.getElementById(`${prefix}${req.key}`) ??
-        document.getElementById(`setting-${req.key}`) ??
-        document.getElementById(`start-${req.key}`) ??
-        document.getElementById(`control-${req.key}`);
-      el?.scrollIntoView({ block: "center", behavior: "auto" });
-      el?.classList.add("l-flash");
-      window.setTimeout(() => el?.classList.remove("l-flash"), 1800);
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById(`gfx-row-${req.key}`);
+      el?.scrollIntoView({ block: "center" });
       ctx.clearJumpRequest();
     });
-    return () => window.cancelAnimationFrame(raf);
-  }, [ctx, extrasOpen, pictureExtras, startExtras, untested, untestedOpen, untestedTab]);
+  }, [ctx.jumpRequest, rowByKey, ctx]);
 
-  const modifiedKeys = useMemo(() => {
-    if (!ctx.schema || !ctx.snap) return new Set<string>();
-    const out = new Set<string>();
-    ctx.schema.settings.forEach((s) => {
-      if (s.noReader) return;
-      if (ctx.isModified(s.key, "default")) out.add(s.key);
-    });
-    ctx.schema.starts.forEach((s) => {
-      if (DEAD_START_KEYS.has(s.key)) return;
-      if (ctx.isModified(s.key, s.defaultValue)) out.add(s.key);
-    });
-    ctx.schema.layerKeys.forEach((k) => {
-      const raw = (ctx.snap?.layer[k] ?? "").trim();
-      if (k === "keep_graphics_pipelines") {
-        if (raw === "on") out.add(k);
-      } else if (raw && raw.toLowerCase() !== "default" && raw.toLowerCase() !== "off" && raw !== "0") {
-        out.add(k);
+  // Filter rows per tab (or search across all active keys when filterText is non-empty!)
+  const visibleRows = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    const active = allRows.filter((r) => !r.noReader);
+    if (q) {
+      const pool = showUnused ? allRows : active;
+      return pool.filter(
+        (r) =>
+          r.label.toLowerCase().includes(q) ||
+          r.key.toLowerCase().includes(q) ||
+          r.about.toLowerCase().includes(q),
+      );
+    }
+    if (activeTab === "essentials") {
+      return ESSENTIALS_KEYS.map((k) => rowByKey.get(k)).filter(
+        (r): r is UnifiedRow => Boolean(r && !r.noReader),
+      );
+    }
+    if (activeTab === "display") return active.filter((r) => DISPLAY_KEYS.has(r.key));
+    if (activeTab === "lighting") return active.filter((r) => LIGHTING_KEYS.has(r.key));
+    if (activeTab === "shadows") return active.filter((r) => SHADOW_KEYS.has(r.key));
+    if (activeTab === "world") return active.filter((r) => WORLD_KEYS.has(r.key));
+    if (activeTab === "water") return active.filter((r) => WATER_KEYS.has(r.key));
+    // Memory, Layer & Advanced catches everything remaining
+    return active.filter(
+      (r) =>
+        !DISPLAY_KEYS.has(r.key) &&
+        !LIGHTING_KEYS.has(r.key) &&
+        !SHADOW_KEYS.has(r.key) &&
+        !WORLD_KEYS.has(r.key) &&
+        !WATER_KEYS.has(r.key),
+    );
+  }, [activeTab, allRows, filterText, rowByKey, showUnused]);
+
+  const activeSettingCount = allRows.filter((r) => r.kind === "setting" && !r.noReader).length;
+
+  const switchTab = (next: TabId) => {
+    if (listRef.current) {
+      scrollByTabRef.current[activeTab] = listRef.current.scrollTop;
+    }
+    setActiveTab(next);
+    window.requestAnimationFrame(() => {
+      if (listRef.current) {
+        listRef.current.scrollTop = scrollByTabRef.current[next] ?? 0;
       }
     });
-    return out;
-  }, [ctx.schema, ctx.snap, ctx]);
-
-  const categoryModified = (c: Category): number => {
-    let n = 0;
-    (c.settings ?? []).forEach((k) => {
-      if (modifiedKeys.has(k)) n++;
-    });
-    (c.starts ?? []).forEach((k) => {
-      if (modifiedKeys.has(k)) n++;
-    });
-    if (c.layer) {
-      (ctx.schema?.layerKeys ?? []).forEach((k) => {
-        if (modifiedKeys.has(k)) n++;
-      });
-    }
-    return n;
   };
 
-  const revertCategory = async (c: Category) => {
-    const settingsPatch: Record<string, string> = {};
-    const menuPatch: Record<string, string> = {};
-    const controlsPatch: Record<string, string> = {};
-    const layerPatch: Record<string, string> = {};
-    (c.settings ?? []).forEach((k) => {
-      const s = settingByKey.get(k);
-      if (s && !s.noReader) settingsPatch[k] = "default";
-    });
-    (c.starts ?? []).forEach((k) => {
-      const s = startByKey.get(k);
-      if (!s) return;
-      if (s.store === "menu") menuPatch[k] = s.defaultValue;
-      else controlsPatch[k] = s.defaultValue;
-    });
-    if (c.layer) {
-      (ctx.schema?.layerKeys ?? []).forEach((k) => {
-        layerPatch[k] = "";
-      });
-    }
-    try {
-      await ctx.patch({ settings: settingsPatch, menu: menuPatch, controls: controlsPatch, layer: layerPatch });
-      ctx.notify(uiT("graphics.categoryReverted", { title: uiT(c.titleKey) }));
-    } catch (e) {
-      ctx.notify(uiT("graphics.revertFailed", { error: errText(e) }));
-    }
-  };
+  const inspectKey = pinnedKey ?? hoveredKey ?? selectedKey;
+  const inspectedRow = rowByKey.get(inspectKey) ?? visibleRows[0] ?? null;
+  const inspectedVal = inspectedRow ? effectiveValueFor(inspectedRow) : "default";
+  const inspectedDeltaMb = inspectedRow ? Math.max(0, estimateSettingVramMb(inspectedRow.key, inspectedVal)) : 0;
 
-  const readout = computeResReadout({
-    resolution: ctx.currentValue("resolution"),
-    consoleProfile: ctx.state?.launch.consoleOverride ?? ctx.snap?.menu["console"],
-    upscaler: ctx.currentValue("upscaler"),
-    upscalerMode: ctx.currentValue("upscaler_mode"),
-    scalingMode: ctx.currentValue("scaling_mode"),
-    uiT,
-  });
-
-  const fgValue = (ctx.currentValue("frame_generator") ?? "").toLowerCase();
-  const upValue = (ctx.currentValue("upscaler") ?? "").toLowerCase();
-  const needsSdkNotice =
-    fgValue === "xess" || upValue === "xess" || upValue === "dlss" || upValue === "fsr" || fgValue === "dlss" || fgValue === "fsr";
-  const sdkMissing = useMemo(() => {
-    if (!ctx.sdkScan) return needsSdkNotice;
-    if (upValue === "xess" || fgValue === "xess") return !(ctx.sdkScan.xessSrReady || ctx.sdkScan.xessFgReady);
-    if (upValue === "dlss" || fgValue === "dlss") return !(ctx.sdkScan.dlssSrReady || ctx.sdkScan.dlssFgReady);
-    if (upValue === "fsr" || fgValue === "fsr") return !ctx.sdkScan.fsrReady;
-    return false;
-  }, [ctx.sdkScan, fgValue, upValue, needsSdkNotice]);
+  // Stacked VRAM bar percentages against physical adapter capacity
+  const basePct = Math.min(100, (vram.baseMb / vram.totalMb) * 100);
+  const settingsNoDeltaMb = Math.max(0, vram.settingsMb - inspectedDeltaMb);
+  const settingsPct = Math.min(100 - basePct, (settingsNoDeltaMb / vram.totalMb) * 100);
+  const deltaPct = Math.min(100 - basePct - settingsPct, (inspectedDeltaMb / vram.totalMb) * 100);
+  const reservePct = Math.min(35, (vram.reserveMb / vram.totalMb) * 100);
+  const capTickPct = Math.min(100, (vram.budgetMb / vram.totalMb) * 100);
+  const barFillColor =
+    vram.status === "over" ? "var(--danger)" : vram.status === "warn" ? "var(--warn)" : "var(--ok)";
 
   const exportIni = async () => {
     try {
-      const dest = await saveDialog({ filters: [{ name: "settings.ini", extensions: ["ini"] }] });
+      const dest = await saveDialog({
+        defaultPath: "settings.ini",
+        filters: [{ name: "INI", extensions: ["ini"] }],
+      });
       if (!dest) return;
       await ipc.exportSettingsIni(dest);
-      ctx.notify(uiT("graphics.exportedIni", { path: dest }));
+      ctx.notify(`Exported settings.ini to ${dest}`);
     } catch (e) {
-      ctx.notify(uiT("graphics.exportFailed", { error: errText(e) }));
+      ctx.notify(errText(e));
     }
   };
 
   const importIni = async () => {
     try {
-      const picked = await open({ multiple: false, filters: [{ name: "settings.ini", extensions: ["ini"] }] });
-      if (!picked || Array.isArray(picked)) return;
-      const r = await ipc.importSettingsIni(picked);
+      const src = await openDialog({
+        multiple: false,
+        filters: [{ name: "INI", extensions: ["ini"] }],
+      });
+      if (!src || Array.isArray(src)) return;
+      const res = await ipc.importSettingsIni(src);
       ctx.notify(
-        r.warnings.length
-          ? uiT("graphics.importedIniWarn", { count: r.warnings.length, first: r.warnings[0] })
-          : uiT("graphics.importedIni")
+        res.warnings.length
+          ? `Imported settings.ini (${res.warnings.length} warning(s)).`
+          : "Imported settings.ini cleanly.",
       );
-      try {
-        await ipc.reloadAllSettings();
-        await ctx.refreshBootstrap();
-      } catch {
-        /* snap reload is best-effort */
-      }
+      await ctx.refreshBootstrap();
     } catch (e) {
-      ctx.notify(uiT("graphics.importFailed", { error: errText(e) }));
+      ctx.notify(errText(e));
     }
   };
-
-  const openResetModal = () => {
-    setResetIncludeOther(false);
-    setResetIncludeUntested(false);
-    setResetModalOpen(true);
-  };
-
-  const confirmResetAll = async () => {
-    if (!ctx.schema) return;
-    const settingsPatch: Record<string, string> = {};
-    const menuPatch: Record<string, string> = {};
-    const controlsPatch: Record<string, string> = {};
-    const layerPatch: Record<string, string> = {};
-
-    CATEGORIES.forEach((c) => {
-      (c.settings ?? []).forEach((k) => {
-        const s = settingByKey.get(k);
-        if (s && !s.noReader) settingsPatch[k] = "default";
-      });
-      (c.starts ?? []).forEach((k) => {
-        const s = startByKey.get(k);
-        if (!s) return;
-        if (s.store === "menu") menuPatch[k] = s.defaultValue;
-        else controlsPatch[k] = s.defaultValue;
-      });
-      if (c.layer) {
-        (ctx.schema?.layerKeys ?? []).forEach((k) => {
-          layerPatch[k] = "";
-        });
-      }
-    });
-
-    if (resetIncludeOther) {
-      pictureExtras.forEach((s) => {
-        settingsPatch[s.key] = "default";
-      });
-      startExtras.forEach((s) => {
-        if (s.store === "menu") menuPatch[s.key] = s.defaultValue;
-        else controlsPatch[s.key] = s.defaultValue;
-      });
-    }
-
-    if (resetIncludeUntested) {
-      untested.forEach((s) => {
-        settingsPatch[s.key] = "default";
-      });
-    }
-
-    try {
-      await ctx.patch({ settings: settingsPatch, menu: menuPatch, controls: controlsPatch, layer: layerPatch });
-      setResetModalOpen(false);
-      ctx.notify(uiT("graphics.resetAllDone"));
-    } catch (e) {
-      ctx.notify(uiT("graphics.resetFailed", { error: errText(e) }));
-    }
-  };
-
-  const jumpToCategory = (id: string) => {
-    if (id === "cat-advanced") setUntestedOpen(true);
-    window.setTimeout(() => {
-      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-    }, 10);
-  };
-
-  if (!ctx.schema) return null;
-
-  const extraLayerKeys = (ctx.schema.layerKeys ?? []).filter(
-    (k) => k !== "keep_graphics_pipelines" && k !== "pipeline_cache_dir"
-  );
 
   return (
-    <div className="flex flex-col gap-4">
-      {/* Page Header with INI actions */}
-      <div className="flex items-start justify-between gap-3 flex-wrap">
-        <div>
-          <h2 className="text-2xl font-black">{uiT("graphics.title")}</h2>
-          <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
-            {uiT("graphics.subtitle")}
-          </p>
-        </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void exportIni()}>
-            <Download size={14} /> {uiT("graphics.exportIni")}
-          </button>
-          <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void importIni()}>
-            <Upload size={14} /> {uiT("graphics.importIni")}
-          </button>
-          <button type="button" className="l-btn" disabled={ctx.disabled} onClick={openResetModal}>
-            <RotateCcw size={14} /> {uiT("graphics.resetAll")}
-          </button>
-        </div>
-      </div>
+    <div className="flex flex-col h-full min-h-0 gap-2.5 overflow-hidden">
+      {/* Compact Header Row (~110px reclaimed vs Stitch v1!) */}
+      <div className="flex items-center justify-between gap-2.5 flex-none flex-wrap">
+        <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
+          <h1 className="text-[20px] font-bold tracking-tight flex-none">Graphics</h1>
 
-      <p
-        className="l-card-2 px-3 py-2 text-xs leading-snug"
-        style={{ color: "var(--text-muted)" }}
-      >
-        {uiT("graphics.autoVsDefaultGuide")}
-      </p>
+          <div className="flex items-center gap-1.5 flex-none">
+            <select
+              className="l-select !min-h-[30px] !py-0.5 text-[12px] font-medium"
+              aria-label="Graphics preset"
+              value={selectedPreset}
+              disabled={ctx.disabled}
+              onChange={(e) => setSelectedPreset(e.target.value as PresetId)}
+            >
+              {PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  Preset: {p.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="l-btn !min-h-[30px] !py-0.5 text-[12px]"
+              disabled={ctx.disabled}
+              onClick={() => void ctx.openPreset(selectedPreset)}
+            >
+              Preview Diff
+            </button>
+          </div>
 
-      {/* Sticky quick-jump category pill bar */}
-      <nav className="l-jump-bar flex items-center gap-1.5 overflow-x-auto" aria-label={uiT("graphics.categoriesAria")}>
-        {QUICK_JUMPS.map((j) => (
-          <button
-            key={j.id}
-            type="button"
-            className="l-jump-pill"
-            onClick={() => jumpToCategory(j.id)}
-          >
-            {uiT(j.labelKey)}
-          </button>
-        ))}
-      </nav>
-
-      {/* Preset cards */}
-      <div id="cat-presets" className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3 scroll-mt-14">
-        {presets.map((p) => (
-          <button
-            key={p.id}
-            type="button"
-            className="l-card p-4 text-left hover:border-[var(--accent)] transition-colors"
-            disabled={ctx.disabled}
-            onClick={() => void ctx.openPreset(p.id)}
-          >
-            <div className="font-bold text-[15px] leading-tight">{p.title}</div>
-            <p className="text-xs mt-1.5 leading-snug" style={{ color: "var(--text-muted)" }}>
-              {p.desc}
-            </p>
-            <span className="text-xs font-bold mt-3 inline-block" style={{ color: "var(--accent-2)" }}>
-              {uiT("graphics.previewDiff")}
-            </span>
-          </button>
-        ))}
-      </div>
-
-      {/* Live Output -> Render readout */}
-      <Card
-        title={uiT("graphics.outputRenderTitle")}
-        subtitle={uiT("graphics.outputRenderSub")}
-      >
-        <div className="tnum text-xl font-bold">{readout.label}</div>
-        <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
-          {(() => {
-            if (upValue === "off") {
-              const sm = ctx.currentValue("scaling_mode");
-              return uiT("graphics.activeScalerGameDefault", {
-                mode: !sm || sm === "default" ? uiT("common.gameDefault") : sm,
-              });
-            }
-            const um = ctx.currentValue("upscaler_mode");
-            const modeText = !um || um === "default" || um === "auto" ? uiT("common.autoPerfDefault") : um;
-            const scalerText =
-              upValue === "" || upValue === "default"
-                ? uiT("common.autoByGpu")
-                : ctx.currentValue("upscaler") ?? "";
-            return uiT("graphics.activeScaler", { scaler: scalerText, mode: modeText });
-          })()}
-        </p>
-        {needsSdkNotice && (
-          <p className="text-sm mt-2 flex items-center gap-2 flex-wrap" style={{ color: sdkMissing ? "var(--warn)" : "var(--ok)" }}>
-            {sdkMissing ? <AlertTriangle size={15} /> : <CheckCircle2 size={15} />}
-            {ctx.sdkScan
-              ? sdkMissing
-                ? uiT("graphics.sdkUnavailable")
-                : uiT("graphics.sdkDetected", {
-                    xessSr: ctx.sdkScan.xessSrReady ? "✓" : "✗",
-                    xessFg: ctx.sdkScan.xessFgReady ? "✓" : "✗",
-                    fsr: ctx.sdkScan.fsrReady ? "✓" : "✗",
-                    dlssSr: ctx.sdkScan.dlssSrReady ? "✓" : "✗",
-                    dlssFg: ctx.sdkScan.dlssFgReady ? "✓" : "✗",
-                  })
-              : uiT("graphics.scanningSdkDlls")}
-          </p>
-        )}
-      </Card>
-
-      {/* Category cards */}
-      {CATEGORIES.map((c) => {
-        const mod = categoryModified(c);
-        return (
-          <Card
-            key={c.id}
-            id={c.id}
-            title={
-              <span className="flex items-center gap-2 flex-wrap">
-                {uiT(c.titleKey)}
-                {mod > 0 && (
-                  <span className="l-badge tnum" style={{ color: "var(--warn)", borderColor: "var(--warn)" }}>
-                    {uiT("graphics.modifiedCount", { count: mod })}
-                  </span>
-                )}
-              </span>
-            }
-            subtitle={uiT(c.subtitleKey)}
-            right={
+          <div className="relative flex items-center">
+            <Search size={13} className="absolute left-2.5 pointer-events-none" style={{ color: "var(--text-faint)" }} />
+            <input
+              type="text"
+              className="l-input !min-h-[30px] !py-0.5 !pl-7 !pr-7 w-[205px] text-[12px]"
+              placeholder={`Filter ${activeSettingCount || 76} settings…`}
+              aria-label="Filter graphics settings"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+            />
+            {filterText && (
               <button
                 type="button"
-                className="l-btn !min-h-[28px]"
-                disabled={ctx.disabled || mod === 0}
-                onClick={() => void revertCategory(c)}
+                aria-label="Clear filter"
+                onClick={() => setFilterText("")}
+                className="absolute right-2 cursor-pointer"
+                style={{ color: "var(--text-faint)" }}
               >
-                <RotateCcw size={13} /> {uiT("common.revert")}
+                <X size={13} />
               </button>
-            }
-          >
-            {(c.settings ?? []).map((k) => {
-              const s = settingByKey.get(k);
-              if (!s || s.noReader) return null;
-              return <SettingControl key={k} setting={s} />;
-            })}
-            {c.id === "cat-upscaling" && (() => {
-              const fgMode = ctx.currentValue("frame_generation");
-              const um = ctx.currentValue("upscaler_mode");
-              const showUmaFgWarn = !!ctx.hardware?.isUma && (fgMode === "3x" || fgMode === "4x");
-              const showNativeFgWarn = um === "native" && (fgMode === "2x" || fgMode === "3x" || fgMode === "4x");
-              if (!showUmaFgWarn && !showNativeFgWarn) return null;
-              return (
-                <div className="flex flex-col gap-2 mt-3">
-                  {showUmaFgWarn && (
-                    <p
-                      className="l-card-2 px-3 py-2 text-xs leading-snug flex items-start gap-2"
-                      style={{ borderColor: "var(--warn)", color: "var(--warn)" }}
-                      role="alert"
-                    >
-                      <AlertTriangle size={14} className="flex-none mt-0.5" />
-                      <span>{uiT("graphics.umaFgHighWarn")}</span>
-                    </p>
-                  )}
-                  {showNativeFgWarn && (
-                    <p
-                      className="l-card-2 px-3 py-2 text-xs leading-snug flex items-start gap-2"
-                      style={{ borderColor: "var(--warn)", color: "var(--warn)" }}
-                      role="alert"
-                    >
-                      <AlertTriangle size={14} className="flex-none mt-0.5" />
-                      <span>{uiT("graphics.nativeFgWarn")}</span>
-                    </p>
-                  )}
-                </div>
-              );
-            })()}
-            {(c.starts ?? []).map((k) => {
-              const st = startByKey.get(k);
-              if (!st) return null;
-              if (k === "stream_budget") return <StreamBudgetRow key={k} start={st} />;
-              if (k === "panel_color") return <PanelColorRow key={k} startKey={k} />;
-              return <StartControl key={k} start={st} />;
-            })}
-            {c.layer && (
-              <>
-                <KeepGraphicsPipelinesRow />
-                <PipelineCacheDirRow />
-                {extraLayerKeys.map((k) => (
-                  <LayerTextRow key={k} settingKey={k} />
-                ))}
-              </>
-            )}
-          </Card>
-        );
-      })}
-
-      {/* Any remaining picture settings / starts not bucketed above */}
-      {(pictureExtras.length > 0 || startExtras.length > 0) && (
-        <Card
-          title={uiT("graphics.otherSettingsTitle")}
-          subtitle={uiT("graphics.otherSettingsSub")}
-          right={
-            <button type="button" className="l-btn" onClick={() => setExtrasOpen((o) => !o)}>
-              {extrasOpen ? uiT("common.collapse") : uiT("common.expand")}
-            </button>
-          }
-        >
-          {extrasOpen ? (
-            <>
-              {pictureExtras.map((s) => (
-                <SettingControl key={s.key} setting={s} />
-              ))}
-              {startExtras.map((s) => (
-                <StartControl key={s.key} start={s} />
-              ))}
-            </>
-          ) : (
-            <p className="text-sm" style={{ color: "var(--text-muted)" }}>
-              {uiT("graphics.otherSettingsHidden", { settings: pictureExtras.length, starts: startExtras.length })}{" "}
-              <button type="button" className="underline" onClick={() => setExtrasOpen(true)}>
-                {uiT("graphics.showAll")}
-              </button>
-            </p>
-          )}
-        </Card>
-      )}
-
-      {/* Collapsed Advanced drawer: experimental settings */}
-      <section id="cat-advanced" className="l-card p-4 scroll-mt-14">
-        <p
-          className="text-xs px-3 py-2 rounded mb-3 flex gap-2 items-center"
-          style={{ background: "var(--bg-card-2)", border: "1px solid var(--warn)", color: "var(--warn)" }}
-          role="alert"
-        >
-          <AlertTriangle size={15} className="flex-none" />
-          <span>{uiT("graphics.advancedWarning", { count: untested.length })}</span>
-        </p>
-        <button
-          type="button"
-          className="w-full flex items-center justify-between gap-3 text-left"
-          onClick={() => setUntestedOpen((o) => !o)}
-          aria-expanded={untestedOpen}
-        >
-          <span>
-            <span className="font-bold text-[15px]">{uiT("graphics.advancedTitle", { count: untested.length })}</span>
-            <span className="block text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-              {uiT("graphics.advancedSub")}
-            </span>
-          </span>
-          <span className="l-btn !min-h-[28px]">{untestedOpen ? uiT("common.collapse") : uiT("common.expand")}</span>
-        </button>
-        {untestedOpen && (
-          <div className="mt-3">
-            <div className="flex gap-2 flex-wrap mb-2">
-              {(ctx.schema.untestedTabs.length ? ctx.schema.untestedTabs : ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"]).map(
-                (tab, i) => (
-                  <button
-                    key={tab}
-                    type="button"
-                    className={`l-btn !min-h-[28px] ${untestedTab === i ? "l-btn-primary" : ""}`}
-                    onClick={() => setUntestedTab(i)}
-                  >
-                    {ctx.t(tab) !== tab ? ctx.t(tab) : humanizeKey(tab, ctx.t, uiT)}
-                  </button>
-                )
-              )}
-            </div>
-            {untestedForTab.length ? (
-              untestedForTab.map((s) => <SettingControl key={s.key} setting={s} />)
-            ) : (
-              <p className="text-sm py-2" style={{ color: "var(--text-muted)" }}>
-                {uiT("graphics.noUntestedInTab")}
-              </p>
-            )}
-
-            {/* Developer opt-in: reveal the 5 dead UNUSED_BY_TITLE_KEYS */}
-            {unusedSettings.length > 0 && (
-              <div className="mt-4 pt-3 border-t" style={{ borderColor: "var(--border-strong)" }}>
-                <label className="flex items-center gap-2 text-xs cursor-pointer select-none" style={{ color: "var(--text-muted)" }}>
-                  <input
-                    type="checkbox"
-                    checked={showUnused}
-                    onChange={(e) => setShowUnused(e.target.checked)}
-                  />
-                  <span>{uiT("graphics.showUnused", { count: unusedSettings.length })}</span>
-                </label>
-                {showUnused && (
-                  <div className="mt-2">
-                    {unusedSettings.map((s) => (
-                      <SettingControl key={s.key} setting={s} />
-                    ))}
-                  </div>
-                )}
-              </div>
             )}
           </div>
-        )}
+          {filterText && (
+            <span className="mono-sm text-[11px]" style={{ color: "var(--text-muted)" }}>
+              {visibleRows.length} match(es)
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-none">
+          <button type="button" className="l-btn !min-h-[30px] !py-0.5 text-[12px]" onClick={() => void importIni()}>
+            <Upload size={12} /> Import
+          </button>
+          <button type="button" className="l-btn !min-h-[30px] !py-0.5 text-[12px]" onClick={() => void exportIni()}>
+            <Download size={12} /> Export
+          </button>
+          <span className="lg:hidden">
+            <button
+              type="button"
+              className="l-btn !min-h-[30px] !py-0.5 text-[12px]"
+              onClick={() => setDrawerOpen((o) => !o)}
+            >
+              Inspector
+            </button>
+          </span>
+        </div>
+      </div>
+
+      {/* Pinned 52px Single-Row Stacked Dynamic VRAM Budget Bar */}
+      <section
+        aria-label="Estimated VRAM Budget"
+        className="flex-none rounded-lg px-3.5 py-2 flex flex-col gap-1.5"
+        style={{
+          background: "var(--bg-low)",
+          border: "var(--border-width) solid var(--border-subtle)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-3 text-[11.5px] flex-wrap">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="mono-sm font-semibold truncate">
+              Est. VRAM: {formatGb(vram.estimatedMb)} / {formatGb(vram.budgetMb)} budget
+            </span>
+            <span className="mono-sm text-[10.5px] truncate hidden sm:inline" style={{ color: "var(--text-faint)" }}>
+              ({vram.adapterName})
+            </span>
+            {vram.status === "over" && (
+              <span className="l-badge text-[10px]" style={{ color: "var(--danger)", borderColor: "var(--danger-line)", background: "var(--danger-soft)" }}>
+                Over budget
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3 mono-sm text-[10.5px] flex-none" style={{ color: "var(--text-muted)" }}>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2 h-2 rounded-xs" style={{ background: barFillColor }} />
+              Base+Settings
+            </span>
+            {inspectedDeltaMb > 0 && (
+              <span className="inline-flex items-center gap-1" style={{ color: "var(--accent-2)" }}>
+                <span className="w-2 h-2 rounded-xs" style={{ background: "var(--accent)" }} />
+                Selected (+{inspectedDeltaMb} MB)
+              </span>
+            )}
+            <span className="inline-flex items-center gap-1 hidden md:inline-flex">
+              <span className="w-3 h-2 rounded-xs l-hatch" style={{ border: "1px solid var(--border-default)" }} />
+              OS Reserve
+            </span>
+            <span
+              className="font-semibold"
+              style={{ color: vram.status === "over" ? "var(--danger)" : vram.status === "warn" ? "var(--warn)" : "var(--ok)" }}
+            >
+              {vram.headroomMb >= 0 ? `${formatGb(vram.headroomMb)} free` : `${formatGb(Math.abs(vram.headroomMb))} over`}
+            </span>
+          </div>
+        </div>
+
+        <div className="relative h-2.5 w-full rounded-full overflow-hidden flex" style={{ background: "var(--bg-high)" }}>
+          <div style={{ width: `${basePct + settingsPct}%`, background: barFillColor }} className="h-full transition-all duration-150" />
+          {deltaPct > 0 && (
+            <div style={{ width: `${deltaPct}%`, background: "var(--accent)" }} className="h-full transition-all duration-150" />
+          )}
+          <div className="flex-1" />
+          {reservePct > 0 && (
+            <div style={{ width: `${reservePct}%` }} className="h-full l-hatch border-l border-[var(--border-default)]" />
+          )}
+          <div
+            style={{ left: `${capTickPct}%` }}
+            className="absolute top-0 bottom-0 w-[1.5px] bg-white/75 pointer-events-none"
+            title={`DXGI budget cap: ${formatGb(vram.budgetMb)}`}
+          />
+        </div>
       </section>
 
-      {resetModalOpen && (
-        <Modal title={uiT("graphics.resetModalTitle")} onClose={() => setResetModalOpen(false)}>
-          <p className="text-sm leading-relaxed">{uiT("graphics.resetModalBody")}</p>
-          {(pictureExtras.length + startExtras.length > 0 || untested.length > 0) && (
-            <div className="flex flex-col gap-2 mt-4">
-              {pictureExtras.length + startExtras.length > 0 && (
-                <label className="flex items-center gap-2 text-sm cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={resetIncludeOther}
-                    onChange={(e) => setResetIncludeOther(e.target.checked)}
-                  />
-                  <span>{uiT("graphics.resetIncludeOther", { count: pictureExtras.length + startExtras.length })}</span>
-                </label>
+      {/* Dismissible 12 GB live-resize advisory */}
+      {!resizeHintDismissed && (
+        <div
+          className="flex-none flex items-center justify-between gap-2 px-3 py-1 rounded-md text-[11px]"
+          style={{ background: "var(--bg-card-2)", color: "var(--text-muted)" }}
+        >
+          <span className="flex items-center gap-1.5 min-w-0 truncate">
+            <Info size={12} style={{ color: "var(--accent-2)" }} className="flex-none" />
+            Change upscaler mode &amp; resolution here before launching — live in-game resize on 12 GB can trigger permanent 8–10 FPS WDDM paging until restart.
+          </span>
+          <button
+            type="button"
+            aria-label="Dismiss resize tip"
+            onClick={() => setResizeHintDismissed(true)}
+            className="cursor-pointer flex-none"
+            style={{ color: "var(--text-faint)" }}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
+      {/* Clean Underline Category Tabs (zero competing cobalt boxes!) */}
+      <nav
+        aria-label="Graphics categories"
+        className="flex-none flex items-center gap-1 overflow-x-auto"
+        style={{ borderBottom: "var(--border-width) solid var(--border-subtle)" }}
+      >
+        {TABS.map((tab) => {
+          const active = activeTab === tab.id && !filterText.trim();
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                if (filterText) setFilterText("");
+                switchTab(tab.id);
+              }}
+              className="relative px-3 py-2 text-[12px] font-medium whitespace-nowrap cursor-pointer transition-colors duration-100"
+              style={{
+                color: active ? "var(--accent-2)" : "var(--text-muted)",
+              }}
+            >
+              {tab.label}
+              {active && (
+                <span
+                  className="absolute left-2 right-2 bottom-0 h-[2px] rounded-full"
+                  style={{ background: "var(--accent)" }}
+                />
               )}
-              {untested.length > 0 && (
-                <label className="flex items-center gap-2 text-sm cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={resetIncludeUntested}
-                    onChange={(e) => setResetIncludeUntested(e.target.checked)}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Two-Column Independent Split Workspace */}
+      <div className="flex-1 min-h-0 flex gap-3 overflow-hidden relative pb-2">
+        {/* Left Scrollable Settings List */}
+        <div ref={listRef} className="flex-1 min-w-0 min-h-0 overflow-y-auto pr-1 flex flex-col gap-1">
+          {visibleRows.length === 0 ? (
+            <div className="py-10 text-center text-[12.5px]" style={{ color: "var(--text-muted)" }}>
+              No settings match &ldquo;{filterText}&rdquo;.
+            </div>
+          ) : (
+            visibleRows.map((row) => (
+              <StepperRow
+                key={row.key}
+                row={row}
+                value={effectiveValueFor(row)}
+                savedValue={savedValueFor(row)}
+                selected={selectedKey === row.key}
+                pinned={pinnedKey === row.key}
+                disabled={ctx.disabled}
+                onHover={() => setHoveredKey(row.key)}
+                onLeave={() => setHoveredKey((cur) => (cur === row.key ? null : cur))}
+                onSelect={() => {
+                  setSelectedKey(row.key);
+                  setPinnedKey((cur) => (cur === row.key ? null : row.key));
+                  if (window.innerWidth < 1180) setDrawerOpen(true);
+                }}
+                onChange={(val) => {
+                  setSelectedKey(row.key);
+                  stageValue(row, val);
+                }}
+              />
+            ))
+          )}
+
+          {/* Subtle bottom toggle for the 5 UNUSED_BY_TITLE_KEYS */}
+          {!filterText.trim() && activeTab === "advanced" && unusedRows.length > 0 && (
+            <div className="pt-3 pb-2 flex flex-col gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowUnused((v) => !v)}
+                className="self-start text-[11.5px] font-medium cursor-pointer hover:underline"
+                style={{ color: "var(--text-faint)" }}
+              >
+                {showUnused
+                  ? `Hide legacy/unwired keys (${unusedRows.length})`
+                  : `Show legacy/unwired keys (${unusedRows.length})`}
+              </button>
+              {showUnused &&
+                unusedRows.map((row) => (
+                  <StepperRow
+                    key={row.key}
+                    row={row}
+                    value={effectiveValueFor(row)}
+                    savedValue={savedValueFor(row)}
+                    selected={selectedKey === row.key}
+                    pinned={pinnedKey === row.key}
+                    disabled
+                    onHover={() => setHoveredKey(row.key)}
+                    onLeave={() => setHoveredKey((cur) => (cur === row.key ? null : cur))}
+                    onSelect={() => setSelectedKey(row.key)}
+                    onChange={() => {}}
                   />
-                  <span>{uiT("graphics.resetIncludeUntested", { count: untested.length })}</span>
-                </label>
-              )}
+                ))}
             </div>
           )}
-          <div className="flex gap-2 justify-end mt-5">
-            <button type="button" className="l-btn" onClick={() => setResetModalOpen(false)}>
-              {uiT("common.cancel")}
+        </div>
+
+        {/* Right Sticky COD-MW Inspector Panel (desktop >= 1180px / drawer below) */}
+        {inspectedRow && (
+          <aside
+            className={`${
+              drawerOpen
+                ? "fixed right-4 top-[148px] bottom-14 z-40 w-[330px] shadow-2xl flex"
+                : "hidden lg:flex w-[328px] flex-none"
+            } min-h-0 flex-col rounded-xl overflow-hidden`}
+            style={{
+              background: "var(--bg-panel)",
+              border: "var(--border-width) solid var(--border-subtle)",
+            }}
+          >
+            <InspectorPanel
+              row={inspectedRow}
+              value={inspectedVal}
+              pinned={pinnedKey === inspectedRow.key}
+              disabled={ctx.disabled}
+              onTogglePin={() => setPinnedKey((p) => (p === inspectedRow.key ? null : inspectedRow.key))}
+              onCloseDrawer={() => setDrawerOpen(false)}
+              onCopyKey={async () => {
+                try {
+                  await navigator.clipboard.writeText(inspectedRow.key);
+                  ctx.notify(`Copied '${inspectedRow.key}'`);
+                } catch {
+                  ctx.notify("Clipboard unavailable.");
+                }
+              }}
+              onResetDefault={() => stageValue(inspectedRow, inspectedRow.defaultValue)}
+              onPickValue={(v) => stageValue(inspectedRow, v)}
+            />
+          </aside>
+        )}
+      </div>
+
+      {/* Sticky Bottom Dirty-State Action Bar */}
+      {dirtyCount > 0 && (
+        <div
+          className="flex-none -mx-5 px-5 py-2.5 flex items-center justify-between gap-3 flex-wrap z-30"
+          style={{
+            background: "var(--bg-panel)",
+            borderTop: "1px solid var(--accent-line)",
+          }}
+          role="region"
+          aria-label="Unsaved graphics changes"
+        >
+          <div className="flex items-center gap-2.5 text-[12.5px]">
+            <span className="l-dot l-dot-accent" />
+            <span className="font-semibold">
+              {dirtyCount} unsaved change{dirtyCount === 1 ? "" : "s"}
+            </span>
+            {restartRequiredCount > 0 && (
+              <span className="mono-sm text-[11.5px]" style={{ color: "var(--warn)" }}>
+                · {restartRequiredCount} require restart
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 flex-none">
+            <button type="button" className="l-btn !min-h-[30px]" onClick={() => setDiffModalOpen(true)}>
+              Preview Diff
             </button>
-            <button type="button" className="l-btn l-btn-danger" disabled={ctx.disabled} onClick={() => void confirmResetAll()}>
-              {uiT("graphics.resetConfirmBtn")}
+            <button type="button" className="l-btn l-btn-ghost !min-h-[30px]" onClick={discardDrafts}>
+              Discard
+            </button>
+            <button
+              type="button"
+              className="l-btn l-btn-primary !min-h-[30px]"
+              disabled={applying || ctx.disabled}
+              onClick={() => void applyDrafts()}
+            >
+              {applying ? "Applying…" : "Apply to settings.ini"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Staged Diff Modal */}
+      {diffModalOpen && (
+        <Modal title="Pending Changes Preview" onClose={() => setDiffModalOpen(false)} wide>
+          <table className="w-full text-[12.5px]">
+            <thead>
+              <tr className="mono-sm text-[10.5px] uppercase text-left" style={{ color: "var(--text-faint)" }}>
+                <th className="py-1.5 pr-3">Key</th>
+                <th className="py-1.5 pr-3">Saved</th>
+                <th className="py-1.5 pr-3">New Value</th>
+                <th className="py-1.5">Applies</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+              {dirtyEntries.map((d) => (
+                <tr key={d.row.key}>
+                  <td className="py-1.5 pr-3 mono-sm font-semibold">{d.row.key}</td>
+                  <td className="py-1.5 pr-3 mono-sm" style={{ color: "var(--text-muted)" }}>{d.from || "default"}</td>
+                  <td className="py-1.5 pr-3 mono-sm" style={{ color: "var(--accent-2)" }}>{d.to || "default"}</td>
+                  <td className="py-1.5">
+                    <span className={`l-badge ${d.row.whenKind === "now" ? "l-pill-now" : d.row.whenKind === "reset" ? "l-pill-reset" : "l-pill-start"}`}>
+                      {d.row.whenKind === "now" ? "Live" : d.row.whenKind === "reset" ? "Reset" : "Restart"}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="flex justify-end gap-2 mt-4">
+            <button type="button" className="l-btn" onClick={() => setDiffModalOpen(false)}>Close</button>
+            <button
+              type="button"
+              className="l-btn l-btn-primary"
+              disabled={applying || ctx.disabled}
+              onClick={() => {
+                setDiffModalOpen(false);
+                void applyDrafts();
+              }}
+            >
+              Apply to settings.ini
             </button>
           </div>
         </Modal>
@@ -754,302 +911,324 @@ export default function GraphicsPage() {
   );
 }
 
-function StreamBudgetRow({ start }: { start: StartDto }) {
-  const ctx = useLauncher();
-  const { uiT } = ctx;
-  const current = (ctx.snap?.menu["stream_budget"] ?? "").trim();
-  const rec = ctx.recommendedMap["stream_budget"];
-  const recDiffers = rec !== undefined && rec !== current;
-  const recDisplay = rec ? `${rec} MiB` : uiT("common.auto");
-
-  return (
-    <RowShell
-      id="start-stream_budget"
-      label={uiT("graphics.streamBudgetTitle")}
-      labelTitle="menu_style.ini: stream_budget · CLI flag: --stream-budget (MiB)"
-      about={uiT("graphics.streamBudgetAbout")}
-      modified={current.length > 0}
-      highlight={ctx.highlightKey === "stream_budget"}
-    >
-      <span className="l-badge l-pill-start" title={uiT("common.whenStartLaunchTip")}>
-        {uiT("common.whenStart")}
-      </span>
-      {recDiffers && (
-        <button
-          type="button"
-          className="l-badge"
-          style={{
-            color: "var(--accent-2)",
-            borderColor: "var(--accent)",
-            background: "transparent",
-            cursor: ctx.disabled ? "not-allowed" : "pointer",
-          }}
-          disabled={ctx.disabled}
-          onClick={() => void ctx.applyRecommendedKey("stream_budget")}
-          title={uiT("common.recommendedTip", { value: recDisplay })}
-        >
-          {uiT("common.recommendedBadge", { value: recDisplay })}
-        </button>
-      )}
-      <StreamBudgetControl
-        value={current}
-        disabled={ctx.disabled}
-        ariaLabel={uiT("streamBudget.aria")}
-        onCommit={(next) => void ctx.setStartValue(start, next)}
-        onError={(msg) => ctx.notify(msg)}
-      />
-    </RowShell>
+function StepperRow({
+  row,
+  value,
+  savedValue,
+  selected,
+  pinned,
+  disabled,
+  onHover,
+  onLeave,
+  onSelect,
+  onChange,
+}: {
+  row: UnifiedRow;
+  value: string;
+  savedValue: string;
+  selected: boolean;
+  pinned: boolean;
+  disabled: boolean;
+  onHover: () => void;
+  onLeave: () => void;
+  onSelect: () => void;
+  onChange: (nextVal: string) => void;
+}) {
+  const impact = getSettingImpact(row.key);
+  const vramMb = estimateSettingVramMb(row.key, value);
+  const isDirty = value !== savedValue;
+  const idx = Math.max(
+    0,
+    row.choices.findIndex((c) => c.value.toLowerCase() === value.toLowerCase()),
   );
-}
+  const currentChoice = row.choices[idx] ?? { value, label: value || "Default" };
 
-function KeepGraphicsPipelinesRow() {
-  const ctx = useLauncher();
-  const { uiT } = ctx;
-  // M6: Engine reads [layer] keep_graphics_pipelines ONLY when exact "on".
-  const raw = (ctx.snap?.layer["keep_graphics_pipelines"] ?? "").trim();
-  const isOn = raw === "on";
-  const envVal = ctx.activeEnv["LARP_KEEP_GRAPHICS_PIPELINES"];
-
-  return (
-    <RowShell
-      id="setting-keep_graphics_pipelines"
-      label={uiT("graphics.keepPipelinesTitle")}
-      labelTitle={`[layer] keep_graphics_pipelines · ${
-        envVal !== undefined
-          ? uiT("common.envVarActive", { name: "LARP_KEEP_GRAPHICS_PIPELINES", value: envVal })
-          : uiT("common.envVarNotSet", { name: "LARP_KEEP_GRAPHICS_PIPELINES" })
-      }`}
-      about={uiT("graphics.keepPipelinesAbout")}
-      modified={isOn}
-      highlight={ctx.highlightKey === "keep_graphics_pipelines"}
-    >
-      <span className="l-badge l-pill-start" title={uiT("common.whenStartDeviceTip")}>
-        {uiT("common.whenStart")}
-      </span>
-      {envVal !== undefined && (
-        <span
-          className="l-badge tnum"
-          style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
-          title={uiT("common.envOverrideTip", { name: "LARP_KEEP_GRAPHICS_PIPELINES", value: envVal })}
-        >
-          {uiT("common.envPrefix", { name: "LARP_KEEP_GRAPHICS_PIPELINES" })}
-        </span>
-      )}
-      <SegmentedControl
-        options={[
-          { value: "off", label: uiT("common.off") },
-          { value: "on", label: uiT("common.on") },
-        ]}
-        value={isOn ? "on" : "off"}
-        disabled={ctx.disabled}
-        ariaLabel={uiT("graphics.keepPipelinesTitle")}
-        onChange={(v) => void ctx.patch({ layer: { keep_graphics_pipelines: v === "on" ? "on" : "" } })}
-      />
-    </RowShell>
-  );
-}
-
-function PipelineCacheDirRow() {
-  const ctx = useLauncher();
-  const { uiT } = ctx;
-  const [draft, setDraft] = useState<string | null>(null);
-  const stored = ctx.snap?.layer["pipeline_cache_dir"] ?? "";
-  const value = draft ?? stored;
-  const envVal = ctx.activeEnv["LARP_PIPELINE_CACHE_DIR"];
-
-  const browse = async () => {
-    try {
-      const picked = await open({ directory: true, multiple: false });
-      if (!picked || Array.isArray(picked)) return;
-      setDraft(null);
-      await ctx.patch({ layer: { pipeline_cache_dir: picked } });
-      ctx.notify(uiT("graphics.pipelineDirUpdated"));
-    } catch (e) {
-      ctx.notify(uiT("play.folderPickerFailed", { error: errText(e) }));
-    }
+  const step = (dir: -1 | 1) => {
+    if (disabled || row.choices.length < 2) return;
+    const nextIdx = (idx + dir + row.choices.length) % row.choices.length;
+    onChange(row.choices[nextIdx].value);
   };
 
   return (
-    <RowShell
-      id="setting-pipeline_cache_dir"
-      label={uiT("graphics.pipelineDirTitle")}
-      labelTitle={`[layer] pipeline_cache_dir · ${
-        envVal !== undefined
-          ? uiT("common.envVarActive", { name: "LARP_PIPELINE_CACHE_DIR", value: envVal })
-          : uiT("common.envVarNotSet", { name: "LARP_PIPELINE_CACHE_DIR" })
-      }`}
-      about={uiT("graphics.pipelineDirAbout")}
-      modified={stored.trim().length > 0}
-      highlight={ctx.highlightKey === "pipeline_cache_dir"}
+    <div
+      id={`gfx-row-${row.key}`}
+      role="group"
+      tabIndex={0}
+      aria-label={row.label}
+      onMouseEnter={onHover}
+      onMouseLeave={onLeave}
+      onClick={onSelect}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          step(-1);
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          step(1);
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
+      className="px-3 py-2 rounded-lg flex items-center justify-between gap-3 cursor-pointer transition-colors duration-100"
+      style={{
+        background: selected ? "var(--bg-high)" : "var(--bg-low)",
+        border: `1px solid ${selected ? "var(--accent-line)" : "var(--border-subtle)"}`,
+      }}
     >
-      <span className="l-badge l-pill-start" title={uiT("common.whenStartDeviceTip")}>
-        {uiT("common.whenStart")}
-      </span>
-      {envVal !== undefined && (
-        <span
-          className="l-badge tnum"
-          style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
-          title={uiT("common.envOverrideTip", { name: "LARP_PIPELINE_CACHE_DIR", value: envVal })}
-        >
-          {uiT("common.envPrefix", { name: "LARP_PIPELINE_CACHE_DIR" })}
-        </span>
-      )}
-      <div className="flex items-center gap-1.5">
-        <input
-          className="l-input min-w-[230px] tnum"
-          value={value}
-          placeholder={
-            ctx.resolved?.cacheDir
-              ? uiT("graphics.pipelineDirPlaceholder", { path: ctx.resolved.cacheDir })
-              : uiT("graphics.pipelineDirDefaultPlaceholder")
-          }
-          disabled={ctx.disabled}
-          aria-label={uiT("graphics.pipelineDirTitle")}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => {
-            if (draft !== null && draft.trim() !== stored.trim()) {
-              void ctx.patch({ layer: { pipeline_cache_dir: draft.trim() } }).then(() => setDraft(null));
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-          }}
-        />
+      {/* Left: label + modified cobalt dot + standardized micro-tags */}
+      <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+        <div className="flex items-center gap-2 min-w-0">
+          {isDirty && (
+            <span className="w-1.5 h-1.5 rounded-full flex-none" style={{ background: "var(--accent)" }} title="Modified (unsaved)" />
+          )}
+          <span className="font-medium text-[13px] truncate" style={{ color: "var(--text-primary)" }}>
+            {row.label}
+          </span>
+          {pinned && <Pin size={11} style={{ color: "var(--accent-2)" }} className="flex-none" />}
+          {row.noReader && (
+            <span className="l-badge text-[10px]" style={{ color: "var(--text-faint)" }}>
+              No effect in game
+            </span>
+          )}
+          {row.whenKind !== "now" && !row.noReader && (
+            <RotateCw size={11} style={{ color: "var(--warn)" }} className="flex-none opacity-80" aria-label="Requires restart" />
+          )}
+        </div>
+        <div className="flex items-center gap-2 mono-sm text-[10.5px]" style={{ color: "var(--text-faint)" }}>
+          <span style={{ color: tierColor(impact.gpuCost) }}>GPU: {tierLabel(impact.gpuCost)}</span>
+          <span>·</span>
+          <span>VRAM: {formatDeltaMb(vramMb)}</span>
+        </div>
+      </div>
+
+      {/* Right: COD-MW Inline Stepper (◄ Value ►) */}
+      <div
+        className="flex items-center flex-none rounded-md overflow-hidden h-[30px]"
+        style={{
+          background: "var(--bg-input)",
+          border: "var(--border-width) solid var(--border-default)",
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <button
           type="button"
-          className="l-btn !px-2.5"
-          disabled={ctx.disabled}
-          aria-label={uiT("graphics.pipelineDirBrowseAria")}
-          title={uiT("graphics.chooseFolder")}
-          onClick={() => void browse()}
+          disabled={disabled || row.choices.length < 2}
+          aria-label={`Previous ${row.label}`}
+          onClick={() => step(-1)}
+          className="w-7 h-full inline-flex items-center justify-center cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-hover)]"
+          style={{ color: "var(--text-muted)" }}
         >
-          <FolderOpen size={15} />
+          <ChevronLeft size={14} />
         </button>
-        {stored.trim().length > 0 && (
+        <span
+          className="min-w-[116px] px-2 text-center mono-sm text-[11.5px] font-semibold truncate select-none"
+          style={{ color: isDirty ? "var(--accent-2)" : "var(--text-primary)" }}
+        >
+          {currentChoice.label}
+        </span>
+        <button
+          type="button"
+          disabled={disabled || row.choices.length < 2}
+          aria-label={`Next ${row.label}`}
+          onClick={() => step(1)}
+          className="w-7 h-full inline-flex items-center justify-center cursor-pointer disabled:opacity-35 hover:bg-[var(--bg-hover)]"
+          style={{ color: "var(--text-muted)" }}
+        >
+          <ChevronRight size={14} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function InspectorPanel({
+  row,
+  value,
+  pinned,
+  disabled,
+  onTogglePin,
+  onCloseDrawer,
+  onCopyKey,
+  onResetDefault,
+  onPickValue,
+}: {
+  row: UnifiedRow;
+  value: string;
+  pinned: boolean;
+  disabled: boolean;
+  onTogglePin: () => void;
+  onCloseDrawer: () => void;
+  onCopyKey: () => void;
+  onResetDefault: () => void;
+  onPickValue: (v: string) => void;
+}) {
+  const impact = getSettingImpact(row.key);
+  const vramMb = estimateSettingVramMb(row.key, value);
+  const vramLevel = vramMb >= 700 ? 5 : vramMb >= 400 ? 4 : vramMb >= 180 ? 3 : vramMb > 0 ? 2 : 1;
+
+  return (
+    <div className="flex flex-col h-full min-h-0 overflow-y-auto p-4 gap-3.5">
+      {/* Header */}
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="font-semibold text-[15px] leading-snug">{row.label}</div>
           <button
             type="button"
-            className="l-btn !px-2"
-            disabled={ctx.disabled}
-            aria-label={uiT("graphics.pipelineDirClearAria")}
-            title={uiT("graphics.pipelineDirResetTip")}
-            onClick={() => {
-              setDraft(null);
-              void ctx.patch({ layer: { pipeline_cache_dir: "" } });
-            }}
+            onClick={onCopyKey}
+            className="mono-sm text-[11px] inline-flex items-center gap-1 mt-0.5 cursor-pointer hover:underline"
+            style={{ color: "var(--text-muted)" }}
+            title="Click to copy exact settings.ini key"
+          >
+            {row.key} <Copy size={11} />
+          </button>
+        </div>
+        <div className="flex items-center gap-1 flex-none">
+          <button
+            type="button"
+            onClick={onTogglePin}
+            title={pinned ? "Unpin inspector (follow hover)" : "Pin inspector to this setting"}
+            className="l-btn l-btn-ghost !min-h-[26px] !px-1.5"
+          >
+            {pinned ? <PinOff size={13} style={{ color: "var(--accent-2)" }} /> : <Pin size={13} />}
+          </button>
+          <button
+            type="button"
+            onClick={onCloseDrawer}
+            aria-label="Close inspector drawer"
+            className="l-btn l-btn-ghost !min-h-[26px] !px-1.5 lg:hidden"
           >
             <X size={14} />
           </button>
-        )}
+        </div>
       </div>
-    </RowShell>
-  );
-}
 
-function LayerTextRow({ settingKey }: { settingKey: string }) {
-  const ctx = useLauncher();
-  const { uiT } = ctx;
-  const [draft, setDraft] = useState<string | null>(null);
-  const value = draft ?? ctx.currentValue(settingKey) ?? "";
-  const label = humanizeKey(settingKey, ctx.t, uiT);
-  return (
-    <RowShell
-      id={`setting-${settingKey}`}
-      label={label}
-      about={uiT("graphics.layerStoredAbout")}
-      modified={value.trim().length > 0}
-      highlight={ctx.highlightKey === settingKey}
-    >
-      <input
-        className="l-input min-w-[240px] tnum"
-        value={value}
-        disabled={ctx.disabled}
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => {
-          if (draft !== null && draft !== (ctx.currentValue(settingKey) ?? "")) {
-            void ctx.patch({ layer: { [settingKey]: draft } }).then(() => setDraft(null));
-          }
-        }}
-        aria-label={label}
-      />
-    </RowShell>
-  );
-}
-
-function PanelColorRow({ startKey }: { startKey: string }) {
-  const ctx = useLauncher();
-  const { uiT } = ctx;
-  const start = ctx.schema?.starts.find((s) => s.key === startKey);
-  if (!start) return null;
-  const rawCurrent = ctx.currentValue(startKey) ?? start.defaultValue;
-  const current = start.values.some((v) => v.value === rawCurrent) ? rawCurrent : start.defaultValue;
-  const activeEnvVal = start.first ? ctx.activeEnv[start.first] : undefined;
-  const swatches: Record<string, string> = {
-    auto: "linear-gradient(135deg, #38bdf8 0%, #34d399 50%, #f43f5e 100%)",
-    cobalt: "#38bdf8",
-    emerald: "#34d399",
-    crimson: "#f43f5e",
-    graphite: "#94a3b8",
-  };
-  return (
-    <RowShell
-      id={`start-${startKey}`}
-      label={uiT("graphics.panelColorTitle")}
-      labelTitle={
-        start.first
-          ? activeEnvVal !== undefined
-            ? uiT("common.envVarActive", { name: start.first, value: activeEnvVal })
-            : uiT("common.envVarNotSet", { name: start.first })
-          : undefined
-      }
-      about={uiT("graphics.panelColorAbout")}
-      modified={ctx.isModified(startKey, start.defaultValue)}
-      highlight={ctx.highlightKey === startKey}
-    >
-      {start.first && activeEnvVal !== undefined && (
+      {/* Live / Reset / Restart + Default */}
+      <div className="flex items-center gap-2 flex-wrap">
         <span
-          className="l-badge tnum"
-          style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
-          title={uiT("common.envOverrideTip", { name: start.first, value: activeEnvVal })}
+          className={`l-badge ${
+            row.whenKind === "now"
+              ? "l-pill-now"
+              : row.whenKind === "reset"
+                ? "l-pill-reset"
+                : "l-pill-start"
+          }`}
         >
-          {uiT("common.envPrefix", { name: start.first })}
+          {row.whenKind === "now" ? "Live" : row.whenKind === "reset" ? "Renderer Reset" : "New Session"}
         </span>
-      )}
-      <div className="flex items-center gap-1.5 flex-wrap justify-end max-w-[520px]">
-        {start.values.map((v) => {
-          const active = current === v.value;
-          const label = ctx.t(v.labelKey) !== v.labelKey ? ctx.t(v.labelKey) : humanizeKey(v.value, ctx.t, uiT);
-          return (
-            <button
-              key={v.value}
-              type="button"
-              className="l-btn !px-2 !py-1 !min-h-[28px]"
-              style={
-                active
-                  ? {
-                      borderColor: "var(--accent)",
-                      background: "var(--accent-soft)",
-                      boxShadow: "0 0 0 1px var(--accent)",
-                    }
-                  : undefined
-              }
-              disabled={ctx.disabled}
-              title={label}
-              aria-label={uiT("graphics.panelColorAria", { label })}
-              aria-pressed={active}
-              onClick={() => void ctx.setStartValue(start, v.value)}
-            >
-              <span
-                className="inline-block w-3.5 h-3.5 rounded-sm border"
-                style={{
-                  background: swatches[v.value] ?? "#888",
-                  borderColor: "var(--border-strong)",
-                }}
-              />
-              <span className="text-[11px]">{label}</span>
-            </button>
-          );
-        })}
+        <span className="mono-sm text-[11px]" style={{ color: "var(--text-faint)" }}>
+          Default: {row.defaultValue || "auto"}
+        </span>
       </div>
-    </RowShell>
+
+      <p className="text-[12.5px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
+        {row.about}
+      </p>
+
+      {/* GPU / CPU / VRAM Impact Meters */}
+      <div
+        className="rounded-lg p-3 flex flex-col gap-2"
+        style={{ background: "var(--bg-card-2)", border: "var(--border-width) solid var(--border-subtle)" }}
+      >
+        <MeterRow label="GPU" level={tierLevel(impact.gpuCost)} color={tierColor(impact.gpuCost)} text={tierLabel(impact.gpuCost)} />
+        <MeterRow label="CPU" level={tierLevel(impact.cpuCost)} color={tierColor(impact.cpuCost)} text={tierLabel(impact.cpuCost)} />
+        <MeterRow
+          label="VRAM"
+          level={vramLevel}
+          color={vramLevel >= 5 ? "var(--danger)" : vramLevel >= 4 ? "var(--warn)" : "var(--accent-2)"}
+          text={formatDeltaMb(vramMb)}
+        />
+      </div>
+
+      {/* Value Impact Matrix */}
+      <div className="flex flex-col gap-1.5">
+        <div className="text-[10.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--text-faint)" }}>
+          Value Impact Matrix
+        </div>
+        <div className="flex flex-col gap-1">
+          {row.choices.slice(0, 8).map((c) => {
+            const active = c.value.toLowerCase() === value.toLowerCase();
+            const mb = estimateSettingVramMb(row.key, c.value);
+            return (
+              <button
+                key={c.value}
+                type="button"
+                disabled={disabled || row.noReader}
+                onClick={() => onPickValue(c.value)}
+                className="px-2.5 py-1.5 rounded-md flex items-center justify-between gap-2 text-[12px] cursor-pointer disabled:opacity-50"
+                style={{
+                  background: active ? "var(--accent-soft)" : "var(--bg-card-2)",
+                  border: `1px solid ${active ? "var(--accent-line)" : "var(--border-subtle)"}`,
+                  color: active ? "var(--accent-2)" : "var(--text-primary)",
+                }}
+              >
+                <span className="truncate font-medium">{c.label}</span>
+                <span className="mono-sm text-[11px] flex-none" style={{ color: active ? "var(--accent-2)" : "var(--text-muted)" }}>
+                  {formatDeltaMb(mb)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* B580 Hardware Advisory */}
+      {impact.b580Advisory && (
+        <div
+          className="rounded-lg p-3 flex items-start gap-2 text-[11.5px] leading-relaxed"
+          style={{
+            background: "var(--warn-soft)",
+            border: "1px solid var(--warn-line)",
+            color: "var(--warn)",
+          }}
+        >
+          <AlertTriangle size={14} className="flex-none mt-0.5" />
+          <span>{impact.b580Advisory}</span>
+        </div>
+      )}
+
+      <div className="mt-auto pt-2">
+        <button
+          type="button"
+          className="l-btn w-full"
+          disabled={disabled || row.noReader || value === row.defaultValue}
+          onClick={onResetDefault}
+        >
+          <RotateCcw size={13} /> Reset to Default ({row.defaultValue || "auto"})
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function MeterRow({
+  label,
+  level,
+  color,
+  text,
+}: {
+  label: string;
+  level: number;
+  color: string;
+  text: string;
+}) {
+  return (
+    <div className="flex items-center gap-2.5 text-[11.5px]">
+      <span className="w-10 mono-sm font-semibold" style={{ color: "var(--text-muted)" }}>
+        {label}
+      </span>
+      <div className="flex-1 flex gap-1">
+        {[1, 2, 3, 4, 5].map((i) => (
+          <span
+            key={i}
+            className="h-1.5 flex-1 rounded-full"
+            style={{ background: i <= level ? color : "var(--bg-high)" }}
+          />
+        ))}
+      </div>
+      <span className="w-14 text-right mono-sm text-[11px]" style={{ color }}>
+        {text}
+      </span>
+    </div>
   );
 }

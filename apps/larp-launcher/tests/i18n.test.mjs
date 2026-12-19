@@ -93,14 +93,16 @@ test("uiT interpolation and live zh-CN spot checks across all major sections", (
   assert.equal(uiT("zh-CN", "nav.play"), "开始游戏");
   assert.equal(uiT("zh-CN", "nav.graphics"), "图形设置");
   assert.equal(uiT("zh-CN", "nav.controls"), "控制设置");
-  assert.equal(uiT("zh-CN", "nav.saves"), "存档与历史");
-  assert.equal(uiT("zh-CN", "nav.doctor"), "系统诊断");
-  assert.equal(uiT("zh-CN", "nav.sdk"), "SDK 与缓存");
+  assert.equal(uiT("zh-CN", "nav.saves"), "存档与备份");
+  assert.equal(uiT("zh-CN", "nav.doctor"), "系统检查");
+  assert.equal(uiT("zh-CN", "nav.sdk"), "图形工具");
+  assert.equal(uiT("zh-CN", "nav.benchmark"), "基准测试");
   assert.equal(uiT("zh-CN", "play.playBtn", { profile: "Series X" }), "开始游戏 (Series X)");
   assert.equal(uiT("zh-CN", "graphics.title"), "图形设置");
-  assert.equal(uiT("zh-CN", "doctor.title"), "系统诊断");
-  assert.equal(uiT("zh-CN", "sdk.title"), "SDK 与缓存");
+  assert.equal(uiT("zh-CN", "doctor.title"), "系统检查");
+  assert.equal(uiT("zh-CN", "sdk.title"), "图形功能与着色器缓存");
   assert.equal(uiT("zh-TW", "nav.play"), "開始遊戲");
+  assert.equal(uiT("zh-TW", "nav.benchmark"), "基準測試");
 
   const zhTranslator = createUiTranslator("zh-CN");
   assert.equal(
