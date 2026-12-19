@@ -36,6 +36,9 @@ pub(crate) const INTEL: u32 = 0x8086;
 /// could not be asked): stored once when the device is made ([`record_host_vendor`]).
 static HOST_VENDOR: AtomicU32 = AtomicU32::new(0);
 
+/// The PCI device id of the adapter the host device is on (0: unknown).
+static HOST_DEVICE_ID: AtomicU32 = AtomicU32::new(0);
+
 /// Whether the selected host device reported `D3D12_OPTIONS12.EnhancedBarriersSupported`
 /// and `ID3D12GraphicsCommandList7` support (`enhanced_barriers`).
 static ENHANCED_BARRIERS_SUPPORTED: std::sync::atomic::AtomicBool =
@@ -46,9 +49,19 @@ static HOST_NATIVE_16BIT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Stores the host adapter's vendor id. A vendor of 0 (not known) leaves what is stored.
+#[cfg(test)]
+#[allow(dead_code)]
 fn record_host_vendor(vendor: u32) {
     if vendor != 0 {
         HOST_VENDOR.store(vendor, Ordering::Relaxed);
+    }
+}
+
+/// Stores the host adapter's PCI vendor and device ids when known.
+fn record_host_device(vendor: u32, device_id: u32) {
+    if vendor != 0 {
+        HOST_VENDOR.store(vendor, Ordering::Relaxed);
+        HOST_DEVICE_ID.store(device_id, Ordering::Relaxed);
     }
 }
 
@@ -56,6 +69,24 @@ fn record_host_vendor(vendor: u32) {
 /// no device: what asks is a pipeline or a command, which has one.
 pub(crate) fn host_vendor() -> u32 {
     HOST_VENDOR.load(Ordering::Relaxed)
+}
+
+/// The host adapter's PCI device id ([`HOST_DEVICE_ID`]): 0 before the device is made.
+pub(crate) fn host_device_id() -> u32 {
+    HOST_DEVICE_ID.load(Ordering::Relaxed)
+}
+
+/// Whether `(vendor, device_id)` is an Intel Arc Alchemist (Xe-HPG / DG2, `0x56xx`) GPU.
+/// Battlemage (Xe2-HPG, `0xe2xx`) returns `false` and keeps all `#2246` safeguards intact.
+fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && (device_id & 0xff00) == 0x5600
+}
+
+/// Whether the host is an Intel Arc Alchemist (Xe-HPG, `0x56xx`) GPU under native Windows.
+/// Always `false` on Battlemage (Xe2, `0xe2xx`), NVIDIA, AMD, and Wine/Proton.
+#[allow(dead_code)]
+pub(crate) fn is_intel_xe_hpg() -> bool {
+    is_intel() && is_xe_hpg_device(host_vendor(), host_device_id())
 }
 
 /// Whether the host device confirmed `D3D12_OPTIONS12.EnhancedBarriersSupported` and
@@ -3455,14 +3486,41 @@ fn only_a_missing_sv_barycentrics_alone_is_waived() {
     assert!(!barycentrics_waived(false, false, true));
 }
 
+/// Resolves `LARP_BARY_FALLBACK` (`exact` default, `approx`, or `off`).
+fn bary_fallback_mode() -> &'static str {
+    static MODE: OnceLock<&'static str> = OnceLock::new();
+    MODE.get_or_init(|| match std::env::var("LARP_BARY_FALLBACK").ok().as_deref().map(str::trim) {
+        Some("approx") => "approx",
+        Some("off") => "off",
+        _ => "exact",
+    })
+}
+
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
-/// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them. A device
-/// missing `SV_Barycentrics` alone goes on with `LARP_ALLOW_NO_BARYCENTRICS=1`
-/// ([`barycentrics_waived`]).
+/// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
+///
+/// Experimental Windows Intel Arc Alchemist (`Xe-HPG`, `0x56xx`) support:
+/// when `is_intel_vendor()` and `LARP_BARY_FALLBACK` is not `off` (default
+/// `exact`), missing `SV_Barycentrics` alone is served by software emulation
+/// instead of exiting at startup. Missing mesh shaders are never waived.
 fn require_shader_caps(device: &ID3D12Device) {
-    let barycentrics = barycentrics_supported(device);
+    let fallback = bary_fallback_mode();
+    let raw_bary = barycentrics_supported(device);
+    let intel_emulated = raw_bary == Some(false) && is_intel_vendor() && fallback != "off";
+    let barycentrics = raw_bary.map(|has| has || intel_emulated);
     let mesh_shaders = mesh_shaders_supported(device);
+    if intel_emulated && mesh_shaders != Some(false) {
+        tracing::warn!(
+            fallback,
+            device = format_args!("{:#06x}", host_device_id()),
+            xe_hpg = is_intel_xe_hpg(),
+            "host device: EXPERIMENTAL Windows Intel Arc Alchemist (Xe-HPG) mode active — \
+             D3D12_OPTIONS3.BarycentricsSupported is FALSE, enabling software SV_Barycentrics \
+             emulation (LARP_BARY_FALLBACK={fallback}; set off to restore hard refusal). \
+             Performance and visuals on Alchemist are experimental; Battlemage (Xe2) is unaffected."
+        );
+    }
     match required_shader_caps(barycentrics, mesh_shaders) {
         RequiredShaderCaps::Supported => {}
         RequiredShaderCaps::Unknown {
@@ -3497,6 +3555,19 @@ fn require_shader_caps(device: &ID3D12Device) {
             std::process::exit(EXIT_UNSUPPORTED_GPU);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn intel_xe_hpg_is_isolated_from_battlemage_xe2() {
+    for alchemist in [0x56a0u32, 0x56a1, 0x56a2, 0x56a5, 0x5690] {
+        assert!(is_xe_hpg_device(INTEL, alchemist), "{alchemist:#06x} should be Xe-HPG");
+    }
+    for battlemage in [0xe20bu32, 0xe20c, 0xe212] {
+        assert!(!is_xe_hpg_device(INTEL, battlemage), "{battlemage:#06x} (Xe2) must NOT be Xe-HPG");
+    }
+    assert!(!is_xe_hpg_device(0x10de, 0x56a0), "non-Intel vendor must NOT be Xe-HPG");
+    assert!(!is_xe_hpg_device(0x1002, 0x56a0), "AMD vendor must NOT be Xe-HPG");
 }
 
 #[cfg(test)]
@@ -4035,11 +4106,46 @@ fn create() -> windows::core::Result<Host> {
         // on every path `create_host_device` makes it by (an adapter it picked, or the
         // default one when none was picked). Where that cannot be asked, what the pick
         // stored stays.
-        record_host_vendor(adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map_or(0, |d| d.VendorId));
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let (desc_vendor, desc_device) = adapter_desc.as_ref().map_or((0, 0), |d| (d.VendorId, d.DeviceId));
+        record_host_device(desc_vendor, desc_device);
         let vendor = host_vendor();
+        let device_id = host_device_id();
         // Before the translator is asked for anything (`no_live_quads_key` below, the
         // translation cache's key later): its default for an Intel card under Windows.
         larp_shader::emit::set_host_intel(is_intel());
+        larp_shader::emit::set_host_intel_xe_hpg(is_intel_xe_hpg());
+        // Barycentrics (`SV_Barycentrics`): Intel Arc Alchemist (Xe-HPG) reports FALSE.
+        // Default fallback is `exact` (GS / mesh triangle setup); `approx` and `off`
+        // are opt-in. On Battlemage (Xe2), NVIDIA, AMD, and Wine this is untouched (`true`).
+        let barycentrics = barycentrics_supported(&device).unwrap_or(true)
+            && std::env::var_os("LARP_BARYCENTRICS").is_none_or(|v| v != "0");
+        let fallback = bary_fallback_mode();
+        if !barycentrics {
+            tracing::warn!(
+                fallback,
+                xe_hpg = is_intel_xe_hpg(),
+                "host device: no SV_Barycentrics (EXPERIMENTAL fallback active; LARP_BARY_FALLBACK: exact, approx, or off)"
+            );
+        }
+        larp_shader::emit::set_host_barycentrics(barycentrics || fallback == "off");
+        larp_shader::emit::set_bary_approx(fallback == "approx");
+        larp_shader::emit::set_bary_emulate(
+            fallback == "exact" && std::env::var_os("LARP_BARY_EMULATE").is_none_or(|v| v != "0"),
+        );
+        let mut o0 = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        if device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut o0).cast(),
+                size_of_val(&o0) as u32,
+            )
+            .is_ok()
+        {
+            let doubles = o0.DoublePrecisionFloatShaderOps.as_bool();
+            tracing::info!(doubles, "host device: double precision float shader ops");
+            larp_shader::emit::set_host_doubles(doubles);
+        }
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
         let native_16bit = device
             .CheckFeatureSupport(
@@ -4059,8 +4165,10 @@ fn create() -> windows::core::Result<Host> {
             .map_or_else(|| "unknown".to_owned(), |umd| driver_version_text(umd as u64));
         tracing::info!(
             vendor = format_args!("{vendor:#06x}"),
+            device = format_args!("{device_id:#06x}"),
             is_intel = is_intel(),
             intel_vendor = is_intel_vendor(),
+            xe_hpg = is_intel_xe_hpg(),
             wine = !native,
             driver = %driver,
             "host device: adapter vendor"
@@ -4266,6 +4374,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                 })
                 .unwrap_or_else(|| format!("adapter #{idx}"));
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
+            let device_id = desc.as_ref().map_or(0, |d| d.DeviceId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
@@ -4273,7 +4382,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
-                        record_host_vendor(vendor);
+                        record_host_device(vendor, device_id);
                         if let Some(ref d) = desc {
                             crate::mfg::set_device_adapter(d.AdapterLuid);
                         } else {

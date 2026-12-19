@@ -97,6 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
+mod bary;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
@@ -124,9 +125,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
+    BARY_CLIP, BARY_CLIP_ROWS, BARY_TRI, BARY_TRI_ROW,
     INTEL_ATOMIC_ADD_REDUCE, INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_SIZE_UNIFORM,
     INTEL_WAVE16_AGNOSTIC, INTEL_WAVE16_EXTENDED, INTEL_WAVE16_WIDE_SKIP,
-    host_min_wave, set_host_min_wave,
+    host_barycentrics, host_doubles, host_intel_xe_hpg, host_min_wave, set_bary_approx,
+    set_bary_emulate, set_host_barycentrics, set_host_doubles, set_host_intel_xe_hpg,
+    set_host_min_wave, triangle_mode, with_mesh_triangles, with_triangle_mode, without_triangle,
     INTEL_BOUNDED_BIAS, INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
     INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE,
     INTEL_RAY_ORDERED, INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
@@ -134,6 +138,17 @@ pub use lower::{
     host_float_bits, host_nvidia, host_uses_wave32, intel_forms, lds_wave_fence_on, set_host_amd,
     set_host_intel, set_host_max_wave, set_host_native_f16, set_host_nvidia, table_atomics,
 };
+pub use bary::{bary_gs, gives_triangle, wants_triangle};
+
+/// Encodes active no-barycentrics fallback settings for shader cache and warm
+/// manifest keys. Returns `0` on hosts with native `SV_Barycentrics` so their
+/// cache keys stay byte-identical.
+pub fn bary_settings() -> u8 {
+    if lower::host_barycentrics() {
+        return 0;
+    }
+    1 | u8::from(lower::bary_approx()) << 2 | u8::from(lower::bary_emulate()) << 3
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -1323,6 +1338,9 @@ fn emit_program(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
+    if pixel && !lower::host_barycentrics() {
+        inputs.retain(|e| e.kind != 28);
+    }
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read

@@ -521,16 +521,21 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(
+    translation_settings_for_alchemist(
         larp_shader::emit::host_float_bits(),
         larp_shader::emit::no_live_quads_key().as_deref(),
         larp_shader::emit::intel_forms(),
         larp_shader::emit::host_amd_windows(),
+        larp_shader::emit::host_min_wave(),
+        larp_shader::emit::bary_settings(),
+        larp_shader::emit::host_doubles(),
+        larp_shader::emit::host_intel_xe_hpg(),
     )
 }
 
 /// [`translation_settings`], with the host's float bits, resolved `LARP_NO_LIVE_QUADS`
 /// key, `intel_forms`, and `host_amd_windows` given so tests can prove they change the identity.
+#[cfg(test)]
 fn translation_settings_for(
     float_bits: u32,
     no_live_quads: Option<&str>,
@@ -542,12 +547,27 @@ fn translation_settings_for(
     )
 }
 
+#[cfg(test)]
 fn translation_settings_for_wave(
     float_bits: u32,
     no_live_quads: Option<&str>,
     intel_forms: u32,
     host_amd_windows: bool,
     min_wave: u32,
+) -> [u8; 32] {
+    translation_settings_for_alchemist(float_bits, no_live_quads, intel_forms, host_amd_windows, min_wave, 0, true, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translation_settings_for_alchemist(
+    float_bits: u32,
+    no_live_quads: Option<&str>,
+    intel_forms: u32,
+    host_amd_windows: bool,
+    min_wave: u32,
+    bary_settings: u8,
+    host_doubles: bool,
+    host_intel_xe_hpg: bool,
 ) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
@@ -580,6 +600,18 @@ fn translation_settings_for_wave(
     // nothing when false so NVIDIA, Intel, and Wine/Proton identities stay identical.
     if host_amd_windows {
         hash.update(b"HOST_AMD_WINDOWS=1\0");
+    }
+    // Alchemist / no-barycentrics / no-FP64 gates, matching `shader_cache`:
+    // omitted at default values so Battlemage (Xe2), NVIDIA, AMD, and Wine stay identical.
+    if bary_settings != 0 {
+        hash.update(b"BARY_SETTINGS=");
+        hash.update(&[bary_settings, 0]);
+    }
+    if !host_doubles {
+        hash.update(b"HOST_DOUBLES=0\0");
+    }
+    if host_intel_xe_hpg {
+        hash.update(b"HOST_INTEL_XE_HPG=1\0");
     }
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -906,6 +938,16 @@ mod tests {
             translation_settings_for(0, Some("all"), 0, true),
             "host_amd_windows=true must change manifest translation identity even when no_live_quads=all"
         );
+    }
+
+    #[test]
+    fn alchemist_flags_change_the_translation_identity() {
+        let base = translation_settings_for_wave(0, None, 0, false, 0);
+        assert_eq!(base, translation_settings_for_alchemist(0, None, 0, false, 0, 0, true, false));
+        assert_ne!(base, translation_settings_for_alchemist(0, None, 0, false, 0, 1 | (1 << 3), true, false));
+        assert_ne!(base, translation_settings_for_alchemist(0, None, 0, false, 0, 1 | (1 << 2), true, false));
+        assert_ne!(base, translation_settings_for_alchemist(0, None, 0, false, 0, 0, false, false));
+        assert_ne!(base, translation_settings_for_alchemist(0, None, 0, false, 0, 0, true, true));
     }
 
     #[test]

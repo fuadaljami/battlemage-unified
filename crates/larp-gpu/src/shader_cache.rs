@@ -50,18 +50,35 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        build_for(
+        build_for_alchemist(
             larp_shader::emit::intel_forms(),
             larp_shader::emit::host_amd_windows(),
+            larp_shader::emit::host_min_wave(),
+            larp_shader::emit::bary_settings(),
+            larp_shader::emit::host_doubles(),
+            larp_shader::emit::host_intel_xe_hpg(),
         )
     })
 }
 
+#[cfg(test)]
 fn build_for(intel_forms: u32, host_amd_windows: bool) -> [u8; 32] {
     build_for_wave(intel_forms, host_amd_windows, larp_shader::emit::host_min_wave())
 }
 
+#[cfg(test)]
 fn build_for_wave(intel_forms: u32, host_amd_windows: bool, min_wave: u32) -> [u8; 32] {
+    build_for_alchemist(intel_forms, host_amd_windows, min_wave, 0, true, false)
+}
+
+fn build_for_alchemist(
+    intel_forms: u32,
+    host_amd_windows: bool,
+    min_wave: u32,
+    bary_settings: u8,
+    host_doubles: bool,
+    host_intel_xe_hpg: bool,
+) -> [u8; 32] {
     let limit = larp_shader::emit::loop_limit();
     if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
         tracing::info!(
@@ -134,6 +151,19 @@ fn build_for_wave(intel_forms: u32, host_amd_windows: bool, min_wave: u32) -> [u
     if host_amd_windows {
         hash.update(b"HOST_AMD_WINDOWS=1\0");
     }
+    // Alchemist / no-barycentrics / no-FP64 gates: omit completely at default
+    // values (bary=0, doubles=true, xe_hpg=false) so Battlemage (Xe2), NVIDIA,
+    // AMD, and Wine/Proton cache keys stay byte-identical.
+    if bary_settings != 0 {
+        hash.update(b"BARY_SETTINGS=");
+        hash.update(&[bary_settings, 0]);
+    }
+    if !host_doubles {
+        hash.update(b"HOST_DOUBLES=0\0");
+    }
+    if host_intel_xe_hpg {
+        hash.update(b"HOST_INTEL_XE_HPG=1\0");
+    }
     // And which clean-up passes ran over the translated code.
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     *hash.finalize().as_bytes()
@@ -152,6 +182,36 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// Translates `container` with thread-local triangle mode (`mode`: 1 mesh
+/// triangle setup, 2 stand-in barycentrics), keeping cache entries separate
+/// from the default `mode == 0` translation.
+pub(crate) fn host_shader_with_triangles(
+    container: &[u8],
+    quad_masked: bool,
+    mode: u8,
+) -> Result<HostShader, String> {
+    let id = match (quad_masked, mode) {
+        (false, 0) => "shader.dxil",
+        (true, 0) => "shader-quad-mask.dxil",
+        (false, 1) => "shader-tri-1.dxil",
+        (false, 2) => "shader-tri-2.dxil",
+        (true, 1) => "shader-quad-mask-tri-1.dxil",
+        (true, 2) => "shader-quad-mask-tri-2.dxil",
+        _ => "shader-tri-other.dxil",
+    };
+    let translate = move |c: &[u8]| {
+        larp_shader::emit::with_triangle_mode(mode, || {
+            if quad_masked {
+                larp_shader::emit::translate_quad_masked(c)
+            } else {
+                larp_shader::emit::translate(c)
+            }
+        })
+        .map_err(|e| e.to_string())
+    };
+    translation(container, id, translate)
 }
 
 fn translation(
@@ -762,5 +822,21 @@ fn host_amd_windows_toggles_build_key_while_false_stays_unchanged() {
         intel_key,
         build_for(INTEL_EXACT_F16, true),
         "toggling host_amd_windows must change shader_cache build key"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn alchemist_flags_toggle_build_key_while_defaults_stay_unchanged() {
+    let default_a = build_for_wave(0, false, 0);
+    let default_b = build_for_alchemist(0, false, 0, 0, true, false);
+    assert_eq!(default_a, default_b, "defaults must match existing cache key byte-for-byte");
+    assert_ne!(default_a, build_for_alchemist(0, false, 0, 1 | (1 << 3), true, false));
+    assert_ne!(default_a, build_for_alchemist(0, false, 0, 1 | (1 << 2), true, false));
+    assert_ne!(default_a, build_for_alchemist(0, false, 0, 0, false, false));
+    assert_ne!(default_a, build_for_alchemist(0, false, 0, 0, true, true));
+    assert_ne!(
+        build_for_alchemist(0, false, 0, 0, false, false),
+        build_for_alchemist(0, false, 0, 0, false, true),
     );
 }

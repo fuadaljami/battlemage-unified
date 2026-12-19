@@ -139,7 +139,10 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let mut retry_console = false;
-    let mut allocation = if parts.native.stage == HwStage::Ms && intel_forms() & INTEL_MESH_ALLOC_COUNTS != 0 {
+    let mut allocation = if parts.native.stage == HwStage::Ms
+        && intel_forms() & INTEL_MESH_ALLOC_COUNTS != 0
+        && (host_barycentrics() || !bary_emulate() || !MESH_TRIANGLES.get())
+    {
         mesh_alloc::plan(parts)
     } else {
         None
@@ -607,6 +610,18 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
     false
 }
 
+/// State for mesh-shader triangle corner emission when the host lacks
+/// `SV_Barycentrics` ([`Lower::tri_setup`]).
+#[derive(Clone, Copy)]
+struct TriEmu {
+    vbase: u32,
+    pbase: u32,
+    vertices: u32,
+    clip: usize,
+    corners: [usize; 3],
+    end: Option<usize>,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -705,6 +720,8 @@ struct Lower<'a> {
     own_wave16: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh: emulated barycentrics' triangle outputs and LDS scratch ([`Self::tri_setup`]).
+    tri: Option<TriEmu>,
     /// Clamped group counts, available only after the allocation meeting.
     mesh_counts: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
@@ -2562,7 +2579,36 @@ fn host_amd_windows_for(amd: bool, wine: bool) -> bool {
 }
 
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_INTEL_XE_HPG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_DOUBLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static HOST_NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BARY_APPROX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BARY_EMULATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_HOST_INTEL_XE_HPG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_HOST_DOUBLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_BARY_APPROX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_BARY_EMULATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    static MESH_TRIANGLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NO_TRIANGLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Interpolated clip-space position `(x, y, w)` element emitted for software
+/// barycentrics on hosts without `SV_Barycentrics` (Windows Intel Arc Alchemist).
+pub const BARY_CLIP: &str = "LARP_CLIP";
+/// Input rows reserved for [`BARY_CLIP`].
+pub const BARY_CLIP_ROWS: [u32; 2] = [27, 28];
+/// Constant triangle corner clip positions `(x, y, w)` at `BARY_TRI_ROW + k`.
+pub const BARY_TRI: &str = "LARP_TRI";
+/// First input row reserved for [`BARY_TRI`].
+pub const BARY_TRI_ROW: u32 = 29;
 
 /// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`).
 pub fn set_host_intel(on: bool) {
@@ -2572,6 +2618,130 @@ pub fn set_host_intel(on: bool) {
 /// Whether [`set_host_intel`] said the host GPU is Intel.
 pub(super) fn host_is_intel() -> bool {
     HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator whether the host GPU is native Windows Intel Arc
+/// Alchemist (Xe-HPG / DG2, `DeviceId 0x56xx`).
+pub fn set_host_intel_xe_hpg(on: bool) {
+    HOST_INTEL_XE_HPG.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is native Windows Intel Arc Alchemist (`Xe-HPG`).
+pub fn host_intel_xe_hpg() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_INTEL_XE_HPG.get() {
+        return on;
+    }
+    HOST_INTEL_XE_HPG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator whether the host GPU supports `DoublePrecisionFloatShaderOps`.
+pub fn set_host_doubles(supported: bool) {
+    HOST_DOUBLES.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU supports native FP64 shader ops (default: `true`).
+pub fn host_doubles() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_DOUBLES.get() {
+        return on;
+    }
+    HOST_DOUBLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator whether the host supports `SV_Barycentrics` (default: `true`).
+pub fn set_host_barycentrics(supported: bool) {
+    HOST_NO_BARYCENTRICS.store(!supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the translator may declare `SV_Barycentrics` and read inputs per vertex.
+pub fn host_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BARYCENTRICS.get() {
+        return on;
+    }
+    !HOST_NO_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Enables approximate stand-ins when `host_barycentrics()` is false (default: `false`).
+pub fn set_bary_approx(on: bool) {
+    BARY_APPROX.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn bary_approx() -> bool {
+    if NO_TRIANGLE.get() {
+        return true;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_BARY_APPROX.get() {
+        return on;
+    }
+    BARY_APPROX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Enables exact geometry/mesh-assisted software `SV_Barycentrics` emulation
+/// when `host_barycentrics()` is false (default: `true`).
+pub fn set_bary_emulate(on: bool) {
+    BARY_EMULATE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn bary_emulate() -> bool {
+    if NO_TRIANGLE.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_BARYCENTRICS.get()
+        && on
+    {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_BARY_EMULATE.get() {
+        return on;
+    }
+    BARY_EMULATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs `f` with [`NO_TRIANGLE`] set for this thread (stand-in barycentrics).
+pub fn without_triangle<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NO_TRIANGLE.set(self.0);
+        }
+    }
+    let _reset = Reset(NO_TRIANGLE.replace(true));
+    f()
+}
+
+/// Thread-local triangle mode: bit 0 `MESH_TRIANGLES`, bit 1 `NO_TRIANGLE`.
+pub fn triangle_mode() -> u8 {
+    u8::from(MESH_TRIANGLES.get()) | u8::from(NO_TRIANGLE.get()) << 1
+}
+
+/// Runs `f` with this thread's triangle mode set to `mode` ([`triangle_mode`]).
+pub fn with_triangle_mode<R>(mode: u8, f: impl FnOnce() -> R) -> R {
+    struct Reset(bool, bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESH_TRIANGLES.set(self.0);
+            NO_TRIANGLE.set(self.1);
+        }
+    }
+    let _reset = Reset(MESH_TRIANGLES.replace(mode & 1 != 0), NO_TRIANGLE.replace(mode & 2 != 0));
+    f()
+}
+
+/// Runs `f` with [`MESH_TRIANGLES`] set for this thread.
+pub fn with_mesh_triangles<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESH_TRIANGLES.set(self.0);
+        }
+    }
+    let _reset = Reset(MESH_TRIANGLES.replace(true));
+    f()
 }
 
 /// Tells the translator whether the host GPU supports `D3D12_OPTIONS4::Native16BitShaderOpsSupported`.
@@ -4045,6 +4215,7 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            tri: None,
             mesh_counts: None,
             no_barrier,
             half_outputs: &fixed.half_outputs,
@@ -4552,6 +4723,20 @@ impl<'a> Lower<'a> {
         let z = self.s.m.i32(0);
         let lo = self.s.m.select(c, on, lo, z);
         let hi = self.s.m.select(c, on, hi, z);
+        if !host_doubles() {
+            self.s.flags |= flags::WAVE_OPS;
+            let (mut r_lo, mut r_hi) = self.soft_active_f64_sum(lo, hi);
+            if self.exchange.as_ref().is_some_and(|e| !e.1) {
+                if !self.all_lanes(self.cur_ir) {
+                    need(self.cur_ir);
+                    return Err("a wave reduction where not every lane runs");
+                }
+                let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
+                let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
+                (r_lo, r_hi) = self.soft_f64_add(lo0, hi0, lo1, hi1);
+            }
+            return Ok(if high { r_hi } else { r_lo });
+        }
         self.s.flags |= flags::WAVE_OPS | flags::DOUBLES;
         let f64t = self.s.m.double();
         let i32t = self.s.t.i32;
@@ -4593,6 +4778,364 @@ impl<'a> Lower<'a> {
             r_hi = self.s.m.extract(c, split, 1);
         }
         Ok(if high { r_hi } else { r_lo })
+    }
+
+    fn soft_f64_decompose(&mut self, lo: V, hi: V) -> [V; 9] {
+        let c = self.cur;
+        let k0 = self.s.m.i32(0);
+        let k1 = self.s.m.i32(1);
+        let k20 = self.s.m.i32(20);
+        let k7ff = self.s.m.i32(0x7FF);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let frac_mask = self.s.m.i32(0x000F_FFFF);
+        let imp_bit = self.s.m.i32(0x0010_0000);
+        let ktrue = self.s.m.bool(true);
+
+        let sign_raw = self.s.m.bin(c, Bin::And, hi, sign_mask);
+        let sign_bit = self.s.m.cmp(c, pred::NE, sign_raw, k0);
+        let not_sign = self.s.m.bin(c, Bin::Xor, sign_bit, ktrue);
+
+        let exp = self.s.m.bin(c, Bin::LShr, hi, k20);
+        let exp = self.s.m.bin(c, Bin::And, exp, k7ff);
+        let frac_hi = self.s.m.bin(c, Bin::And, hi, frac_mask);
+        let frac_any = self.s.m.bin(c, Bin::Or, frac_hi, lo);
+        let frac_nz = self.s.m.cmp(c, pred::NE, frac_any, k0);
+        let frac_zero = self.s.m.bin(c, Bin::Xor, frac_nz, ktrue);
+
+        let is_special = self.s.m.cmp(c, pred::EQ, exp, k7ff);
+        let not_special = self.s.m.bin(c, Bin::Xor, is_special, ktrue);
+        let is_nan = self.s.m.bin(c, Bin::And, is_special, frac_nz);
+        let is_inf = self.s.m.bin(c, Bin::And, is_special, frac_zero);
+        let is_pos_inf = self.s.m.bin(c, Bin::And, is_inf, not_sign);
+        let is_neg_inf = self.s.m.bin(c, Bin::And, is_inf, sign_bit);
+
+        let exp_zero = self.s.m.cmp(c, pred::EQ, exp, k0);
+        let is_zero = self.s.m.bin(c, Bin::And, exp_zero, frac_zero);
+        let not_zero = self.s.m.bin(c, Bin::Xor, is_zero, ktrue);
+        let is_pos_zero = self.s.m.bin(c, Bin::And, is_zero, not_sign);
+        let is_sub = self.s.m.bin(c, Bin::And, exp_zero, frac_nz);
+        let is_finite_nz = self.s.m.bin(c, Bin::And, not_special, not_zero);
+
+        let eff_exp_nz = self.s.m.select(c, is_sub, k1, exp);
+        let eff_exp = self.s.m.select(c, is_finite_nz, eff_exp_nz, k0);
+        let imp_hi = self.s.m.bin(c, Bin::Or, frac_hi, imp_bit);
+        let m_hi_nz = self.s.m.select(c, is_sub, frac_hi, imp_hi);
+        let m_hi = self.s.m.select(c, is_finite_nz, m_hi_nz, k0);
+        let m_lo = self.s.m.select(c, is_finite_nz, lo, k0);
+        [sign_bit, eff_exp, m_hi, m_lo, is_nan, is_pos_inf, is_neg_inf, is_finite_nz, is_pos_zero]
+    }
+
+    fn soft_f64_shift_57(&mut self, m_hi: V, m_lo: V, shift: V) -> (V, V) {
+        let c = self.cur;
+        let k0 = self.s.m.i32(0);
+        let k4 = self.s.m.i32(4);
+        let k28 = self.s.m.i32(28);
+        let k32 = self.s.m.i32(32);
+        let k64 = self.s.m.i32(64);
+
+        let hi4 = self.s.m.bin(c, Bin::Shl, m_hi, k4);
+        let lo_top = self.s.m.bin(c, Bin::LShr, m_lo, k28);
+        let raw_hi = self.s.m.bin(c, Bin::Or, hi4, lo_top);
+        let raw_lo = self.s.m.bin(c, Bin::Shl, m_lo, k4);
+
+        let is_lt32 = self.s.m.cmp(c, pred::IULT, shift, k32);
+        let is_ge32 = self.s.m.cmp(c, pred::IUGE, shift, k32);
+        let is_lt64 = self.s.m.cmp(c, pred::IULT, shift, k64);
+        let is_mid = self.s.m.bin(c, Bin::And, is_ge32, is_lt64);
+
+        let sh_small = self.s.m.select(c, is_lt32, shift, k0);
+        let sh_zero = self.s.m.cmp(c, pred::EQ, sh_small, k0);
+        let inv_raw = self.s.m.bin(c, Bin::Sub, k32, sh_small);
+        let inv_small = self.s.m.select(c, sh_zero, k0, inv_raw);
+        let hi_lt32 = self.s.m.bin(c, Bin::LShr, raw_hi, sh_small);
+        let lo_sh = self.s.m.bin(c, Bin::LShr, raw_lo, sh_small);
+        let hi_carry = self.s.m.bin(c, Bin::Shl, raw_hi, inv_small);
+        let hi_carry = self.s.m.select(c, sh_zero, k0, hi_carry);
+        let lo_lt32 = self.s.m.bin(c, Bin::Or, lo_sh, hi_carry);
+
+        let mid_raw = self.s.m.bin(c, Bin::Sub, shift, k32);
+        let sh_mid = self.s.m.select(c, is_mid, mid_raw, k0);
+        let lo_mid = self.s.m.bin(c, Bin::LShr, raw_hi, sh_mid);
+
+        let s_hi = self.s.m.select(c, is_lt32, hi_lt32, k0);
+        let lo_ge32 = self.s.m.select(c, is_lt64, lo_mid, k0);
+        let s_lo = self.s.m.select(c, is_lt32, lo_lt32, lo_ge32);
+        (s_hi, s_lo)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn soft_f64_pack(
+        &mut self,
+        tot_hi: V,
+        tot_lo: V,
+        base_exp: V,
+        any_nan: V,
+        any_pos_inf: V,
+        any_neg_inf: V,
+        neg_zero_if_zero: V,
+    ) -> (V, V) {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k0 = self.s.m.i32(0);
+        let k1 = self.s.m.i32(1);
+        let k20 = self.s.m.i32(20);
+        let k31 = self.s.m.i32(31);
+        let k32 = self.s.m.i32(32);
+        let k52 = self.s.m.i32(52);
+        let k63 = self.s.m.i32(63);
+        let k64 = self.s.m.i32(64);
+        let k2047 = self.s.m.i32(2047);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let frac_mask = self.s.m.i32(0x000F_FFFF);
+        let imp_bit = self.s.m.i32(0x0010_0000);
+        let ovf_bit = self.s.m.i32(0x0020_0000);
+        let inf_exp = self.s.m.i32(0x7FF0_0000);
+        let qnan_hi = self.s.m.i32(0x7FF8_0000);
+
+        let res_neg = self.s.m.cmp(c, pred::SLT, tot_hi, k0);
+        let neg_lo = self.s.m.bin(c, Bin::Sub, k0, tot_lo);
+        let lo_nz = self.s.m.cmp(c, pred::NE, tot_lo, k0);
+        let borrow = self.s.m.select(c, lo_nz, k1, k0);
+        let neg_hi = self.s.m.bin(c, Bin::Sub, k0, tot_hi);
+        let neg_hi = self.s.m.bin(c, Bin::Sub, neg_hi, borrow);
+        let abs_lo = self.s.m.select(c, res_neg, neg_lo, tot_lo);
+        let abs_hi = self.s.m.select(c, res_neg, neg_hi, tot_hi);
+        let any_mag = self.s.m.bin(c, Bin::Or, abs_hi, abs_lo);
+        let is_zero_mag = self.s.m.cmp(c, pred::EQ, any_mag, k0);
+
+        let hi_nz = self.s.m.cmp(c, pred::NE, abs_hi, k0);
+        let lz_hi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 33, &[abs_hi]);
+        let lz_lo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 33, &[abs_lo]);
+        let msb_hi = self.s.m.bin(c, Bin::Sub, k63, lz_hi);
+        let msb_lo = self.s.m.bin(c, Bin::Sub, k31, lz_lo);
+        let msb_nz = self.s.m.select(c, hi_nz, msb_hi, msb_lo);
+        let msb = self.s.m.select(c, is_zero_mag, k0, msb_nz);
+
+        let exp_out = self.s.m.bin(c, Bin::Add, base_exp, msb);
+        let exp_out = self.s.m.bin(c, Bin::Sub, exp_out, k52);
+        let is_norm = self.s.m.cmp(c, pred::SGE, exp_out, k1);
+
+        let rsh_norm = self.s.m.bin(c, Bin::Sub, msb, k52);
+        let rsh_sub = self.s.m.bin(c, Bin::Sub, k1, base_exp);
+        let shift_right = self.s.m.select(c, is_norm, rsh_norm, rsh_sub);
+        let do_rsh = self.s.m.cmp(c, pred::SGT, shift_right, k0);
+
+        let rsh_lt32 = self.s.m.cmp(c, pred::IULT, shift_right, k32);
+        let rsh_ok = self.s.m.bin(c, Bin::And, do_rsh, rsh_lt32);
+        let r = self.s.m.select(c, rsh_ok, shift_right, k1);
+        let inv_r = self.s.m.bin(c, Bin::Sub, k32, r);
+        let q_hi = self.s.m.bin(c, Bin::LShr, abs_hi, r);
+        let q_lo_a = self.s.m.bin(c, Bin::LShr, abs_lo, r);
+        let q_lo_b = self.s.m.bin(c, Bin::Shl, abs_hi, inv_r);
+        let q_lo = self.s.m.bin(c, Bin::Or, q_lo_a, q_lo_b);
+        let rem = self.s.m.bin(c, Bin::Shl, abs_lo, inv_r);
+        let gt_half = self.s.m.cmp(c, pred::IUGT, rem, sign_mask);
+        let eq_half = self.s.m.cmp(c, pred::EQ, rem, sign_mask);
+        let q_bit0 = self.s.m.bin(c, Bin::And, q_lo, k1);
+        let q_odd = self.s.m.cmp(c, pred::NE, q_bit0, k0);
+        let tie_up = self.s.m.bin(c, Bin::And, eq_half, q_odd);
+        let round_up = self.s.m.bin(c, Bin::Or, gt_half, tie_up);
+        let inc = self.s.m.select(c, round_up, k1, k0);
+        let r_m_lo = self.s.m.bin(c, Bin::Add, q_lo, inc);
+        let r_lo_zero = self.s.m.cmp(c, pred::EQ, r_m_lo, k0);
+        let carry_lo = self.s.m.bin(c, Bin::And, round_up, r_lo_zero);
+        let carry_inc = self.s.m.select(c, carry_lo, k1, k0);
+        let r_m_hi = self.s.m.bin(c, Bin::Add, q_hi, carry_inc);
+
+        let lsh_raw = self.s.m.bin(c, Bin::Sub, k0, shift_right);
+        let lsh = self.s.m.select(c, do_rsh, k0, lsh_raw);
+        let lsh_lt32 = self.s.m.cmp(c, pred::IULT, lsh, k32);
+        let lsh_ge32 = self.s.m.cmp(c, pred::IUGE, lsh, k32);
+        let lsh_lt64 = self.s.m.cmp(c, pred::IULT, lsh, k64);
+        let lsh_mid = self.s.m.bin(c, Bin::And, lsh_ge32, lsh_lt64);
+        let lsh_s = self.s.m.select(c, lsh_lt32, lsh, k0);
+        let lsh_zero = self.s.m.cmp(c, pred::EQ, lsh_s, k0);
+        let inv_l_raw = self.s.m.bin(c, Bin::Sub, k32, lsh_s);
+        let inv_l = self.s.m.select(c, lsh_zero, k0, inv_l_raw);
+        let l_hi_a = self.s.m.bin(c, Bin::Shl, abs_hi, lsh_s);
+        let l_hi_b = self.s.m.bin(c, Bin::LShr, abs_lo, inv_l);
+        let l_hi_b = self.s.m.select(c, lsh_zero, k0, l_hi_b);
+        let l_hi_small = self.s.m.bin(c, Bin::Or, l_hi_a, l_hi_b);
+        let l_lo_small = self.s.m.bin(c, Bin::Shl, abs_lo, lsh_s);
+        let lsh_big_raw = self.s.m.bin(c, Bin::Sub, lsh, k32);
+        let lsh_big = self.s.m.select(c, lsh_mid, lsh_big_raw, k0);
+        let l_hi_big = self.s.m.bin(c, Bin::Shl, abs_lo, lsh_big);
+        let l_hi_big = self.s.m.select(c, lsh_lt64, l_hi_big, k0);
+        let l_m_hi = self.s.m.select(c, lsh_lt32, l_hi_small, l_hi_big);
+        let l_m_lo = self.s.m.select(c, lsh_lt32, l_lo_small, k0);
+
+        let m_hi = self.s.m.select(c, do_rsh, r_m_hi, l_m_hi);
+        let m_lo = self.s.m.select(c, do_rsh, r_m_lo, l_m_lo);
+
+        let m_ovf = self.s.m.bin(c, Bin::And, m_hi, ovf_bit);
+        let carry_norm = self.s.m.cmp(c, pred::NE, m_ovf, k0);
+        let exp_norm_inc = self.s.m.select(c, carry_norm, k1, k0);
+        let final_exp_norm = self.s.m.bin(c, Bin::Add, exp_out, exp_norm_inc);
+        let m_imp = self.s.m.bin(c, Bin::And, m_hi, imp_bit);
+        let prom_sub = self.s.m.cmp(c, pred::NE, m_imp, k0);
+        let final_exp_sub = self.s.m.select(c, prom_sub, k1, k0);
+        let final_exp = self.s.m.select(c, is_norm, final_exp_norm, final_exp_sub);
+
+        let frac_raw = self.s.m.bin(c, Bin::And, m_hi, frac_mask);
+        let carry_and_norm = self.s.m.bin(c, Bin::And, is_norm, carry_norm);
+        let frac_hi = self.s.m.select(c, carry_and_norm, k0, frac_raw);
+        let pack_lo = self.s.m.select(c, carry_and_norm, k0, m_lo);
+        let sign_word = self.s.m.select(c, res_neg, sign_mask, k0);
+        let exp_sh = self.s.m.bin(c, Bin::Shl, final_exp, k20);
+        let exp_frac = self.s.m.bin(c, Bin::Or, exp_sh, frac_hi);
+        let pack_hi = self.s.m.bin(c, Bin::Or, sign_word, exp_frac);
+
+        let is_over = self.s.m.cmp(c, pred::SGE, final_exp, k2047);
+        let over_hi = self.s.m.bin(c, Bin::Or, sign_word, inf_exp);
+        let fin_hi = self.s.m.select(c, is_over, over_hi, pack_hi);
+        let fin_lo = self.s.m.select(c, is_over, k0, pack_lo);
+
+        let zero_hi = self.s.m.select(c, neg_zero_if_zero, sign_mask, k0);
+        let fin_hi = self.s.m.select(c, is_zero_mag, zero_hi, fin_hi);
+        let fin_lo = self.s.m.select(c, is_zero_mag, k0, fin_lo);
+
+        let both_inf = self.s.m.bin(c, Bin::And, any_pos_inf, any_neg_inf);
+        let out_nan = self.s.m.bin(c, Bin::Or, any_nan, both_inf);
+        let neg_inf_hi = self.s.m.i32(0xFFF0_0000);
+        let r_hi = self.s.m.select(c, any_neg_inf, neg_inf_hi, fin_hi);
+        let r_lo = self.s.m.select(c, any_neg_inf, k0, fin_lo);
+        let r_hi = self.s.m.select(c, any_pos_inf, inf_exp, r_hi);
+        let r_lo = self.s.m.select(c, any_pos_inf, k0, r_lo);
+        let r_hi = self.s.m.select(c, out_nan, qnan_hi, r_hi);
+        let r_lo = self.s.m.select(c, out_nan, k0, r_lo);
+        (r_lo, r_hi)
+    }
+
+    fn soft_active_f64_sum(&mut self, lo: V, hi: V) -> (V, V) {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k0 = self.s.m.i32(0);
+        let k1 = self.s.m.i32(1);
+        let k2 = self.s.m.i32(2);
+        let k4 = self.s.m.i32(4);
+        let k8 = self.s.m.i32(8);
+        let k12 = self.s.m.i32(12);
+        let k16 = self.s.m.i32(16);
+        let k20 = self.s.m.i32(20);
+        let mask20 = self.s.m.i32(0x000F_FFFF);
+        let mask12 = self.s.m.i32(0x0000_0FFF);
+        let mask8 = self.s.m.i32(0x0000_00FF);
+
+        let [sign_bit, eff_exp, m_hi, m_lo, is_nan, is_pos_inf, is_neg_inf, is_finite_nz, is_pos_zero] =
+            self.soft_f64_decompose(lo, hi);
+
+        let b0 = self.s.m.select(c, is_nan, k1, k0);
+        let b1 = self.s.m.select(c, is_pos_inf, k2, k0);
+        let b2 = self.s.m.select(c, is_neg_inf, k4, k0);
+        let b3 = self.s.m.select(c, is_finite_nz, k8, k0);
+        let b4 = self.s.m.select(c, is_pos_zero, k16, k0);
+        let spec = self.s.m.bin(c, Bin::Or, b0, b1);
+        let spec = self.s.m.bin(c, Bin::Or, spec, b2);
+        let spec = self.s.m.bin(c, Bin::Or, spec, b3);
+        let spec = self.s.m.bin(c, Bin::Or, spec, b4);
+
+        let op_or = self.s.m.i8(1);
+        let any_spec = self.s.op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[spec, op_or]);
+        let op_max = self.s.m.i8(3);
+        let u1 = self.s.m.i8(1);
+        let max_exp = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[eff_exp, op_max, u1]);
+
+        let shift = self.s.m.bin(c, Bin::Sub, max_exp, eff_exp);
+        let (s_hi, s_lo) = self.soft_f64_shift_57(m_hi, m_lo, shift);
+
+        let l0 = self.s.m.bin(c, Bin::And, s_lo, mask20);
+        let s_lo_20 = self.s.m.bin(c, Bin::LShr, s_lo, k20);
+        let l1_lo = self.s.m.bin(c, Bin::And, s_lo_20, mask12);
+        let s_hi_8 = self.s.m.bin(c, Bin::And, s_hi, mask8);
+        let l1_hi = self.s.m.bin(c, Bin::Shl, s_hi_8, k12);
+        let l1 = self.s.m.bin(c, Bin::Or, l1_lo, l1_hi);
+        let s_hi_shr8 = self.s.m.bin(c, Bin::LShr, s_hi, k8);
+        let l2 = self.s.m.bin(c, Bin::And, s_hi_shr8, mask20);
+
+        let neg_l0 = self.s.m.bin(c, Bin::Sub, k0, l0);
+        let neg_l1 = self.s.m.bin(c, Bin::Sub, k0, l1);
+        let neg_l2 = self.s.m.bin(c, Bin::Sub, k0, l2);
+        let a0 = self.s.m.select(c, sign_bit, neg_l0, l0);
+        let a1 = self.s.m.select(c, sign_bit, neg_l1, l1);
+        let a2 = self.s.m.select(c, sign_bit, neg_l2, l2);
+
+        let op_add = self.s.m.i8(0);
+        let s0 = self.s.m.i8(0);
+        let sum0 = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[a0, op_add, s0]);
+        let sum1 = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[a1, op_add, s0]);
+        let sum2 = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[a2, op_add, s0]);
+
+        let r0 = self.s.m.bin(c, Bin::And, sum0, mask20);
+        let c0 = self.s.m.bin(c, Bin::AShr, sum0, k20);
+        let t1 = self.s.m.bin(c, Bin::Add, sum1, c0);
+        let r1 = self.s.m.bin(c, Bin::And, t1, mask20);
+        let c1 = self.s.m.bin(c, Bin::AShr, t1, k20);
+        let t2 = self.s.m.bin(c, Bin::Add, sum2, c1);
+
+        let r1_shl20 = self.s.m.bin(c, Bin::Shl, r1, k20);
+        let tot_lo = self.s.m.bin(c, Bin::Or, r0, r1_shl20);
+        let r1_shr12 = self.s.m.bin(c, Bin::LShr, r1, k12);
+        let t2_shl8 = self.s.m.bin(c, Bin::Shl, t2, k8);
+        let tot_hi = self.s.m.bin(c, Bin::Or, r1_shr12, t2_shl8);
+
+        let spec_nan = self.s.m.bin(c, Bin::And, any_spec, k1);
+        let any_nan = self.s.m.cmp(c, pred::NE, spec_nan, k0);
+        let spec_pinf = self.s.m.bin(c, Bin::And, any_spec, k2);
+        let any_pos_inf = self.s.m.cmp(c, pred::NE, spec_pinf, k0);
+        let spec_ninf = self.s.m.bin(c, Bin::And, any_spec, k4);
+        let any_neg_inf = self.s.m.cmp(c, pred::NE, spec_ninf, k0);
+        let k24 = self.s.m.i32(24);
+        let spec_fnz_pz = self.s.m.bin(c, Bin::And, any_spec, k24);
+        let any_fnz_or_pz = self.s.m.cmp(c, pred::NE, spec_fnz_pz, k0);
+        let ktrue = self.s.m.bool(true);
+        let neg_zero_if_zero = self.s.m.bin(c, Bin::Xor, any_fnz_or_pz, ktrue);
+        let base_exp = self.s.m.bin(c, Bin::Sub, max_exp, k4);
+        self.soft_f64_pack(tot_hi, tot_lo, base_exp, any_nan, any_pos_inf, any_neg_inf, neg_zero_if_zero)
+    }
+
+    fn soft_f64_add(&mut self, lo0: V, hi0: V, lo1: V, hi1: V) -> (V, V) {
+        let c = self.cur;
+        let k0 = self.s.m.i32(0);
+        let k1 = self.s.m.i32(1);
+        let k4 = self.s.m.i32(4);
+
+        let [s0, e0, mh0, ml0, nan0, pinf0, ninf0, fnz0, pz0] = self.soft_f64_decompose(lo0, hi0);
+        let [s1, e1, mh1, ml1, nan1, pinf1, ninf1, fnz1, pz1] = self.soft_f64_decompose(lo1, hi1);
+
+        let e0_ge = self.s.m.cmp(c, pred::IUGE, e0, e1);
+        let max_exp = self.s.m.select(c, e0_ge, e0, e1);
+        let d0 = self.s.m.bin(c, Bin::Sub, max_exp, e0);
+        let d1 = self.s.m.bin(c, Bin::Sub, max_exp, e1);
+        let (sh0_hi, sh0_lo) = self.soft_f64_shift_57(mh0, ml0, d0);
+        let (sh1_hi, sh1_lo) = self.soft_f64_shift_57(mh1, ml1, d1);
+
+        let signed64 = |l: &mut Self, neg: V, hi: V, lo: V| -> (V, V) {
+            let n_lo = l.s.m.bin(c, Bin::Sub, k0, lo);
+            let lo_nz = l.s.m.cmp(c, pred::NE, lo, k0);
+            let brw = l.s.m.select(c, lo_nz, k1, k0);
+            let neg_hi0 = l.s.m.bin(c, Bin::Sub, k0, hi);
+            let n_hi = l.s.m.bin(c, Bin::Sub, neg_hi0, brw);
+            (l.s.m.select(c, neg, n_hi, hi), l.s.m.select(c, neg, n_lo, lo))
+        };
+        let (a_hi, a_lo) = signed64(self, s0, sh0_hi, sh0_lo);
+        let (b_hi, b_lo) = signed64(self, s1, sh1_hi, sh1_lo);
+
+        let tot_lo = self.s.m.bin(c, Bin::Add, a_lo, b_lo);
+        let lo_wrap = self.s.m.cmp(c, pred::IULT, tot_lo, a_lo);
+        let carry = self.s.m.select(c, lo_wrap, k1, k0);
+        let hi_sum = self.s.m.bin(c, Bin::Add, a_hi, b_hi);
+        let tot_hi = self.s.m.bin(c, Bin::Add, hi_sum, carry);
+
+        let any_nan = self.s.m.bin(c, Bin::Or, nan0, nan1);
+        let any_pos_inf = self.s.m.bin(c, Bin::Or, pinf0, pinf1);
+        let any_neg_inf = self.s.m.bin(c, Bin::Or, ninf0, ninf1);
+        let any_fnz = self.s.m.bin(c, Bin::Or, fnz0, fnz1);
+        let any_pz = self.s.m.bin(c, Bin::Or, pz0, pz1);
+        let any_pos_or_nz = self.s.m.bin(c, Bin::Or, any_fnz, any_pz);
+        let ktrue = self.s.m.bool(true);
+        let neg_zero_if_zero = self.s.m.bin(c, Bin::Xor, any_pos_or_nz, ktrue);
+        let base_exp = self.s.m.bin(c, Bin::Sub, max_exp, k4);
+        self.soft_f64_pack(tot_hi, tot_lo, base_exp, any_nan, any_pos_inf, any_neg_inf, neg_zero_if_zero)
     }
 
     /// A store through the typed UAV handle `h` that writes nothing (to the last index there
@@ -5318,6 +5861,15 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if !host_barycentrics() {
+            if bary_emulate() {
+                return self.emulated_barycentric(mode, index);
+            }
+            if !bary_approx() {
+                return Val::Missing("barycentrics as values (the host has none)");
+            }
+            return Val::I32(self.s.m.i32((1f32 / 3f32).to_bits()));
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -7874,6 +8426,9 @@ impl<'a> Lower<'a> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        if !host_barycentrics() && bary_emulate() && MESH_TRIANGLES.get() {
+            self.tri_setup(mesh);
+        }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
@@ -7931,6 +8486,168 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
+    }
+
+    /// Adds [`BARY_CLIP`] per-vertex and [`BARY_TRI`] per-primitive outputs and
+    /// LDS scratch so a pixel shader without `SV_Barycentrics` can solve its
+    /// weights. Leaves the mesh shader untouched if rows, output bytes, or LDS
+    /// do not fit.
+    fn tri_setup(&mut self, mesh: super::shader::Mesh) {
+        const MESH_LDS_DWORDS: u32 = 28 * 1024 / 4;
+        let used = |els: &[SigElement]| els.iter().filter_map(|e| e.row).collect::<std::collections::BTreeSet<u32>>();
+        let (vused, pused) = (used(&self.s.outputs), used(&self.s.prims));
+        let free = |set: &std::collections::BTreeSet<u32>, n: usize| {
+            (0..32u32).filter(|r| !set.contains(r)).take(n).collect::<Vec<u32>>()
+        };
+        let (vfree, pfree) = (free(&vused, 1), free(&pused, 3));
+        if vfree.is_empty() || pfree.len() < 3 {
+            return;
+        }
+        let clip_row = vfree[0];
+        let (vrows, prows) = (vused.len() as u32, pused.len() as u32);
+        if vrows + 1 + prows + 3 > 32 {
+            return;
+        }
+        let comps = |els: &[SigElement]| els.iter().map(|e| u32::from(e.cols)).sum::<u32>();
+        let (vcomps, pcomps) = (comps(&self.s.outputs), comps(&self.s.prims));
+        if 4 * ((vcomps + 3) * mesh.max_vertices + (pcomps + 9) * mesh.max_primitives) > 32 * 1024 {
+            return;
+        }
+        let need = mesh.max_vertices * 3 + mesh.max_primitives;
+        if self.s.lds_dwords + need > MESH_LDS_DWORDS {
+            return;
+        }
+        let element = |name: &str, index: u32, interp: u8, row: u32| SigElement {
+            name: name.into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp,
+            row: Some(row),
+            col: 0,
+            cols: 3,
+            usage: 7,
+            half: false,
+        };
+        self.s.outputs.push(element(BARY_CLIP, 0, 2, clip_row));
+        let clip = self.s.outputs.len() - 1;
+        let mut corners = [0usize; 3];
+        for (k, slot) in corners.iter_mut().enumerate() {
+            self.s.prims.push(element(BARY_TRI, k as u32, 1, pfree[k]));
+            *slot = self.s.prims.len() - 1;
+        }
+        let vbase = self.s.lds_dwords;
+        self.s.lds_dwords += need;
+        self.tri = Some(TriEmu {
+            vbase,
+            pbase: vbase + mesh.max_vertices * 3,
+            vertices: mesh.max_vertices.max(1),
+            clip,
+            corners,
+            end: None,
+        });
+    }
+
+    fn tri_lds(&mut self, block: usize, at: V) -> V {
+        let lds = self.s.lds();
+        self.s.m.element(block, lds, at)
+    }
+
+    fn tri_position(&mut self, values: [Option<Value>; 4]) -> Result<(), Why> {
+        let Some(t) = self.tri else { return Ok(()) };
+        let (Some(x), Some(y), Some(w)) = (values[0], values[1], values[3]) else {
+            return Ok(());
+        };
+        let clip = [self.i32_of(x)?, self.i32_of(y)?, self.i32_of(w)?];
+        let flat = self.mesh_thread();
+        let c = self.cur;
+        let three = self.s.m.i32(3);
+        let base = self.s.m.bin(c, Bin::Mul, flat, three);
+        let vb = self.s.m.i32(t.vbase);
+        let base = self.s.m.bin(c, Bin::Add, base, vb);
+        let void = self.s.t.void;
+        for (col, &v) in clip.iter().enumerate() {
+            let f = self.as_float(v);
+            let args = [self.s.m.i32(t.clip as u32), self.s.m.i32(0), self.s.m.i8(col as u8), f, flat];
+            self.s.op(c, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+            let k = self.s.m.i32(col as u32);
+            let at = self.s.m.bin(c, Bin::Add, base, k);
+            let ptr = self.tri_lds(c, at);
+            self.s.m.store(c, ptr, v);
+        }
+        Ok(())
+    }
+
+    fn tri_indices(&mut self, culled: V, indices: [V; 3]) {
+        let Some(t) = self.tri else { return };
+        let c = self.cur;
+        let mut word = indices[0];
+        for (k, &i) in indices.iter().enumerate().skip(1) {
+            let shift = self.s.m.i32(9 * k as u32);
+            let part = self.s.m.bin(c, Bin::Shl, i, shift);
+            word = self.s.m.bin(c, Bin::Or, word, part);
+        }
+        let all = self.s.m.i32(u32::MAX);
+        let word = self.s.m.select(c, culled, all, word);
+        let flat = self.mesh_thread();
+        let pb = self.s.m.i32(t.pbase);
+        let at = self.s.m.bin(c, Bin::Add, flat, pb);
+        let ptr = self.tri_lds(c, at);
+        self.s.m.store(c, ptr, word);
+    }
+
+    fn tri_end(&mut self) -> Option<usize> {
+        let mut t = self.tri?;
+        if let Some(e) = t.end {
+            return Some(e);
+        }
+        let saved = self.cur;
+        let e = self.s.m.new_block();
+        t.end = Some(e);
+        self.tri = Some(t);
+        self.cur = e;
+        let void = self.s.t.void;
+        let sync = self.s.m.i32(MEETING_MODE);
+        self.s.op(e, "barrier", Attr::NoDuplicate, void, 80, &[sync]);
+        let flat = self.mesh_thread();
+        let threads = self.s.threads.map(|t| t[0]).unwrap_or(1);
+        let prims = self.s.mesh.map_or(threads, |m| m.max_primitives).min(threads);
+        let limit = self.s.m.i32(prims);
+        let inside = self.s.m.cmp(e, pred::IULT, flat, limit);
+        let at = self.begin_guarded(Some(inside));
+        let c = self.cur;
+        let pb = self.s.m.i32(t.pbase);
+        let wat = self.s.m.bin(c, Bin::Add, flat, pb);
+        let wptr = self.tri_lds(c, wat);
+        let word = self.s.m.load(c, wptr);
+        let (mask, last, three, vb) = (
+            self.s.m.i32(0x1FF),
+            self.s.m.i32(t.vertices - 1),
+            self.s.m.i32(3),
+            self.s.m.i32(t.vbase),
+        );
+        let i32t = self.s.t.i32;
+        for (k, &id) in t.corners.iter().enumerate() {
+            let shift = self.s.m.i32(9 * k as u32);
+            let i = self.s.m.bin(c, Bin::LShr, word, shift);
+            let i = self.s.m.bin(c, Bin::And, i, mask);
+            let i = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[i, last]);
+            let base = self.s.m.bin(c, Bin::Mul, i, three);
+            let base = self.s.m.bin(c, Bin::Add, base, vb);
+            for col in 0..3u32 {
+                let k3 = self.s.m.i32(col);
+                let vat = self.s.m.bin(c, Bin::Add, base, k3);
+                let vptr = self.tri_lds(c, vat);
+                let v = self.s.m.load(c, vptr);
+                let f = self.as_float(v);
+                let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col as u8), f, flat];
+                self.s.op(c, "storePrimitiveOutput.f32", Attr::NoUnwind, void, 172, &args);
+            }
+        }
+        self.end_guarded(at, &[]);
+        self.s.m.terminate(self.cur, Term::Ret);
+        self.cur = saved;
+        Some(e)
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -14689,11 +15406,24 @@ impl<'a> Lower<'a> {
             Interp::Vertex {
                 attribute,
                 vertex: 2,
+            } if !host_barycentrics() && bary_emulate() && self.interpolated(attribute.row) => (
+                attribute,
+                Eval::Weights {
+                    p0: true,
+                    i: None,
+                    j: None,
+                },
+            ),
+            Interp::Vertex {
+                attribute,
+                vertex: 2,
             } => (attribute, Eval::Mode(1)),
             // P10 and P20: what the first and second halves weigh, P1 - P0
             // and P2 - P0, which is what the hardware holds for an
             // attribute the program also interpolates.
-            Interp::Vertex { attribute, vertex } if self.interpolated(attribute.row) => {
+            Interp::Vertex { attribute, vertex }
+                if self.interpolated(attribute.row) || !host_barycentrics() && bary_emulate() =>
+            {
                 let one = Some(self.s.m.f32(1f32.to_bits()));
                 let (i, j) = if vertex == 0 {
                     (one, None)
@@ -14838,7 +15568,8 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
-        self.x.io.interps.iter().any(|(_, i)| match *i {
+        host_barycentrics()
+            && self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
                 attribute.row == row && vertex != 2 && self.interpolated(row)
@@ -14858,11 +15589,206 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn bary_input(&mut self, name: &str, index: u32, interp: u8, row: u32) -> Option<usize> {
+        if let Some(id) = self.s.inputs.iter().position(|e| e.name == name && e.index == index) {
+            return Some(id);
+        }
+        if self.s.inputs.iter().any(|e| e.row == Some(row)) {
+            return None;
+        }
+        self.s.inputs.push(SigElement {
+            name: name.into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp,
+            row: Some(row),
+            col: 0,
+            cols: 3,
+            usage: 0,
+            half: false,
+        });
+        Some(self.s.inputs.len() - 1)
+    }
+
+    fn emulated_barycentric(&mut self, mode: u8, index: u8) -> Val {
+        let clip = match self
+            .s
+            .inputs
+            .iter()
+            .position(|e| e.name == BARY_CLIP && e.interp == mode)
+        {
+            Some(id) => Some(id),
+            None => BARY_CLIP_ROWS.iter().enumerate().find_map(|(k, &row)| {
+                (!self.s.inputs.iter().any(|e| e.row == Some(row)))
+                    .then(|| self.bary_input(BARY_CLIP, k as u32, mode, row))
+                    .flatten()
+            }),
+        };
+        let Some(clip) = clip else {
+            return Val::Missing("barycentrics: no free input row for the clip position");
+        };
+        let mut tri = [0usize; 3];
+        for (k, slot) in tri.iter_mut().enumerate() {
+            match self.bary_input(BARY_TRI, k as u32, 1, BARY_TRI_ROW + k as u32) {
+                Some(id) => *slot = id,
+                None => return Val::Missing("barycentrics: the corners' input rows are taken"),
+            }
+        }
+        let load = |l: &mut Self, id: usize, col: u8| -> Option<V> {
+            match l.load_any_input(id, col) {
+                Val::I32(x) => {
+                    let (e, f32t) = (l.s.entry, l.s.t.f32);
+                    Some(l.s.m.cast(e, Cast::Bitcast, x, f32t))
+                }
+                _ => None,
+            }
+        };
+        let (Some(cx), Some(cy), Some(cw)) = (load(self, clip, 0), load(self, clip, 1), load(self, clip, 2)) else {
+            return Val::Missing("barycentrics: the clip position");
+        };
+        let mut corner = [[None; 3]; 3];
+        for (k, &id) in tri.iter().enumerate() {
+            for (col, slot) in corner[k].iter_mut().enumerate() {
+                *slot = load(self, id, col as u8);
+            }
+        }
+        let Some([[x0, y0, w0], [x1, y1, w1], [x2, y2, w2]]) = corner
+            .iter()
+            .map(|c| c.iter().copied().collect::<Option<Vec<V>>>().and_then(|v| <[V; 3]>::try_from(v).ok()))
+            .collect::<Option<Vec<[V; 3]>>>()
+            .and_then(|v| <[[V; 3]; 3]>::try_from(v).ok())
+        else {
+            return Val::Missing("barycentrics: the corners");
+        };
+        let c = self.s.entry;
+        let mul = |l: &mut Self, a: V, b: V| l.s.m.bin(c, Bin::Mul, a, b);
+        let cross = |l: &mut Self, a: V, d: V, b: V, e: V| {
+            let ad = mul(l, a, d);
+            let be = mul(l, b, e);
+            l.s.m.bin(c, Bin::Sub, ad, be)
+        };
+        let det = |l: &mut Self, p: [V; 3], q: [V; 3], r: [V; 3]| {
+            let m0 = cross(l, q[1], r[2], r[1], q[2]);
+            let m1 = cross(l, p[1], r[2], r[1], p[2]);
+            let m2 = cross(l, p[1], q[2], q[1], p[2]);
+            let t0 = mul(l, p[0], m0);
+            let t1 = mul(l, q[0], m1);
+            let t2 = mul(l, r[0], m2);
+            let s = l.s.m.bin(c, Bin::Sub, t0, t1);
+            l.s.m.bin(c, Bin::Add, s, t2)
+        };
+        let (p0, p1, p2, pc) = ([x0, y0, w0], [x1, y1, w1], [x2, y2, w2], [cx, cy, cw]);
+        let whole = det(self, p0, p1, p2);
+        let part = if index == 0 { det(self, p0, pc, p2) } else { det(self, p0, p1, pc) };
+        let zero = self.s.m.f32(0f32.to_bits());
+        let flat = self.s.m.cmp(c, pred::OEQ, whole, zero);
+        let q = self.s.m.bin(c, Bin::SDiv, part, whole);
+        let b = self.s.m.select(c, flat, zero, q);
+        let i32t = self.s.t.i32;
+        Val::I32(self.s.m.cast(c, Cast::Bitcast, b, i32t))
+    }
+
+    fn emulated_weights(&mut self, id: usize, col: u8, p0: bool, i: Option<V>, j: Option<V>) -> Result<V, Why> {
+        let e = &mut self.s.inputs[id];
+        if e.comp != 9 {
+            return Err("a vertex's own integer value (the host has no barycentrics)");
+        }
+        if e.usage == 0 {
+            e.interp = 2;
+        }
+        let mode = e.interp;
+        if !matches!(mode, 2..=7) {
+            return Err("a vertex's own value of a constant element (the host has no barycentrics)");
+        }
+        let entry = self.s.entry;
+        let (f32t, i32t) = (self.s.t.f32, self.s.t.i32);
+        let as_f = |l: &mut Self, v: Val| -> Result<V, Why> {
+            match v {
+                Val::I32(x) => Ok(l.s.m.cast(entry, Cast::Bitcast, x, f32t)),
+                Val::Missing(w) => Err(w),
+                Val::Bit(_) => Err("an input"),
+            }
+        };
+        let v = self.load_any_input(id, col);
+        let v = as_f(self, v)?;
+        let b1 = self.emulated_barycentric(mode, 0);
+        let b1 = as_f(self, b1)?;
+        let b2 = self.emulated_barycentric(mode, 1);
+        let b2 = as_f(self, b2)?;
+        let c = entry;
+        let d = |l: &mut Self, x: V, op: u32| l.s.op(c, "unary.f32", Attr::ReadNone, f32t, op, &[x]);
+        let (vx, vy) = (d(self, v, 85), d(self, v, 86));
+        let (ax, ay) = (d(self, b1, 85), d(self, b1, 86));
+        let (bx, by) = (d(self, b2, 85), d(self, b2, 86));
+        let m = |l: &mut Self, a: V, b: V| l.s.m.bin(c, Bin::Mul, a, b);
+        let cross = |l: &mut Self, a: V, b: V, x: V, y: V| {
+            let ab = m(l, a, b);
+            let xy = m(l, x, y);
+            l.s.m.bin(c, Bin::Sub, ab, xy)
+        };
+        let det = cross(self, ax, by, bx, ay);
+        let n1 = cross(self, vx, by, bx, vy);
+        let n2 = cross(self, ax, vy, vx, ay);
+        let zero = self.s.m.f32(0f32.to_bits());
+        let flat = self.s.m.cmp(c, pred::OEQ, det, zero);
+        let q1 = self.s.m.bin(c, Bin::SDiv, n1, det);
+        let d1 = self.s.m.select(c, flat, zero, q1);
+        let q2 = self.s.m.bin(c, Bin::SDiv, n2, det);
+        let d2 = self.s.m.select(c, flat, zero, q2);
+        let c = self.cur;
+        let mut acc = if p0 {
+            let t1 = m(self, b1, d1);
+            let t2 = m(self, b2, d2);
+            let s = self.s.m.bin(entry, Bin::Add, t1, t2);
+            Some(self.s.m.bin(entry, Bin::Sub, v, s))
+        } else {
+            None
+        };
+        for (w, dk) in [(i, d1), (j, d2)] {
+            let Some(w) = w else { continue };
+            acc = Some(match acc {
+                Some(a) => self.fmad(w, dk, a),
+                None => self.s.m.bin(c, Bin::Mul, w, dk),
+            });
+        }
+        let acc = acc.ok_or("an interpolation")?;
+        Ok(self.s.m.cast(c, Cast::Bitcast, acc, i32t))
+    }
+
+    fn eval_channel_loose(&mut self, id: usize, col: u8, eval: Eval) -> Result<V, Why> {
+        if let Eval::Weights { p0, i, j } = eval
+            && bary_emulate()
+        {
+            return self.emulated_weights(id, col, p0, i, j);
+        }
+        if !bary_approx() && matches!(eval, Eval::Weights { .. }) {
+            return Err("a vertex's own value (the host has no barycentrics)");
+        }
+        let e = &mut self.s.inputs[id];
+        let wanted = match eval {
+            Eval::Mode(mode) => mode,
+            Eval::Weights { p0: false, .. } => return Ok(self.s.m.i32(0)),
+            Eval::Weights { p0: true, .. } if e.comp == 9 => 2,
+            Eval::Weights { p0: true, .. } => 1,
+        };
+        if e.usage == 0 {
+            e.interp = wanted;
+        }
+        match self.load_any_input(id, col) {
+            Val::I32(x) => Ok(x),
+            _ => Err("an input"),
+        }
+    }
+
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        if !host_barycentrics() {
+            return self.eval_channel_loose(id, col, eval);
+        }
         let mode = match eval {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
@@ -16735,6 +17661,9 @@ impl<'a> Lower<'a> {
                 &args,
             );
         }
+        if mesh && !primitive && matches!(e.target, Target::Position(0)) {
+            self.tri_position(e.values)?;
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -16791,6 +17720,7 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        self.tri_indices(culled, indices);
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -16986,7 +17916,10 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
-                Term::Ret
+                match self.tri_end() {
+                    Some(end) => Term::Br(end),
+                    None => Term::Ret,
+                }
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -17122,7 +18055,11 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        let term = match self.tri_end() {
+            Some(end) => Term::Br(end),
+            None => Term::Ret,
+        };
+        self.s.m.terminate(a, term);
         self.abort = Some(a);
         a
     }
@@ -20529,5 +21466,43 @@ mod amd_windows_tests {
             "Non-Windows-AMD wave64 host must produce uniform handles: {other64_handles:?}"
         );
         assert_ne!(amd64_dxil, other64_dxil);
+    }
+
+    #[test]
+    fn bary_and_xe_hpg_host_flags_isolate_defaults() {
+        use crate::emit::bary_settings;
+        use crate::emit::lower::{
+            TEST_BARY_APPROX, TEST_BARY_EMULATE, TEST_BARYCENTRICS, TEST_HOST_DOUBLES,
+            TEST_HOST_INTEL_XE_HPG, host_barycentrics, host_doubles, host_intel_xe_hpg,
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HOST_INTEL_XE_HPG.set(None);
+                TEST_HOST_DOUBLES.set(None);
+                TEST_BARYCENTRICS.set(None);
+                TEST_BARY_APPROX.set(None);
+                TEST_BARY_EMULATE.set(None);
+            }
+        }
+        let _r = Reset;
+        assert!(host_barycentrics());
+        assert!(host_doubles());
+        assert!(!host_intel_xe_hpg());
+        assert_eq!(bary_settings(), 0);
+
+        TEST_BARYCENTRICS.set(Some(false));
+        TEST_BARY_EMULATE.set(Some(true));
+        TEST_BARY_APPROX.set(Some(false));
+        assert_eq!(bary_settings(), 1 | (1 << 3));
+
+        TEST_BARY_EMULATE.set(Some(false));
+        TEST_BARY_APPROX.set(Some(true));
+        assert_eq!(bary_settings(), 1 | (1 << 2));
+
+        TEST_HOST_INTEL_XE_HPG.set(Some(true));
+        TEST_HOST_DOUBLES.set(Some(false));
+        assert!(host_intel_xe_hpg());
+        assert!(!host_doubles());
     }
 }

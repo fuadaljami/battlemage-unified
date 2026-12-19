@@ -1012,12 +1012,33 @@ impl HostPipeline {
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
+            let bc = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            let mut tri_ms = None;
+            let mut tri_ps = None;
+            if !larp_shader::emit::host_barycentrics()
+                && stages.len() > 1
+                && larp_shader::emit::wants_triangle(dxil(1))
+            {
+                tri_ms = super::translated_with_triangles(stages[0].0, stages[0].2, 1)
+                    .filter(|t| larp_shader::emit::gives_triangle(&t.dxil));
+                if tri_ms.is_none() {
+                    tracing::info!(?shaders, "mesh program without room for the triangle: pixel program uses stand-in barycentrics");
+                    tri_ps = super::translated_with_triangles(stages[1].0, stages[1].2, 2);
+                }
+            }
+            let mesh_code = tri_ms.as_ref().map_or_else(|| code(0), |t| bc(&t.dxil));
+            let pixel_code = tri_ps.as_ref().map_or_else(|| code(1), |t| bc(&t.dxil));
+            let ms_bytes: &[u8] = tri_ms.as_ref().map_or_else(|| dxil(0), |t| &t.dxil[..]);
+            let ps_bytes: &[u8] = tri_ps.as_ref().map_or_else(|| dxil(1), |t| &t.dxil[..]);
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            let name = super::blobs::name("mesh triangles", &root_blob, &[ms_bytes, ps_bytes], &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, mesh_code, pixel_code, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -1062,12 +1083,36 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        let mut tri_gs: Option<Vec<u8>> = None;
+        let mut tri_ps = None;
+        if !larp_shader::emit::host_barycentrics()
+            && stages.len() > 1
+            && larp_shader::emit::wants_triangle(dxil(1))
+        {
+            if rect_gs.is_none() && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
+                match larp_shader::emit::bary_gs(dxil(0), dxil(1)) {
+                    Ok(gs) => tri_gs = gs,
+                    Err(e) => tracing::warn!(error = %e, ?shaders, "no barycentrics geometry stage"),
+                }
+            }
+            if tri_gs.is_none() {
+                tri_ps = super::translated_with_triangles(stages[1].0, stages[1].2, 2);
+            }
+        }
+        let code1 = match &tri_ps {
+            Some(p) => D3D12_SHADER_BYTECODE {
+                pShaderBytecode: p.dxil.as_ptr().cast(),
+                BytecodeLength: p.dxil.len(),
+            },
+            None => code(1),
+        };
+        let ps_bytes: &[u8] = tri_ps.as_ref().map_or_else(|| dxil(1), |t| &t.dxil[..]);
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
-            PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            PS: code1,
+            GS: rect_gs.as_ref().or(tri_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -1097,8 +1142,12 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), ps_bytes, &gs[..]], &state),
+            None => match &tri_gs {
+                Some(tgs) => super::blobs::name("graphics barycentrics", &root_blob, &[dxil(0), ps_bytes, &tgs[..]], &state),
+                None if tri_ps.is_some() => super::blobs::name("graphics barycentrics standin", &root_blob, &[dxil(0), ps_bytes], &state),
+                None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+            },
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
