@@ -850,7 +850,7 @@ impl Shader {
         self.finish_checked(None).expect("no speculative wave size")
     }
 
-    pub(super) fn finish_checked(mut self, wide_votes: Option<usize>) -> Option<Vec<u8>> {
+    pub(super) fn finish_checked(mut self, wide_votes: Option<(usize, bool)>) -> Option<Vec<u8>> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -866,8 +866,8 @@ impl Shader {
             }
             self.m.optimise(passes);
         }
-        if let Some(count) = wide_votes {
-            self.m.prove_wide_skips(count)?;
+        if let Some((count, allow_uniform_first_read)) = wide_votes {
+            self.m.prove_wide_skips(count, allow_uniform_first_read)?;
         }
         let used = self.m.usage();
         if passes != 0 {

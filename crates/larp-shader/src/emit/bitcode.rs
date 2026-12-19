@@ -343,22 +343,44 @@ impl Module {
 
     /// Check the emitted operations too. Lowering can introduce votes, ballots, or
     /// first-lane reads (e.g. a dynamic code address) absent from the guest opcode scan.
-    pub(super) fn only_first_reads(&self, mut reads: impl Iterator<Item = V>) -> bool {
-        let first = self.func_ids.get("dx.op.waveReadLaneFirst.i32");
+    pub(super) fn only_first_reads(&self, reads: impl Iterator<Item = V>) -> bool {
+        self.only_first_reads_and_active_ors(reads, std::iter::empty(), false)
+    }
+
+    /// Like [`Self::only_first_reads`], optionally allowing the listed `dx.op.waveActiveBit.i32`
+    /// (`Or`, opcode `1`) calls proven by [`super::own_bits`].
+    pub(super) fn only_first_reads_and_active_ors(
+        &self,
+        mut reads: impl Iterator<Item = V>,
+        mut active_ors: impl Iterator<Item = V>,
+        allow_active_bit: bool,
+    ) -> bool {
+        let first = self.func_ids.get("dx.op.waveReadLaneFirst.i32").copied();
+        let active_bit = allow_active_bit
+            .then(|| self.func_ids.get("dx.op.waveActiveBit.i32").copied())
+            .flatten();
         if self.funcs.iter().any(|f| {
             f.name.starts_with("dx.op.quad")
-                || (f.name.starts_with("dx.op.wave") && f.name != "dx.op.waveReadLaneFirst.i32")
+                || (f.name.starts_with("dx.op.wave")
+                    && f.name != "dx.op.waveReadLaneFirst.i32"
+                    && !(allow_active_bit && f.name == "dx.op.waveActiveBit.i32"))
         }) {
             return false;
         }
-        if let Some(&id) = first {
-            for (i, inst) in self.insts.iter().enumerate() {
-                if matches!(inst.op, Op::Call(f, _) if f == id) && reads.next() != Some(V::Inst(i as u32)) {
+        for (i, inst) in self.insts.iter().enumerate() {
+            let Op::Call(f, args) = &inst.op else { continue };
+            if Some(*f) == first {
+                if reads.next() != Some(V::Inst(i as u32)) {
+                    return false;
+                }
+            } else if Some(*f) == active_bit {
+                let is_or = args.get(2).and_then(|&op| self.int_value(op)) == Some(1);
+                if !is_or || active_ors.next() != Some(V::Inst(i as u32)) {
                     return false;
                 }
             }
         }
-        reads.next().is_none()
+        reads.next().is_none() && active_ors.next().is_none()
     }
 
     /// Model a pure loop by its last iteration with arbitrary phis. Require
@@ -421,7 +443,7 @@ impl Module {
     /// the opposite bit. Prove they cannot coexist if the former can still store.
     /// Give every vote an arbitrary outcome, covering *both* paths and any
     /// descriptor or scalar they pass through phis to later stores.
-    pub(super) fn prove_wide_skips(&self, expected: usize) -> Option<()> {
+    pub(super) fn prove_wide_skips(&self, expected: usize, allow_uniform_first_read: bool) -> Option<()> {
         use crate::ir::Value;
         use crate::structure::{Atom, Bool, Bools};
         const FALSE: Bool = Bool::FALSE;
@@ -488,6 +510,11 @@ impl Module {
                                 // offset. Only their handle and index select data.
                                 same = alike(args[1]) && alike(*args.get(2)?)
                                     && matches!(args.get(3), Some(V::Const(i)) if matches!(self.consts[*i as usize].1, Const::Undef));
+                            }
+                            "dx.op.waveReadLaneFirst.i32" if allow_uniform_first_read => {
+                                if !alike(*args.get(1)?) {
+                                    return None;
+                                }
                             }
                             "dx.op.flattenedThreadIdInGroup.i32" | "dx.op.tertiary.i32"
                             | "dx.op.unary.f32" | "dx.op.binary.f32" | "dx.op.tertiary.f32"

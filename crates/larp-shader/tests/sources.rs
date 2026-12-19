@@ -186,11 +186,14 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
         ("emit/lower.rs", "return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);"),
+        // Commit 1 (`INTEL_WAVE16_EXTENDED`): `own_bits::find` for wave32 compute is covered by rules_for tag 13.
+        ("emit/lower.rs", "fn own_bits_wave16_candidate(p: &Program, st: &Structured) -> Option<super::own_bits::OwnBits> {"),
+        ("emit/lower.rs", "let found = super::own_bits::find(p, st);"),
+        ("emit/lower.rs", "let mut own_bits: super::own_bits::OwnBits = Default::default();"),
         ("emit/lower.rs", "let mut alike: Option<super::alike::Alike> = None;"),
         ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
-        ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),
-        ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
-        // Strike 2's unpinned compute check is covered by rules_for tag 12.
+        ("emit/lower.rs", "own_bits = super::own_bits::find(p, x.st);"),
+        // Strike 2's unpinned compute check & Commit 1's extended Wave16 check are covered by rules_for tag 12.
         ("emit/lower.rs", "let Some(alike) = super::alike::find(self.x.p, self.x.st, &self.x.res.waterfall.reads) else {"),
         ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
         ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),

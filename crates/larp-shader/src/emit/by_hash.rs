@@ -732,15 +732,19 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_sites_plan);
         any = true;
     }
-    // Wave16 eligibility also consults alike::find for unpinned compute shaders.
-    if l.alike || (super::intel_forms() & super::INTEL_WAVE16_AGNOSTIC != 0
-        && program.is_some_and(|p| p.stage == crate::native::HwStage::Cs))
+    // Wave16 eligibility also consults alike::find for unpinned/extended compute shaders.
+    if l.alike
+        || (super::intel_forms() & (super::INTEL_WAVE16_AGNOSTIC | super::INTEL_WAVE16_EXTENDED) != 0
+            && program.is_some_and(|p| p.stage == crate::native::HwStage::Cs))
     {
         push_tag!(12);
         f.bytes(scoped_alike);
         any = true;
     }
-    if program.is_some_and(|p| tag13_gate(p, host_wave32)) {
+    if program.is_some_and(|p| tag13_gate(p, host_wave32))
+        || (super::intel_forms() & super::INTEL_WAVE16_EXTENDED != 0
+            && program.is_some_and(|p| p.stage == crate::native::HwStage::Cs && !p.wave64))
+    {
         push_tag!(13);
         f.bytes(scoped_own_bits);
         any = true;
@@ -972,6 +976,17 @@ mod tests {
         let _ = rules_digest(0xDEAD_BEEF_CAFE_0002, Some(&p), Rules::default(), false, Some(&mut tags));
         super::super::lower::TEST_INTEL_FORMS.set(old);
         assert!(tags.contains(&12));
+    }
+
+    #[test]
+    fn tag12_and_tag13_include_wave16_extended() {
+        let old = super::super::lower::TEST_INTEL_FORMS.replace(Some(super::super::INTEL_WAVE16_EXTENDED));
+        let p = cs_program(false, [8, 4, 1]);
+        let mut tags = Vec::new();
+        let _ = rules_digest(0xDEAD_BEEF_CAFE_0003, Some(&p), Rules::default(), false, Some(&mut tags));
+        super::super::lower::TEST_INTEL_FORMS.set(old);
+        assert!(tags.contains(&12), "INTEL_WAVE16_EXTENDED CS must emit tag 12: {tags:?}");
+        assert!(tags.contains(&13), "INTEL_WAVE16_EXTENDED wave32 CS must emit tag 13: {tags:?}");
     }
 
     #[test]

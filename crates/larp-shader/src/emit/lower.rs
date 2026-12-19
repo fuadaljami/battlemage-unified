@@ -148,8 +148,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        let mut lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
-        lower.wide_skip &= !retry_console;
+        let lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, retry_console);
         match lower.run(allocation) {
             Ok(l) => return Ok(l),
             Err(Stop::StaticMesh) => allocation = None,
@@ -688,6 +687,8 @@ struct Lower<'a> {
     group_fence: bool,
     /// Direct first-lane calls and their guest sites, for the Wave16 uniformity check.
     first_reads: Vec<(V, Site)>,
+    /// `dx.op.waveActiveBit.i32` (`Or`) calls emitted under [`Self::own_wave16`].
+    own_or_calls: Vec<V>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -695,6 +696,13 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Try flat IDs, retaining console votes until the emitted store guards are proven.
     wide_skip: bool,
+    /// Pre-lowering `WaveSize=16` for unpinned `x % 16 != 0 && group % 16 == 0` compute shaders
+    /// (`INTEL_WAVE16_EXTENDED`), verified post-lowering via `alike::find` or retried via
+    /// [`Stop::ConsoleWave`].
+    flat_wave16: bool,
+    /// Pre-lowering `WaveSize=16` for zero-LDS `wave32` compute shaders whose only cross-lane
+    /// work is [`super::own_bits`]-proven `WaveActiveBitOr` loops (`INTEL_WAVE16_EXTENDED`).
+    own_wave16: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Clamped group counts, available only after the allocation meeting.
@@ -2634,6 +2642,11 @@ pub const INTEL_WAVE16_AGNOSTIC: u32 = 65536;
 /// Split a wave32 group only when every observable vote decision is width independent.
 pub const INTEL_WAVE16_WIDE_SKIP: u32 = 131072;
 const INTEL_MESH_ALLOC_COUNTS: u32 = 262144;
+/// Extended sound Wave16 unlocking on native Windows Intel Xe2 (`min_wave <= 16`):
+/// (1) pre-lowering flattened `WaveSize=16` for width-independent `x % 16 != 0 && group % 16 == 0`
+/// compute groups, (2) proven-uniform `v_readfirstlane_b32` in `wide_skip`, and (3) `own_bits`-proven
+/// `WaveActiveBitOr` loops using direct `flattenedThreadIdInGroup`.
+pub const INTEL_WAVE16_EXTENDED: u32 = 524288;
 
 pub(super) fn xe2_forms(intel: bool, wine: bool, min_wave: u32) -> u32 {
     if !cfg!(windows) || !intel || wine {
@@ -2642,7 +2655,7 @@ pub(super) fn xe2_forms(intel: bool, wine: bool, min_wave: u32) -> u32 {
     let mut forms = INTEL_SIZE_UNIFORM | INTEL_BARRIER_GROUP | INTEL_LEGACY_MUL_CONST | INTEL_MESH_ALLOC_COUNTS;
     // Zero means the capability probe did not succeed.
     if (1..=16).contains(&min_wave) {
-        forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
+        forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP | INTEL_WAVE16_EXTENDED;
     }
     forms
 }
@@ -3479,6 +3492,87 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+/// Checks whether a zero-LDS `wave32` compute program whose `console_lanes` is set relies
+/// exclusively on [`super::own_bits`]-proven `WaveActiveBitOr` whole-wave sections (and no
+/// other cross-lane ops, barriers, atomics, or LDS ops).
+fn own_bits_wave16_candidate(p: &Program, st: &Structured) -> Option<super::own_bits::OwnBits> {
+    if lane_constant_masks(st) {
+        return None;
+    }
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            let n = inst.name();
+            if n.contains("barrier")
+                || n.contains("atomic")
+                || n.starts_with("ds_")
+                || implicit_derivatives(n)
+                || n.starts_with("v_mbcnt")
+                || reads_mask_as_data(st, inst)
+            {
+                return None;
+            }
+        }
+    }
+    let sections: Vec<HashMap<usize, super::wave::Section>> =
+        (0..p.blocks.len()).map(|b| super::wave::sections(p, b)).collect();
+    let mut inside: HashMap<Value, (usize, usize, usize, Option<super::wave::Shape>)> = HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (&start, sec) in &sections[b] {
+            for i in start + 1..sec.end {
+                for &(_, w) in &blk.insts[i].writes {
+                    inside.insert(w, (b, start, sec.end, sec.shapes.get(&w).copied()));
+                }
+            }
+        }
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let n = inst.name();
+            let cross = n.contains("permute")
+                || n.starts_with("v_permlane")
+                || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some());
+            if cross && !sections[b].iter().any(|(&start, sec)| i > start && i < sec.end) {
+                return None;
+            }
+        }
+    }
+    if inside.is_empty() {
+        return None;
+    }
+    let found = super::own_bits::find(p, st);
+    if found.totals.is_empty() {
+        return None;
+    }
+    let allowed_out = |v: Value, shape: Option<super::wave::Shape>| {
+        found.totals.contains(&v)
+            || matches!(
+                shape,
+                Some(super::wave::Shape::K(_) | super::wave::Shape::Value(_) | super::wave::Shape::Masked(..))
+            )
+    };
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for phi in &blk.phis {
+            for &a in &phi.args {
+                if let Some(&(_, _, _, sh)) = inside.get(&a)
+                    && !allowed_out(a, sh)
+                {
+                    return None;
+                }
+            }
+        }
+        for (i, inst) in blk.insts.iter().enumerate() {
+            for &(_, r) in &inst.reads {
+                if let Some(&(sb, start, end, sh)) = inside.get(&r)
+                    && !(sb == b && i > start && i < end)
+                    && !allowed_out(r, sh)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -3487,6 +3581,7 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
+        retry_console: bool,
     ) -> Self {
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
@@ -3534,6 +3629,10 @@ impl<'a> Lower<'a> {
         }
         let mut console_lanes = false;
         let mut wide_skip = false;
+        let mut flat_wave16 = false;
+        let mut own_wave16 = false;
+        let mut own_bits: super::own_bits::OwnBits = Default::default();
+        let ext_wave16 = !retry_console && intel_forms() & INTEL_WAVE16_EXTENDED != 0;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
@@ -3576,15 +3675,17 @@ impl<'a> Lower<'a> {
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
             if !x.st.wide.is_empty() {
-                wide_skip = !console_lanes && wave == 32 && one_wave
+                wide_skip = !retry_console && !console_lanes && wave == 32 && one_wave
                     && x.native.stage == HwStage::Cs && cs.lds_bytes() == 0
-                    && group != 0 && group % 16 == 0 && cs.threads[0] % 16 == 0
-                    && intel_forms() & INTEL_WAVE16_WIDE_SKIP != 0
+                    && group != 0 && group <= 1024 && group % 16 == 0
+                    && (cs.threads[0] % 16 == 0 || ext_wave16)
+                    && intel_forms() & (INTEL_WAVE16_WIDE_SKIP | INTEL_WAVE16_EXTENDED) != 0
                     && !LANE_PAIRS.get() && x.st.left.is_empty()
                     && !insts().any(|i| {
                         let n = i.name();
                         n.contains("barrier") || n.contains("atomic") || n.starts_with("ds_")
-                            || n.starts_with("v_permlane") || n.starts_with("v_readfirstlane")
+                            || n.starts_with("v_permlane")
+                            || (!ext_wave16 && n.starts_with("v_readfirstlane"))
                     });
                 // The branch still asks the wave, even with flat IDs.
                 console_lanes = true;
@@ -3732,6 +3833,45 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            if ext_wave16
+                && !console_lanes
+                && s.wave_size.is_none()
+                && s.lds_dwords == 0
+                && !split_lds
+                && exchange.is_none()
+                && halves.is_none()
+                && gone_slot.is_none()
+                && !LANE_PAIRS.get()
+                && cs.threads[0] != 0
+                && cs.threads[0] % 16 != 0
+                && group != 0
+                && group <= 1024
+                && group % 16 == 0
+                && !insts().any(|i| i.name().starts_with("v_permlane"))
+            {
+                flat_wave16 = true;
+                s.wave_size = Some(16);
+            } else if ext_wave16
+                && console_lanes
+                && !x.native.wave64
+                && x.st.wide.is_empty()
+                && x.st.left.is_empty()
+                && s.wave_size == Some(32)
+                && s.lds_dwords == 0
+                && !split_lds
+                && exchange.is_none()
+                && halves.is_none()
+                && gone_slot.is_none()
+                && !LANE_PAIRS.get()
+                && group != 0
+                && group <= 1024
+                && group % 16 == 0
+                && let Some(found) = own_bits_wave16_candidate(p, x.st)
+            {
+                own_wave16 = true;
+                own_bits = found;
+                s.wave_size = Some(16);
+            }
         }
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -3778,12 +3918,9 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let own_bits: super::own_bits::OwnBits = match &exchange {
-            Some((_, false, _)) if !LOCAL_WAVES.get() => {
-                super::own_bits::find(p, x.st)
-            }
-            _ => Default::default(),
-        };
+        if matches!(&exchange, Some((_, false, _))) && !LOCAL_WAVES.get() {
+            own_bits = super::own_bits::find(p, x.st);
+        }
         let made_of = match &exchange {
             Some((_, false, all)) if CONSOLE_BRANCHES.get() && !LOCAL_WAVES.get() => {
                 let mut per_lane = x.res.waterfall.reads.clone();
@@ -3856,9 +3993,12 @@ impl<'a> Lower<'a> {
             writes_uavs: fixed.writes_uavs,
             group_fence: fixed.group_fence,
             first_reads: Vec::new(),
+            own_or_calls: Vec::new(),
             src0: None,
             console_lanes,
             wide_skip,
+            flat_wave16,
+            own_wave16,
             split_lds,
             lds_meet,
             lds_left,
@@ -4288,8 +4428,13 @@ impl<'a> Lower<'a> {
                     Op::Or => 1,
                     _ => 2,
                 });
-                self.s
-                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
+                let v = self
+                    .s
+                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k]);
+                if self.own_wave16 && own && op == Op::Or && ident == 0 {
+                    self.own_or_calls.push(v);
+                }
+                v
             }
             (_, None) => {
                 let (code, unsigned) = match op {
@@ -4584,6 +4729,29 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
+    /// Proves every recorded `v_readfirstlane_b32` reads a wave-uniform value via `alike::find`.
+    fn first_reads_alike(&self, allow_const: bool) -> bool {
+        if self.first_reads.is_empty() {
+            return true;
+        }
+        // Waterfall reads lowered to the lane's own value have no call. For every
+        // remaining call prove the *input* alike at this site, including loop round.
+        let Some(alike) = super::alike::find(self.x.p, self.x.st, &self.x.res.waterfall.reads) else {
+            return false;
+        };
+        self.first_reads.iter().all(|&(_, (b, i))| {
+            let inst = &self.x.p.blocks[b].insts[i];
+            let Fields::Valu(v) = &inst.fields else { return false };
+            match v.src.first() {
+                Some(&Operand::Vector { reg, .. }) => {
+                    inst.read(Reg::V(reg)).is_some_and(|x| alike.holds(x, b))
+                }
+                Some(&Operand::Const(_) | &Operand::Literal(_)) if allow_const => true,
+                _ => false,
+            }
+        })
+    }
+
     fn wave16_agnostic(&self) -> bool {
         // console_lanes already covers derivatives, DPP, swizzles, permutations,
         // mask data, lane constants and wide branches. Never undo a wave pin.
@@ -4611,20 +4779,7 @@ impl<'a> Lower<'a> {
         {
             return false;
         }
-        if self.first_reads.is_empty() {
-            return true;
-        }
-        // Waterfall reads lowered to the lane's own value have no call. For every
-        // remaining call prove the *input* alike at this site, including loop round.
-        let Some(alike) = super::alike::find(self.x.p, self.x.st, &self.x.res.waterfall.reads) else {
-            return false;
-        };
-        self.first_reads.iter().all(|&(_, (b, i))| {
-            let inst = &self.x.p.blocks[b].insts[i];
-            let Fields::Valu(v) = &inst.fields else { return false };
-            matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
-                if inst.read(Reg::V(reg)).is_some_and(|x| alike.holds(x, b)))
-        })
+        self.first_reads_alike(false)
     }
 
     fn run(mut self, allocation: Option<mesh_alloc::Plan>) -> Result<Lowered, Stop> {
@@ -4788,7 +4943,7 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
-        if self.wide_skip {
+        let wide_votes = if self.wide_skip {
             if self.s.wave_size != Some(32) || self.s.lds_dwords != 0 || self.split_lds
                 || self.intra_wave_lds || self.exchange.is_some() || self.halves.is_some()
                 || self.gone_slot.is_some()
@@ -4796,9 +4951,46 @@ impl<'a> Lower<'a> {
                 return Err(Stop::ConsoleWave);
             }
             self.s.wave_size = Some(16);
-        } else if intel_forms() & INTEL_WAVE16_AGNOSTIC != 0 && self.wave16_agnostic() {
-            self.s.wave_size = Some(16);
-        }
+            Some((self.x.st.wide.len(), intel_forms() & INTEL_WAVE16_EXTENDED != 0))
+        } else if self.flat_wave16 {
+            if self.s.wave_size != Some(16)
+                || self.s.lds_dwords != 0
+                || self.split_lds
+                || self.intra_wave_lds
+                || self.exchange.is_some()
+                || self.halves.is_some()
+                || self.gone_slot.is_some()
+                || !self.s.m.only_first_reads(self.first_reads.iter().map(|&(v, _)| v))
+                || !self.first_reads_alike(true)
+            {
+                return Err(Stop::ConsoleWave);
+            }
+            None
+        } else if self.own_wave16 {
+            if self.s.wave_size != Some(16)
+                || self.s.lds_dwords != 0
+                || self.split_lds
+                || self.intra_wave_lds
+                || self.exchange.is_some()
+                || self.halves.is_some()
+                || self.gone_slot.is_some()
+                || self.own_or_calls.is_empty()
+                || !self.s.m.only_first_reads_and_active_ors(
+                    self.first_reads.iter().map(|&(v, _)| v),
+                    self.own_or_calls.iter().copied(),
+                    true,
+                )
+                || !self.first_reads_alike(true)
+            {
+                return Err(Stop::ConsoleWave);
+            }
+            None
+        } else {
+            if intel_forms() & INTEL_WAVE16_AGNOSTIC != 0 && self.wave16_agnostic() {
+                self.s.wave_size = Some(16);
+            }
+            None
+        };
         let wave_size = self.s.wave_size;
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
@@ -4808,7 +5000,7 @@ impl<'a> Lower<'a> {
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish_checked(self.wide_skip.then_some(self.x.st.wide.len()))
+            self.s.finish_checked(wide_votes)
                 .ok_or(Stop::ConsoleWave)?
         };
         Ok(Lowered {
@@ -7605,9 +7797,9 @@ impl<'a> Lower<'a> {
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
         let i32t = self.s.t.i32;
-        if !self.console_lanes || self.wide_skip {
+        if !self.console_lanes || self.wide_skip || self.own_wave16 {
             // Recover the original coordinates from the flat group index.
-            // A wide-skip group can span two host waves, so masking the
+            // A wide-skip or own-bits Wave16 group can span two host waves, so masking the
             // first lane's ID with -32 would repeat IDs 0..15.
             let f = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
@@ -13088,7 +13280,11 @@ impl<'a> Lower<'a> {
                     }
                 } else {
                     let (mine, _, _) = self.first_lane(a, guard);
-                    if guard.is_none() && intel_forms() & INTEL_WAVE16_AGNOSTIC != 0 {
+                    if guard.is_none()
+                        && (intel_forms() & INTEL_WAVE16_AGNOSTIC != 0
+                            || self.flat_wave16
+                            || self.own_wave16)
+                    {
                         self.first_reads.push((mine, self.cur_site));
                     }
                     mine
@@ -18719,7 +18915,7 @@ mod intel_form_tests {
             assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base } else { 0 });
         }
         for min in [8, 16] {
-            let wave16 = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
+            let wave16 = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP | INTEL_WAVE16_EXTENDED;
             assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base | wave16 } else { 0 });
         }
     }

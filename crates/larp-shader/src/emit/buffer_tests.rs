@@ -5198,4 +5198,468 @@ mod gpu {
             "raw_fuse hardware check: dyn w=2/3/4 (15 cases incl. 4/8/12 align=4, NumElements=1/2/3 partial-OOB, full-OOB, null SRV), const w=4, and SLOT_TABLES 3->1 fusion all matched baseline bit-exact"
         );
     }
+
+    /// Builds a 32-thread (`[8, 4, 1]` or `[32, 1, 1]`) GFX10 compute shader with 2D thread IDs
+    /// (`v0 = tid.x`, `v1 = tid.y`) and 4 root constants (`s0..s3`), storing 1 dword per lane
+    /// (`v7`) at `uav[flat_tid * 4]` where `flat_tid = tid.y * x + tid.x` (`v6 << 2`).
+    fn build_32lane_cs(
+        threads: [u32; 3],
+        body: &[u32],
+        wide_entry: bool,
+        forms: u32,
+    ) -> HostShader {
+        let _guard = IntelFormsGuard::set(Some(forms));
+        let mut words = vec![
+            s_mov_b32(5, 0x80), // table address high = 0
+        ];
+        words.extend_from_slice(&s_load_dwordx4(8, 4)); // s[8:11] = UAV descriptor
+        // Compute flat_tid in v6: v6 = v1 * threads[0] + v0 (for [8,4,1]: (v1 << 3) | v0).
+        if threads[1] > 1 {
+            // v_lshlrev_b32 v6, 3, v1  (VOP2 op 0x1A: src0=131 (3), vsrc1=1, vdst=6)
+            words.push(0x3400_0000 | (6u32 << 17) | (1u32 << 9) | 131);
+            // v_add_nc_u32 v6, v6, v0  (VOP2 op 0x25: src0=256+6, vsrc1=0, vdst=6)
+            words.push(0x4A00_0000 | (6u32 << 17) | (0u32 << 9) | (256 + 6));
+        } else {
+            words.push(vop1(0x001, 6, vgpr(0))); // v6 = v0
+        }
+        words.extend_from_slice(body);
+        // v5 = v6 << 2 (byte offset = flat_tid * 4)
+        words.push(0x3400_0000 | (5u32 << 17) | (6u32 << 9) | 130);
+        // MUBUF buffer_store_dword v7, v5, s[8:11], 0 offen
+        words.push(0x38 << 26 | 0x1C << 18 | 1 << 12);
+        words.push(0x80 << 24 | (8u32 >> 2) << 16 | 7u32 << 8 | 5u32);
+        words.push(S_ENDPGM);
+
+        let tidig = if threads[1] > 1 { 1u32 << 11 } else { 0 };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (5 << 1) | tidig,
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+        let st = if wide_entry {
+            structure::structure_wide(&p, &[0].into()).expect("structure_wide")
+        } else {
+            structure::structure(&p).expect("structure")
+        };
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            static_samplers: Vec::new(),
+            samplers: l.samplers,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: res.root_indexed_views.clone(),
+            half_views: l.half_views,
+            half_accesses: l.half_accesses,
+            lds_meetings: l.lds_meetings,
+            constant_reads: l.constant_reads,
+            slot_views: l.slot_views,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// Authentic GFX10 `WaveActiveBitOr` light-mask loop over 32 lanes (`[8, 4, 1]`):
+    /// - Each lane derives a distinct per-lane bitmask in `v3` (using `s0`, `s1`, and `v6`).
+    /// - Computes `s22 = WaveActiveBitOr(v3)` via whole-wave `s_or_saveexec_b32 -1`, `v_cndmask`,
+    ///   4x DPP `v_or_b32` (`row_xmask` 1/2/4/8), `v_permlanex16_b32`, `v_or_b32`, `v_readlane_b32`.
+    /// - Loops `while (rem != 0)` with `bit = s_ff1_i32_b32(rem)`, optionally testing
+    ///   `if (v3 & (1 << bit))` (`test_own_bit = true` => sound `own_bits` Wave16;
+    ///   `test_own_bit = false` => unsound like `a76402b7`/`915ed81e`/`87df9971`, stays Wave32!).
+    /// - Also uses `v_readfirstlane_b32` on a uniform value (`s2`) and combines `v0`/`v1` (`ftid`).
+    fn own_bits_light_loop_body(test_own_bit: bool) -> Vec<u32> {
+        let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | sdst << 16 | op << 8 | ssrc0;
+        let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+            0x8000_0000 | op << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
+        };
+        let sopc = |op: u32, ssrc0: u32, ssrc1: u32| 0xBF00_0000 | op << 16 | ssrc1 << 8 | ssrc0;
+        let sopp = |op: u32, imm: i16| 0xBF80_0000 | op << 16 | (imm as u16 as u32);
+        let vop2 = |op: u32, vdst: u32, src0: u32, vsrc1: u32| {
+            op << 25 | vdst << 17 | vsrc1 << 9 | src0
+        };
+        let dpp_or = |vdst: u32, vsrc: u32, ctrl: u32| -> [u32; 2] {
+            [
+                vop2(0x1C, vdst, 0xFA, vsrc),
+                0xFF08_0000 | (ctrl << 8) | (vsrc & 0xFF),
+            ]
+        };
+
+        let mut b: Vec<u32> = Vec::new();
+        // Uniform v_readfirstlane: v2 = s2; s25 = v_readfirstlane(v2)
+        b.push(vop1(0x001, 2, sgpr(2)));
+        b.push(vop1(0x002, 25, vgpr(2)));
+        // Per-lane bitmask in v3:
+        // lane < 16 uses (s0 >> (v6 & 3)) & 0xF; lane >= 16 uses (s1 >> (v6 & 3)) & 0xF << 4
+        // so lanes 0..15 and 16..31 exercise completely different light sets!
+        b.push(vop2(0x1B, 4, 131, 6)); // v4 = v6 & 3
+        b.push(vop2(0x19, 3, 256 + 4, 0)); // placeholder overwritten below:
+        b.pop();
+        // Compute bitmask per lane: v4 = v6 & 7; v3 = (1 << v4) & (lane < 16 ? s0 : s1)
+        // v4 = v6 & 7 (inline const 7 = 135)
+        b.push(vop2(0x1B, 4, 135, 6));
+        // v3 = 1 << v4 (v_lshlrev_b32 op 0x1A: src0=v4, vsrc1=v_one)
+        b.push(vop1(0x001, 8, 129)); // v8 = 1
+        b.push(vop2(0x1A, 3, 256 + 4, 8)); // v3 = 1 << v4
+        // v_cmp_lt_u32 vcc_lo, v6, 16 (inline 16 = 144) -> VOPC op 0xC1
+        // VOPC: 0x7C00_0000 | op << 17 | vsrc1 << 9 | src0  (compares src0 < vsrc1 -> 16 > v6 => v_cmp_gt_u32 16, v6, op 0xC4)
+        b.push(0x7C00_0000 | 0xC4 << 17 | 6 << 9 | 144); // vcc = (16 > v6)
+        b.push(vop1(0x001, 9, sgpr(1))); // v9 = s1 (upper half mask)
+        b.push(vop2(0x01, 9, 0, 9)); // v_cndmask_b32 v9, s0, v9, vcc -> (v6 < 16) ? v9 : s0? Note cndmask is vcc ? vsrc1 : src0!
+        b.push(vop2(0x1B, 3, 256 + 9, 3)); // v3 = v3 & v9  (per-lane bitmask!)
+        // Accumulator v7 = (v1 << 8) | v0 ^ s25
+        b.push(vop2(0x1A, 7, 136, 1)); // v7 = v1 << 8
+        b.push(vop2(0x1C, 7, 256 + 0, 7)); // v7 |= v0
+        b.push(vop2(0x1D, 7, 25, 7)); // v7 ^= s25 (uniform v_readfirstlane result)
+
+        // Whole-wave WaveActiveBitOr(v3) -> s22:
+        b.push(sop1(0x3D, 20, 193)); // s_or_saveexec_b32 s20, -1
+        b.push(vop1(0x001, 10, 128)); // v10 = 0
+        // v_cndmask_b32 v10, 0, v3, s20 (VOP3 op 0x101: vdst=10, src0=128(0), src1=vgpr(3), src2=20(s20))
+        b.push(0xD400_0000 | (0x101 << 16) | 10);
+        b.push((20 << 18) | ((256 + 3) << 9) | 128);
+        for ctrl in [0x161, 0x162, 0x164, 0x168] {
+            b.extend_from_slice(&dpp_or(10, 10, ctrl));
+        }
+        // v_permlanex16_b32 v11, v10, 0, 0 (VOP3 op 0x378)
+        b.push(0xD400_0000 | (0x378 << 16) | 11);
+        b.push((128 << 18) | (128 << 9) | (256 + 10));
+        b.push(vop2(0x1C, 10, 256 + 11, 10)); // v10 |= v11
+        // v_readlane_b32 s22, v10, 0 (VOP3 op 0x360)
+        b.push(0xD400_0000 | (0x360 << 16) | 22);
+        b.push((128 << 9) | (256 + 10));
+        b.push(s_mov_b32(126, 20)); // s_mov_b32 exec_lo, s20
+
+        // Skip loop if s22 == 0:
+        b.push(sopc(0x06, 22, 128)); // s_cmp_eq_u32 s22, 0
+        let skip_branch_idx = b.len();
+        b.push(sopp(0x05, 0)); // s_cbranch_scc1 -> end (patched below)
+        // Move s22 into VGPR v12 so loop head exercises v_readfirstlane of loop-head phi too!
+        b.push(vop1(0x001, 12, sgpr(22)));
+
+        let loop_head = b.len();
+        // s23 = v_readfirstlane_b32 v12
+        b.push(vop1(0x002, 23, vgpr(12)));
+        // s24 = s_ff1_i32_b32 s23
+        b.push(sop1(0x13, 24, 23));
+        // s26 = s_lshl_b32 1, s24
+        b.push(sop2(0x1E, 26, 129, 24));
+        // s22 = s_xor_b32 s23, s26  (sets SCC = (s22 != 0))
+        b.push(sop2(0x12, 22, 23, 26));
+        b.push(vop1(0x001, 12, sgpr(22)));
+        // Save s22 != 0 test? We'll re-compare s22 != 0 at latch so s_and_saveexec doesn't clobber SCC.
+        if test_own_bit {
+            // v13 = v3 & s26; vcc = (v13 != 0); s_and_saveexec_b32 s27, vcc
+            b.push(vop2(0x1B, 13, 26, 3));
+            b.push(0x7C00_0000 | 0xC5 << 17 | 13 << 9 | 128); // v_cmp_ne_u32 vcc, 0, v13
+            b.push(sop1(0x3C, 27, 106)); // s_and_saveexec_b32 s27, vcc_lo
+            // body: v7 += (s24 + 1) * 17
+            b.push(sop2(0x00, 28, 24, 129)); // s_add_u32 s28, s24, 1
+            b.push(sop2(0x26, 28, 28, 145)); // s_mul_i32 s28, s28, 17 (inline 17 = 145)
+            b.push(vop2(0x25, 7, 28, 7)); // v_add_nc_u32 v7, s28, v7
+            b.push(sop2(0x10, 126, 126, 27)); // s_or_b32 exec_lo, exec_lo, s27
+        } else {
+            // Unconditional accumulation without testing own bit (unsound for Wave16!).
+            b.push(sop2(0x00, 28, 24, 129));
+            b.push(sop2(0x26, 28, 28, 145));
+            b.push(vop2(0x25, 7, 28, 7));
+        }
+        b.push(sopc(0x07, 22, 128)); // s_cmp_lg_u32 s22, 0
+        let back_off = (loop_head as isize - (b.len() as isize + 1)) as i16;
+        b.push(sopp(0x05, back_off)); // s_cbranch_scc1 -> loop_head
+
+        let end = b.len();
+        let skip_off = (end as isize - (skip_branch_idx as isize + 1)) as i16;
+        b[skip_branch_idx] = sopp(0x05, skip_off);
+        b
+    }
+
+    /// Runs a 32-lane compute shader (`build_32lane_cs`) on `host` with root constants `ud`
+    /// and reads back all 32 output dwords from the table UAV (heap slot 0).
+    fn run_32lane_cs(host: &Host, shader: &HostShader, ud: [u32; 4]) -> Result<Vec<u32>, String> {
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| e.to_string())?;
+            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let zeros = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut zp = std::ptr::null_mut();
+            zeros.Map(0, None, Some(&mut zp)).map_err(|e| e.to_string())?;
+            std::ptr::write_bytes(zp.cast::<u8>(), 0, 256);
+            zeros.Unmap(0, None);
+
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 4,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 64,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateUnorderedAccessView(&target, None, Some(&uav_desc), heap.GetCPUDescriptorHandleForHeapStart());
+
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs.iter().map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            let zero_va = zeros.GetGPUVirtualAddress();
+            for (k, &(_, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                    1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    _ => list.SetComputeRootUnorderedAccessView(param, target.GetGPUVirtualAddress()),
+                }
+            }
+            let dwords = shader.user_data_dwords().max(1) as usize;
+            let mut constants = vec![0u32; dwords];
+            for u in &shader.user_data {
+                constants[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => ud[u.dword as usize],
+                    _ => 0,
+                };
+            }
+            list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(
+                &target,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&back, 0, &target, 0, 128);
+            list.Close().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {e}"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut out = vec![0u32; 32];
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            std::ptr::copy_nonoverlapping(p.cast::<u32>(), out.as_mut_ptr(), 32);
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn xe2_wave16_extended_flat_wide_and_own_bits_unit() {
+        let ext = lower::INTEL_WAVE16_EXTENDED;
+        let has = lower::dxil_has_op;
+
+        // 1. Pre-lowering flat_wave16 on (8,4,1) and (8,8,1) with uniform v_readfirstlane.
+        let flat_body = [
+            vop1(0x001, 2, sgpr(0)),        // v2 = s0 (uniform)
+            vop1(0x002, 22, vgpr(2)),       // s22 = v_readfirstlane(v2)
+            0x3400_0000 | (7u32 << 17) | (1u32 << 9) | 136, // v7 = v1 << 8
+            0x3800_0000 | (7u32 << 17) | (7u32 << 9) | (256 + 0), // v7 |= v0
+            0x3A00_0000 | (7u32 << 17) | (7u32 << 9) | 22, // v7 ^= s22
+        ];
+        let base_8x4 = build_32lane_cs([8, 4, 1], &flat_body, false, 0);
+        let ext_8x4 = build_32lane_cs([8, 4, 1], &flat_body, false, ext);
+        assert_eq!(lower::dxil_wave_tag(&base_8x4.dxil), None);
+        assert_eq!(lower::dxil_wave_tag(&ext_8x4.dxil), Some(16));
+        assert!(has(&ext_8x4.dxil, b"dx.op.flattenedThreadIdInGroup"));
+        assert!(!has(&ext_8x4.dxil, b"dx.op.waveGetLaneIndex"));
+        // Non-Intel & Wine produce byte-identical DXIL to baseline.
+        for forms in [lower::xe2_forms(false, false, 16), lower::xe2_forms(true, true, 16)] {
+            assert_eq!(base_8x4.dxil, build_32lane_cs([8, 4, 1], &flat_body, false, forms).dxil);
+        }
+
+        // Lane-varying v_readfirstlane (v0) on (8,4,1) MUST fail soundness check and retry as WaveSize=none.
+        let non_uniform_body = [
+            vop1(0x002, 22, vgpr(0)), // s22 = v_readfirstlane(v0) (lane-varying!)
+            vop1(0x001, 7, sgpr(22)),
+        ];
+        let rejected_8x4 = build_32lane_cs([8, 4, 1], &non_uniform_body, false, ext);
+        assert_eq!(lower::dxil_wave_tag(&rejected_8x4.dxil), None);
+        assert_eq!(rejected_8x4.dxil, build_32lane_cs([8, 4, 1], &non_uniform_body, false, 0).dxil);
+
+        // 2. wide_skip with uniform v_readfirstlane unlocks under INTEL_WAVE16_EXTENDED,
+        //    and rejects lane-varying v_readfirstlane.
+        let wide_uni = [
+            vop1(0x001, 2, sgpr(0)),
+            vop1(0x002, 22, vgpr(2)),
+            v_cmp_eq_v0(16),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(2),
+            vop1(0x001, 7, sgpr(22)),
+        ];
+        assert_eq!(lower::dxil_wave_tag(&build_32lane_cs([32, 1, 1], &wide_uni, true, lower::INTEL_WAVE16_WIDE_SKIP).dxil), Some(32));
+        assert_eq!(lower::dxil_wave_tag(&build_32lane_cs([32, 1, 1], &wide_uni, true, ext).dxil), Some(16));
+        let wide_var = [
+            vop1(0x002, 22, vgpr(0)), // lane-varying v0!
+            v_cmp_eq_v0(16),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(2),
+            vop1(0x001, 7, sgpr(22)),
+        ];
+        assert_eq!(lower::dxil_wave_tag(&build_32lane_cs([32, 1, 1], &wide_var, true, ext).dxil), Some(32));
+
+        // 3. own_bits-proven WaveActiveBitOr light-mask loop unlocks to Wave16 with direct ftid,
+        //    while non-self-tested WaveActiveBitOr (like a76402b7/915ed81e/87df9971) stays Wave32!
+        let sound_loop = own_bits_light_loop_body(true);
+        let base_loop = build_32lane_cs([8, 4, 1], &sound_loop, false, 0);
+        let ext_loop = build_32lane_cs([8, 4, 1], &sound_loop, false, ext);
+        assert_eq!(lower::dxil_wave_tag(&base_loop.dxil), Some(32));
+        assert_eq!(lower::dxil_wave_tag(&ext_loop.dxil), Some(16));
+        assert!(has(&ext_loop.dxil, b"dx.op.flattenedThreadIdInGroup"));
+        assert!(has(&ext_loop.dxil, b"dx.op.waveActiveBit"));
+        assert!(!has(&ext_loop.dxil, b"dx.op.waveGetLaneIndex"));
+
+        let unsound_loop = own_bits_light_loop_body(false);
+        let rejected_loop = build_32lane_cs([8, 4, 1], &unsound_loop, false, ext);
+        assert_eq!(lower::dxil_wave_tag(&rejected_loop.dxil), Some(32));
+        assert_eq!(rejected_loop.dxil, build_32lane_cs([8, 4, 1], &unsound_loop, false, 0).dxil);
+    }
+
+    /// Live Intel Arc B580 32-lane compute parity test for Commit 1 (`INTEL_WAVE16_EXTENDED`):
+    /// verifies 0 bit diffs across lanes 0..31 (`ftid`, `(x, y)` coordinates, `v_readfirstlane`
+    /// uniform values, and `WaveActiveBitOr` light-mask loops) and 0 D3D12 Debug Layer
+    /// errors/warnings.
+    ///
+    /// Run with:
+    /// `LARP_D3D12_DEBUG=1 cargo test -p larp-shader --lib --features host xe2_wave16_extended_live_b580_parity -- --ignored --nocapture`
+    #[test]
+    #[ignore = "B580 hardware parity check: Wave32 vs Wave16 (ftid, WaveActiveBitOr, uniform v_readfirstlane)"]
+    fn xe2_wave16_extended_live_b580_parity() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("SM 6.6 hardware D3D12 device");
+        clear_debug_messages(&host);
+        let ext = lower::INTEL_WAVE16_EXTENDED;
+
+        // Case A: flat_wave16 (8,4,1) with 2D tid + uniform v_readfirstlane.
+        let flat_body = [
+            vop1(0x001, 2, sgpr(0)),
+            vop1(0x002, 22, vgpr(2)),
+            0x3400_0000 | (7u32 << 17) | (1u32 << 9) | 136,
+            0x3800_0000 | (7u32 << 17) | (7u32 << 9) | (256 + 0),
+            0x3A00_0000 | (7u32 << 17) | (7u32 << 9) | 22,
+        ];
+        let flat_base = build_32lane_cs([8, 4, 1], &flat_body, false, 0);
+        let flat_w16 = build_32lane_cs([8, 4, 1], &flat_body, false, ext);
+        assert_eq!(lower::dxil_wave_tag(&flat_base.dxil), None);
+        assert_eq!(lower::dxil_wave_tag(&flat_w16.dxil), Some(16));
+        for ud in [[0x1234_5678, 0, 0, 0], [0xDEAD_BEEF, 0, 0, 0]] {
+            let r0 = run_32lane_cs(&host, &flat_base, ud).expect("run flat base");
+            let r1 = run_32lane_cs(&host, &flat_w16, ud).expect("run flat w16");
+            assert_eq!(r1, r0, "flat_wave16 32-lane mismatch for ud={ud:?}");
+            // Verify distinct coordinates for all 32 lanes (no 0..15 / 16..31 collision!).
+            for lane in 0..32u32 {
+                let x = lane % 8;
+                let y = lane / 8;
+                assert_eq!(r1[lane as usize], ((y << 8) | x) ^ ud[0], "lane {lane}");
+            }
+        }
+
+        // Case B: own_wave16 (8,4,1) WaveActiveBitOr light-mask loop + uniform v_readfirstlane.
+        let loop_body = own_bits_light_loop_body(true);
+        let loop_base = build_32lane_cs([8, 4, 1], &loop_body, false, 0);
+        let loop_w16 = build_32lane_cs([8, 4, 1], &loop_body, false, ext);
+        assert_eq!(lower::dxil_wave_tag(&loop_base.dxil), Some(32));
+        assert_eq!(lower::dxil_wave_tag(&loop_w16.dxil), Some(16));
+        for ud in [
+            [0x0000_00FF, 0x0000_0000, 0x5A5A_1111, 0], // only lower wave active
+            [0x0000_0000, 0x0000_00FF, 0xA5A5_2222, 0], // only upper wave active
+            [0x0000_0055, 0x0000_00AA, 0x1357_9BDF, 0], // disjoint masks in lower vs upper wave
+            [0x0000_00F3, 0x0000_00CF, 0xCAFE_BABE, 0], // overlapping masks
+            [0x0000_0000, 0x0000_0000, 0x0000_0001, 0], // both waves empty (skip loop)
+        ] {
+            let r0 = run_32lane_cs(&host, &loop_base, ud).expect("run loop base");
+            let r1 = run_32lane_cs(&host, &loop_w16, ud).expect("run loop w16");
+            assert_eq!(r1, r0, "own_wave16 32-lane parity mismatch for ud={ud:?}");
+        }
+
+        if let Ok(msgs) = debug_messages(&host) {
+            let bad: Vec<_> = msgs.into_iter().filter(|(sev, _)| *sev <= 2).collect();
+            assert!(bad.is_empty(), "D3D12 Debug Layer errors/warnings: {bad:?}");
+        }
+        eprintln!("Commit 1 B580 live 32-lane parity PASS: flat_wave16 (2 cases x 32 lanes) + own_wave16 WaveActiveBitOr (5 cases x 32 lanes), 0 bit diffs, 0 D3D12 Debug Layer errors/warnings");
+    }
 }
