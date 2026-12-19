@@ -388,10 +388,10 @@ mod tests {
         })
         .unwrap();
         assert!(dev_no_vram.width < dev_on.width, "panel_vram=off must drop Dev memory column");
-        assert!(dev_on.width <= 965);
-        assert!(dev_no_vram.width <= 580);
+        assert!(dev_on.width <= 980, "dev_on.width={}", dev_on.width);
+        assert!(dev_no_vram.width <= 596, "dev_no_vram.width={}", dev_no_vram.width);
 
-        // At 1080p, Standard height <= 126, Minimal <= 26, Bar <= 28.
+        // At 1080p, Standard height <= 140 (includes 38px graph w/ 82% ceiling), Minimal <= 26, Bar <= 30 (includes 18px sparkline).
         let std_strip = render_strip(&HudFrame {
             mode: Size::Normal,
             opts: all_on,
@@ -399,7 +399,7 @@ mod tests {
             output: (1920, 1080),
         })
         .unwrap();
-        assert!(std_strip.width <= 290 && std_strip.height <= 126, "Standard got {}x{}", std_strip.width, std_strip.height);
+        assert!(std_strip.width <= 290 && std_strip.height <= 140, "Standard got {}x{}", std_strip.width, std_strip.height);
 
         let min_strip = render_strip(&HudFrame {
             mode: Size::Minimal,
@@ -417,6 +417,6 @@ mod tests {
             output: (1920, 1080),
         })
         .unwrap();
-        assert!(bar_strip.height <= 28, "Bar height got {}", bar_strip.height);
+        assert!(bar_strip.height <= 30, "Bar height got {}", bar_strip.height);
     }
 }

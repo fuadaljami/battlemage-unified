@@ -195,9 +195,9 @@ impl Canvas {
                 for c in 0..3 {
                     let top = corners[0][c] + (corners[1][c] - corners[0][c]) * fx;
                     let bot = corners[2][c] + (corners[3][c] - corners[2][c]) * fx;
-                    // Ground into rich obsidian while preserving subtle theme tint.
-                    let base = (top + (bot - top) * fy) * 0.32 + [7.0, 9.0, 13.0][c];
-                    rgb[c] = base.round().clamp(4.0, 42.0) as u8;
+                    // Ground into obsidian #0C0E16 while preserving subtle theme tint.
+                    let base = (top + (bot - top) * fy) * 0.16 + [12.0, 14.0, 22.0][c];
+                    rgb[c] = base.round().clamp(6.0, 36.0) as u8;
                 }
                 self.put(px, py, rgb, alpha * cov);
             }
@@ -343,9 +343,9 @@ impl Canvas {
         }
     }
 
-    /// Smooth filled-area frame-time graph with translucent accent gradient fill, anti-aliased
-    /// top stroke, and crimson spikes for hitches.
-    #[allow(clippy::too_many_arguments)]
+    /// Smooth filled-area frame-time graph with pacing-health coloring (Emerald <=18 ms,
+    /// Amber 18–35 ms, Crimson >35 ms / hitch), 82% vertical ceiling buffer on full-size graphs,
+    /// and faint 16.7 / 33.3 ms reference guides.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_area_graph(
         &mut self,
@@ -355,7 +355,7 @@ impl Canvas {
         h: f32,
         samples: &[f32],
         hitch_threshold_ms: Option<f32>,
-        accent: [u8; 3],
+        _accent: [u8; 3],
         hitch_color: [u8; 3],
         compact: bool,
     ) {
@@ -363,24 +363,32 @@ impl Canvas {
             return;
         }
         let rad = if compact { 3.0 } else { 5.0 };
-        self.fill_rounded_rect(x, y, w, h, rad, [2, 6, 12], if compact { 0.42 } else { 0.48 });
-        self.stroke_rounded_rect(x, y, w, h, rad, 1.0, [255, 255, 255], 0.07);
+        self.fill_rounded_rect(x, y, w, h, rad, [12, 14, 22], if compact { 0.62 } else { 0.72 });
+        self.stroke_rounded_rect(x, y, w, h, rad, 1.0, [225, 226, 237], 0.10);
 
         let pad = if compact { 2.0 } else { 3.0 };
         let (gx, gy, gw, gh) = (x + pad, y + pad, (w - 2.0 * pad).max(1.0), (h - 2.0 * pad).max(1.0));
-
-        // Subtle mid reference line for full-size graph.
-        if !compact {
-            let mid_y = gy + gh * 0.5;
-            self.fill_rect(gx, mid_y, gw, 1.0, [255, 255, 255], 0.07);
-        }
+        // Reserve top 18% headroom on full-size graphs so spikes never collide with scale pills.
+        let plot_h = if compact { gh } else { gh * 0.82 };
 
         if samples.is_empty() {
+            if !compact {
+                for ref_ms in [16.7f32, 33.3f32] {
+                    let ry = gy + gh - plot_h * (ref_ms / 33.3);
+                    self.fill_rect(gx, ry.round(), gw, 1.0, [225, 226, 237], 0.12);
+                }
+            }
             return;
         }
 
         let mut sorted: Vec<f32> = samples.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
         if sorted.is_empty() {
+            if !compact {
+                for ref_ms in [16.7f32, 33.3f32] {
+                    let ry = gy + gh - plot_h * (ref_ms / 33.3);
+                    self.fill_rect(gx, ry.round(), gw, 1.0, [225, 226, 237], 0.12);
+                }
+            }
             return;
         }
         sorted.sort_unstable_by(f32::total_cmp);
@@ -392,16 +400,39 @@ impl Canvas {
         // Scale ceiling smoothly so normal 60/120fps stays legible while spikes still pop.
         let top_ms = max_ms.max(33.3).min(200.0);
 
+        // Faint 1px 16.7 ms and 33.3 ms reference lines inside full-size graphs.
+        if !compact {
+            for ref_ms in [16.7f32, 33.3f32] {
+                if ref_ms <= top_ms {
+                    let ry = gy + gh - plot_h * (ref_ms / top_ms);
+                    self.fill_rect(gx, ry.round(), gw, 1.0, [225, 226, 237], 0.12);
+                }
+            }
+        }
+
+        let pacing_col = |ms: f32, is_hitch: bool| -> [u8; 3] {
+            if is_hitch {
+                hitch_color
+            } else if ms > 35.0 {
+                [248, 113, 113] // #F87171 Crimson
+            } else if ms > 18.0 {
+                [251, 191, 36] // #FBBF24 Amber
+            } else {
+                [52, 211, 153] // #34D399 Emerald
+            }
+        };
+
         let n = samples.len();
         let step_x = if n > 1 { gw / (n - 1) as f32 } else { gw };
-        let pts: Vec<(f32, f32, bool)> = samples
+        let pts: Vec<(f32, f32, bool, [u8; 3])> = samples
             .iter()
             .enumerate()
             .map(|(i, &ms)| {
                 let px = if n > 1 { gx + i as f32 * step_x } else { gx + gw * 0.5 };
                 let norm = (ms.max(0.0) / top_ms).clamp(0.02, 1.0);
-                let py = gy + gh * (1.0 - norm);
-                (px, py, ms > hitch_thresh)
+                let py = gy + gh - plot_h * norm;
+                let is_hitch = ms > hitch_thresh;
+                (px, py, is_hitch, pacing_col(ms, is_hitch))
             })
             .collect();
 
@@ -413,17 +444,22 @@ impl Canvas {
 
         for px in ix0..ix1 {
             let sx = px as f32 + 0.5;
-            let (curve_y, is_hitch) = if pts.len() == 1 {
-                (pts[0].1, pts[0].2)
+            let (curve_y, is_hitch, fill_col) = if pts.len() == 1 {
+                (pts[0].1, pts[0].2, pts[0].3)
             } else {
                 let rel = ((sx - gx) / step_x).clamp(0.0, (pts.len() - 1) as f32);
                 let i0 = (rel.floor() as usize).min(pts.len() - 1);
                 let i1 = (i0 + 1).min(pts.len() - 1);
                 let frac = rel - i0 as f32;
                 let cy = pts[i0].1 + (pts[i1].1 - pts[i0].1) * frac;
-                (cy, pts[i0].2 || pts[i1].2)
+                let bad = pts[i0].2 || pts[i1].2;
+                let col = if pts[i1].2 || (!pts[i0].2 && pts[i1].1 < pts[i0].1) {
+                    pts[i1].3
+                } else {
+                    pts[i0].3
+                };
+                (cy, bad, col)
             };
-            let fill_col = if is_hitch { hitch_color } else { accent };
             let span = (bottom_f - curve_y).max(1.0);
             let iy_top = (curve_y.floor() as i32).max(gy.floor() as i32).max(0);
             for py in iy_top..iy_bot {
@@ -432,7 +468,7 @@ impl Canvas {
                     continue;
                 }
                 let t = ((sy - curve_y) / span).clamp(0.0, 1.0);
-                let top_a = if is_hitch { 0.42 } else { 0.30 };
+                let top_a = if is_hitch { 0.40 } else { 0.28 };
                 let bot_a = if is_hitch { 0.08 } else { 0.04 };
                 let a = top_a + (bot_a - top_a) * t;
                 self.put(px, py, fill_col, a);
@@ -442,9 +478,17 @@ impl Canvas {
         // 2. Crisp anti-aliased top stroke along the curve segments.
         let half_w = if compact { 0.65 } else { 0.85 };
         for seg in pts.windows(2) {
-            let (ax, ay, ha) = seg[0];
-            let (bx, by, hb) = seg[1];
-            let col = if ha || hb { hitch_color } else { accent };
+            let (ax, ay, ha, ca) = seg[0];
+            let (bx, by, hb, cb) = seg[1];
+            let col = if hb {
+                cb
+            } else if ha {
+                ca
+            } else if by < ay {
+                cb
+            } else {
+                ca
+            };
             let sx0 = (ax.min(bx) - half_w - 1.0).floor() as i32;
             let sx1 = (ax.max(bx) + half_w + 1.0).ceil() as i32;
             let sy0 = (ay.min(by) - half_w - 1.0).floor() as i32;
@@ -500,7 +544,9 @@ impl Canvas {
         }
     }
 
-    /// Multi-segment stacked bar for Dev memory pool overview.
+    /// Multi-segment stacked bar for Dev memory pool overview, with optional 2px white `Target`
+    /// tick mark and `Budget` tick mark.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_stacked_bar(
         &mut self,
         x: f32,
@@ -508,6 +554,7 @@ impl Canvas {
         w: f32,
         h: f32,
         parts: &[(f32, [u8; 3])],
+        target_mark: Option<f32>,
         budget_mark: Option<f32>,
     ) {
         if w <= 2.0 || h <= 1.0 {
@@ -556,7 +603,14 @@ impl Canvas {
             && mark < 1.0
         {
             let mx = (x + w * mark).clamp(x + 0.75, x + w - 0.75);
-            self.fill_rect(mx - 0.75, y - 1.5, 1.5, h + 3.0, [248, 250, 252], 0.90);
+            self.fill_rect(mx - 0.75, y - 1.5, 1.5, h + 3.0, [225, 226, 237], 0.65);
+        }
+        if let Some(mark) = target_mark
+            && mark > 0.0
+            && mark < 1.0
+        {
+            let mx = (x + w * mark).clamp(x + 1.0, x + w - 1.0);
+            self.fill_rect(mx - 1.0, y - 2.0, 2.0, h + 4.0, [255, 255, 255], 0.96);
         }
     }
 
@@ -964,7 +1018,7 @@ mod tests {
         // 200 tiny segments of 0.004 each = 0.80 total -> must advance and paint pixels near 80%.
         let mut c = Canvas::new(100, 16);
         let parts = vec![(0.004f32, [200, 100, 50]); 200];
-        c.draw_stacked_bar(0.0, 4.0, 100.0, 8.0, &parts, Some(1.0));
+        c.draw_stacked_bar(0.0, 4.0, 100.0, 8.0, &parts, None, Some(1.0));
         // Pixel at x=75, y=8 should have painted segment color (not skipped!).
         let idx75 = (8 * 100 + 75) * 4;
         assert!(c.px[idx75] > 50, "tiny segments must accumulate to x=75");
@@ -972,20 +1026,33 @@ mod tests {
         let idx_tick_above = (2 * 100 + 99) * 4;
         assert_eq!(c.px[idx_tick_above + 3], 0, "100% mark must not clamp/draw at 98%");
 
-        // Interior mark at 0.50 must draw tick above bar at x=50.
+        // Interior target mark at 0.50 must draw 2px white tick above bar at x=49..50.
         let mut c2 = Canvas::new(100, 16);
-        c2.draw_stacked_bar(0.0, 4.0, 100.0, 8.0, &parts, Some(0.5));
-        let idx_mid_above = (3 * 100 + 50) * 4;
-        assert!(c2.px[idx_mid_above + 3] > 0, "interior 50% mark must draw at x=50");
+        c2.draw_stacked_bar(0.0, 4.0, 100.0, 8.0, &parts, Some(0.5), Some(0.85));
+        let idx_mid_above = (2 * 100 + 50) * 4;
+        assert!(c2.px[idx_mid_above] > 200 && c2.px[idx_mid_above + 3] > 200, "interior 50% white target tick must draw at x=50");
+        let idx_budget_above = (3 * 100 + 85) * 4;
+        assert!(c2.px[idx_budget_above + 3] > 0, "interior 85% budget mark must draw at x=85");
     }
 
     #[test]
-    fn area_graph_uses_passed_ring_hitch_threshold() {
+    fn area_graph_uses_passed_ring_hitch_threshold_and_headroom() {
         let mut c = Canvas::new(120, 32);
         let samples = vec![30.0f32; 120];
         // Passed ring threshold is 25 ms -> 30 ms must color as hitch (red).
-        c.draw_area_graph(0.0, 0.0, 120.0, 32.0, &samples, Some(25.0), [0, 200, 255], [244, 63, 94], false);
+        c.draw_area_graph(0.0, 0.0, 120.0, 32.0, &samples, Some(25.0), [0, 200, 255], [248, 113, 113], false);
         let has_hitch_red = c.px.chunks_exact(4).any(|p| p[0] > 100 && p[2] < 100 && p[3] > 50);
         assert!(has_hitch_red, "passed 25 ms ring threshold must color 30 ms frames as hitches");
+
+        // Even with a huge spike (150 ms), top rows inside graph must remain clear of the red stroke (82% ceiling).
+        let mut c2 = Canvas::new(120, 40);
+        let mut spike = vec![16.0f32; 120];
+        spike[60] = 150.0;
+        c2.draw_area_graph(0.0, 0.0, 120.0, 40.0, &spike, Some(30.0), [37, 99, 235], [248, 113, 113], false);
+        let top_row_has_red = (0..120).any(|x| {
+            let i = (4 * 120 + x) * 4;
+            c2.px[i] > 150 && c2.px[i + 1] < 120
+        });
+        assert!(!top_row_has_red, "82% ceiling must keep top buffer clear of spikes");
     }
 }

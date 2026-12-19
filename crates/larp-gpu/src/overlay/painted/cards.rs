@@ -9,9 +9,10 @@ use super::super::panels;
 use super::super::perf::{PanelInput, PanelOpts, VramInfo};
 use super::canvas::{Align, Canvas, Face};
 use super::paint::{
-    O_DIM, O_FG, O_HITCH, O_LABEL, O_TEXT, O_WHITE, commit_label, dxgi_ratio_label, fg_chip_text,
-    fg_output_text, fit_text, glass_alpha, paint_glass_backdrop, size_label, stripe_alpha,
-    ui_scale, vram_pressure, vram_pressure_badge, vram_pressure_color,
+    O_DIM, O_FG, O_HITCH, O_LABEL, O_MS, O_TEXT, O_WHITE, commit_label, draw_fg_pill,
+    draw_graph_scale_pill, dxgi_ratio_label, fg_chip_text, fg_dev_output_text, fg_output_text,
+    fit_text, glass_alpha, paint_glass_backdrop, size_label, stripe_alpha, ui_scale,
+    vram_bar_color, vram_pressure, vram_pressure_badge, vram_pressure_color,
 };
 use crate::hostmem::Pool;
 
@@ -25,17 +26,17 @@ pub(super) fn pool_hud_name(pool: Pool) -> &'static str {
     let (key, fallback) = match pool {
         Pool::Streamed => ("perf.pool.streamed", "Streamed tex"),
         Pool::Textures => ("perf.pool.textures", "Tex + targets"),
-        Pool::Copies => ("perf.pool.copies", "Guest mirrors"),
-        Pool::FedHeap => ("perf.pool.fed_heap", "Guest GPU heap"),
+        Pool::Copies => ("perf.pool.copies", "Mirrored"),
+        Pool::FedHeap => ("perf.pool.fed_heap", "Game heap"),
         Pool::Geometry => ("perf.pool.geometry", "Geometry buffers"),
         Pool::RayTracing => ("perf.pool.ray_tracing", "RT data + scratch"),
-        Pool::Bind => ("perf.pool.bind", "Bind + scratch"),
+        Pool::Bind => ("perf.pool.bind", "Temp/bind"),
         Pool::FrameGen => ("perf.pool.frame_gen", "FG textures"),
         Pool::Sharpen => ("perf.pool.sharpen", "Sharpen copy"),
         Pool::Upload => ("perf.pool.upload", "Upload staging"),
         Pool::ReadBack => ("perf.pool.read_back", "Readback"),
         Pool::Diagnostics => ("perf.pool.diagnostics", "Timing + capture"),
-        Pool::AliasPool => ("perf.pool.alias_pool", "Alias heaps"),
+        Pool::AliasPool => ("perf.pool.alias_pool", "Aliased"),
     };
     larp_core::i18n::lookup(key).unwrap_or(fallback)
 }
@@ -188,7 +189,7 @@ pub(super) fn paint_normal(opts: PanelOpts, input: &PanelInput, output: (u32, u3
     let show_dxgi_row = opts.vram && input.vram.is_some();
 
     let row1_h = 22.0 * k;
-    let row2_h = if opts.graph { 28.0 * k } else { 0.0 };
+    let row2_h = if opts.graph { 38.0 * k } else { 0.0 };
     let row3_h = 18.0 * k;
     let row4_h = if show_busy_row { 16.0 * k } else { 0.0 };
     let row5_h = if show_dxgi_row { 16.0 * k } else { 0.0 };
@@ -262,20 +263,8 @@ pub(super) fn paint_normal(opts: PanelOpts, input: &PanelInput, output: (u32, u3
 
         let val_sz = 13.0 * k;
         if let Some(out_s) = &fg_out {
-            let (_, oh) = Canvas::measure(Face::Mono, val_sz, 600, out_s);
             cx += 6.0 * k;
-            cx += c.text(
-                Face::Mono,
-                cx,
-                y + (row1_h - oh) * 0.5,
-                val_sz,
-                600,
-                O_FG,
-                1.0,
-                Align::Left,
-                strong_shadow,
-                out_s,
-            );
+            cx += draw_fg_pill(&mut c, cx, y + row1_h * 0.5, 11.0 * k, k, out_s, strong_shadow);
         }
 
         let (_, mh) = Canvas::measure(Face::Mono, val_sz, 600, &ms_str);
@@ -286,7 +275,7 @@ pub(super) fn paint_normal(opts: PanelOpts, input: &PanelInput, output: (u32, u3
             y + (row1_h - mh) * 0.5,
             val_sz,
             600,
-            theme.accent,
+            O_MS,
             1.0,
             Align::Left,
             strong_shadow,
@@ -319,18 +308,7 @@ pub(super) fn paint_normal(opts: PanelOpts, input: &PanelInput, output: (u32, u3
             false,
         );
         if let Some(cap) = graph_cap_label(&input.times) {
-            c.text(
-                Face::Mono,
-                pad_x + inner_w - 4.0 * k,
-                y + 2.0 * k,
-                9.0 * k,
-                400,
-                O_DIM,
-                0.85,
-                Align::Right,
-                strong_shadow,
-                &cap,
-            );
+            draw_graph_scale_pill(&mut c, pad_x + inner_w - 3.0 * k, y + 2.0 * k, k, 9.0 * k, &cap, strong_shadow);
         }
         y += row2_h;
     }
@@ -351,15 +329,17 @@ pub(super) fn paint_normal(opts: PanelOpts, input: &PanelInput, output: (u32, u3
         let hitch_col = if input.stats.hitches > 0 { O_HITCH } else { O_DIM };
 
         let mut cx = pad_x;
-        let (_, lh) = Canvas::measure(Face::Ui, lbl_sz, 600, "1%");
+        let lbl_1 = larp_core::i18n::text("perf.1pct_low");
+        let lbl_01 = larp_core::i18n::text("perf.01pct_low");
+        let (_, lh) = Canvas::measure(Face::Ui, lbl_sz, 600, lbl_1);
         let (_, vh) = Canvas::measure(Face::Mono, val_sz, 600, &low1);
 
-        cx += c.text(Face::Ui, cx, y + (row3_h - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, "1%");
+        cx += c.text(Face::Ui, cx, y + (row3_h - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, lbl_1);
         cx += 3.0 * k;
         cx += c.text(Face::Mono, cx, y + (row3_h - vh) * 0.5, val_sz, 600, O_WHITE, 1.0, Align::Left, strong_shadow, &low1);
 
         cx += 10.0 * k;
-        cx += c.text(Face::Ui, cx, y + (row3_h - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, "0.1%");
+        cx += c.text(Face::Ui, cx, y + (row3_h - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, lbl_01);
         cx += 3.0 * k;
         c.text(Face::Mono, cx, y + (row3_h - vh) * 0.5, val_sz, 600, O_WHITE, 1.0, Align::Left, strong_shadow, &low01);
 
@@ -427,17 +407,18 @@ pub(super) fn paint_normal(opts: PanelOpts, input: &PanelInput, output: (u32, u3
         y += row4_h;
     }
 
-    // Row 5: DXGI X/Y GiB + 4px usage rail alongside
+    // Row 5: VRAM X/Y GiB + semantic 4px usage rail alongside
     if show_dxgi_row && let Some(vram) = &input.vram {
         y += row_gap;
         let lbl_sz = 11.0 * k;
         let val_sz = 12.0 * k;
-        let (lw, lh) = Canvas::measure(Face::Ui, lbl_sz, 600, "DXGI");
+        let vram_lbl = larp_core::i18n::text("perf.local_budget");
+        let (lw, lh) = Canvas::measure(Face::Ui, lbl_sz, 600, vram_lbl);
         let ratio_s = dxgi_ratio_label(vram.used, vram.budget);
         let (vw, vh) = Canvas::measure(Face::Mono, val_sz, 600, &ratio_s);
         let vram_col = vram_pressure_color(pressure);
 
-        c.text(Face::Ui, pad_x, y + (row5_h - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, "DXGI");
+        c.text(Face::Ui, pad_x, y + (row5_h - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, vram_lbl);
         let val_x = pad_x + lw + 4.0 * k;
         c.text(Face::Mono, val_x, y + (row5_h - vh) * 0.5, val_sz, 600, vram_col, 1.0, Align::Left, strong_shadow, &ratio_s);
 
@@ -448,10 +429,7 @@ pub(super) fn paint_normal(opts: PanelOpts, input: &PanelInput, output: (u32, u3
             let frac = (vram.used as f64 / scale_bytes as f64) as f32;
             let target_mark = (vram.target > 0 && vram.target < scale_bytes)
                 .then_some((vram.target as f64 / scale_bytes as f64) as f32);
-            let bar_col = match pressure {
-                super::paint::VramPressure::OverBudget | super::paint::VramPressure::OverTarget => vram_col,
-                _ => theme.accent,
-            };
+            let bar_col = vram_bar_color(pressure);
             let bar_h = (4.0 * k).max(4.0);
             c.draw_progress_bar(rail_x, y + (row5_h - bar_h) * 0.5, rail_w, bar_h, frac, bar_col, target_mark, false);
         }
@@ -557,16 +535,16 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
     let pad_x_base = 8.0;
     let pad_y_base = 6.0;
     let col_gap_base = 10.0;
-    let c1_base = 244.0;
-    let c2_base = 306.0;
+    let c1_base = 252.0;
+    let c2_base = 312.0;
     let c3_base = 374.0;
 
     let wide_base_w = if has_mem_col {
-        2.0 * pad_x_base + c1_base + col_gap_base + c2_base + col_gap_base + c3_base // 960
+        2.0 * pad_x_base + c1_base + col_gap_base + c2_base + col_gap_base + c3_base // 974
     } else {
-        2.0 * pad_x_base + c1_base + col_gap_base + c2_base // 576
+        2.0 * pad_x_base + c1_base + col_gap_base + c2_base // 590
     };
-    let reflow_base_w = 2.0 * pad_x_base + c1_base + col_gap_base + c2_base; // 576
+    let reflow_base_w = 2.0 * pad_x_base + c1_base + col_gap_base + c2_base; // 590
 
     let reflow_mem = has_mem_col && wide_base_w * k > max_w;
     let active_base_w = if reflow_mem { reflow_base_w } else { wide_base_w };
@@ -574,25 +552,24 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         k = (max_w / active_base_w).clamp(0.45, 3.0);
     }
 
-    let fg_badge = fg_chip_text(opts, input.fg_each, input.fg_backend);
-    let fg_out = fg_output_text(opts, input);
-    let show_c1_line2 = fg_badge.is_some() || (opts.vram && input.gpu_busy.is_some());
+    let fg_dev_out = fg_dev_output_text(opts, input);
+    let show_c1_line2 = fg_dev_out.is_some() || (opts.vram && input.gpu_busy.is_some());
 
     let compute_height = |k: f32| -> (f32, f32, f32, f32) {
         let pad_y = pad_y_base * k;
         let c1_h = 20.0 * k
-            + if show_c1_line2 { 16.0 * k } else { 0.0 }
-            + if opts.graph { 24.0 * k + 2.0 * k } else { 0.0 }
+            + if show_c1_line2 { 18.0 * k } else { 0.0 }
+            + if opts.graph { 36.0 * k + 3.0 * k } else { 0.0 }
             + 16.0 * k
             + 16.0 * k;
-        // 5 lines of 16k with four 3k gaps = 92k
-        let c2_h = 5.0 * (16.0 * k) + 4.0 * (3.0 * k);
-        // 18 + 16 + 4 + 6 + 4 + 3*14.5 = ~91.5k
+        // 4 symmetric rows of 19k (16k + 3k gap) + 1px divider & 6k pad + 17k footer row = 99k
+        let c2_h = 4.0 * (19.0 * k) + 6.0 * k + 17.0 * k;
+        // 18 + 16 + 4 + 6 + 4 + 3*15.5 = ~94.5k
         let mem_rows = pools_data
             .as_ref()
             .map_or(1, |(rows, _, _, _)| rows.len().div_ceil(2).max(1));
         let c3_h = if has_mem_col {
-            18.0 * k + 16.0 * k + 4.0 * k + (6.0 * k).max(4.0) + 4.0 * k + mem_rows as f32 * (14.5 * k)
+            18.0 * k + 16.0 * k + 4.0 * k + (6.0 * k).max(4.0) + 4.0 * k + mem_rows as f32 * (15.5 * k)
         } else {
             0.0
         };
@@ -636,15 +613,15 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
 
     // Vertical divider(s)
     let div_h = (top_h - 4.0 * k).max(1.0);
-    c.fill_rect(x1 + c1_w + col_gap * 0.5, content_top + 2.0 * k, 1.0, div_h, [255, 255, 255], 0.10);
+    c.fill_rect(x1 + c1_w + col_gap * 0.5, content_top + 2.0 * k, 1.0, div_h, [225, 226, 237], 0.10);
     if has_mem_col && !reflow_mem {
-        c.fill_rect(x2 + c2_w + col_gap * 0.5, content_top + 2.0 * k, 1.0, div_h, [255, 255, 255], 0.10);
+        c.fill_rect(x2 + c2_w + col_gap * 0.5, content_top + 2.0 * k, 1.0, div_h, [225, 226, 237], 0.10);
     }
 
-    // ==================== COLUMN 1 (244k): PACING ====================
+    // ==================== COLUMN 1 (252k): PACING ====================
     {
         let mut y1 = content_top;
-        // Line 1 (20k): FPS + output + ms
+        // Line 1 (20k): #FFFFFF bold FPS left-aligned | #B4C5FF ms right-aligned
         let fps_str = input.title_fps.map_or_else(|| "--".to_owned(), |v| format!("{v:.0}"));
         let ms_str = input.title_ms.map_or_else(|| "--.- ms".to_owned(), |v| format!("{v:.1} ms"));
         let mut cx = x1;
@@ -654,65 +631,67 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         let unit_sz = 10.5 * k;
         let (_, uh) = Canvas::measure(Face::Ui, unit_sz, 600, "FPS");
         cx += 3.0 * k;
-        cx += c.text(Face::Ui, cx, y1 + (20.0 * k - uh) * 0.5 + 1.0 * k, unit_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, "FPS");
-        if let Some(out_s) = &fg_out {
-            let (_, oh) = Canvas::measure(Face::Mono, 12.0 * k, 600, out_s);
-            cx += 5.0 * k;
-            c.text(Face::Mono, cx, y1 + (20.0 * k - oh) * 0.5, 12.0 * k, 600, O_FG, 1.0, Align::Left, strong_shadow, out_s);
-        }
+        c.text(Face::Ui, cx, y1 + (20.0 * k - uh) * 0.5 + 1.0 * k, unit_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, "FPS");
         let (_, mh) = Canvas::measure(Face::Mono, 12.0 * k, 600, &ms_str);
-        c.text(Face::Mono, x1 + c1_w, y1 + (20.0 * k - mh) * 0.5, 12.0 * k, 600, theme.accent, 1.0, Align::Right, strong_shadow, &ms_str);
+        c.text(Face::Mono, x1 + c1_w, y1 + (20.0 * k - mh) * 0.5, 12.0 * k, 600, O_MS, 1.0, Align::Right, strong_shadow, &ms_str);
         y1 += 20.0 * k;
 
-        // Line 2 (16k): FG badge + Queue busy
+        // Line 2 (18k): GPU busy left-aligned | cobalt FG pill right-aligned (zero dead space)
         if show_c1_line2 {
-            if let Some(chip) = &fg_badge {
-                draw_inline_badge(&mut c, x1, y1 + 8.0 * k, k, chip, O_FG, strong_shadow);
-            }
             if opts.vram && let Some(busy) = input.gpu_busy {
-                let b_val = format!("{busy:.0}%");
-                let (vw, vh) = Canvas::measure(Face::Mono, 11.5 * k, 600, &b_val);
-                c.text(Face::Mono, x1 + c1_w, y1 + (16.0 * k - vh) * 0.5, 11.5 * k, 600, O_WHITE, 1.0, Align::Right, strong_shadow, &b_val);
-                let b_lbl = fit_text(Face::Ui, 10.5 * k, 600, larp_core::i18n::text("perf.queue_busy"), 90.0 * k);
+                let b_lbl = fit_text(Face::Ui, 10.5 * k, 600, larp_core::i18n::text("perf.queue_busy"), 82.0 * k);
                 let (lw, lh) = Canvas::measure(Face::Ui, 10.5 * k, 600, &b_lbl);
-                c.text(Face::Ui, x1 + c1_w - vw - 4.0 * k - lw, y1 + (16.0 * k - lh) * 0.5, 10.5 * k, 600, O_LABEL, 1.0, Align::Left, strong_shadow, &b_lbl);
+                let b_val = format!("{busy:.0}%");
+                let (_, vh) = Canvas::measure(Face::Mono, 11.5 * k, 600, &b_val);
+                let mut bx = x1;
+                bx += c.text(Face::Ui, bx, y1 + (18.0 * k - lh) * 0.5, 10.5 * k, 600, O_LABEL, 1.0, Align::Left, strong_shadow, &b_lbl);
+                let _ = lw;
+                c.text(Face::Mono, bx + 4.0 * k, y1 + (18.0 * k - vh) * 0.5, 11.5 * k, 600, O_WHITE, 1.0, Align::Left, strong_shadow, &b_val);
             }
-            y1 += 16.0 * k;
+            if let Some(fg_s) = &fg_dev_out {
+                let sz = 10.5 * k;
+                let pw = super::paint::fg_pill_width(sz, k, fg_s);
+                let px = (x1 + c1_w - pw).max(x1);
+                draw_fg_pill(&mut c, px, y1 + 9.0 * k, sz, k, fg_s, strong_shadow);
+            }
+            y1 += 18.0 * k;
         }
 
-        // Plot (24k)
+        // Plot (36k)
         if opts.graph {
-            let gh = 24.0 * k;
+            let gh = 36.0 * k;
             let hitch_thresh = input.stats.hitch_threshold_ms.map(|t| t as f32);
             c.draw_area_graph(x1, y1, c1_w, gh, &input.times, hitch_thresh, theme.accent, O_HITCH, false);
             if let Some(cap) = graph_cap_label(&input.times) {
-                c.text(Face::Mono, x1 + c1_w - 4.0 * k, y1 + 2.0 * k, 8.5 * k, 400, O_DIM, 0.85, Align::Right, strong_shadow, &cap);
+                draw_graph_scale_pill(&mut c, x1 + c1_w - 3.0 * k, y1 + 2.0 * k, k, 8.5 * k, &cap, strong_shadow);
             }
-            y1 += gh + 2.0 * k;
+            y1 += gh + 3.0 * k;
         }
 
-        // Lows (16k): 1% XX  |  0.1% XX
+        // Lows (16k): 1%L XX  |  0.1%L XX
         {
             let lbl_sz = 11.0 * k;
             let val_sz = 12.0 * k;
+            let lbl_1 = larp_core::i18n::text("perf.1pct_low");
+            let lbl_01 = larp_core::i18n::text("perf.01pct_low");
             let low1 = fmt_fps_from_ms(input.stats.low_1_ms());
             let low01 = fmt_fps_from_ms(input.stats.low_01_ms());
-            let (_, lh) = Canvas::measure(Face::Ui, lbl_sz, 600, "1%");
+            let (_, lh) = Canvas::measure(Face::Ui, lbl_sz, 600, lbl_1);
             let (_, vh) = Canvas::measure(Face::Mono, val_sz, 600, &low1);
             let mut lx = x1;
-            lx += c.text(Face::Ui, lx, y1 + (16.0 * k - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, "1%");
+            lx += c.text(Face::Ui, lx, y1 + (16.0 * k - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, lbl_1);
             lx += 4.0 * k;
             c.text(Face::Mono, lx, y1 + (16.0 * k - vh) * 0.5, val_sz, 600, O_WHITE, 1.0, Align::Left, strong_shadow, &low1);
 
             let rx = x1 + c1_w * 0.5;
             let mut cx2 = rx;
-            cx2 += c.text(Face::Ui, cx2, y1 + (16.0 * k - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, "0.1%");
+            cx2 += c.text(Face::Ui, cx2, y1 + (16.0 * k - lh) * 0.5, lbl_sz, 600, O_LABEL, 1.0, Align::Left, strong_shadow, lbl_01);
             cx2 += 4.0 * k;
             c.text(Face::Mono, cx2, y1 + (16.0 * k - vh) * 0.5, val_sz, 600, O_WHITE, 1.0, Align::Left, strong_shadow, &low01);
             y1 += 16.0 * k;
         }
 
-        // Hitches (16k)
+        // Stutters (16k)
         let win_s = input.stats.window_seconds();
         let hitch_val = if win_s > 0 {
             format!("{}/{}s", input.stats.hitches, win_s)
@@ -723,50 +702,54 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         draw_kv_row(&mut c, x1, y1, c1_w, k, larp_core::i18n::text("perf.hitches"), &hitch_val, hitch_col, strong_shadow);
     }
 
-    // ==================== COLUMN 2 (306k): ENGINEERING ====================
+    // ==================== COLUMN 2 (312k): SYMMETRIC 2-COL GRID ====================
     {
         let mut y2 = content_top;
         let row_step = 19.0 * k; // 16k + 3k gap
-        let sub_gap = 10.0 * k;
+        let sub_gap = 12.0 * k;
         let sub_w = (c2_w - sub_gap) * 0.5;
         let rx2 = x2 + sub_w + sub_gap;
 
-        // Row 1: Worst ms | Skipped draws/dispatches
+        // Row 1: Max frame | Skip draws
         let worst_s = fmt_ms(input.stats.worst_ms());
         draw_kv_row(&mut c, x2, y2, sub_w, k, larp_core::i18n::text("perf.longest"), &worst_s, O_TEXT, strong_shadow);
         let drop_col = if input.dropped > 0 { O_HITCH } else { O_DIM };
         draw_kv_row(&mut c, rx2, y2, sub_w, k, larp_core::i18n::text("perf.dropped"), &format!("{}", input.dropped), drop_col, strong_shadow);
         y2 += row_step;
 
-        // Row 2: 30/60 time shares
-        let held_s = match (input.stats.held_30_pct, input.stats.held_60_pct) {
-            (Some(p30), Some(p60)) => format!("30:{p30:.0}%  60:{p60:.0}%"),
-            _ => "--".to_owned(),
-        };
-        draw_kv_row(&mut c, x2, y2, c2_w, k, larp_core::i18n::text("perf.target_held"), &held_s, theme.accent, strong_shadow);
+        // Row 2: ≥30 FPS | ≥60 FPS
+        let p30_s = input.stats.held_30_pct.map_or_else(|| "--".to_owned(), |p| format!("{p:.0}%"));
+        let p60_s = input.stats.held_60_pct.map_or_else(|| "--".to_owned(), |p| format!("{p:.0}%"));
+        let p30_col = if input.stats.held_30_pct.is_some_and(|p| p > 0.0) { O_TEXT } else { O_DIM };
+        let p60_col = if input.stats.held_60_pct.is_some_and(|p| p > 0.0) { O_MS } else { O_DIM };
+        draw_kv_row(&mut c, x2, y2, sub_w, k, larp_core::i18n::text("perf.pace_30"), &p30_s, p30_col, strong_shadow);
+        draw_kv_row(&mut c, rx2, y2, sub_w, k, larp_core::i18n::text("perf.pace_60"), &p60_s, p60_col, strong_shadow);
         y2 += row_step;
 
-        // Row 3: Proc commit | Copy MB/f (gated by opts.vram, decoupled from gpu_busy)
+        // Row 3: RAM commit | GPU copy
         draw_kv_row(
             &mut c,
             x2,
             y2,
-            if opts.vram { sub_w } else { c2_w },
+            sub_w,
             k,
             larp_core::i18n::text("perf.process_commit"),
             &commit_label(input.commit_bytes),
-            O_WHITE,
+            if input.commit_bytes > 0 { O_WHITE } else { O_DIM },
             strong_shadow,
         );
-        if opts.vram {
-            let copy_s = input
+        let copy_s = if opts.vram {
+            input
                 .copied_mb
-                .map_or_else(|| "--".to_owned(), |mb| format!("{mb:.1} MB/f"));
-            draw_kv_row(&mut c, rx2, y2, sub_w, k, larp_core::i18n::text("perf.copy_per_frame"), &copy_s, O_TEXT, strong_shadow);
-        }
+                .map_or_else(|| "--".to_owned(), |mb| format!("{mb:.1} MB/f"))
+        } else {
+            "--".to_owned()
+        };
+        let copy_col = if opts.vram && input.copied_mb.is_some_and(|mb| mb > 0.0) { O_TEXT } else { O_DIM };
+        draw_kv_row(&mut c, rx2, y2, sub_w, k, larp_core::i18n::text("perf.copy_per_frame"), &copy_s, copy_col, strong_shadow);
         y2 += row_step;
 
-        // Row 4: PSOs total | Active / queued
+        // Row 4: Shaders | Compiling
         let [made, loaded, making, waiting] = input.pipelines;
         draw_kv_row(&mut c, x2, y2, sub_w, k, larp_core::i18n::text("perf.pipelines"), &format!("{}", made + loaded), O_WHITE, strong_shadow);
         let queued = waiting.saturating_sub(making);
@@ -775,8 +758,10 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         draw_kv_row(&mut c, rx2, y2, sub_w, k, larp_core::i18n::text("perf.compiling"), &comp_s, comp_col, strong_shadow);
         y2 += row_step;
 
-        // Row 5: Non-local usage/budget (only when opts.vram; short unavailable indicator if query failed)
+        // Row 5: Shared RAM full-width footer beneath 1px rgba(225,226,237,0.08) divider rule
         if opts.vram {
+            c.fill_rect(x2, y2 + 1.0 * k, c2_w, 1.0, [225, 226, 237], 0.08);
+            y2 += 6.0 * k;
             if let Some(vram) = &input.vram {
                 let sh_col = if vram.shared_budget > 0 && vram.shared_used > vram.shared_budget {
                     super::paint::O_AMBER
@@ -795,7 +780,7 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
                     strong_shadow,
                 );
             } else {
-                draw_kv_row(&mut c, x2, y2, c2_w, k, larp_core::i18n::text("perf.local_budget"), "--", O_DIM, strong_shadow);
+                draw_kv_row(&mut c, x2, y2, c2_w, k, larp_core::i18n::text("perf.shared"), "--", O_DIM, strong_shadow);
             }
         }
     }
@@ -806,7 +791,7 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
     {
         let x3 = if reflow_mem { x1 } else { x2 + c2_w + col_gap };
         let mut y3 = if reflow_mem {
-            c.fill_rect(x1, content_top + c1_h.max(c2_h) + 3.5 * k, c3_w, 1.0, [255, 255, 255], 0.10);
+            c.fill_rect(x1, content_top + c1_h.max(c2_h) + 3.5 * k, c3_w, 1.0, [225, 226, 237], 0.10);
             content_top + c1_h.max(c2_h) + 8.0 * k
         } else {
             content_top
@@ -815,9 +800,10 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         let pressure = vram_pressure(Some(vram));
         let vram_col = vram_pressure_color(pressure);
 
-        // Line 1 (18k): DXGI + pressure badge + ratio
-        let (dlw, dlh) = Canvas::measure(Face::Ui, 10.5 * k, 700, "DXGI");
-        c.text(Face::Ui, x3, y3 + (18.0 * k - dlh) * 0.5, 10.5 * k, 700, theme.accent, 1.0, Align::Left, strong_shadow, "DXGI");
+        // Line 1 (18k): VRAM + pressure badge + ratio
+        let vram_lbl = larp_core::i18n::text("perf.local_budget");
+        let (dlw, dlh) = Canvas::measure(Face::Ui, 10.5 * k, 700, vram_lbl);
+        c.text(Face::Ui, x3, y3 + (18.0 * k - dlh) * 0.5, 10.5 * k, 700, O_MS, 1.0, Align::Left, strong_shadow, vram_lbl);
         if let Some((badge_text, badge_col)) = vram_pressure_badge(pressure) {
             draw_inline_badge(&mut c, x3 + dlw + 6.0 * k, y3 + 9.0 * k, k, badge_text, badge_col, strong_shadow);
         }
@@ -841,20 +827,22 @@ pub(super) fn paint_dev(opts: PanelOpts, input: &PanelInput, output: (u32, u32))
         }
         y3 += 16.0 * k + 4.0 * k;
 
-        // Stacked bar (6k tall, 4k gap) — no redundant mini-bars!
+        // Stacked bar (6k tall, 4k gap) with 2px white Target tick mark & budget tick mark
         let stacked_h = (6.0 * k).max(4.0);
+        let target_mark = (vram.target > 0 && vram.target < *scale)
+            .then_some((vram.target as f64 / *scale as f64) as f32);
         let budget_mark = (vram.budget > 0 && vram.budget < *scale)
             .then_some((vram.budget as f64 / *scale as f64) as f32);
-        c.draw_stacked_bar(x3, y3, c3_w, stacked_h, stacked, budget_mark);
+        c.draw_stacked_bar(x3, y3, c3_w, stacked_h, stacked, target_mark, budget_mark);
         y3 += stacked_h + 4.0 * k;
 
-        // 3 lines × 2 cells (183k each, 8k gap)
+        // 3 lines × 2 cells
         let cell_gap = 8.0 * k;
         let cell_w = (c3_w - cell_gap) * 0.5;
         let name_sz = 10.5 * k;
         let val_sz = 10.5 * k;
         let dot_r = (2.5 * k).max(2.0);
-        let row_h = 14.5 * k;
+        let row_h = 15.5 * k;
 
         for row_pair in rows.chunks(2) {
             for (col_idx, (name, bytes, col)) in row_pair.iter().enumerate() {

@@ -58,7 +58,7 @@ pub const COLOURS: [(&str, [[f32; 3]; 4]); 4] = [
 
 /// Dynamic accent RGB paired 1:1 with [`COLOURS`].
 pub const ACCENTS: [(&str, [u8; 3]); 4] = [
-    ("cobalt", [56, 189, 248]),    // #38BDF8 Arc Cobalt
+    ("cobalt", [37, 99, 235]),     // #2563EB Arc Cobalt
     ("emerald", [52, 211, 153]),   // #34D399 Emerald
     ("crimson", [244, 63, 94]),    // #F43F5E Radeon Crimson
     ("graphite", [148, 163, 184]), // #94A3B8 Slate
@@ -287,7 +287,7 @@ mod tests {
             assert_eq!(*key, expected_keys[idx]);
             assert_eq!(ACCENTS[idx].0, *key, "COLOURS and ACCENTS must align at {idx}");
         }
-        assert_eq!(accent_for("cobalt"), [0x38, 0xBD, 0xF8]);
+        assert_eq!(accent_for("cobalt"), [0x25, 0x63, 0xEB]);
         assert_eq!(accent_for("emerald"), [0x34, 0xD3, 0x99]);
         assert_eq!(accent_for("crimson"), [0xF4, 0x3F, 0x5E]);
         assert_eq!(accent_for("graphite"), [0x94, 0xA3, 0xB8]);
