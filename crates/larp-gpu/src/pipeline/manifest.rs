@@ -51,8 +51,12 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, UI/input/overlay/present
 /// menu settings, and this switch itself.
-const RUNTIME_ONLY: [&str; 48] = [
+const RUNTIME_ONLY: [&str; 52] = [
     "LARP_SHADOW_RADIX",
+    "LARP_STREAM_RATE",
+    "LARP_MAX_STEP_MS",
+    "LARP_TYPED_ATOMIC64",
+    "LARP_TYPED_ATOMIC64_TEXTURES",
     "LARP_BENCH_ROUTE",
     "LARP_BENCH_SHOTS",
     "LARP_BENCH_SHOTS_DIR",
@@ -1332,5 +1336,44 @@ mod tests {
         let entries = decode(&bytes, &tuned.identity())
             .expect("LARP_BENCH_* invalidated the manifest");
         assert_eq!(entries.get(&name(1)), Some(&name(2)));
+    }
+
+    #[test]
+    fn adib_runtime_switches_preserve_manifest_and_depth_only_ps_scopes_when_set() {
+        for var in [
+            "LARP_STREAM_RATE",
+            "LARP_MAX_STEP_MS",
+            "LARP_TYPED_ATOMIC64",
+            "LARP_TYPED_ATOMIC64_TEXTURES",
+        ] {
+            assert!(!affects_blobs(OsStr::new(var)), "{var} should be runtime-only");
+        }
+        // `LARP_DEPTH_ONLY_PS` changes the mesh pipeline blob name when explicitly
+        // overridden, so it stays in `affects_blobs`, while remaining absent from
+        // `blob_env` (zero impact on B580 manifest hash) when unset.
+        assert!(affects_blobs(OsStr::new("LARP_DEPTH_ONLY_PS")));
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let mut tuned = base.clone();
+        tuned.env.extend(blob_env(
+            [
+                ("LARP_STREAM_RATE", "0"),
+                ("LARP_MAX_STEP_MS", "off"),
+                ("LARP_TYPED_ATOMIC64", "0"),
+                ("LARP_TYPED_ATOMIC64_TEXTURES", "0"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        let entries = decode(&bytes, &tuned.identity())
+            .expect("runtime-only switch invalidated the manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        let mut forced = base.clone();
+        forced.env.extend(blob_env(
+            [("LARP_DEPTH_ONLY_PS", "1")]
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        assert!(decode(&bytes, &forced.identity()).is_none());
     }
 }

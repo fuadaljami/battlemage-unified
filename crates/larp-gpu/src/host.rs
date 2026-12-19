@@ -48,6 +48,11 @@ static ENHANCED_BARRIERS_SUPPORTED: std::sync::atomic::AtomicBool =
 static HOST_NATIVE_16BIT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the selected host device reported `D3D12_OPTIONS3.BarycentricsSupported == FALSE`
+/// (hardware capability, independent of `LARP_BARYCENTRICS`).
+static HOST_RAW_BARYCENTRICS_FALSE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Stores the host adapter's vendor id. A vendor of 0 (not known) leaves what is stored.
 #[cfg(test)]
 #[allow(dead_code)]
@@ -87,6 +92,18 @@ fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
 #[allow(dead_code)]
 pub(crate) fn is_intel_xe_hpg() -> bool {
     is_intel() && is_xe_hpg_device(host_vendor(), host_device_id())
+}
+
+/// Whether the host is a native Windows Intel GPU lacking hardware
+/// `SV_Barycentrics` (`D3D12_OPTIONS3.BarycentricsSupported == FALSE`,
+/// i.e., Intel Arc Alchemist / Xe-HPG). Always `false` on Battlemage (Xe2),
+/// NVIDIA, AMD, and Wine/Proton.
+pub(crate) fn is_intel_alchemist() -> bool {
+    is_intel_alchemist_for(is_intel(), HOST_RAW_BARYCENTRICS_FALSE.load(Ordering::Relaxed))
+}
+
+fn is_intel_alchemist_for(intel: bool, missing_barycentrics: bool) -> bool {
+    intel && missing_barycentrics
 }
 
 /// Whether the host device confirmed `D3D12_OPTIONS12.EnhancedBarriersSupported` and
@@ -290,6 +307,10 @@ pub(crate) struct Host {
     /// (`card_constants` and `indirect_args`), cloned into lists created for
     /// this host and drained off-lock in [`Host::drop`] before `self.device` drops.
     bind_spares: std::sync::Arc<BindSpares>,
+    /// Intel D3D12 extension context, created ONLY when emulated typed 64-bit
+    /// atomics are active on native Windows Intel Alchemist (`None` on B580,
+    /// NVIDIA, AMD, and Wine/Proton).
+    intel_ext: Option<crate::igdext::IntelExtContext>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3575,6 +3596,10 @@ fn intel_xe_hpg_is_isolated_from_battlemage_xe2() {
     }
     assert!(!is_xe_hpg_device(0x10de, 0x56a0), "non-Intel vendor must NOT be Xe-HPG");
     assert!(!is_xe_hpg_device(0x1002, 0x56a0), "AMD vendor must NOT be Xe-HPG");
+    assert!(is_intel_alchemist_for(true, true));
+    assert!(!is_intel_alchemist_for(true, false));
+    assert!(!is_intel_alchemist_for(false, true));
+    assert!(!is_intel_alchemist_for(false, false));
 }
 
 #[cfg(test)]
@@ -4125,7 +4150,9 @@ fn create() -> windows::core::Result<Host> {
         // Barycentrics (`SV_Barycentrics`): Intel Arc Alchemist (Xe-HPG) reports FALSE.
         // Default fallback is `exact` (GS / mesh triangle setup); `approx` and `off`
         // are opt-in. On Battlemage (Xe2), NVIDIA, AMD, and Wine this is untouched (`true`).
-        let barycentrics = barycentrics_supported(&device).unwrap_or(true)
+        let raw_barycentrics = barycentrics_supported(&device);
+        HOST_RAW_BARYCENTRICS_FALSE.store(raw_barycentrics == Some(false), Ordering::Relaxed);
+        let barycentrics = raw_barycentrics.unwrap_or(true)
             && std::env::var_os("LARP_BARYCENTRICS").is_none_or(|v| v != "0");
         let fallback = bary_fallback_mode();
         if !barycentrics {
@@ -4257,6 +4284,14 @@ fn create() -> windows::core::Result<Host> {
             }
             Err(e) => tracing::warn!(error = %e, "grey stand-in texture not made; null views until a retry"),
         }
+        let intel_ext = if is_intel() && crate::igdext::typed_atomic64_emulated() {
+            crate::igdext::IntelExtContext::new(&device, vendor)
+        } else {
+            if !is_intel() {
+                crate::igdext::clear_typed_atomic64_emulated();
+            }
+            None
+        };
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -4289,6 +4324,7 @@ fn create() -> windows::core::Result<Host> {
             neutral,
             neutral_init: Mutex::new(()),
             bind_spares: std::sync::Arc::new(BindSpares::new()),
+            intel_ext,
         })
     }
 }
@@ -4390,6 +4426,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
             let device_id = desc.as_ref().map_or(0, |d| d.DeviceId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
+            if vendor == INTEL && !on_wine() {
+                crate::igdext::before_host_device(&adapter);
+            }
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
@@ -4413,6 +4452,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                         return Ok(dev);
                     }
                     Err(e) => {
+                        if vendor == INTEL {
+                            crate::igdext::clear_typed_atomic64_emulated();
+                        }
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
@@ -4424,6 +4466,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                     }
                 },
                 Err(e) => {
+                    if vendor == INTEL {
+                        crate::igdext::clear_typed_atomic64_emulated();
+                    }
                     tracing::info!(
                         adapter = %name,
                         vendor = format_args!("{vendor:#06x}"),
@@ -10413,6 +10458,12 @@ impl Host {
     pub(crate) fn device10(&self) -> Option<&'static ID3D12Device10> {
         static DEVICE: OnceLock<Option<ID3D12Device10>> = OnceLock::new();
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
+    }
+
+    /// Intel extension context when typed 64-bit atomic emulation is active
+    /// (native Windows Intel Alchemist only; `None` everywhere else).
+    pub(crate) fn intel_ext(&self) -> Option<&crate::igdext::IntelExtContext> {
+        self.intel_ext.as_ref()
     }
 
     /// Whether the host GPU supports the depth bounds test; logged once.
@@ -19082,6 +19133,7 @@ impl Meter {
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
+        crate::streamrate::second(fps);
         crate::heapfeed::line(frames);
         copy_line(frames);
         crate::copyengine::line(frames);

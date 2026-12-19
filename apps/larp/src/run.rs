@@ -307,6 +307,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::max_step(&hash, image.base());
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
@@ -323,6 +324,8 @@ pub fn run(
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
+    #[cfg(not(feature = "diagnostics"))]
+    crate::hooks::stream_rate(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());

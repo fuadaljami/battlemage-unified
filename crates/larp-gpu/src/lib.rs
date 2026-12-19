@@ -143,6 +143,8 @@ mod titleviews;
 pub mod planes;
 mod stall;
 pub mod streamed;
+pub mod streamrate;
+mod igdext;
 pub mod tablefill;
 mod vmcalls;
 mod watch;

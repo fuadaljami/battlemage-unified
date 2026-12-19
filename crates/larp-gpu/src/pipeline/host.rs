@@ -1029,10 +1029,19 @@ impl HostPipeline {
                     tri_ps = super::translated_with_triangles(stages[1].0, stages[1].2, 2);
                 }
             }
+            let empty_ps = stages.len() == 1 && depth_only_pixel_stage(g.depth_format);
             let mesh_code = tri_ms.as_ref().map_or_else(|| code(0), |t| bc(&t.dxil));
-            let pixel_code = tri_ps.as_ref().map_or_else(|| code(1), |t| bc(&t.dxil));
+            let pixel_code = if empty_ps {
+                bc(EMPTY_PS)
+            } else {
+                tri_ps.as_ref().map_or_else(|| code(1), |t| bc(&t.dxil))
+            };
             let ms_bytes: &[u8] = tri_ms.as_ref().map_or_else(|| dxil(0), |t| &t.dxil[..]);
-            let ps_bytes: &[u8] = tri_ps.as_ref().map_or_else(|| dxil(1), |t| &t.dxil[..]);
+            let ps_bytes: &[u8] = if empty_ps {
+                EMPTY_PS
+            } else {
+                tri_ps.as_ref().map_or_else(|| dxil(1), |t| &t.dxil[..])
+            };
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[ms_bytes, ps_bytes], &state);
             // Before the host compiles it: a crash in the driver's compiler
@@ -1410,6 +1419,75 @@ fn graphics_depth_bounds_pipeline(
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
         stream_pipeline(device, &mut stream, name, "graphics")
+    }
+}
+
+/// An empty pixel program (`empty_ps.hlsl`, DXC `ps_6_5`, signed): reads
+/// nothing, writes nothing.
+const EMPTY_PS: &[u8] = include_bytes!("empty_ps.dxil");
+
+/// Whether a mesh pipeline with no pixel stage and depth format `depth` is
+/// given [`EMPTY_PS`]: on Intel Arc Alchemist (`is_intel_alchemist()` —
+/// `is_intel() && barycentrics_supported(device) == Some(false)`), unless
+/// `LARP_DEPTH_ONLY_PS=0`/`off`. Always `false` by default on Battlemage
+/// (Xe2 / B580), NVIDIA, AMD, and Wine/Proton so their PSOs and blob keys
+/// remain unchanged.
+///
+/// (Arc A750, driver 32.0.101.9261) A captured world frame's sun shadow map
+/// held only the draws with a pixel program (foliage): its 1,360 depth-only
+/// mesh draws (buildings, walls, ground) left no depth in it, so the sun
+/// went through walls and nothing else cast a shadow.
+fn depth_only_pixel_stage(depth: DXGI_FORMAT) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = parse_depth_only_ps(
+            std::env::var("LARP_DEPTH_ONLY_PS").ok().as_deref(),
+            crate::host::is_intel_alchemist(),
+        );
+        if on {
+            tracing::info!(
+                "pipelines: depth-only mesh pipelines take an empty pixel stage (LARP_DEPTH_ONLY_PS=0: off)"
+            );
+        }
+        on
+    });
+    on && depth != DXGI_FORMAT_UNKNOWN
+}
+
+/// `LARP_DEPTH_ONLY_PS`: "0"/"off" off, "1"/"on" on, else on for Intel Arc
+/// Alchemist only.
+fn parse_depth_only_ps(value: Option<&str>, is_alchemist: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off") => false,
+        Some("1" | "on") => true,
+        _ => is_alchemist,
+    }
+}
+
+#[cfg(test)]
+mod depth_only_ps_tests {
+    use super::*;
+
+    #[test]
+    fn empty_ps_is_a_signed_container() {
+        assert_eq!(&EMPTY_PS[..4], b"DXBC");
+        assert!(EMPTY_PS[4..20].iter().any(|&b| b != 0), "DXC's validator signs it");
+    }
+
+    #[test]
+    fn switch_defaults_to_alchemist_only() {
+        // B580 (Xe2), NVIDIA, AMD, Wine: is_alchemist == false -> off by default.
+        assert!(!parse_depth_only_ps(None, false));
+        // Alchemist (Xe-HPG): is_alchemist == true -> on by default.
+        assert!(parse_depth_only_ps(None, true));
+        assert!(!parse_depth_only_ps(Some("0"), true));
+        assert!(!parse_depth_only_ps(Some("off"), true));
+        assert!(!parse_depth_only_ps(Some("OFF"), true));
+        assert!(parse_depth_only_ps(Some("1"), false));
+        assert!(parse_depth_only_ps(Some("on"), false));
+        assert!(parse_depth_only_ps(Some("ON"), false));
+        assert!(parse_depth_only_ps(Some("unknown"), true));
+        assert!(!parse_depth_only_ps(Some("unknown"), false));
     }
 }
 

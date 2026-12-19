@@ -2577,8 +2577,28 @@ fn host_texture(
         Flags: plain.Flags,
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
+    // A texture of Intel's emulated 64-bit typed atomics is made through
+    // Intel's extension (`crate::igdext::needs_emulated_atomic64`): committed,
+    // in the legacy state of its layout, without a cast list (views in other
+    // formats are copied into, as where the host refuses one).
+    let emulated = if crate::igdext::needs_emulated_atomic64(d.format, d.flags, d.sample_count)
+        && let Some(legacy) = crate::igdext::legacy_state_of_layout(state)
+        && let Some(ext) = host.intel_ext()
+    {
+        ext.create_emulated_atomic64_texture(
+            &plain,
+            legacy,
+            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>()),
+        )
+    } else {
+        None
+    };
     let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    let in_pool = if emulated.is_none() && at != 0 {
+        crate::poolheap::texture(at, &plain)
+    } else {
+        None
+    };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2636,7 +2656,13 @@ fn host_texture(
         };
         made.map(|()| texture)
     };
-    let mut made = make(&casts);
+    let mut made = match emulated {
+        Some(t) => {
+            casts.clear();
+            Ok(Some(t))
+        }
+        None => make(&casts),
+    };
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();

@@ -2707,6 +2707,206 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's timer update (retail build) limits each frame's time step to
+/// 1/15 s: it loads that limit from a constant that 66 other places share,
+/// at these two instructions (`vmovss xmm, [rip+disp32]`). Below 15 fps the
+/// game then runs slower than real time (12 fps: 80 % speed). The patch
+/// points the two loads at another constant of the title's `.rdata`, so the
+/// game keeps real speed down to 1000/ms fps. Longer frames (loading
+/// hitches) still slow it rather than jump it ahead.
+const MAX_STEP_SITES: [(usize, [u8; 4]); 2] = [
+    (0x0222_6045, [0xC5, 0xFA, 0x10, 0x1D]), // timer step: vmovss xmm3, [1/15]
+    (0x0222_6833, [0xC5, 0xFA, 0x10, 0x05]), // unscaled step: vmovss xmm0, [1/15]
+];
+/// The title's own 1/15 constant.
+const MAX_STEP_ORIGINAL: usize = 0x0615_9EC0;
+
+/// `LARP_MAX_STEP_MS`: the step limit in ms and the `.rdata` RVA of a title
+/// constant holding it, as f32 bits. `None`: the title's own 1/15 s.
+fn max_step_choice(value: Option<&str>) -> Option<(u32, usize, u32)> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "0" | "67") => None,
+        Some("100") => Some((100, 0x0615_9DFC, 0x3DCC_CCCD)),
+        Some("125") => Some((125, 0x0615_A6B8, 0x3E00_0000)),
+        Some("200") => Some((200, 0x0615_9F8C, 0x3E4C_CCCD)),
+        _ => Some((250, 0x0615_9CA4, 0x3E80_0000)),
+    }
+}
+
+/// The rel32 of an instruction 8 bytes long at `site` reading `target`.
+fn rip_disp(site: usize, target: usize) -> [u8; 4] {
+    ((target as i64 - (site as i64 + 8)) as i32).to_le_bytes()
+}
+
+/// Raises the title's longest timer step ([`MAX_STEP_SITES`]). Call before
+/// the title runs.
+pub fn max_step(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        tracing::warn!("game speed: the title's own 1/15 s time step (no patch for this build)");
+        return;
+    }
+    let Some((ms, rva, bits)) = max_step_choice(std::env::var("LARP_MAX_STEP_MS").ok().as_deref()) else {
+        tracing::info!("game speed: the title's own 1/15 s time step (LARP_MAX_STEP_MS=off)");
+        return;
+    };
+    // SAFETY: the retail image is mapped at `base`; `.rdata` is readable.
+    let found = unsafe { std::ptr::read_unaligned((base + rva) as *const u32) };
+    if found != bits {
+        tracing::warn!(
+            found = format_args!("{found:#x}"),
+            "game speed: the constant is not where expected; not patched"
+        );
+        return;
+    }
+    for (site, op) in MAX_STEP_SITES {
+        let mut old = op.to_vec();
+        old.extend(rip_disp(site, MAX_STEP_ORIGINAL));
+        let mut new = op.to_vec();
+        new.extend(rip_disp(site, rva));
+        // SAFETY: mapped title code, no title thread runs yet; `patch_bytes`
+        // checks the instruction first.
+        if let Err(e) = unsafe { larp_loader::callhook::patch_bytes(base + site, &old, &new) } {
+            tracing::warn!(
+                error = %e,
+                "game speed: timer step patch failed; the title's own 1/15 s stays"
+            );
+            return;
+        }
+    }
+    tracing::info!(
+        "game speed: the title's longest timer step {ms} ms (LARP_MAX_STEP_MS: 100, 125, 200, 250 or off); real speed down to {:.1} fps",
+        1000.0 / f64::from(ms)
+    );
+}
+
+#[cfg(test)]
+mod max_step_tests {
+    use super::*;
+
+    /// The displacements rebuild the bytes the disassembly shows at both sites.
+    #[test]
+    fn displacements_match_the_retail_code() {
+        assert_eq!(rip_disp(0x0222_6045, MAX_STEP_ORIGINAL), [0x73, 0x3E, 0xF3, 0x03]);
+        assert_eq!(rip_disp(0x0222_6833, MAX_STEP_ORIGINAL), [0x85, 0x36, 0xF3, 0x03]);
+    }
+
+    #[test]
+    fn choice_defaults_to_250_and_off_keeps_the_title() {
+        assert_eq!(max_step_choice(None).map(|c| c.0), Some(250));
+        assert_eq!(max_step_choice(Some("125")).map(|c| c.0), Some(125));
+        assert_eq!(max_step_choice(Some("off")), None);
+        assert_eq!(max_step_choice(Some("0")), None);
+        assert_eq!(max_step_choice(Some("67")), None);
+        for (_, _, bits) in [100, 125, 200, 250].map(|m| max_step_choice(Some(&m.to_string())).unwrap()) {
+            let s = f32::from_bits(bits);
+            assert!((0.09..=0.26).contains(&s));
+        }
+    }
+}
+
+/// `tex_mip_request_eligible_q` as it was, for [`stream_rate`].
+#[cfg(not(feature = "diagnostics"))]
+static MIP_ELIGIBLE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `tex_mip_request_eligible_q(class, slot, job, target, force)`
+/// (the fifth argument on the stack, passed on there; the result in al):
+/// under 30 frames a second, the title sees its job's two request counts
+/// scaled down (`larp_gpu::streamrate`), so it admits more sharper levels a
+/// frame. Only this call's stack copy changes; the add-entry call after it
+/// gets the real job.
+#[cfg(not(feature = "diagnostics"))]
+extern "system" fn mip_eligible_rate(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+    let at = MIP_ELIGIBLE.load(Ordering::Acquire);
+    // SAFETY: the function as it was, stored by the detour.
+    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(at) };
+    let local;
+    let job = if force as u8 == 0
+        && job != 0
+        && let Some(q) = larp_gpu::streamrate::scale()
+    {
+        // SAFETY: the title's job being filled, its three counters set
+        // (Vodka's #1296 checked the one call site and the leaf's reads).
+        local = unsafe { eligibility_job(job as *const u32, |n| larp_gpu::streamrate::count(q, n)) };
+        local.as_ptr() as u64
+    } else {
+        job
+    };
+    original(class, slot, job, target, force)
+}
+
+/// # Safety
+/// The three counters of the job being filled are readable by the caller.
+#[cfg(any(not(feature = "diagnostics"), test))]
+unsafe fn eligibility_job(job: *const u32, count: impl Fn(u32) -> u32) -> [u32; 0x94 / 4] {
+    const ENTRIES: usize = 0x70 / 4;
+    const PAGES: usize = 0x74 / 4;
+    const FRESH: usize = 0x90 / 4;
+    let mut local = [0; 0x94 / 4];
+    // SAFETY: only the fields named in the contract.
+    unsafe {
+        local[FRESH] = count(job.add(FRESH).read_unaligned());
+        local[ENTRIES] = count(job.add(ENTRIES).read_unaligned());
+        local[PAGES] = job.add(PAGES).read_unaligned();
+    }
+    local
+}
+
+#[test]
+fn eligibility_job_only_transforms_the_two_request_counts() {
+    let mut job = [0xdead_beef; 0x94 / 4];
+    job[0x70 / 4] = 1536;
+    job[0x74 / 4] = 1025;
+    job[0x90 / 4] = 381;
+    let before = job;
+    // SAFETY: the fixture owns the three counters.
+    let local = unsafe { eligibility_job(job.as_ptr(), |n| n / 3) };
+    assert_eq!(job, before);
+    let mut expected = [0; 0x94 / 4];
+    expected[0x70 / 4] = 512;
+    expected[0x74 / 4] = 1025;
+    expected[0x90 / 4] = 127;
+    assert_eq!(local, expected);
+}
+
+/// Places [`mip_eligible_rate`] in the image at `base`, if it is a build we
+/// have the streamer's addresses for. `LARP_STREAM_RATE=0`: the title's own
+/// limit. Call before the title runs.
+#[cfg(not(feature = "diagnostics"))]
+pub fn stream_rate(blake3_hex: &str, base: usize) {
+    if !larp_gpu::streamrate::wanted(std::env::var("LARP_STREAM_RATE").ok().as_deref()) {
+        tracing::info!("texture streaming: the title's own per-frame limit (LARP_STREAM_RATE=0)");
+        return;
+    }
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        tracing::warn!("texture streaming: no hook for this build; the title's own per-frame limit");
+        return;
+    };
+    let f = &m.eligible;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            mip_eligible_rate as *const () as usize,
+            &MIP_ELIGIBLE,
+        )
+    } {
+        Ok(()) => {
+            larp_gpu::streamrate::enable();
+            tracing::info!(
+                "texture streaming: under 30 fps the title's per-frame limit grows with the frame time, up to 4 times, at title+{:#x} (LARP_STREAM_RATE=0: off)",
+                f.rva
+            );
+        }
+        Err(e) => tracing::warn!(
+            "texture streaming: the hook at title+{:#x} was not placed: {e}; the title's own limit",
+            f.rva
+        ),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
