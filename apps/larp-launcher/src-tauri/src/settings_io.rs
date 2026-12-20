@@ -1519,23 +1519,17 @@ pub fn compute_preset_patch(
             patch.settings.insert("upscaler".into(), upscaler.into());
             patch.settings.insert("upscaler_mode".into(), "balanced".into());
             patch.settings.insert("upscaler_sharpening".into(), "0.5".into());
+            let fg_ok = hw.vendor == GpuVendor::Intel
+                && xess_fg_installed
+                && !is_uma_adapter(hw)
+                && hw.vram_mb >= 9_500;
             patch.settings.insert(
                 "frame_generator".into(),
-                if hw.vendor == GpuVendor::Intel && xess_fg_installed {
-                    "xess"
-                } else {
-                    "default"
-                }
-                .into(),
+                if fg_ok { "xess" } else { "default" }.into(),
             );
             patch.settings.insert(
                 "frame_generation".into(),
-                if hw.vendor == GpuVendor::Intel && xess_fg_installed {
-                    "2x"
-                } else {
-                    "off"
-                }
-                .into(),
+                if fg_ok { "2x" } else { "off" }.into(),
             );
             patch.settings.insert("frame_rate".into(), "60".into());
         }
@@ -1612,6 +1606,9 @@ pub fn compute_preset_patch(
                 } else {
                     // A580 / A750 8 GB
                     patch.settings.insert("texture_detail".into(), "1 level down".into());
+                    patch.settings.insert("rt_dynamic_shadows".into(), "off".into());
+                    patch.settings.insert("rt_lod_light_shadows".into(), "off".into());
+                    patch.settings.insert("frame_generator".into(), "default".into());
                     patch.settings.insert("frame_generation".into(), "off".into());
                 }
             } else if hw.vendor == GpuVendor::Intel && hw.vram_mb >= 9_500 {
@@ -1949,6 +1946,9 @@ mod tests {
         assert_eq!(get(&diff_a750, "directional_shadow_quality"), Some("medium"));
         assert_eq!(get(&diff_a750, "object_detail_distance"), Some("1"));
         assert_eq!(get(&diff_a750, "texture_detail"), Some("1 level down"));
+        assert_eq!(get(&diff_a750, "rt_dynamic_shadows"), Some("off"));
+        assert_eq!(get(&diff_a750, "rt_lod_light_shadows"), Some("off"));
+        assert_eq!(get(&diff_a750, "frame_generator"), Some("default"));
         assert_eq!(get(&diff_a750, "frame_generation"), Some("off"));
         assert_eq!(get(&diff_a750, "upscaler_mode"), Some("balanced"));
         assert_eq!(get(&diff_a750, "upscaler_sharpening"), Some("0.5"));
@@ -2063,6 +2063,68 @@ mod tests {
         let diff = preset_preview(PresetId::B580Smooth, &cur, &b580, false, false);
         assert!(diff.iter().any(|r| r.key == "upscaler" && r.target == "fsr"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b580_smooth_gates_xess_fg_to_9_5gb_discrete_intel_only() {
+        // 8 GB Arc A750 (discrete Intel < 9.5 GiB): must keep FG off and generator default.
+        let mut a750 = mock_hw(GpuVendor::Intel, 8192);
+        a750.device_id = 0x56a1;
+        let patch_a750 = compute_preset_patch(PresetId::B580Smooth, &a750, true, true);
+        assert_eq!(
+            patch_a750.settings.get("frame_generator").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            patch_a750.settings.get("frame_generation").map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            patch_a750.settings.get("texture_detail").map(String::as_str),
+            Some("1 level down")
+        );
+        assert_eq!(patch_a750.menu.get("stream_budget").map(String::as_str), Some(""));
+
+        // Intel UMA adapter (e.g. Arc 140V / B390 even with large shared budget): must keep FG off.
+        let mut uma = mock_hw(GpuVendor::Intel, 128);
+        uma.is_uma = true;
+        uma.local_budget_mb = 12_288;
+        uma.total_ram_mb = 32_768;
+        let patch_uma = compute_preset_patch(PresetId::B580Smooth, &uma, true, true);
+        assert_eq!(
+            patch_uma.settings.get("frame_generator").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            patch_uma.settings.get("frame_generation").map(String::as_str),
+            Some("off")
+        );
+
+        // Even if a UMA driver reports >= 9.5 GB vram_mb, is_uma_adapter still gates FG off.
+        let mut uma_high_vram = mock_hw(GpuVendor::Intel, 12_288);
+        uma_high_vram.is_uma = true;
+        let patch_uma_high = compute_preset_patch(PresetId::B580Smooth, &uma_high_vram, true, true);
+        assert_eq!(
+            patch_uma_high.settings.get("frame_generator").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            patch_uma_high.settings.get("frame_generation").map(String::as_str),
+            Some("off")
+        );
+
+        // Discrete 12 GB Arc B580 still gets XeSS 2x FG and auto stream_budget.
+        let b580 = mock_hw(GpuVendor::Intel, 12_288);
+        let patch_b580 = compute_preset_patch(PresetId::B580Smooth, &b580, true, true);
+        assert_eq!(
+            patch_b580.settings.get("frame_generator").map(String::as_str),
+            Some("xess")
+        );
+        assert_eq!(
+            patch_b580.settings.get("frame_generation").map(String::as_str),
+            Some("2x")
+        );
+        assert_eq!(patch_b580.menu.get("stream_budget").map(String::as_str), Some(""));
     }
 
     #[test]
