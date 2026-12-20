@@ -58,10 +58,14 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Default heap size (128 MiB), opt-in compact heap size (32 MiB via
-/// `LARP_CARD_COMPACT=1`), spare empty heap counts, and the largest buffer
-/// cut from a heap (larger ones are committed, as before).
+/// `LARP_CARD_COMPACT=1`), physical small-card (`< 10 GiB`) heap sizes
+/// (4 MiB card >= `rt.rs` `POOL_CHUNK` 1 MiB / `BLOCK_CHUNK` 64 KiB; 8 MiB PC),
+/// spare empty heap counts, and the largest buffer cut from a heap (larger ones
+/// are committed, as before).
 const HEAP: u64 = 128 << 20;
 const COMPACT_HEAP: u64 = 32 << 20;
+const HEAP_CARD_SMALL_CARD: u64 = 4 << 20;
+const HEAP_PC_SMALL_CARD: u64 = 8 << 20;
 const DEFAULT_SPARE: usize = 1;
 const COMPACT_SPARE: usize = 3;
 const MOST: u64 = 32 << 20;
@@ -90,16 +94,34 @@ fn card_compact() -> bool {
     })
 }
 
-fn heap_size_for(compact: bool) -> u64 {
-    if compact { COMPACT_HEAP } else { HEAP }
+fn heap_size_for(compact: bool, small_card: bool, kind: Kind) -> u64 {
+    if small_card {
+        if kind == Kind::Card { HEAP_CARD_SMALL_CARD } else { HEAP_PC_SMALL_CARD }
+    } else if compact {
+        COMPACT_HEAP
+    } else {
+        HEAP
+    }
+}
+
+fn piece_cap_for(compact: bool, small_card: bool, kind: Kind) -> u64 {
+    MOST.min(heap_size_for(compact, small_card, kind))
 }
 
 fn spare_heaps_for(compact: bool) -> usize {
     if compact { COMPACT_SPARE } else { DEFAULT_SPARE }
 }
 
-fn heap_size() -> u64 {
-    heap_size_for(card_compact())
+fn spare_for_put_back(base_spare: usize, small_card: bool, over_target: bool, kind: Kind) -> usize {
+    if small_card && over_target && matches!(kind, Kind::ReadBack | Kind::Shared) {
+        0
+    } else {
+        base_spare
+    }
+}
+
+fn heap_size(kind: Kind) -> u64 {
+    heap_size_for(card_compact(), crate::cardmem::small_card(), kind)
 }
 
 fn spare_heaps() -> usize {
@@ -111,10 +133,15 @@ fn should_release_empty(other_empty_count: usize, spare: usize) -> bool {
 }
 
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
-/// where it is larger than [`MOST`] (the caller commits it).
-fn piece_len(size: u64) -> Option<u64> {
+/// where it is larger than [`piece_cap_for`] (the caller commits it).
+fn piece_len_for(size: u64, compact: bool, small_card: bool, kind: Kind) -> Option<u64> {
     let len = size.max(1).next_multiple_of(STEP);
-    (len <= MOST).then_some(len)
+    (len <= piece_cap_for(compact, small_card, kind)).then_some(len)
+}
+
+#[cfg(test)]
+fn piece_len(size: u64) -> Option<u64> {
+    piece_len_for(size, false, false, Kind::Card)
 }
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -138,6 +165,16 @@ impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+    }
+
+    fn from_index(index: usize) -> Option<Kind> {
+        match index {
+            0 => Some(Kind::Card),
+            1 => Some(Kind::Upload),
+            2 => Some(Kind::ReadBack),
+            3 => Some(Kind::Shared),
+            _ => None,
+        }
     }
 }
 
@@ -345,7 +382,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,
     };
-    let size = heap_size();
+    let size = heap_size(kind);
+    if len > size {
+        return None;
+    }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
@@ -431,7 +471,14 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let spare = spare_heaps();
+        let base_spare = spare_heaps();
+        let small = crate::cardmem::small_card();
+        let spare = match Kind::from_index(kind) {
+            Some(k) if small && matches!(k, Kind::ReadBack | Kind::Shared) => {
+                spare_for_put_back(base_spare, true, crate::cardmem::over_target(), k)
+            }
+            _ => base_spare,
+        };
         let other_empty = pool
             .heaps
             .iter()
@@ -551,7 +598,7 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let len = piece_len(size)?;
+    let len = piece_len_for(size, card_compact(), crate::cardmem::small_card(), kind)?;
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -652,7 +699,8 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    let cap = piece_cap_for(card_compact(), crate::cardmem::small_card(), kind);
+    if len == 0 || !len.is_multiple_of(STEP) || len > cap {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -861,15 +909,44 @@ mod tests {
         for on in ["1", "on", "ON", "true", "yes", " 1 "] {
             assert!(parse_compact(Some(OsStr::new(on))), "{on:?}");
         }
-        assert_eq!(heap_size_for(false), 128 << 20);
+        assert_eq!(heap_size_for(false, false, Kind::Card), 128 << 20);
         assert_eq!(spare_heaps_for(false), 1);
         assert!(!should_release_empty(0, spare_heaps_for(false)));
         assert!(should_release_empty(1, spare_heaps_for(false)));
 
-        assert_eq!(heap_size_for(true), 32 << 20);
+        assert_eq!(heap_size_for(true, false, Kind::Card), 32 << 20);
         assert_eq!(spare_heaps_for(true), 3);
         assert!(!should_release_empty(0, spare_heaps_for(true)));
         assert!(!should_release_empty(2, spare_heaps_for(true)));
         assert!(should_release_empty(3, spare_heaps_for(true)));
+    }
+
+    #[test]
+    fn small_card_heaps_never_underflow_and_drop_only_pc_spares_over_target() {
+        assert_eq!(heap_size_for(false, true, Kind::Card), HEAP_CARD_SMALL_CARD);
+        assert_eq!(heap_size_for(false, true, Kind::Upload), HEAP_PC_SMALL_CARD);
+        assert_eq!(heap_size_for(false, true, Kind::ReadBack), HEAP_PC_SMALL_CARD);
+        assert_eq!(heap_size_for(false, true, Kind::Shared), HEAP_PC_SMALL_CARD);
+
+        // `piece_cap_for` stays <= `heap_size_for` so `Free::first_taken(size, len)` cannot underflow.
+        assert_eq!(piece_cap_for(false, true, Kind::Card), HEAP_CARD_SMALL_CARD);
+        assert_eq!(piece_len_for(HEAP_CARD_SMALL_CARD, false, true, Kind::Card), Some(HEAP_CARD_SMALL_CARD));
+        assert_eq!(piece_len_for(HEAP_CARD_SMALL_CARD + STEP, false, true, Kind::Card), None);
+        assert_eq!(piece_len_for(1 << 20, false, true, Kind::Card), Some(1 << 20)); // rt::POOL_CHUNK
+        assert_eq!(piece_len_for(64 << 10, false, true, Kind::Card), Some(64 << 10)); // rt::BLOCK_CHUNK
+        let full = Free::first_taken(HEAP_CARD_SMALL_CARD, HEAP_CARD_SMALL_CARD);
+        assert!(!full.empty(HEAP_CARD_SMALL_CARD));
+
+        assert_eq!(piece_cap_for(false, true, Kind::Shared), HEAP_PC_SMALL_CARD);
+        assert_eq!(piece_len_for(HEAP_PC_SMALL_CARD + STEP, false, true, Kind::Shared), None);
+
+        // Spare drops to 0 ONLY on small_card && over_target && (ReadBack | Shared).
+        assert_eq!(spare_for_put_back(1, true, true, Kind::ReadBack), 0);
+        assert_eq!(spare_for_put_back(1, true, true, Kind::Shared), 0);
+        assert_eq!(spare_for_put_back(1, true, true, Kind::Card), 1);
+        assert_eq!(spare_for_put_back(1, true, true, Kind::Upload), 1);
+        assert_eq!(spare_for_put_back(1, true, false, Kind::ReadBack), 1);
+        assert_eq!(spare_for_put_back(1, false, true, Kind::ReadBack), 1);
+        assert_eq!(spare_for_put_back(1, false, true, Kind::Shared), 1);
     }
 }

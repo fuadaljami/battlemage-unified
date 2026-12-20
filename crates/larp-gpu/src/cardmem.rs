@@ -228,6 +228,53 @@ fn look() -> (Option<Figures>, u64) {
     (l.figures, l.heaps)
 }
 
+/// Physical dedicated VRAM threshold below which small-card sizing applies.
+/// Strictly physical (`Host::adapter_memory()`), never dynamic DXGI `budget`.
+pub(crate) const SMALL_CARD_UNDER: u64 = 10 << 30;
+
+/// Whether a physical dedicated VRAM size qualifies as a small card (`< 10 GiB`).
+/// Unknown (`0`) and `>= 10 GiB` (including 12 GB Arc B580) always return `false`.
+pub(crate) fn small_card_for(physical: u64) -> bool {
+    physical > 0 && physical < SMALL_CARD_UNDER
+}
+
+/// Whether the host adapter's physical dedicated VRAM is under 10 GiB.
+/// Always `false` before host init, on unknown size, and on >= 10 GiB cards (including 12 GB B580).
+pub(crate) fn small_card() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&small) = SMALL.get() {
+        return small;
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return false;
+    };
+    *SMALL.get_or_init(|| small_card_for(host.adapter_memory()))
+}
+
+/// Whether the card's current usage exceeds its soft target (`used > target`).
+pub(crate) fn over_target() -> bool {
+    figures().is_some_and(|f| f.used > f.target())
+}
+
+/// The most bytes of empty streamed-texture heaps the pools keep together.
+#[allow(dead_code)]
+pub(crate) const SPARE_MOST: u64 = 1 << 30;
+/// The bytes of empty streamed-texture heaps kept together on default 64 MiB blocks.
+#[allow(dead_code)]
+pub(crate) const SPARE_LEAST: u64 = 2 * crate::texheap::BLOCK;
+
+/// Empty-heap retention target for a given `block` size:
+/// - `block <= 4 MiB`: floor `2 * block` (8 MiB), cap `4 * block` (16 MiB)
+/// - `block > 4 MiB` (e.g. B580 64 MiB): floor `2 * block` (128 MiB), cap `min(16 * block, 1 GiB)`
+#[allow(dead_code)]
+pub(crate) fn spare_bytes_for(figures: Option<Figures>, kept: u64, block: u64) -> u64 {
+    let least = block.saturating_mul(2).min(SPARE_MOST);
+    let mult = if block <= (4 << 20) { 4 } else { 16 };
+    let most = block.saturating_mul(mult).clamp(least, SPARE_MOST);
+    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(kept)));
+    (room / 2).clamp(least, most)
+}
+
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
@@ -477,6 +524,7 @@ pub(crate) fn pack_copies() -> bool {
             *BY_CARD.get_or_init(|| {
                 packs_on(
                     crate::host::host_if_initialized().is_some_and(|h| h.is_amd()),
+                    crate::host::is_intel() && small_card(),
                     crate::host::on_wine(),
                     f.budget,
                 )
@@ -506,12 +554,13 @@ fn prefer_copyheaps_first_for(forced: Option<bool>, packed: bool, budget: Option
     tight_budget || !tight_align
 }
 
-/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
-/// [`COPY_PACK_UNDER`], on Windows' own driver. Under Wine the calls go to
-/// vkd3d-proton, whose small committed buffers were not measured, so there
-/// each copy stays committed (`LARP_PACK_COPIES=1` still packs them).
-fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
-    amd && !wine && budget < COPY_PACK_UNDER
+/// [`pack_copies`]' rule by the card: an AMD card's with a budget under
+/// [`COPY_PACK_UNDER`], or a physical `< 10 GiB` Intel card (`intel_small`),
+/// on Windows' own driver. Under Wine the calls go to vkd3d-proton, whose small
+/// committed buffers were not measured, so there each copy stays committed
+/// (`LARP_PACK_COPIES=1` still packs them).
+fn packs_on(amd: bool, intel_small: bool, wine: bool, budget: u64) -> bool {
+    !wine && ((amd && budget < COPY_PACK_UNDER) || intel_small)
 }
 
 /// The budget under which the alias pool's host copies share memory natively
@@ -705,27 +754,52 @@ mod tests {
     fn copies_are_packed_only_on_an_amd_card_under_17_gib() {
         let gb = |n: u64| n << 30;
         // 8–16 GB native Windows AMD cards: packed.
-        assert!(packs_on(true, false, gb(6) + (512 << 20)));
-        assert!(packs_on(true, false, gb(10) - 1));
-        assert!(packs_on(true, false, gb(15)));
-        assert!(packs_on(true, false, COPY_PACK_UNDER - 1));
-        // >= 17 GiB AMD cards, Intel B580, and NVIDIA: unshared/unpacked.
-        assert!(!packs_on(true, false, COPY_PACK_UNDER));
-        assert!(!packs_on(true, false, gb(24)));
-        assert!(!packs_on(false, false, gb(6)));
-        assert!(!packs_on(false, false, gb(12)));
-        assert!(!packs_on(false, false, gb(15)));
-        assert!(!packs_on(false, false, gb(23)));
+        assert!(packs_on(true, false, false, gb(6) + (512 << 20)));
+        assert!(packs_on(true, false, false, gb(10) - 1));
+        assert!(packs_on(true, false, false, gb(15)));
+        assert!(packs_on(true, false, false, COPY_PACK_UNDER - 1));
+        // Small (<10 GiB) native Windows Intel cards: packed.
+        assert!(packs_on(false, true, false, gb(8)));
+        // >= 17 GiB AMD cards, 12 GB Intel B580 (intel_small=false), and NVIDIA: unshared/unpacked.
+        assert!(!packs_on(true, false, false, COPY_PACK_UNDER));
+        assert!(!packs_on(true, false, false, gb(24)));
+        assert!(!packs_on(false, false, false, gb(6)));
+        assert!(!packs_on(false, false, false, gb(12)));
+        assert!(!packs_on(false, false, false, gb(15)));
+        assert!(!packs_on(false, false, false, gb(23)));
     }
 
     #[test]
     fn copies_are_not_packed_by_default_under_wine() {
         let gb = |n: u64| n << 30;
-        // The same AMD cards under vkd3d-proton: not measured there, so
+        // The same AMD and small Intel cards under vkd3d-proton: not measured there, so
         // as before.
-        assert!(!packs_on(true, true, gb(6) + (512 << 20)));
-        assert!(!packs_on(true, true, gb(15)));
-        assert!(!packs_on(false, true, gb(6)));
+        assert!(!packs_on(true, false, true, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, false, true, gb(15)));
+        assert!(!packs_on(false, true, true, gb(8)));
+        assert!(!packs_on(false, false, true, gb(6)));
+    }
+
+    #[test]
+    fn small_card_uses_physical_vram_under_10_gib_and_scales_spare_bytes() {
+        let mb = |n: u64| n << 20;
+        let gb = |n: u64| n << 30;
+        assert!(!small_card_for(0));
+        assert!(small_card_for(gb(8)));
+        assert!(small_card_for(gb(10) - 1));
+        assert!(!small_card_for(gb(10)));
+        assert!(!small_card_for(gb(12))); // Arc B580 12 GB is never small_card
+        assert!(!small_card_for(gb(16)));
+
+        let figs = |budget, used| Some(Figures { budget, system: budget, used });
+        let over_8g = figs(gb(8), gb(8));
+        let room_8g = figs(gb(8), gb(6));
+        assert_eq!(spare_bytes_for(over_8g, 0, mb(4)), mb(8));
+        assert_eq!(spare_bytes_for(room_8g, 0, mb(4)), mb(16));
+        assert_eq!(spare_bytes_for(None, 0, mb(4)), mb(8));
+        // B580 64 MiB block remains untouched (128 MiB floor, 1 GiB cap).
+        assert_eq!(spare_bytes_for(over_8g, 0, mb(64)), mb(128));
+        assert_eq!(spare_bytes_for(figs(gb(12), gb(6)), 0, mb(64)), mb(1024));
     }
 
     #[test]

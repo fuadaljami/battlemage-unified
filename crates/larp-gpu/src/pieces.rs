@@ -134,10 +134,46 @@ const OWN: u64 = LARGE / 2;
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
+const CHUNK_SMALL_CARD: u64 = 1 << 20;
+
+fn parse_geometry_chunk_mb(value: Option<&std::ffi::OsStr>, small_card: bool) -> u64 {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some("1") => 1 << 20,
+        Some("2") => 2 << 20,
+        Some("4") => 4 << 20,
+        _ if small_card => CHUNK_SMALL_CARD,
+        _ => CHUNK,
+    }
+}
+
+fn geometry_chunk_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = parse_geometry_chunk_mb(
+            std::env::var_os("LARP_GEOMETRY_CHUNK_MB").as_deref(),
+            crate::cardmem::small_card(),
+        );
+        if bytes != CHUNK {
+            tracing::info!(mb = bytes >> 20, "pieces: sparse geometry chunk size (LARP_GEOMETRY_CHUNK_MB)");
+        }
+        bytes
+    })
+}
+
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+const UPLOAD_SMALL_CARD: u64 = 8 << 20;
+const OWN_UPLOAD_SMALL_CARD: u64 = 4 << 20;
+
+fn upload_sizes(small_card: bool) -> (u64, u64) {
+    if small_card {
+        (UPLOAD_SMALL_CARD, OWN_UPLOAD_SMALL_CARD)
+    } else {
+        (UPLOAD, OWN_UPLOAD)
+    }
+}
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
@@ -275,6 +311,7 @@ struct Upload {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    len: u64,
 }
 
 /// Objects removed from `State` during [`State::settle`] to be dropped
@@ -424,7 +461,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                geometry_chunk_bytes(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -550,16 +587,17 @@ impl State {
     /// used any more (the made buffer, or the one it replaced) is handed
     /// back, to be let go after the lock.
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
+        let (_, own_upload) = upload_sizes(crate::cardmem::small_card());
+        if len > own_upload {
             return match made {
                 Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
                 _ => Err(Want::Own(len)),
             };
         }
         let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
+        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > a.len) {
             match made {
-                Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
+                Some(Made::Upload(a)) if len16 <= a.len => self.upload.replace(a).map(Made::Upload),
                 _ => return Err(Want::Upload),
             }
         } else {
@@ -568,7 +606,7 @@ impl State {
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
+        // SAFETY: inside the upload buffer's mapping (`a.len` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -600,9 +638,10 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+            let (upload_len, _) = upload_sizes(crate::cardmem::small_card());
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, upload_len)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
+            Made::Upload(Upload { buffer, data, used: 0, len: upload_len })
         }
     })
 }
@@ -1555,5 +1594,29 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod small_card_tests {
+    use std::ffi::OsStr;
+
+    use super::{
+        CHUNK, CHUNK_SMALL_CARD, OWN_UPLOAD, OWN_UPLOAD_SMALL_CARD, UPLOAD, UPLOAD_SMALL_CARD,
+        parse_geometry_chunk_mb, upload_sizes,
+    };
+
+    #[test]
+    fn geometry_chunk_and_upload_arenas_scale_for_small_card_and_respect_env_override() {
+        assert_eq!(parse_geometry_chunk_mb(None, false), CHUNK);
+        assert_eq!(parse_geometry_chunk_mb(None, true), CHUNK_SMALL_CARD);
+        assert_eq!(parse_geometry_chunk_mb(Some(OsStr::new("1")), false), 1 << 20);
+        assert_eq!(parse_geometry_chunk_mb(Some(OsStr::new(" 2 ")), true), 2 << 20);
+        assert_eq!(parse_geometry_chunk_mb(Some(OsStr::new("4")), true), 4 << 20);
+        assert_eq!(parse_geometry_chunk_mb(Some(OsStr::new("8")), true), CHUNK_SMALL_CARD);
+        assert_eq!(parse_geometry_chunk_mb(Some(OsStr::new("bad")), false), CHUNK);
+
+        assert_eq!(upload_sizes(false), (UPLOAD, OWN_UPLOAD));
+        assert_eq!(upload_sizes(true), (UPLOAD_SMALL_CARD, OWN_UPLOAD_SMALL_CARD));
     }
 }

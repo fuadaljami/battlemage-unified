@@ -78,6 +78,11 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+const IDLE_US_SMALL_CARD_OVER: u64 = 500_000;
+
+fn idle_us_for(small_card: bool, over_target: bool) -> u64 {
+    if small_card && over_target { IDLE_US_SMALL_CARD_OVER } else { IDLE_US }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -507,8 +512,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let small = crate::cardmem::small_card();
+        let idle_us = idle_us_for(small, small && crate::cardmem::over_target());
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();
@@ -684,5 +691,13 @@ mod tests {
         assert!(!needs_tiles_behind_copies(false, true, false));
         assert!(!needs_tiles_behind_copies(false, true, true));
         assert!(!needs_tiles_behind_copies(true, false, false));
+    }
+
+    #[test]
+    fn idle_unmap_shortens_only_on_small_card_over_target() {
+        assert_eq!(super::idle_us_for(false, false), 2_000_000);
+        assert_eq!(super::idle_us_for(false, true), 2_000_000);
+        assert_eq!(super::idle_us_for(true, false), 2_000_000);
+        assert_eq!(super::idle_us_for(true, true), 500_000);
     }
 }
