@@ -90,14 +90,15 @@ pub(crate) enum Mode {
     Sig,
 }
 
-fn mode_for(value: Option<&str>, is_intel: bool) -> Mode {
+fn mode_for(value: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> Mode {
+    let default_sig = is_intel && !is_xe_hpg;
     match value.map(str::trim) {
         Some("off" | "0") => Mode::Off,
         Some("bind" | "1" | "on") => Mode::Bind,
         Some("draw" | "2") => Mode::Draw,
         Some("pso" | "pipeline") => Mode::Pso,
         Some("sig" | "same" | "signature") => Mode::Sig,
-        _ if is_intel => Mode::Sig,
+        _ if default_sig => Mode::Sig,
         _ => Mode::Off,
     }
 }
@@ -108,7 +109,11 @@ pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_MESH_REST").ok();
-        let mode = mode_for(env.as_deref(), crate::host::is_intel());
+        let mode = mode_for(
+            env.as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
         if mode != Mode::Off {
             tracing::info!(?mode, "mesh pipelines are unbound before other work (LARP_MESH_REST)");
         }
@@ -134,27 +139,31 @@ pub(crate) fn guard_on() -> bool {
     })
 }
 
-fn run_asked(value: Option<&str>, is_intel: bool) -> bool {
+fn run_asked(value: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> bool {
     match value.map(str::trim) {
         Some("1" | "on") => true,
         Some(_) => false,
-        None => is_intel,
+        None => is_intel && !is_xe_hpg,
     }
 }
 
 #[cfg(test)]
-fn run_for(value: Option<&str>, is_intel: bool, mode: Mode) -> bool {
-    run_asked(value, is_intel) && keeps_root(mode)
+fn run_for(value: Option<&str>, is_intel: bool, is_xe_hpg: bool, mode: Mode) -> bool {
+    run_asked(value, is_intel, is_xe_hpg) && keeps_root(mode)
 }
 
 /// `LARP_MESH_RUN`: a run of mesh draws of the same pipeline keeps it bound
 /// until non-draw-state work or another pipeline intervenes. Only active when
 /// the rest mode preserves the graphics root signature (`pso` or `sig`).
-/// Default: `true` on an Intel card under Windows (`crate::host::is_intel`), `false` elsewhere.
+/// Default: `true` on an Intel Battlemage card under Windows (`is_intel() && !is_intel_xe_hpg()`), `false` elsewhere.
 pub(crate) fn run() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let asked = *ON.get_or_init(|| {
-        let on = run_asked(std::env::var("LARP_MESH_RUN").ok().as_deref(), crate::host::is_intel());
+        let on = run_asked(
+            std::env::var("LARP_MESH_RUN").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
         if on {
             tracing::info!(
                 mode = ?mode(),
@@ -166,22 +175,26 @@ pub(crate) fn run() -> bool {
     asked && keeps_root(mode())
 }
 
-fn kept_units_for(value: Option<&str>, is_intel: bool) -> u32 {
-    let default = if is_intel { 4 } else { 12 };
+fn kept_units_for(value: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> u32 {
+    let default = if is_intel && !is_xe_hpg { 4 } else { 12 };
     value
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map_or(default, |units| units.clamp(4, 256))
 }
 
 /// Units charged toward `LARP_LIST_CUT` for a mesh draw that kept its pipeline
-/// bound (`LARP_LIST_CUT_MESH_KEPT`, clamped `4..=256`; default `4` on Intel,
-/// `12` elsewhere). Paired with Intel's `LARP_LIST_CUT=192`, `kept=4` keeps
+/// bound (`LARP_LIST_CUT_MESH_KEPT`, clamped `4..=256`; default `4` on Intel
+/// Battlemage, `12` elsewhere). Paired with Intel's `LARP_LIST_CUT=192`, `kept=4` keeps
 /// kept mesh draws compact inside Intel's first 64 KiB command-memory piece
 /// while `maybe_cut_before_mesh` prevents exceeding `effective_cut_limit` (`168`).
 pub(crate) fn kept_units() -> u32 {
     static UNITS: OnceLock<u32> = OnceLock::new();
     *UNITS.get_or_init(|| {
-        kept_units_for(std::env::var("LARP_LIST_CUT_MESH_KEPT").ok().as_deref(), crate::host::is_intel())
+        kept_units_for(
+            std::env::var("LARP_LIST_CUT_MESH_KEPT").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        )
     })
 }
 
@@ -472,15 +485,17 @@ mod tests {
 
     #[test]
     fn kept_units_clamped_and_defaulted() {
-        assert_eq!(kept_units_for(None, false), 12);
-        assert_eq!(kept_units_for(None, true), 4);
-        assert_eq!(kept_units_for(Some("8"), false), 8);
-        assert_eq!(kept_units_for(Some(" 16 "), true), 16);
-        assert_eq!(kept_units_for(Some("1"), false), 4);
-        assert_eq!(kept_units_for(Some("2"), true), 4);
-        assert_eq!(kept_units_for(Some("999"), false), 256);
-        assert_eq!(kept_units_for(Some("bad"), false), 12);
-        assert_eq!(kept_units_for(Some("bad"), true), 4);
+        assert_eq!(kept_units_for(None, false, false), 12);
+        assert_eq!(kept_units_for(None, true, false), 4);
+        assert_eq!(kept_units_for(None, true, true), 12);
+        assert_eq!(kept_units_for(Some("8"), false, false), 8);
+        assert_eq!(kept_units_for(Some(" 16 "), true, false), 16);
+        assert_eq!(kept_units_for(Some("1"), false, false), 4);
+        assert_eq!(kept_units_for(Some("2"), true, false), 4);
+        assert_eq!(kept_units_for(Some("999"), false, false), 256);
+        assert_eq!(kept_units_for(Some("bad"), false, false), 12);
+        assert_eq!(kept_units_for(Some("bad"), true, false), 4);
+        assert_eq!(kept_units_for(Some("bad"), true, true), 12);
     }
 
     #[test]
@@ -494,33 +509,54 @@ mod tests {
 
     #[test]
     fn mode_for_defaults_and_overrides() {
-        assert_eq!(mode_for(None, false), Mode::Off);
-        assert_eq!(mode_for(None, true), Mode::Sig);
-        assert_eq!(mode_for(Some("off"), true), Mode::Off);
-        assert_eq!(mode_for(Some("0"), true), Mode::Off);
-        assert_eq!(mode_for(Some("bind"), false), Mode::Bind);
-        assert_eq!(mode_for(Some("1"), false), Mode::Bind);
-        assert_eq!(mode_for(Some("on"), false), Mode::Bind);
-        assert_eq!(mode_for(Some("draw"), false), Mode::Draw);
-        assert_eq!(mode_for(Some("2"), false), Mode::Draw);
-        assert_eq!(mode_for(Some("pso"), false), Mode::Pso);
-        assert_eq!(mode_for(Some("pipeline"), false), Mode::Pso);
-        assert_eq!(mode_for(Some("sig"), false), Mode::Sig);
-        assert_eq!(mode_for(Some("same"), false), Mode::Sig);
-        assert_eq!(mode_for(Some("signature"), false), Mode::Sig);
+        assert_eq!(mode_for(None, false, false), Mode::Off);
+        assert_eq!(mode_for(None, true, false), Mode::Sig);
+        assert_eq!(mode_for(Some("off"), true, false), Mode::Off);
+        assert_eq!(mode_for(Some("0"), true, false), Mode::Off);
+        assert_eq!(mode_for(Some("bind"), false, false), Mode::Bind);
+        assert_eq!(mode_for(Some("1"), false, false), Mode::Bind);
+        assert_eq!(mode_for(Some("on"), false, false), Mode::Bind);
+        assert_eq!(mode_for(Some("draw"), false, false), Mode::Draw);
+        assert_eq!(mode_for(Some("2"), false, false), Mode::Draw);
+        assert_eq!(mode_for(Some("pso"), false, false), Mode::Pso);
+        assert_eq!(mode_for(Some("pipeline"), false, false), Mode::Pso);
+        assert_eq!(mode_for(Some("sig"), false, false), Mode::Sig);
+        assert_eq!(mode_for(Some("same"), false, false), Mode::Sig);
+        assert_eq!(mode_for(Some("signature"), false, false), Mode::Sig);
     }
 
     #[test]
     fn run_defaults_and_overrides() {
-        assert!(run_for(None, true, Mode::Sig));
-        assert!(run_for(None, true, Mode::Pso));
-        assert!(!run_for(None, true, Mode::Bind));
-        assert!(!run_for(None, true, Mode::Draw));
-        assert!(!run_for(None, true, Mode::Off));
-        assert!(!run_for(None, false, Mode::Sig));
-        assert!(!run_for(Some("0"), true, Mode::Sig));
-        assert!(run_for(Some("1"), false, Mode::Sig));
-        assert!(run_for(Some("on"), false, Mode::Pso));
-        assert!(!run_for(Some("1"), false, Mode::Bind));
+        assert!(run_for(None, true, false, Mode::Sig));
+        assert!(run_for(None, true, false, Mode::Pso));
+        assert!(!run_for(None, true, false, Mode::Bind));
+        assert!(!run_for(None, true, false, Mode::Draw));
+        assert!(!run_for(None, true, false, Mode::Off));
+        assert!(!run_for(None, false, false, Mode::Sig));
+        assert!(!run_for(Some("0"), true, false, Mode::Sig));
+        assert!(run_for(Some("1"), false, false, Mode::Sig));
+        assert!(run_for(Some("on"), false, false, Mode::Pso));
+        assert!(!run_for(Some("1"), false, false, Mode::Bind));
+    }
+
+    #[test]
+    fn alchemist_defaults_off_battlemage_keeps_sig_and_overrides_win() {
+        // Battlemage (is_intel=true, is_xe_hpg=false) keeps Sig, run=true, kept_units=4.
+        assert_eq!(mode_for(None, true, false), Mode::Sig);
+        assert!(run_asked(None, true, false));
+        assert!(run_for(None, true, false, Mode::Sig));
+        assert_eq!(kept_units_for(None, true, false), 4);
+        // Alchemist (is_intel=true, is_xe_hpg=true) defaults Off, run=false, kept_units=12.
+        assert_eq!(mode_for(None, true, true), Mode::Off);
+        assert!(!run_asked(None, true, true));
+        assert!(!run_for(None, true, true, Mode::Sig));
+        assert_eq!(kept_units_for(None, true, true), 12);
+        // Explicit overrides still win on both architectures.
+        assert_eq!(mode_for(Some("sig"), true, true), Mode::Sig);
+        assert_eq!(mode_for(Some("off"), true, false), Mode::Off);
+        assert!(run_asked(Some("1"), true, true));
+        assert!(!run_asked(Some("0"), true, false));
+        assert_eq!(kept_units_for(Some("8"), true, true), 8);
+        assert_eq!(kept_units_for(Some("16"), true, false), 16);
     }
 }

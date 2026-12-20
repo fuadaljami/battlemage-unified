@@ -51,12 +51,22 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, UI/input/overlay/present
 /// menu settings, and this switch itself.
-const RUNTIME_ONLY: [&str; 52] = [
+const RUNTIME_ONLY: [&str; 62] = [
     "LARP_SHADOW_RADIX",
     "LARP_STREAM_RATE",
     "LARP_MAX_STEP_MS",
     "LARP_TYPED_ATOMIC64",
     "LARP_TYPED_ATOMIC64_TEXTURES",
+    "LARP_GEOMETRY_CHUNK_MB",
+    "LARP_PIPELINE_TRIM",
+    "LARP_OPT_VRAM_EVICT",
+    "LARP_ASYNC_COMPUTE_QUEUE",
+    "LARP_MESH_REST",
+    "LARP_MESH_RUN",
+    "LARP_MESH_GUARD",
+    "LARP_LIST_CUT_MESH_KEPT",
+    "LARP_ALIAS_SHARE",
+    "LARP_ALLOCATOR_PER_LIST",
     "LARP_BENCH_ROUTE",
     "LARP_BENCH_SHOTS",
     "LARP_BENCH_SHOTS_DIR",
@@ -1375,5 +1385,40 @@ mod tests {
                 .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         ));
         assert!(decode(&bytes, &forced.identity()).is_none());
+    }
+
+    #[test]
+    fn v07_frontier_runtime_switches_preserve_manifest_without_duplicates() {
+        let vars = [
+            "LARP_GEOMETRY_CHUNK_MB",
+            "LARP_PIPELINE_TRIM",
+            "LARP_OPT_VRAM_EVICT",
+            "LARP_ASYNC_COMPUTE_QUEUE",
+            "LARP_MESH_REST",
+            "LARP_MESH_RUN",
+            "LARP_MESH_GUARD",
+            "LARP_LIST_CUT_MESH_KEPT",
+            "LARP_ALIAS_SHARE",
+            "LARP_ALLOCATOR_PER_LIST",
+        ];
+        for (i, var) in RUNTIME_ONLY.iter().enumerate() {
+            assert!(
+                !RUNTIME_ONLY[i + 1..].contains(var),
+                "duplicate RUNTIME_ONLY entry: {var}"
+            );
+        }
+        for var in vars {
+            assert!(!affects_blobs(OsStr::new(var)), "{var} should be runtime-only");
+        }
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let mut tuned = base.clone();
+        tuned.env.extend(blob_env(
+            vars.into_iter()
+                .map(|k| (OsString::from(k), OsString::from("1"))),
+        ));
+        let entries = decode(&bytes, &tuned.identity())
+            .expect("v0.7-frontier runtime-only switch invalidated the manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
     }
 }
