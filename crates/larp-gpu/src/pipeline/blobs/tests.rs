@@ -586,3 +586,89 @@ fn intel_igc_limit_for_scales_3_4_6_by_ram() {
     assert_eq!(intel_igc_limit_for(Some(64)), 6);
     assert_eq!(intel_igc_limit_for(None), 6);
 }
+
+#[test]
+fn queue_gate_blocks_background_past_count_or_bytes_and_never_deadlocks_with_pending() {
+    use std::sync::atomic::AtomicUsize;
+
+    const MAX_COUNT: usize = 4;
+    const MAX_BYTES: usize = 100;
+    const BLOB_SIZE: usize = 40; // byte cap binds at 2 blobs (80 <= 100, 120 > 100)
+
+    let gate = Arc::new((Mutex::new(QueueBudget { count: 0, bytes: 0 }), Condvar::new()));
+    let queued = Arc::new(AtomicU64::new(0));
+    let pending: Arc<Pending> = Arc::new(Mutex::new(HashMap::new()));
+    let peak_count = Arc::new(AtomicUsize::new(0));
+    let peak_bytes = Arc::new(AtomicUsize::new(0));
+
+    // Phase 1: 8 concurrent background producers + slow writer locking `pending`.
+    let (tx, rx) = channel::<(String, Arc<[u8]>, usize)>();
+    let writer = {
+        let gate = gate.clone();
+        let queued = queued.clone();
+        let pending = pending.clone();
+        std::thread::spawn(move || {
+            for (name, blob, bytes) in rx {
+                std::thread::sleep(Duration::from_millis(2));
+                {
+                    let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if map.get(&name).is_some_and(|e| Arc::ptr_eq(e, &blob)) {
+                        map.remove(&name);
+                    }
+                }
+                release_queue_budget(&gate, &queued, bytes);
+            }
+        })
+    };
+
+    std::thread::scope(|scope| {
+        for tid in 0..8 {
+            let tx = tx.clone();
+            let gate = &gate;
+            let queued = &queued;
+            let pending = &pending;
+            let peak_count = &peak_count;
+            let peak_bytes = &peak_bytes;
+            scope.spawn(move || {
+                for j in 0..6 {
+                    let name = format!("t{tid}-{j}");
+                    let blob: Arc<[u8]> = Arc::from(vec![tid as u8; BLOB_SIZE]);
+                    reserve_queue_budget(gate, queued, BLOB_SIZE, false, MAX_COUNT, MAX_BYTES);
+                    {
+                        let b = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                        peak_count.fetch_max(b.count, Relaxed);
+                        peak_bytes.fetch_max(b.bytes, Relaxed);
+                    }
+                    {
+                        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+                        map.insert(name.clone(), blob.clone());
+                    }
+                    tx.send((name, blob, BLOB_SIZE)).unwrap();
+                }
+            });
+        }
+    });
+    drop(tx);
+    writer.join().unwrap();
+
+    assert!(peak_count.load(Relaxed) <= MAX_COUNT);
+    assert!(peak_bytes.load(Relaxed) <= MAX_BYTES, "byte cap should bound queued bytes");
+    assert!(pending.lock().unwrap().is_empty());
+    assert_eq!(queued.load(Relaxed), 0);
+
+    // Phase 2: foreground `in_play` bypasses both count and byte caps immediately.
+    reserve_queue_budget(&gate, &queued, 1, false, 2, 10);
+    reserve_queue_budget(&gate, &queued, 1, false, 2, 10);
+    in_play(|| {
+        reserve_queue_budget(&gate, &queued, 50, true, 2, 10);
+    });
+    {
+        let b = gate.0.lock().unwrap();
+        assert_eq!(b.count, 3);
+        assert_eq!(b.bytes, 52);
+    }
+    release_queue_budget(&gate, &queued, 50);
+    release_queue_budget(&gate, &queued, 1);
+    release_queue_budget(&gate, &queued, 1);
+    assert_eq!(queued.load(Relaxed), 0);
+}

@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1014,41 +1014,144 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     Ok(Arc::from(blob_bytes(&blob)))
 }
 
+/// Maximum unwritten blobs buffered ahead of the writer thread for background producers.
+const MAX_QUEUED_BLOBS: usize = 256;
+/// Maximum unwritten blob bytes (128 MiB) buffered ahead of the writer thread for background producers.
+const MAX_QUEUED_BYTES: usize = 128 << 20;
+
+/// Outstanding unwritten jobs reserved against [`QUEUE_GATE`].
+struct QueueBudget {
+    count: usize,
+    bytes: usize,
+}
+
+/// Disjoint leaf lock bounding unwritten blobs queued for the writer thread.
+/// Never nested with `store.pending`, `WRITER`, or `IGC_GATE`.
+static QUEUE_GATE: (Mutex<QueueBudget>, Condvar) = (
+    Mutex::new(QueueBudget { count: 0, bytes: 0 }),
+    Condvar::new(),
+);
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITER_NORMAL_PRIORITY: AtomicBool = AtomicBool::new(false);
+static WRITER_ALIVE: AtomicBool = AtomicBool::new(false);
+static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool, bytes: usize },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    /// Adjust the writer thread's Win32 priority (e.g. normal during offline warm).
+    SetPriority(i32),
+    /// Signals once every preceding job on the FIFO channel has finished.
+    Flush(Arc<(Mutex<bool>, Condvar)>),
+}
+
+fn reserve_queue_budget(
+    gate: &(Mutex<QueueBudget>, Condvar),
+    queued_bytes: &AtomicU64,
+    blob_bytes: usize,
+    foreground: bool,
+    max_count: usize,
+    max_bytes: usize,
+) {
+    let (lock, cvar) = gate;
+    let mut budget = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !foreground {
+        while budget.count >= max_count
+            || (budget.count > 0 && budget.bytes.saturating_add(blob_bytes) > max_bytes)
+        {
+            budget = cvar.wait(budget).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    budget.count = budget.count.saturating_add(1);
+    budget.bytes = budget.bytes.saturating_add(blob_bytes);
+    queued_bytes.store(budget.bytes as u64, Relaxed);
+}
+
+fn release_queue_budget(
+    gate: &(Mutex<QueueBudget>, Condvar),
+    queued_bytes: &AtomicU64,
+    blob_bytes: usize,
+) {
+    let (lock, cvar) = gate;
+    let mut budget = lock.lock().unwrap_or_else(|e| e.into_inner());
+    budget.count = budget.count.saturating_sub(1);
+    budget.bytes = budget.bytes.saturating_sub(blob_bytes);
+    queued_bytes.store(budget.bytes as u64, Relaxed);
+    drop(budget);
+    cvar.notify_all();
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.lock_pending();
     let Some(dir) = &store.entries else {
+        let mut pending = store.lock_pending();
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
-    pending.insert(name.to_owned(), blob.clone());
+    let blob_bytes = blob.len();
+    // Strict lock order: acquire and drop QUEUE_GATE BEFORE locking store.pending
+    // so a blocked producer can never deadlock with the writer's `forget()`.
+    reserve_queue_budget(
+        &QUEUE_GATE,
+        &QUEUED_BYTES,
+        blob_bytes,
+        in_play_now(),
+        MAX_QUEUED_BLOBS,
+        MAX_QUEUED_BYTES,
+    );
+    {
+        let mut pending = store.lock_pending();
+        pending.insert(name.to_owned(), blob.clone());
+    }
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    let sent_blob = blob.clone();
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
         replace,
+        bytes: blob_bytes,
     }) {
-        pending.remove(name);
+        {
+            let mut pending = store.lock_pending();
+            if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, &sent_blob)) {
+                pending.remove(name);
+            }
+        }
         COUNTS.queue.fetch_sub(1, Relaxed);
+        release_queue_budget(&QUEUE_GATE, &QUEUED_BYTES, blob_bytes);
     }
 }
 
 /// The entries given to the writer and not written yet.
 pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
+}
+
+/// Total unwritten blob bytes currently buffered ahead of the writer thread.
+pub(crate) fn queued_bytes() -> u64 {
+    QUEUED_BYTES.load(Relaxed)
+}
+
+/// Sets whether the blob writer thread runs at normal priority (during offline
+/// `larp warm`) or below-normal priority (during gameplay).
+pub(crate) fn set_writer_normal_priority(normal: bool) {
+    WRITER_NORMAL_PRIORITY.store(normal, Relaxed);
+    let priority = if normal {
+        windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0
+    } else {
+        windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL.0
+    };
+    if let Some(writer) = WRITER.get().and_then(Option::as_ref) {
+        let _ = writer.lock().unwrap_or_else(|e| e.into_inner()).send(Job::SetPriority(priority));
+    }
 }
 
 /// The most entries given to the writer and not written yet at once, since
@@ -1066,27 +1169,49 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
+fn apply_writer_priority(priority: i32) {
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority));
+    }
+}
+
 /// Sends `job` to the writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
+        WRITER_ALIVE.store(true, Release);
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            struct AliveGuard;
+            impl Drop for AliveGuard {
+                fn drop(&mut self) {
+                    WRITER_ALIVE.store(false, Release);
+                }
             }
+            let _alive = AliveGuard;
+            let initial_priority = if WRITER_NORMAL_PRIORITY.load(Relaxed) {
+                windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0
+            } else {
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL.0
+            };
+            apply_writer_priority(initial_priority);
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
+                    Job::Entry { dir, pending, name, blob, replace, bytes } => {
                         write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
+                        release_queue_budget(&QUEUE_GATE, &QUEUED_BYTES, bytes);
                     }
                     Job::Created => {
                         save_created();
                         say("a save of the list");
+                    }
+                    Job::SetPriority(priority) => apply_writer_priority(priority),
+                    Job::Flush(done) => {
+                        let (lock, cvar) = &*done;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        cvar.notify_all();
                     }
                 }
             }
@@ -1094,6 +1219,7 @@ fn send(job: Job) -> bool {
         match spawned {
             Ok(_) => Some(Mutex::new(sender)),
             Err(e) => {
+                WRITER_ALIVE.store(false, Release);
                 tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
                 None
             }
@@ -1171,11 +1297,27 @@ pub(crate) fn end() {
 
 /// Waits until every blob queued for the writer thread has been persisted to
 /// disk (atomic temp write + rename), then logs the counts. Used by offline
-/// `larp warm` so no compiled blob is lost at process exit.
+/// `larp warm` so no compiled blob is lost at process exit. Returns promptly
+/// if the writer thread is absent or exited/panicked.
 pub(crate) fn flush_writes() {
-    while COUNTS.queue.load(Relaxed) > 0 {
-        std::thread::sleep(Duration::from_millis(10));
+    if WRITER.get().is_none() && COUNTS.queue.load(Relaxed) == 0 {
+        say("offline warm");
+        return;
     }
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    if !send(Job::Flush(done.clone())) {
+        say("offline warm");
+        return;
+    }
+    let (lock, cvar) = &*done;
+    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*finished && WRITER_ALIVE.load(Acquire) {
+        let (guard, _) = cvar
+            .wait_timeout(finished, Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner());
+        finished = guard;
+    }
+    drop(finished);
     say("offline warm");
 }
 
