@@ -267,6 +267,25 @@ mod tests {
         assert!(!copy_queue_flags(0x2 | 0x20)); // DS never allowed on copy queue
     }
 
+    #[test]
+    fn copy_queue_excludes_depth_formats() {
+        use crate::copyback::is_depth_format;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+        for fmt in [
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            DXGI_FORMAT_D32_FLOAT,
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+            DXGI_FORMAT_D16_UNORM,
+        ] {
+            assert!(is_depth_format(fmt.0), "depth format {} must be excluded", fmt.0);
+        }
+        assert!(!is_depth_format(DXGI_FORMAT_R8G8B8A8_UNORM.0));
+        assert!(!is_depth_format(DXGI_FORMAT_R32_FLOAT.0));
+    }
+
     /// Live D3D12 Debug Layer test on native Windows Intel (Arc B580):
     /// exercises both the Copy-queue texture upload (`COMMON` initial state +
     /// implicit promotion + decay back to `COMMON` -> Direct queue barrier)

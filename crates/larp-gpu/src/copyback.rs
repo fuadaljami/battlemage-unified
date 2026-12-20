@@ -248,13 +248,28 @@ pub(crate) struct EngineBack {
 /// (`LARP_COPY_ENGINE`): under it the hop costs more than it moves.
 pub(crate) const HOP_LEAST: usize = 4;
 
+/// Whether `dxgi_format` is a depth or depth-stencil `DXGI_FORMAT_D*` format,
+/// which must never be placed on a `D3D12_COMMAND_LIST_TYPE_COPY` queue.
+pub(crate) fn is_depth_format(dxgi_format: i32) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+    };
+    dxgi_format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0
+        || dxgi_format == DXGI_FORMAT_D32_FLOAT.0
+        || dxgi_format == DXGI_FORMAT_D24_UNORM_S8_UINT.0
+        || dxgi_format == DXGI_FORMAT_D16_UNORM.0
+}
+
 /// Whether a copy out of host texture `c` may run on a native Windows D3D12
 /// `D3D12_COMMAND_LIST_TYPE_COPY` queue: eligible flags (no depth-stencil,
-/// no render-target unless simultaneous access) and single-sampled.
+/// no render-target unless simultaneous access), single-sampled, and non-depth.
 pub(crate) fn copy_queue_copies(c: &crate::resource::HostTexture) -> bool {
     // SAFETY: plain descriptor query on a live resource.
-    let single_sample = unsafe { c.texture.GetDesc().SampleDesc.Count == 1 };
-    single_sample && copy_queue_flags(c.flags())
+    let desc = unsafe { c.texture.GetDesc() };
+    desc.SampleDesc.Count == 1
+        && !is_depth_format(desc.Format.0)
+        && copy_queue_flags(c.flags())
 }
 
 /// [`copy_queue_copies`] by a texture's resource flags.

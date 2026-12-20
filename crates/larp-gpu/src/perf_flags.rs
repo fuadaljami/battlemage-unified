@@ -38,16 +38,21 @@ pub(crate) static COPY_ENGINE_TEST: std::sync::atomic::AtomicU8 = std::sync::ato
 /// - `back`: copies back behind the lists on a dedicated copy queue (bit 2)
 /// - `all`: `mips | back` (bits 1 | 2)
 /// - `early`: `mips | early` (bits 1 | 4)
-/// - unset / empty / unknown: `early` (bits 1 | 4) on native Windows Intel
-///   (`is_intel() && !on_wine()`), disabled (0) on NVIDIA/AMD/Wine.
-fn copy_engine_bits_for(value: Option<&std::ffi::OsStr>, is_native_intel: bool) -> u8 {
+/// - unset / empty / unknown: `early` (bits 1 | 4) only on confirmed discrete
+///   native Windows Intel (`is_intel() && !on_wine() && uma == Some(false)`),
+///   disabled (0) on Intel UMA, pre-init (`None`), NVIDIA/AMD, and Wine.
+fn copy_engine_bits_for(
+    value: Option<&std::ffi::OsStr>,
+    is_native_intel: bool,
+    uma: Option<bool>,
+) -> u8 {
     match value.and_then(|v| v.to_str()).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("0") | Some("off") => 0,
         Some("back") => COPY_ENGINE_BACK,
         Some("all") => COPY_ENGINE_MIPS | COPY_ENGINE_BACK,
         Some("early") => COPY_ENGINE_MIPS | COPY_ENGINE_EARLY,
         Some("mips") | Some("1") | Some("on") => COPY_ENGINE_MIPS,
-        _ if is_native_intel => COPY_ENGINE_MIPS | COPY_ENGINE_EARLY,
+        _ if is_native_intel && matches!(uma, Some(false)) => COPY_ENGINE_MIPS | COPY_ENGINE_EARLY,
         _ => 0,
     }
 }
@@ -72,7 +77,7 @@ fn copy_engine_bits() -> u8 {
         if text.is_empty() {
             return None;
         }
-        let bits = copy_engine_bits_for(Some(raw.as_os_str()), false);
+        let bits = copy_engine_bits_for(Some(raw.as_os_str()), false, None);
         tracing::info!(
             value = text,
             mips = bits & COPY_ENGINE_MIPS != 0,
@@ -86,18 +91,30 @@ fn copy_engine_bits() -> u8 {
         return bits;
     }
     let intel = crate::host::is_intel();
-    let bits = copy_engine_bits_for(None, intel);
+    let uma = if intel { crate::host::uma_known() } else { None };
+    let bits = copy_engine_bits_for(None, intel, uma);
     static LOGGED_DEFAULT: OnceLock<u8> = OnceLock::new();
     if intel {
-        let _ = LOGGED_DEFAULT.get_or_init(|| {
-            tracing::info!(
-                mips = bits & COPY_ENGINE_MIPS != 0,
-                back = bits & COPY_ENGINE_BACK != 0,
-                early = bits & COPY_ENGINE_EARLY != 0,
-                "perf: copy engine default (LARP_COPY_ENGINE=early on native Windows Intel; 0/off disables)"
-            );
-            bits
-        });
+        if let Some(is_uma) = uma {
+            let _ = LOGGED_DEFAULT.get_or_init(|| {
+                if is_uma {
+                    tracing::info!(
+                        mips = false,
+                        back = false,
+                        early = false,
+                        "perf: copy_engine=off (intel uma; LARP_COPY_ENGINE overrides)"
+                    );
+                } else {
+                    tracing::info!(
+                        mips = bits & COPY_ENGINE_MIPS != 0,
+                        back = bits & COPY_ENGINE_BACK != 0,
+                        early = bits & COPY_ENGINE_EARLY != 0,
+                        "perf: copy_engine=early (default on discrete Windows Intel; LARP_COPY_ENGINE=0/off disables)"
+                    );
+                }
+                bits
+            });
+        }
     }
     bits
 }
@@ -201,27 +218,44 @@ mod tests {
     }
 
     #[test]
-    fn copy_engine_defaults_early_on_native_intel_and_off_elsewhere() {
+    fn copy_engine_defaults_early_on_discrete_intel_and_off_elsewhere() {
         use super::{COPY_ENGINE_BACK, COPY_ENGINE_EARLY, COPY_ENGINE_MIPS, copy_engine_bits_for};
-        assert_eq!(copy_engine_bits_for(None, true), COPY_ENGINE_MIPS | COPY_ENGINE_EARLY);
-        assert_eq!(copy_engine_bits_for(Some(OsStr::new("")), true), COPY_ENGINE_MIPS | COPY_ENGINE_EARLY);
-        assert_eq!(copy_engine_bits_for(None, false), 0);
-        assert_eq!(copy_engine_bits_for(Some(OsStr::new("")), false), 0);
-        for off in ["0", "off", "OFF", " 0 "] {
-            assert_eq!(copy_engine_bits_for(Some(OsStr::new(off)), true), 0, "{off:?}");
-            assert_eq!(copy_engine_bits_for(Some(OsStr::new(off)), false), 0, "{off:?}");
-        }
-        assert_eq!(copy_engine_bits_for(Some(OsStr::new("mips")), false), COPY_ENGINE_MIPS);
-        assert_eq!(copy_engine_bits_for(Some(OsStr::new("1")), false), COPY_ENGINE_MIPS);
-        assert_eq!(copy_engine_bits_for(Some(OsStr::new("on")), false), COPY_ENGINE_MIPS);
-        assert_eq!(copy_engine_bits_for(Some(OsStr::new("back")), false), COPY_ENGINE_BACK);
+        // Discrete native Windows Intel (e.g. Arc B580 / A750 / A770): early on by default.
+        assert_eq!(copy_engine_bits_for(None, true, Some(false)), COPY_ENGINE_MIPS | COPY_ENGINE_EARLY);
         assert_eq!(
-            copy_engine_bits_for(Some(OsStr::new("all")), false),
-            COPY_ENGINE_MIPS | COPY_ENGINE_BACK
-        );
-        assert_eq!(
-            copy_engine_bits_for(Some(OsStr::new("early")), false),
+            copy_engine_bits_for(Some(OsStr::new("")), true, Some(false)),
             COPY_ENGINE_MIPS | COPY_ENGINE_EARLY
         );
+        // Intel UMA (e.g. Lunar Lake Arc 130V) and pre-init None: off by default.
+        assert_eq!(copy_engine_bits_for(None, true, Some(true)), 0);
+        assert_eq!(copy_engine_bits_for(Some(OsStr::new("")), true, Some(true)), 0);
+        assert_eq!(copy_engine_bits_for(None, true, None), 0);
+        assert_eq!(copy_engine_bits_for(Some(OsStr::new("")), true, None), 0);
+        // Non-Intel (NVIDIA / AMD / Wine): off by default regardless of UMA.
+        for uma in [None, Some(false), Some(true)] {
+            assert_eq!(copy_engine_bits_for(None, false, uma), 0);
+            assert_eq!(copy_engine_bits_for(Some(OsStr::new("")), false, uma), 0);
+        }
+        // Explicit overrides always win over vendor/UMA defaults.
+        for off in ["0", "off", "OFF", " 0 "] {
+            for uma in [None, Some(false), Some(true)] {
+                assert_eq!(copy_engine_bits_for(Some(OsStr::new(off)), true, uma), 0, "{off:?} {uma:?}");
+                assert_eq!(copy_engine_bits_for(Some(OsStr::new(off)), false, uma), 0, "{off:?} {uma:?}");
+            }
+        }
+        for (intel, uma) in [(true, Some(true)), (true, Some(false)), (true, None), (false, Some(false))] {
+            assert_eq!(copy_engine_bits_for(Some(OsStr::new("mips")), intel, uma), COPY_ENGINE_MIPS);
+            assert_eq!(copy_engine_bits_for(Some(OsStr::new("1")), intel, uma), COPY_ENGINE_MIPS);
+            assert_eq!(copy_engine_bits_for(Some(OsStr::new("on")), intel, uma), COPY_ENGINE_MIPS);
+            assert_eq!(copy_engine_bits_for(Some(OsStr::new("back")), intel, uma), COPY_ENGINE_BACK);
+            assert_eq!(
+                copy_engine_bits_for(Some(OsStr::new("all")), intel, uma),
+                COPY_ENGINE_MIPS | COPY_ENGINE_BACK
+            );
+            assert_eq!(
+                copy_engine_bits_for(Some(OsStr::new("early")), intel, uma),
+                COPY_ENGINE_MIPS | COPY_ENGINE_EARLY
+            );
+        }
     }
 }

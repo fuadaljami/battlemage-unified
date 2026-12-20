@@ -2965,32 +2965,52 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     initialized(&HOST)
 }
 
+/// Tri-state cached UMA status: `0 = Unknown`, `1 = Discrete (UMA=FALSE)`, `2 = UMA (UMA=TRUE)`.
+static UMA_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Queries `D3D12_FEATURE_ARCHITECTURE1::UMA` on `device` and caches the
+/// tri-state result in [`UMA_STATE`]. Returns `None` if the query fails so
+/// callers never latch an unconfirmed default.
+fn resolve_uma(device: &ID3D12Device) -> Option<bool> {
+    match UMA_STATE.load(Ordering::Acquire) {
+        1 => return Some(false),
+        2 => return Some(true),
+        _ => {}
+    }
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // SAFETY: plain feature query on live D3D12 device.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE1,
+            (&raw mut arch).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE1>() as u32,
+        )
+    }
+    .is_ok();
+    if !ok {
+        return None;
+    }
+    let uma = arch.UMA.as_bool();
+    UMA_STATE.store(if uma { 2 } else { 1 }, Ordering::Release);
+    Some(uma)
+}
+
+/// Tri-state UMA query that never initializes D3D12:
+/// - `None`: host device not yet initialized (or `ARCHITECTURE1` query failed)
+/// - `Some(false)`: confirmed discrete GPU (`UMA == FALSE`)
+/// - `Some(true)`: confirmed UMA / iGPU (`UMA == TRUE`)
+pub(crate) fn uma_known() -> Option<bool> {
+    match UMA_STATE.load(Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => host_if_initialized().and_then(|host| resolve_uma(&host.device)),
+    }
+}
+
 /// Whether the host adapter is a unified memory architecture (UMA / APU),
 /// queried without initializing the host if it is not yet created.
 pub(crate) fn is_uma_if_ready() -> bool {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_DATA_ARCHITECTURE1,
-    };
-    static UMA: OnceLock<bool> = OnceLock::new();
-    if let Some(&uma) = UMA.get() {
-        return uma;
-    }
-    let Some(host) = host_if_initialized() else {
-        return false;
-    };
-    *UMA.get_or_init(|| {
-        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
-        // SAFETY: plain feature query on live D3D12 device.
-        let ok = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_ARCHITECTURE1,
-                (&raw mut arch).cast(),
-                std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE1>() as u32,
-            )
-        }
-        .is_ok();
-        ok && arch.UMA.as_bool()
-    })
+    uma_known().unwrap_or(false)
 }
 
 pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
@@ -4143,6 +4163,8 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let early_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        // Resolve UMA before querying copy-engine defaults or building optional queues.
+        let _ = resolve_uma(&device);
         let back_queue = crate::perf_flags::copy_engine_back()
             .then(|| crate::copyengine::queue_made(&device))
             .flatten();
@@ -11711,6 +11733,8 @@ impl Host {
                                 && !seen[i].hosted.ready()
                                 && seen[i].hosted.initial_common()
                                 && seen[i].state == D3D12_RESOURCE_STATE_COMMON
+                                && seen[i].hosted.desc().SampleDesc.Count == 1
+                                && !crate::copyback::is_depth_format(seen[i].hosted.desc().Format.0)
                                 && !copied.contains(&key)
                                 && !engine_textures.contains(&key)
                                 && crate::copyback::copy_queue_flags(seen[i].hosted.flags())
@@ -11933,6 +11957,7 @@ impl Host {
                         && !into.ready()
                         && into.initial_common()
                         && into.desc().SampleDesc.Count == 1
+                        && !crate::copyback::is_depth_format(into.desc().Format.0)
                         && crate::copyback::copy_queue_flags(into.flags())
                         && into
                             .texture(crate::texevents::Maker::Drain)
