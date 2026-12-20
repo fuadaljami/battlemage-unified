@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -297,6 +297,12 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Cached file length in bytes (initialized from `FileId.size` when present,
+    /// else one `metadata().len()` at open; `0` if unavailable). Valid reads
+    /// (`end <= len`) take zero Win32 metadata syscalls; `end > len` triggers a
+    /// cold 1-shot `metadata().len()` refresh to preserve `#5914` bounds checks
+    /// while handling growing files.
+    len: AtomicU64,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
@@ -310,11 +316,47 @@ struct File {
     id: Option<store::FileId>,
 }
 
+fn initial_file_len(file: &std::fs::File, id: Option<&store::FileId>) -> u64 {
+    id.map(store::FileId::size)
+        .or_else(|| file.metadata().ok().map(|m| m.len()))
+        .unwrap_or(0)
+}
+
 impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        let len = initial_file_len(&file, id.as_ref());
+        File {
+            file,
+            len: AtomicU64::new(len),
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(seeks != Some(false)),
+            id,
+        }
+    }
+
+    fn check_range_with(
+        &self,
+        offset: u64,
+        source_size: u32,
+        refresh_len: impl FnOnce(&std::fs::File) -> std::io::Result<u64>,
+    ) -> Result<(), HRESULT> {
+        if source_size == 0 {
+            return Ok(());
+        }
+        let Some(end) = offset.checked_add(u64::from(source_size)) else {
+            return Err(END_OF_FILE);
+        };
+        if end <= self.len.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let fresh = refresh_len(&self.file).map_err(|error| from_win32(&error))?;
+        self.len.store(fresh, Ordering::Relaxed);
+        if end > fresh {
+            return Err(END_OF_FILE);
+        }
+        Ok(())
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -1586,15 +1628,7 @@ fn check_file_range(request: &Request) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
-    if request
-        .offset
-        .checked_add(u64::from(request.source_size))
-        .is_none_or(|end| end > file_len)
-    {
-        return Err(END_OF_FILE);
-    }
-    Ok(())
+    state.check_range_with(request.offset, request.source_size, |f| f.metadata().map(|m| m.len()))
 }
 
 /// Reads `request.source`'s file for `source_size` bytes at `offset`.
@@ -1813,6 +1847,7 @@ mod queue_tests {
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
             file: std::fs::File::open(&path).unwrap(),
+            len: AtomicU64::new(bytes.len() as u64),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
@@ -1893,6 +1928,7 @@ mod queue_tests {
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
+            len: AtomicU64::new(bytes.len() as u64),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
@@ -2752,12 +2788,7 @@ mod queue_tests {
     fn a_past_eof_file_read_fails_without_allocating_source_size() {
         let path = std::env::temp_dir().join(format!("larp-dstorage-eof-{}.bin", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
-        let state = File {
-            file: std::fs::File::open(&path).unwrap(),
-            readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(true),
-            id: None,
-        };
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
         let request = Request {
             options: 0,
@@ -2841,12 +2872,7 @@ mod queue_tests {
 
         let path = std::env::temp_dir().join(format!("larp-dstorage-mip-{}.bin", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
-        let state = File {
-            file: std::fs::File::open(&path).unwrap(),
-            readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(true),
-            id: None,
-        };
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
         for (offset, size, poison, expected, want) in [
             (2, 3, false, Ok(()), *b"llo\0\0\0\0\0"),
@@ -2881,6 +2907,85 @@ mod queue_tests {
             mips::landed(into, expected.is_ok());
         }
         release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn cached_file_len_avoids_metadata_syscalls_on_valid_reads_and_refreshes_on_growth() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-cached-len-{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let raw_file = std::fs::File::open(&path).unwrap();
+        let id = store::FileId::of("test.bin", &raw_file);
+        assert_eq!(id.as_ref().map(store::FileId::size), Some(5));
+        let state = File::new(raw_file, Some(true), id);
+        assert_eq!(state.len.load(Ordering::Relaxed), 5);
+
+        // In-range reads must never invoke the metadata refresh closure.
+        let mut refreshes = 0u32;
+        assert_eq!(
+            state.check_range_with(0, 5, |_| {
+                refreshes += 1;
+                Ok(5)
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            state.check_range_with(2, 3, |_| {
+                refreshes += 1;
+                Ok(5)
+            }),
+            Ok(())
+        );
+        // Zero-length and overflowing ranges also take zero metadata calls.
+        assert_eq!(
+            state.check_range_with(u64::MAX, 0, |_| {
+                refreshes += 1;
+                Ok(5)
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            state.check_range_with(u64::MAX, 4, |_| {
+                refreshes += 1;
+                Ok(5)
+            }),
+            Err(END_OF_FILE)
+        );
+        assert_eq!(refreshes, 0, "valid, empty, and overflowing reads must avoid metadata()");
+
+        // Past-EOF triggers a single cold refresh and returns END_OF_FILE.
+        assert_eq!(
+            state.check_range_with(4, 4, |f| {
+                refreshes += 1;
+                f.metadata().map(|m| m.len())
+            }),
+            Err(END_OF_FILE)
+        );
+        assert_eq!(refreshes, 1);
+
+        // Growing the backing file succeeds via cold refresh and updates cached len.
+        std::fs::write(&path, b"hello world!").unwrap();
+        assert_eq!(
+            state.check_range_with(6, 6, |f| {
+                refreshes += 1;
+                f.metadata().map(|m| m.len())
+            }),
+            Ok(())
+        );
+        assert_eq!(refreshes, 2);
+        assert_eq!(state.len.load(Ordering::Relaxed), 12);
+
+        // Subsequent reads within the refreshed 12-byte length again take zero metadata calls.
+        assert_eq!(
+            state.check_range_with(0, 12, |_| {
+                refreshes += 1;
+                Ok(12)
+            }),
+            Ok(())
+        );
+        assert_eq!(refreshes, 2);
+
+        drop(state);
         std::fs::remove_file(&path).unwrap();
     }
 }

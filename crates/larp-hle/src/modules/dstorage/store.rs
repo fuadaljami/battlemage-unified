@@ -585,6 +585,10 @@ impl FileId {
             time: meta.last_write_time(),
         })
     }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {

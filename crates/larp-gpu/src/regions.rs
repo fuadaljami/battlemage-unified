@@ -2580,4 +2580,66 @@ mod tests {
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
     }
+
+    #[test]
+    fn skip_taken_clips_partial_overlaps_excludes_pools_and_preserves_existing_skips() {
+        // High isolated address space distinct from all other tests in this module.
+        const BASE: usize = 0x5E_0000_0000;
+        let t1 = BASE + 0x1000; // [BASE+0x1000, BASE+0x3000)
+        let p1 = BASE + 0x4000; // [BASE+0x4000, BASE+0x6000) alias pool (not Taken)
+        let t2 = BASE + 0x7000; // [BASE+0x7000, BASE+0x9000)
+
+        assert!(take(t1, 0x2000));
+        {
+            let mut owned = OWNED.write();
+            owned.map.insert(p1, (p1 + 0x2000, Owner::Pool));
+            owned.recompute_bounds();
+            OWNED.fast.publish(&owned);
+        }
+        assert!(take(t2, 0x2000));
+
+        // 1. Disjoint ranges and exact touching boundaries emit nothing and keep prior entries.
+        let mut skip = vec![(BASE, BASE + 0x100)];
+        skip_taken(BASE, t1, &mut skip);
+        skip_taken(t1 + 0x2000, t2, &mut skip); // covers Pool p1 only
+        skip_taken(t2 + 0x2000, t2 + 0x4000, &mut skip);
+        assert_eq!(skip, vec![(BASE, BASE + 0x100)]);
+
+        // 2. Left partial overlap: taken begins before `from`, ends inside `(from, to)`.
+        let mut skip = Vec::new();
+        skip_taken(t1 + 0x800, t1 + 0x2800, &mut skip);
+        assert_eq!(skip, vec![(t1 + 0x800, t1 + 0x2000)]);
+
+        // 3. Right partial overlap: taken begins inside `(from, to)`, ends past `to`.
+        let mut skip = Vec::new();
+        skip_taken(t2 - 0x800, t2 + 0x800, &mut skip);
+        assert_eq!(skip, vec![(t2, t2 + 0x800)]);
+
+        // 4. Range completely inside a taken buffer clips to `[from, to)`.
+        let mut skip = Vec::new();
+        skip_taken(t1 + 0x400, t1 + 0x1000, &mut skip);
+        assert_eq!(skip, vec![(t1 + 0x400, t1 + 0x1000)]);
+
+        // 5. Span crossing partial t1, full Pool p1, and partial t2 emits only clipped Taken ranges
+        // (`meeting()` walks `BTreeMap::range(..to).rev()`, so callers like `shadow::outside()` sort).
+        let mut skip = vec![(BASE + 0x50, BASE + 0x80)];
+        skip_taken(t1 + 0x1000, t2 + 0x1000, &mut skip);
+        assert_eq!(
+            skip,
+            vec![
+                (BASE + 0x50, BASE + 0x80),
+                (t2, t2 + 0x1000),
+                (t1 + 0x1000, t1 + 0x2000),
+            ]
+        );
+
+        assert!(untake(t1));
+        {
+            let mut owned = OWNED.write();
+            owned.map.remove(&p1);
+            owned.recompute_bounds();
+            OWNED.fast.publish(&owned);
+        }
+        assert!(untake(t2));
+    }
 }
