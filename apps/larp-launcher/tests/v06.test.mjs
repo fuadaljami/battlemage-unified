@@ -368,10 +368,10 @@ test("v0.6.1-test presets, crash diagnosis, startup alert, PID cleanup, console 
   const readSrc = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
   const readLauncher = (rel) => fs.readFileSync(path.join(repoRoot, "apps/larp-launcher", rel), "utf8");
 
-  // Version bumped to 0.6.1-test in all 3 manifests
-  assert.equal(JSON.parse(readLauncher("package.json")).version, "0.6.1-test");
-  assert.equal(JSON.parse(readLauncher("src-tauri/tauri.conf.json")).version, "0.6.1-test");
-  assert.ok(fs.readFileSync(path.join(tauriRoot, "Cargo.toml"), "utf8").includes('version = "0.6.1-test"'));
+  // Version bumped to 0.7.0-test1 in all 3 manifests
+  assert.equal(JSON.parse(readLauncher("package.json")).version, "0.7.0-test1");
+  assert.equal(JSON.parse(readLauncher("src-tauri/tauri.conf.json")).version, "0.7.0-test1");
+  assert.ok(fs.readFileSync(path.join(tauriRoot, "Cargo.toml"), "utf8").includes('version = "0.7.0-test1"'));
 
   // PlayPage: Crash Diagnosis card, Startup System Check alert strip, Console switcher, PID cleanup, concise Saves subtitle
   const play = readSrc("pages/PlayPage.tsx");
