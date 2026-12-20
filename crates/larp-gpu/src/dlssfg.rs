@@ -261,9 +261,41 @@ pub(crate) fn xess_wanted_for(asked_generator: u32, xefg_installed: bool) -> boo
     xefg_installed && matches!(asked_generator, 0 | 5)
 }
 
+/// Whether `LARP_XEFG_STANDBY=1` opts into wrapping the swap chain at creation
+/// time even while `frame_generation = off`. Default `false`.
+fn xefg_standby() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_XEFG_STANDBY")
+            .and_then(|v| v.to_str().map(str::trim).map(|s| {
+                s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+            }))
+            .unwrap_or(false)
+    })
+}
+
+/// Pure gate: whether Intel XeSS-FG should take the swap chain at creation time
+/// given `asked_generator` (`0` = auto, `5` = explicit `xess`), `asked_count`
+/// (`0` = off), `xefg_installed`, and `standby` (`LARP_XEFG_STANDBY=1`).
+/// Skips passthrough swap-chain wrapping when `frame_generation = off` unless
+/// `standby` is explicitly enabled.
+pub(crate) fn xess_wanted_at_create_for(
+    asked_generator: u32,
+    asked_count: u32,
+    xefg_installed: bool,
+    standby: bool,
+) -> bool {
+    (asked_count > 0 || standby) && xess_wanted_for(asked_generator, xefg_installed)
+}
+
 /// Whether Intel XeSS-FG should own the swap chain when created.
 pub(crate) fn xess_wanted_at_create() -> bool {
-    xess_wanted_for(ASKED_GENERATOR.load(Relaxed), crate::xefg::installed())
+    xess_wanted_at_create_for(
+        ASKED_GENERATOR.load(Relaxed),
+        ASKED.load(Relaxed),
+        crate::xefg::installed(),
+        xefg_standby(),
+    )
 }
 
 /// Whether Intel XeSS-FG is the active generator choice right now (native Windows Intel
@@ -415,7 +447,7 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
-    if crate::xefg::presents() {
+    if crate::xefg::presents() || (xess_chosen() && asked() > 0) {
         return (generator, 0);
     }
     match offered_by(generator) {
@@ -4205,7 +4237,10 @@ fn finish_proxy_show<S>(
 
 #[cfg(test)]
 mod proxy_and_xess_selection_tests {
-    use super::{ProxyShow, ProxyShowOps, drive_proxy_show, finish_proxy_show, xess_wanted_for};
+    use super::{
+        ProxyShow, ProxyShowOps, drive_proxy_show, finish_proxy_show,
+        xess_wanted_at_create_for, xess_wanted_for,
+    };
 
     #[test]
     fn xess_wanted_for_honors_auto_xess_and_explicit_bypass() {
@@ -4220,6 +4255,31 @@ mod proxy_and_xess_selection_tests {
         for asked in 0..=5 {
             assert!(!xess_wanted_for(asked, false), "asked={asked}");
         }
+    }
+
+    #[test]
+    fn xess_wanted_at_create_skips_passthrough_unless_standby_enabled() {
+        // frame_generation = off (asked_count == 0), standby = false -> skip wrap even for auto/xess.
+        for generator in 0..=5 {
+            assert!(!xess_wanted_at_create_for(generator, 0, true, false), "gen={generator}");
+            assert!(!xess_wanted_at_create_for(generator, 0, false, false), "gen={generator}");
+        }
+        // asked_count > 0 -> wrap only for auto (0) and explicit xess (5) when installed.
+        for count in [1, 2, 3] {
+            assert!(xess_wanted_at_create_for(0, count, true, false));
+            assert!(xess_wanted_at_create_for(5, count, true, false));
+            assert!(!xess_wanted_at_create_for(1, count, true, false));
+            assert!(!xess_wanted_at_create_for(2, count, true, false));
+            assert!(!xess_wanted_at_create_for(3, count, true, false));
+            assert!(!xess_wanted_at_create_for(4, count, true, false));
+            assert!(!xess_wanted_at_create_for(0, count, false, false));
+            assert!(!xess_wanted_at_create_for(5, count, false, false));
+        }
+        // LARP_XEFG_STANDBY=1 opts back into wrapping at create time when off.
+        assert!(xess_wanted_at_create_for(0, 0, true, true));
+        assert!(xess_wanted_at_create_for(5, 0, true, true));
+        assert!(!xess_wanted_at_create_for(2, 0, true, true));
+        assert!(!xess_wanted_at_create_for(0, 0, false, true));
     }
 
     struct FakeOps {

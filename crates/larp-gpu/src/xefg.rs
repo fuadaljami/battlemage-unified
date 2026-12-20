@@ -263,7 +263,8 @@ pub fn installed() -> bool {
 }
 
 /// Whether XeSS-FG should take ownership of the swap chain at creation time:
-/// native Windows Intel, both DLLs present, and `frame_generator` is `auto` or `xess`.
+/// native Windows Intel, both DLLs present, `frame_generator` is `auto` or `xess`,
+/// and either `frame_generation` is enabled (`asked_count > 0`) or `LARP_XEFG_STANDBY=1`.
 pub(crate) fn wanted_at_create() -> bool {
     supported() && crate::dlssfg::xess_wanted_at_create()
 }
