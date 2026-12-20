@@ -821,18 +821,26 @@ impl GameRunner {
 }
 
 /// Computes a RAM-safe default `--jobs` worker count for `larp.exe warm`
-/// following `docs/environment-variables.md:134`, clamped to `1..=logical_cores.max(1)`.
+/// matching `crates/larp-gpu/src/pipeline/warm.rs`, reserving one logical
+/// core on CPUs with at least 4 threads.
 pub fn recommended_warm_jobs(total_ram_mb: u64, logical_cores: u32) -> u32 {
-    let ram_cap = if total_ram_mb <= 18_432 {
+    let ram_cap = if total_ram_mb <= 12_288 {
+        2
+    } else if total_ram_mb <= 18_432 {
         4
     } else if total_ram_mb <= 26_624 {
         6
-    } else if total_ram_mb <= 34_816 {
-        12
+    } else if total_ram_mb <= 36_864 {
+        8
     } else {
-        16
+        12
     };
-    ram_cap.clamp(1, logical_cores.max(1))
+    let core_cap = if logical_cores >= 4 {
+        logical_cores - 1
+    } else {
+        logical_cores.max(1)
+    };
+    ram_cap.clamp(1, core_cap)
 }
 
 /// Builds the `larp.exe warm` argument list.
@@ -1948,22 +1956,26 @@ mod tests {
 
     #[test]
     fn recommended_warm_jobs_scales_with_ram_and_clamps_to_cores() {
+        // <= 12_288 MiB (and unknown RAM 0 failing closed) -> 2
+        assert_eq!(recommended_warm_jobs(0, 16), 2);
+        assert_eq!(recommended_warm_jobs(8_192, 16), 2);
+        assert_eq!(recommended_warm_jobs(12_288, 16), 2);
         // 16 GB (<= 18_432 MiB) -> 4
         assert_eq!(recommended_warm_jobs(16_384, 16), 4);
         assert_eq!(recommended_warm_jobs(18_432, 16), 4);
-        // Unknown RAM (0) fails closed -> 4
-        assert_eq!(recommended_warm_jobs(0, 16), 4);
         // 24 GB (<= 26_624 MiB) -> 6
         assert_eq!(recommended_warm_jobs(24_576, 16), 6);
         assert_eq!(recommended_warm_jobs(26_624, 16), 6);
-        // 32 GB (<= 34_816 MiB) -> 12
-        assert_eq!(recommended_warm_jobs(32_768, 16), 12);
-        assert_eq!(recommended_warm_jobs(34_816, 16), 12);
-        // 64 GB (> 34_816 MiB) -> 16
-        assert_eq!(recommended_warm_jobs(65_536, 32), 16);
-        // Clamping to logical cores (including 0 -> 1)
-        assert_eq!(recommended_warm_jobs(65_536, 8), 8);
-        assert_eq!(recommended_warm_jobs(32_768, 4), 4);
+        // 32 GB (<= 36_864 MiB) -> 8
+        assert_eq!(recommended_warm_jobs(32_768, 16), 8);
+        assert_eq!(recommended_warm_jobs(36_864, 16), 8);
+        // > 36_864 MiB -> 12
+        assert_eq!(recommended_warm_jobs(36_865, 32), 12);
+        assert_eq!(recommended_warm_jobs(65_536, 32), 12);
+        // Core reserve (cores - 1 when >= 4) and clamping (0 -> 1)
+        assert_eq!(recommended_warm_jobs(65_536, 8), 7);
+        assert_eq!(recommended_warm_jobs(32_768, 4), 3);
+        assert_eq!(recommended_warm_jobs(16_384, 3), 3);
         assert_eq!(recommended_warm_jobs(16_384, 2), 2);
         assert_eq!(recommended_warm_jobs(65_536, 0), 1);
     }

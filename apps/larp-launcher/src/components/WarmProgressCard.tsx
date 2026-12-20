@@ -1,5 +1,6 @@
 import { CheckCircle2, Flame, Info, Loader2, Square, X, XCircle } from "lucide-react";
 import { useLauncher } from "../context";
+import { computeWarmPercent } from "../lib/warm";
 
 const ANSI_CSI_RE = new RegExp("\\u001b\\[[0-9;?]*[ -/]*[@-~]", "g");
 
@@ -40,12 +41,7 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
     }
   })();
 
-  const pct =
-    wp.total > 0
-      ? Math.min(100, Math.max(0, Math.round((wp.done / wp.total) * 100)))
-      : wp.stage === "done" && !isNoCatalog
-        ? 100
-        : 0;
+  const pct = computeWarmPercent(wp.stage, wp.done, wp.total, isNoCatalog);
 
   const accentBorder =
     wp.stage === "error"

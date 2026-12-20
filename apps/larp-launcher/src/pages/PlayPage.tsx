@@ -22,6 +22,7 @@ import { useLauncher } from "../context";
 import { ipc, type ConfiguredPaths, type PathValidationKind, type PresetId } from "../ipc-contract";
 import { errText, fmtBytes, fmtEpoch } from "../lib/format";
 import { formatGb } from "../lib/vram";
+import { isShadersReady } from "../lib/warm";
 import { isLowRamForMaxWarm, resolveWarmJobs, type WarmSpeedId } from "../components/WarmSpeedSelect";
 
 interface PathField {
@@ -325,7 +326,7 @@ export default function PlayPage() {
   const cacheBytes = ctx.cacheInfo?.totalBytes ?? 0;
   const cacheFiles =
     (ctx.cacheInfo?.cache?.fileCount ?? 0) + (ctx.cacheInfo?.pipelineCache?.fileCount ?? 0);
-  const shadersReady = Boolean(ctx.cacheInfo?.cache?.exists && cacheBytes > 0);
+  const shadersReady = isShadersReady(ctx.warming, ctx.cacheInfo?.cache?.exists, cacheBytes);
   const hasWarmHistory = Boolean(
     ctx.warmProgress && ctx.warmProgress.stage === "done",
   );
