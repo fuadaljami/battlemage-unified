@@ -1335,7 +1335,7 @@ mod gpu {
             assert!(has(&base, op));
             assert!(!has(&flat, op));
         }
-        for forms in [lower::xe2_forms(false, false, 16), lower::xe2_forms(true, true, 16)] {
+        for forms in [lower::xe2_forms(false, false, false, 16), lower::xe2_forms(true, true, false, 16)] {
             assert!(base == build(forms, t, 0, &[], false));
         }
         let unsafe_vote = build(on, t, 0, &[], true);
@@ -5548,7 +5548,7 @@ mod gpu {
         assert!(has(&ext_8x4.dxil, b"dx.op.flattenedThreadIdInGroup"));
         assert!(!has(&ext_8x4.dxil, b"dx.op.waveGetLaneIndex"));
         // Non-Intel & Wine produce byte-identical DXIL to baseline.
-        for forms in [lower::xe2_forms(false, false, 16), lower::xe2_forms(true, true, 16)] {
+        for forms in [lower::xe2_forms(false, false, false, 16), lower::xe2_forms(true, true, false, 16)] {
             assert_eq!(base_8x4.dxil, build_32lane_cs([8, 4, 1], &flat_body, false, forms).dxil);
         }
 

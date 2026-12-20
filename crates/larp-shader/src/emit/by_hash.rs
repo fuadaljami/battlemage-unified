@@ -58,29 +58,12 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// CS_TV_Tiled (`5dc3b25986622949`) and TV_Tiled_LocalLights (`6f225b641c5b0708`):
-/// keep all active lanes in EXEC for froxel-column writes instead of narrowing to
-/// one lane (`s_and_saveexec_b64` -> `s_mov_b64 exec`), preventing empty-wave loop
-/// walks and WaveWide widening on Intel Arc Alchemist (Xe-HPG) / no-FP64 hosts.
-/// Gated off on Battlemage (Xe2), NVIDIA, AMD, and Wine so their output stays
-/// byte-identical.
-const WATER_LIGHT_WRITERS: &[Code] = &[
-    Code { len: 14528, fnv: 0xdd96_a4a9_16a1_62b7, from: 0x2da4, to: 0x2da8, every_host: false, words: &[0xBE86_047E] },
-    Code { len: 14528, fnv: 0xdd96_a4a9_16a1_62b7, from: 0x31c0, to: 0x31c4, every_host: false, words: &[0xBE98_047E] },
-    Code { len: 14528, fnv: 0xdd96_a4a9_16a1_62b7, from: 0x3644, to: 0x3648, every_host: false, words: &[0xBE98_047E] },
-    Code { len: 22592, fnv: 0x8ea4_3934_218a_8a8f, from: 0x4d20, to: 0x4d24, every_host: false, words: &[0xBE86_047E] },
-    Code { len: 22592, fnv: 0x8ea4_3934_218a_8a8f, from: 0x5128, to: 0x512c, every_host: false, words: &[0xBE98_047E] },
-    Code { len: 22592, fnv: 0x8ea4_3934_218a_8a8f, from: 0x55a8, to: 0x55ac, every_host: false, words: &[0xBE98_047E] },
-];
-
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
-    let alchemist = super::host_intel_xe_hpg() || !super::host_doubles();
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
-        .chain(WATER_LIGHT_WRITERS.iter().filter(move |_| alchemist))
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 

@@ -354,7 +354,7 @@ mod tests {
             (false, false, false),
             (true, true, true),
         ] {
-            assert_eq!(translate(&words, xe2_forms(intel, wine, 16), wave32), old);
+            assert_eq!(translate(&words, xe2_forms(intel, wine, false, 16), wave32), old);
         }
         #[cfg(windows)]
         {

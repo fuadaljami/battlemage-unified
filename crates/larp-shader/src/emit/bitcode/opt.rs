@@ -1108,7 +1108,7 @@ impl Module {
         let mut kinds = vec![0u8; self.insts.len()];
         for inst in &self.insts {
             let Op::Call(f, args) = &inst.op else { continue };
-            if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
+            if !self.funcs.get(*f as usize).is_some_and(|f| f.name.starts_with("dx.op.createHandleFromHeap")) {
                 continue;
             }
             // (opcode, index, samplerHeap, nonUniformIndex)
@@ -2567,7 +2567,7 @@ impl Module {
             return None;
         };
         let (&op, rest) = args.split_first()?;
-        (self.funcs[*f as usize].name == name && self.int_k(op) == Some((32, opcode))).then_some(rest)
+        (self.funcs.get(*f as usize)?.name == name && self.int_k(op) == Some((32, opcode))).then_some(rest)
     }
 
     fn aggregate_is(&self, v: V, expected: &[u32]) -> bool {
@@ -2762,7 +2762,7 @@ impl Module {
                 let Op::Call(f, args) = &self.insts[id as usize].op else {
                     continue;
                 };
-                if !is_raw_load_fn[*f as usize] || args.len() != 6 {
+                if is_raw_load_fn.get(*f as usize) != Some(&true) || args.len() != 6 {
                     continue;
                 }
                 if self.int_k(args[0]) != Some((32, 139))

@@ -2821,7 +2821,7 @@ pub const INTEL_WAVE16_EXTENDED: u32 = 524288;
 /// coordinates/offsets are formally proven wave-uniform on native Windows Intel compute shaders.
 pub const INTEL_ATOMIC_ADD_REDUCE: u32 = 1048576;
 
-pub(super) fn xe2_forms(intel: bool, wine: bool, min_wave: u32) -> u32 {
+pub(super) fn xe2_forms(intel: bool, wine: bool, xe_hpg: bool, min_wave: u32) -> u32 {
     if !cfg!(windows) || !intel || wine {
         return 0;
     }
@@ -2832,7 +2832,7 @@ pub(super) fn xe2_forms(intel: bool, wine: bool, min_wave: u32) -> u32 {
         | INTEL_ATOMIC_ADD_REDUCE;
     // Zero means the capability probe did not succeed.
     // `INTEL_WAVE16_EXTENDED` stays off by default after Virage regression testing.
-    if (1..=16).contains(&min_wave) {
+    if !xe_hpg && (1..=16).contains(&min_wave) {
         forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
     }
     forms
@@ -2992,7 +2992,7 @@ pub fn intel_forms() -> u32 {
     if bounded_bias_for(intel, wine, host_uses_wave32()) {
         forms |= INTEL_BOUNDED_BIAS;
     }
-    normalize_intel_forms(forms | xe2_forms(intel, wine, host_min_wave()))
+    normalize_intel_forms(forms | xe2_forms(intel, wine, host_intel_xe_hpg(), host_min_wave()))
 }
 
 /// [`INTEL_RAW_LOAD_FUSE`]: enable [`super::bitcode::opt::RAW_FUSE`] to fuse consecutive
@@ -19858,17 +19858,18 @@ mod intel_form_tests {
             | INTEL_LEGACY_MUL_CONST
             | INTEL_MESH_ALLOC_COUNTS
             | INTEL_ATOMIC_ADD_REDUCE;
-        assert_eq!(xe2_forms(false, false, 16), 0);
-        assert_eq!(xe2_forms(true, true, 16), 0);
+        assert_eq!(xe2_forms(true, false, true, 8), if cfg!(windows) { base } else { 0 });
+        assert_eq!(xe2_forms(false, false, false, 16), 0);
+        assert_eq!(xe2_forms(true, true, false, 16), 0);
         for min in [0, 32, 64] {
-            assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base } else { 0 });
+            assert_eq!(xe2_forms(true, false, false, min), if cfg!(windows) { base } else { 0 });
         }
         for min in [8, 16] {
             let wave16 = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
-            assert_eq!(xe2_forms(true, false, min), if cfg!(windows) { base | wave16 } else { 0 });
-            assert_eq!(xe2_forms(true, false, min) & INTEL_WAVE16_EXTENDED, 0);
+            assert_eq!(xe2_forms(true, false, false, min), if cfg!(windows) { base | wave16 } else { 0 });
+            assert_eq!(xe2_forms(true, false, false, min) & INTEL_WAVE16_EXTENDED, 0);
             assert_eq!(
-                xe2_forms(true, false, min) & INTEL_ATOMIC_ADD_REDUCE,
+                xe2_forms(true, false, false, min) & INTEL_ATOMIC_ADD_REDUCE,
                 if cfg!(windows) { INTEL_ATOMIC_ADD_REDUCE } else { 0 }
             );
         }
