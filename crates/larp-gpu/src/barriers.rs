@@ -1862,9 +1862,91 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     }
 }
 
-/// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+fn sanitize_compute_sync(sync: u32) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_PREDICATION,
+        D3D12_BARRIER_SYNC_RAYTRACING, D3D12_BARRIER_SYNC_SPLIT,
+    };
+    const COMPUTE_SYNC_MASK: u32 = ((SYNC_ALL as i32)
+        | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+        | D3D12_BARRIER_SYNC_PREDICATION.0
+        | D3D12_BARRIER_SYNC_RAYTRACING.0
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+        | D3D12_BARRIER_SYNC_SPLIT.0) as u32;
+    const SYNC_SPLIT: u32 = D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+    const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+    if sync == SYNC_NONE {
+        return SYNC_NONE;
+    }
+    let mut s = sync;
+    if s & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING) != 0 {
+        s |= SYNC_COMPUTE_SHADING;
+    }
+    let out = s & COMPUTE_SYNC_MASK;
+    if out & SYNC_ALL != 0 {
+        SYNC_ALL | (out & SYNC_SPLIT)
+    } else {
+        out
+    }
+}
+
+fn sanitize_compute_access(sync: u32, access: u32) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_CONSTANT_BUFFER, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_BARRIER_ACCESS_NO_ACCESS,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    };
+    const COMPUTE_ACCESS_MASK: u32 = (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+        | D3D12_BARRIER_ACCESS_NO_ACCESS.0) as u32;
+    if sync == SYNC_NONE {
+        return ACCESS_NO_ACCESS;
+    }
+    if access == ACCESS_COMMON {
+        return ACCESS_COMMON;
+    }
+    let out = access & COMPUTE_ACCESS_MASK;
+    if out == 0 { ACCESS_NO_ACCESS } else { out }
+}
+
+fn sanitize_compute_layout(layout: u32) -> Option<u32> {
+    match layout {
+        LAYOUT_UNDEFINED
+        | LAYOUT_COMMON
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        | 24..=29 => Some(layout),
+        18 => Some(LAYOUT_COMMON),
+        19 => Some(LAYOUT_GENERIC_READ),
+        20 => Some(LAYOUT_UNORDERED_ACCESS),
+        21 => Some(LAYOUT_SHADER_RESOURCE),
+        22 => Some(LAYOUT_COPY_SOURCE),
+        23 => Some(LAYOUT_COPY_DEST),
+        _ => None,
+    }
+}
+
+fn record_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1883,10 +1965,60 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
+    if count == 0 {
+        return;
+    }
     // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
     // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
     // call, and the textures they borrow are held by the caller.
     unsafe { list7.Barrier(&groups[..count]) };
+}
+
+/// One `Barrier` call of the global barriers `globals` and the texture
+/// barriers `textures` (not both empty), a group of each kind there is.
+fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let is_compute = crate::queues::real_compute_queue()
+        // SAFETY: plain query on a live command list.
+        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if !is_compute {
+        record_raw(list7, globals, textures);
+        return;
+    }
+    let mut cg = Vec::with_capacity(globals.len());
+    for &g in globals {
+        let s0 = sanitize_compute_sync(g.sync[0]);
+        let s1 = sanitize_compute_sync(g.sync[1]);
+        if s0 == SYNC_NONE && s1 == SYNC_NONE {
+            continue;
+        }
+        cg.push(Global {
+            sync: [s0, s1],
+            access: [sanitize_compute_access(s0, g.access[0]), sanitize_compute_access(s1, g.access[1])],
+        });
+    }
+    let mut ct = Vec::with_capacity(textures.len());
+    for &t in textures {
+        let (Some(l0), Some(l1)) = (sanitize_compute_layout(t.layout[0]), sanitize_compute_layout(t.layout[1])) else {
+            continue;
+        };
+        let s0 = sanitize_compute_sync(t.sync[0]);
+        let raw_s1 = sanitize_compute_sync(t.sync[1]);
+        let (s1, a1) = if t.sync[1] != SYNC_NONE && raw_s1 == SYNC_NONE {
+            (SYNC_ALL, ACCESS_COMMON)
+        } else {
+            (raw_s1, sanitize_compute_access(raw_s1, t.access[1]))
+        };
+        if s0 == SYNC_NONE && s1 == SYNC_NONE && l0 == l1 {
+            continue;
+        }
+        ct.push(Texture {
+            sync: [s0, s1],
+            access: [sanitize_compute_access(s0, t.access[0]), a1],
+            layout: [l0, l1],
+            ..t
+        });
+    }
+    record_raw(list7, &cg, &ct);
 }
 
 /// Mirrors HostList::twin_copy, record_twin_copy and the optional outbound

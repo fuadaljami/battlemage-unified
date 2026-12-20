@@ -4132,7 +4132,7 @@ fn create() -> windows::core::Result<Host> {
             })?,
         };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
+            Type: crate::queues::compute_queue_type(),
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -4659,6 +4659,8 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release_collecting`]) or
     /// dropped. The list's is `None` once given back: it holds nothing to run
     /// then.
+    /// Allocator kind (`crate::allocators::DIRECT` or `COMPUTE`) backing this list.
+    alloc_kind: usize,
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
@@ -4874,6 +4876,8 @@ struct Named {
     /// Whether any title barrier on this host copy has SyncBefore / SyncAfter
     /// NONE. Ordinary uses still name the copy with neither side set.
     none: [bool; 2],
+    /// Whether this list bracketed the texture (checked by `deferred_wait_split`).
+    bracket: bool,
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
@@ -4881,7 +4885,7 @@ struct Named {
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, none: [false; 2], write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, none: [false; 2], bracket: false, write: false }
     }
 }
 
@@ -10525,24 +10529,36 @@ impl Host {
     /// A new list, open for recording on one of this thread's allocators.
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(true)
+        self.counted_list(true, crate::allocators::DIRECT)
+    }
+
+    /// A new list of `alloc_kind` (`DIRECT` or `COMPUTE`), open for recording.
+    #[track_caller]
+    pub(crate) fn new_list_of(&self, alloc_kind: usize) -> windows::core::Result<HostList> {
+        self.counted_list(true, alloc_kind)
     }
 
     /// A new list, closed and on no allocator, as one given back is
     /// ([`HostList::release`]): [`HostList::reset`] opens it.
     #[track_caller]
     pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false)
+        self.counted_list(false, crate::allocators::DIRECT)
+    }
+
+    /// A new closed list of `alloc_kind` (`DIRECT` or `COMPUTE`).
+    #[track_caller]
+    pub(crate) fn new_closed_list_of(&self, alloc_kind: usize) -> windows::core::Result<HostList> {
+        self.counted_list(false, alloc_kind)
     }
 
     #[track_caller]
-    fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn counted_list(&self, open: bool, alloc_kind: usize) -> windows::core::Result<HostList> {
         crate::made::at("host list", 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list(open);
+        let list = self.make_list(open, alloc_kind);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -10616,28 +10632,33 @@ impl Host {
     /// [`Host::closed_list`] for a host list's prelude, counted as a prelude
     /// ([`LISTS`]).
     #[track_caller]
-    fn prelude_list(&self) -> Option<ID3D12GraphicsCommandList> {
+    fn prelude_list_of(&self, alloc_kind: usize) -> Option<ID3D12GraphicsCommandList> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        self.closed_list(crate::allocators::DIRECT)
+        self.closed_list(alloc_kind)
     }
 
     /// [`Host::closed_list7`] for a host list's list behind, counted as a
     /// prelude ([`LISTS`]).
     #[track_caller]
     fn behind_list(&self) -> Option<ID3D12GraphicsCommandList7> {
+        self.behind_list_of(crate::allocators::DIRECT)
+    }
+
+    #[track_caller]
+    fn behind_list_of(&self, alloc_kind: usize) -> Option<ID3D12GraphicsCommandList7> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        self.closed_list7(crate::allocators::DIRECT)
+        self.closed_list7(alloc_kind)
     }
 
     /// A host list, open on one of this thread's allocators or closed on
     /// none.
-    fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn make_list(&self, open: bool, alloc_kind: usize) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
         let (lease, list) = if open {
-            let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
+            let (lease, list) = crate::allocators::create(alloc_kind, &self.device)?;
             (Some(lease), list)
         } else {
-            (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
+            (None, crate::allocators::closed_list(alloc_kind, &self.device)?)
         };
         {
             let prelude = OnceLock::new();
@@ -10674,6 +10695,7 @@ impl Host {
                 behind: OnceLock::new(),
                 behind_after: OnceLock::new(),
                 behind_after_lease: Mutex::new(None),
+                alloc_kind,
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
@@ -10748,6 +10770,20 @@ impl Host {
     /// submission has finished, or a new one. [`keep_small`] keeps it once
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
+        self.small_list_of(crate::allocators::DIRECT)
+    }
+
+    fn small_list_of(&self, alloc_kind: usize) -> Option<Small> {
+        if alloc_kind != crate::allocators::DIRECT {
+            let list = self.closed_list7(alloc_kind)?;
+            return match crate::submitzones::host(|| crate::allocators::open(alloc_kind, &list)) {
+                Ok(lease) => Some((lease, list)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "submissions: a compute sync list did not open");
+                    None
+                }
+            };
+        }
         let finished = FINISHED.load(Ordering::Acquire);
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -10776,8 +10812,8 @@ impl Host {
     /// until submission `number` has finished, so that no list is sent
     /// again while it may be on the card. `None` where no list could be
     /// had, the wait not be recorded or the list not be closed.
-    fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
-        let (lease, list) = self.small_list()?;
+    fn sync_list(&self, number: u64, alloc_kind: usize) -> Option<ID3D12CommandList> {
+        let (lease, list) = self.small_list_of(alloc_kind)?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
         crate::barriers::sync_on(&list);
         crate::cardzones::layer_close(&list);
@@ -10785,7 +10821,11 @@ impl Host {
         // recorded, as a list kept is.
         let closed = unsafe { list.Close() }.is_ok();
         let out = if closed { list.cast().ok() } else { None };
-        keep_small(number, (lease, list), Vec::new());
+        if alloc_kind == crate::allocators::DIRECT {
+            keep_small(number, (lease, list), Vec::new());
+        } else {
+            retire((lease, list));
+        }
         out
     }
 
@@ -11124,6 +11164,7 @@ impl Host {
     /// signals `back_fence`; host queue waits for `back_fence`, executes
     /// `back.after` (acquiring back from `LAYOUT_COMMON`), and signals the
     /// flight's final fence.
+    #[allow(dead_code)]
     fn send_groups_back(
         &self,
         submitted: &mut [u64; 2],
@@ -11456,14 +11497,10 @@ impl Host {
             crate::texevents::linger(handle, hosted, number);
         }
         if !drained.uploads.is_empty() {
-            // (Its textures are the title's streamed ones, named by views
-            // in heaps: not tracked per flight.)
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
-            crate::cardzones::layer(&list, true, "layer: texture uploads");
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
             let mut seen = std::collections::BTreeSet::new();
@@ -11477,6 +11514,15 @@ impl Host {
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
+            // Skip wait-behind-compute when every uploaded texture is `!ready()`
+            // (brand-new streamed texture no flight can have referenced yet),
+            // while still setting `sends_made = true` so subsequent compute waits.
+            if Self::should_wait_behind_compute(textures.iter().any(|(h, _)| h.ready())) {
+                self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            } else {
+                self.sends_made.store(true, Ordering::Relaxed);
+            }
+            crate::cardzones::layer(&list, true, "layer: texture uploads");
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
@@ -11597,7 +11643,15 @@ impl Host {
                 seen[i].state = state;
             }
         }
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        let needs_wait = ops.iter().any(|op| match op {
+            Op::Upload { into, .. } => into.ready(),
+            Op::Copy { .. } | Op::Shows { .. } => true,
+        });
+        if Self::should_wait_behind_compute(needs_wait) {
+            self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        } else {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -13784,16 +13838,52 @@ impl Host {
         ends: &[usize],
         scopes: &scopes::Scopes,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
-        scopes::fence_groups(lists, ends, |group, base, last| {
+        let mut wait_at = None;
+        self.send_groups_with_wait(submitted, queue, lists, ends, scopes, &mut wait_at, || {})
+    }
+
+    fn send_groups_with_wait(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        ends: &[usize],
+        scopes: &scopes::Scopes,
+        wait_at: &mut Option<usize>,
+        mut on_wait: impl FnMut(),
+    ) -> windows::core::Result<(Vec<u64>, u64)> {
+        let res = scopes::fence_groups(lists, ends, |group, base, last| {
+            scopes::execute_group_with_wait(group, base, wait_at, &mut on_wait, |chunk, chunk_base| {
+                if !chunk.is_empty() {
+                    crate::cardzones::sending(self, queue);
+                    self.execute_scoped(queue, chunk, scopes, chunk_base);
+                }
+            });
             if last {
-                return self.send_lists(submitted, queue, group, scopes, base);
+                if queue == crate::queues::GRAPHICS && !lists.is_empty() {
+                    crate::dlssfg::list_submitted(group.len() as u32);
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    let other = crate::queues::other(queue);
+                    let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
+                    // SAFETY: a plain query.
+                    let done = unsafe { self.fences[other].GetCompletedValue() };
+                    crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                crate::queues::sent(queue, false);
+                self.signal(submitted, queue)
+            } else {
+                let mark = self.signal(submitted, queue)?;
+                crate::queues::marked(queue);
+                Ok(mark)
             }
-            crate::cardzones::sending(self, queue);
-            self.execute_scoped(queue, group, scopes, base);
-            let mark = self.signal(submitted, queue)?;
-            crate::queues::marked(queue);
-            Ok(mark)
-        })
+        })?;
+        if wait_at.take().is_some() {
+            on_wait();
+        }
+        Ok(res)
     }
 
     /// Whether host queue `of` still has work signalled above `floor` that
@@ -13840,6 +13930,142 @@ impl Host {
             return None;
         }
         Some(f(&flights, waited))
+    }
+
+    fn should_wait_behind_compute(any_ready: bool) -> bool {
+        any_ready
+    }
+
+    fn step_conflicts_with_touch(step: &Step, other: &Touch) -> bool {
+        use std::sync::Arc;
+        // EXHAUSTIVE match on all `Step` variants (zero `_ => {}` wildcard!).
+        match step {
+            Step::Copy(..) | Step::Run(..) => true,
+            Step::Fill(..) | Step::Host(..) | Step::HostRead(..) => false,
+            Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
+                let k = Arc::as_ptr(shadow) as usize;
+                let w = [(*address, *address + *len)];
+                other.writes.get(&k).is_some_and(|r| ranges_meet(r, &w))
+                    || other.steps.get(&k).is_some_and(|r| ranges_meet(r, &w))
+                    || other.card.contains(&k)
+                    || other.fills.contains(&k)
+            }
+            Step::GpuWrite(shadow, address, len) => {
+                let k = Arc::as_ptr(shadow) as usize;
+                let w = [(*address, *address + *len)];
+                other.reads.get(&k).is_some_and(|r| ranges_meet(r, &w))
+                    || other.writes.get(&k).is_some_and(|r| ranges_meet(r, &w))
+                    || other.steps.get(&k).is_some_and(|r| ranges_meet(r, &w))
+                    || other.card.contains(&k)
+                    || other.fills.contains(&k)
+            }
+        }
+    }
+
+    fn fill_conflicts_with_touch(shadow: usize, other: &Touch) -> bool {
+        other.writes.contains_key(&shadow)
+            || other.steps.contains_key(&shadow)
+            || other.card.contains(&shadow)
+    }
+
+    fn run_conflicts_with_touch(list: &HostList, run_fills: &[usize], other: &Touch) -> bool {
+        use std::sync::Arc;
+        if list.repeat().syncs
+            || list.rt_read.load(Ordering::Relaxed)
+            || list.rt_write.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        if list.named.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(key, n)| {
+            n.bracket
+                || other
+                    .textures
+                    .get(key)
+                    .is_some_and(|u| n.write || u.write || u.bracket)
+        }) {
+            return true;
+        }
+        if run_fills.iter().any(|&shadow| Self::fill_conflicts_with_touch(shadow, other)) {
+            return true;
+        }
+        if list
+            .card_declared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(shadow, address, len)| {
+                let k = Arc::as_ptr(shadow) as usize;
+                let w = [(*address, *address + *len)];
+                other.reads.get(&k).is_some_and(|r| ranges_meet(r, &w))
+                    || other.writes.get(&k).is_some_and(|r| ranges_meet(r, &w))
+                    || other.steps.get(&k).is_some_and(|r| ranges_meet(r, &w))
+                    || other.card.contains(&k)
+                    || other.fills.contains(&k)
+            })
+        {
+            return true;
+        }
+        if list
+            .card_closed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(shadow, address, len, from)| {
+                let w = [(*address, *address + *len)];
+                let sk = Arc::as_ptr(shadow) as usize;
+                let fk = Arc::as_ptr(from) as usize;
+                other.reads.get(&sk).is_some_and(|r| ranges_meet(r, &w))
+                    || other.writes.get(&sk).is_some_and(|r| ranges_meet(r, &w))
+                    || other.steps.get(&sk).is_some_and(|r| ranges_meet(r, &w))
+                    || other.card.contains(&sk)
+                    || other.fills.contains(&sk)
+                    || other.writes.get(&fk).is_some_and(|r| ranges_meet(r, &w))
+                    || other.steps.get(&fk).is_some_and(|r| ranges_meet(r, &w))
+                    || other.card.contains(&fk)
+                    || other.fills.contains(&fk)
+            })
+        {
+            return true;
+        }
+        if list
+            .card_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(shadow, from, end)| {
+                let w = [(from, end)];
+                other.writes.get(&shadow).is_some_and(|r| ranges_meet(r, &w))
+                    || other.steps.get(&shadow).is_some_and(|r| ranges_meet(r, &w))
+                    || other.card.contains(&shadow)
+            })
+        {
+            return true;
+        }
+        let deferred = list.deferred();
+        if deferred.copies.iter().any(|step| Self::step_conflicts_with_touch(step, other)) {
+            return true;
+        }
+        deferred.copies_held.keys().any(|&key| other.names(key))
+    }
+
+    fn deferred_wait_split(
+        runs: &[&HostList],
+        firsts: &[usize],
+        run_fills: &[(usize, usize)],
+        fill_notes: &[usize],
+        other_flights: &[&Touch],
+    ) -> Option<usize> {
+        if runs.len() < 2 || firsts.len() != runs.len() || run_fills.len() != runs.len() {
+            return Some(0);
+        }
+        for i in 0..runs.len() {
+            let (a, b) = run_fills[i];
+            let fills = fill_notes.get(a..b).unwrap_or(&[]);
+            if other_flights.iter().any(|other| Self::run_conflicts_with_touch(runs[i], fills, other)) {
+                return Some(if i == 0 { 0 } else { firsts[i] });
+            }
+        }
+        None
     }
 
     /// Before a send of the layer's to the graphics queue (title bytes,
@@ -13984,18 +14210,23 @@ impl Host {
     /// whose copy back takes a texture to a copy layout that the lists may
     /// reach so ([`bracketed`]). `floor` is the compute queue's fence value
     /// the title's waits put them behind ([`Host::title_ordered`]).
-    fn graphics_lists(&self, g: &Touch, floor: u64) {
+    /// Before a graphics queue submission's lists (what they touch `g`) go
+    /// to the card: returns an optional deferrable `(value, WHY_SHARED)` wait
+    /// when `untold` is `None` (no bracketed untold texture forces an eager wait).
+    fn graphics_lists(&self, g: &Touch, floor: u64) -> Option<(u64, usize)> {
         use crate::queues::{COMPUTE, GRAPHICS};
         let Some((shared, untold)) =
             self.flights(COMPUTE, floor, |flights, waited| across(GRAPHICS, g, flights, waited, floor))
         else {
-            return;
+            return None;
         };
-        self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
         if let Some((latest, found)) = untold {
+            self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
             let waited = self.order(GRAPHICS, latest, crate::queues::WHY_UNTOLD);
             crate::queues::untold_textures(GRAPHICS, found, waited);
+            return None;
         }
+        (shared > 0).then_some((shared, crate::queues::WHY_SHARED))
     }
 
     /// Before a compute queue submission's lists (what they touch `c`) go
@@ -14018,7 +14249,7 @@ impl Host {
     /// a tie, then a setup list's, the sends', what both touch). `floor` is
     /// the graphics queue's fence value the title's waits put them behind
     /// ([`Host::title_ordered`]).
-    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) {
+    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) -> Option<(u64, usize)> {
         use crate::queues::{COMPUTE, GRAPHICS};
         let mut need = (title, crate::queues::WHY_TITLE);
         let mut raise = |value: u64, why: usize| {
@@ -14039,10 +14270,14 @@ impl Host {
             }
         }
         let (value, why) = need;
+        if why == crate::queues::WHY_SHARED && found == [0; 2] && value > 0 {
+            return Some((value, why));
+        }
         let waited = self.order(COMPUTE, value, why) && why == crate::queues::WHY_UNTOLD;
         if found != [0; 2] {
             crate::queues::untold_textures(COMPUTE, found, waited);
         }
+        None
     }
 
     /// Fast path for [`Host::compute_lists`] when [`Host::has_flights`] saw
@@ -14497,7 +14732,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists` (used only by `LARP_GPU_TIMING`).
+        let mut run_firsts: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut run_fills: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
         #[cfg(feature = "diagnostics")]
         let mut firsts = Vec::with_capacity(runs.len());
         // Reuse the submitting thread's `Batch` capacity across submissions.
@@ -14633,18 +14869,28 @@ impl Host {
             let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             let first = lists.len();
+            run_firsts.push(first);
             #[cfg(feature = "diagnostics")]
             firsts.push(first);
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
-                && let Some(sync) = self.sync_list(this_submission)
+                && let Some(sync) = self.sync_list(
+                    this_submission,
+                    if queue == crate::queues::COMPUTE && crate::queues::real_compute_queue() {
+                        crate::allocators::COMPUTE
+                    } else {
+                        crate::allocators::DIRECT
+                    },
+                )
             {
                 lists.push(Some(sync));
             }
+            let fills_before = noted.read.len();
             if let Some(prelude) = list.prelude(&mut noted) {
                 lists.push(Some(prelude));
             }
+            run_fills.push((fills_before, noted.read.len()));
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
@@ -14808,20 +15054,26 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
+        let mut deferred_wait: Option<(u64, usize)> = None;
+        let fill_reads = if deferred_wait.is_some() && !noted.read.is_empty() {
+            noted.read.clone()
+        } else {
+            Vec::new()
+        };
         let touch = if late {
             let from = submitted[queue];
             if own {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                if queue == crate::queues::GRAPHICS {
-                    self.graphics_lists(&t, floor);
+                deferred_wait = if queue == crate::queues::GRAPHICS {
+                    self.graphics_lists(&t, floor)
                 } else {
-                    self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
-                }
+                    self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup)
+                };
                 Some(FlightTouch::Ready(t))
             } else if queue == crate::queues::GRAPHICS {
                 if self.has_flights(crate::queues::COMPUTE, floor) {
                     let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                    self.graphics_lists(&t, floor);
+                    deferred_wait = self.graphics_lists(&t, floor);
                     Some(FlightTouch::Ready(t))
                 } else {
                     Some(FlightTouch::Pending {
@@ -14832,7 +15084,7 @@ impl Host {
                 }
             } else if self.has_flights(crate::queues::GRAPHICS, floor) {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
+                deferred_wait = self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
                 Some(FlightTouch::Ready(t))
             } else {
                 self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
@@ -14862,11 +15114,95 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
+                let mut wait_at = None;
+                if let Some((wait_val, wait_why)) = deferred_wait {
+                    let split = if runs.len() < 2 {
+                        Some(0)
+                    } else {
+                        let fill_notes = fill_reads.as_slice();
+                        let other = crate::queues::other(queue);
+                        self.flights(other, floor, |flights, waited| {
+                            let relevant: Vec<&Touch> = flights
+                                .iter()
+                                .filter(|&&(f, _)| f > waited && f <= wait_val)
+                                .filter_map(|&(_, t)| t)
+                                .collect();
+                            if relevant.len() != flights.iter().filter(|&&(f, _)| f > waited && f <= wait_val).count() {
+                                return Some(0);
+                            }
+                            Self::deferred_wait_split(runs, &run_firsts, &run_fills, fill_notes, &relevant)
+                        })
+                        .flatten()
+                    };
+                    match split {
+                        Some(0) => {
+                            self.order(queue, wait_val, wait_why);
+                        }
+                        Some(at) if at < lists.len() => {
+                            wait_at = Some(at);
+                        }
+                        _ => {
+                            self.order(queue, wait_val, wait_why);
+                        }
+                    }
+                }
+                let on_wait = || {
+                    if let Some((wait_val, wait_why)) = deferred_wait {
+                        self.order(queue, wait_val, wait_why);
+                    }
+                };
                 match back_engine.take() {
                     Some(engine) => {
-                        self.send_groups_back(&mut submitted, queue, &lists, &ends, &scopes, engine)
+                        let (marks, mid) = self.send_groups_with_wait(
+                            &mut submitted,
+                            queue,
+                            &lists,
+                            &ends,
+                            &scopes,
+                            &mut wait_at,
+                            on_wait,
+                        )?;
+                        let Some((copy_queue, fence)) = &self.back_queue else {
+                            fail(format_args!("copies back for the copy queue with no copy queue"));
+                        };
+                        let hop = std::time::Instant::now();
+                        let crate::copyback::EngineBack {
+                            copy: BackCopy((lease, list, list7)),
+                            after,
+                            copies,
+                            bytes,
+                            kept,
+                        } = engine;
+                        let value = self.back_sent.load(Ordering::Acquire) + 1;
+                        // SAFETY: our queues and fences, each wait matches a signal already
+                        // queued; `list` is closed and its resources stay live until the flight lands.
+                        unsafe {
+                            copy_queue.Wait(&self.fences[queue], mid)?;
+                            copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                            copy_queue.Signal(fence, value)?;
+                        }
+                        self.back_sent.store(value, Ordering::Release);
+                        keep_back_copy(value, (lease, list, list7));
+                        // SAFETY: as above.
+                        unsafe { self.queues[queue].Wait(fence, value)? };
+                        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+                        crate::copyengine::flight(copies, bytes, kept);
+                        crate::copyengine::waited(hop.elapsed());
+                        let last = match after {
+                            Some(after) => self.send_lists(&mut submitted, queue, &[Some(after)], &scopes::Scopes::default(), 0)?,
+                            None => self.send_lists(&mut submitted, queue, &[], &scopes::Scopes::default(), 0)?,
+                        };
+                        Ok((marks, last))
                     }
-                    None => self.send_groups(&mut submitted, queue, &lists, &ends, &scopes),
+                    None => self.send_groups_with_wait(
+                        &mut submitted,
+                        queue,
+                        &lists,
+                        &ends,
+                        &scopes,
+                        &mut wait_at,
+                        on_wait,
+                    ),
                 }
             });
             self.card_sent(queue);
@@ -15598,7 +15934,7 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
-        let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
+        let lease = crate::submitzones::host(|| crate::allocators::open(self.alloc_kind, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
@@ -16293,7 +16629,7 @@ impl HostList {
         if fills.is_empty() {
             return None;
         }
-        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
+        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list_of(self.alloc_kind))).as_ref() else {
             fail(format_args!("no host list for a prelude"));
         };
         // SAFETY: the prelude's last submission has finished (the list's
@@ -16519,6 +16855,11 @@ impl HostList {
     /// Whether this host list is owned by a title command list (`crate::list`).
     pub(crate) fn is_title(&self) -> bool {
         self.title
+    }
+
+    /// Allocator kind backing this host list (`DIRECT` or `COMPUTE`).
+    pub(crate) fn alloc_kind(&self) -> usize {
+        self.alloc_kind
     }
 
     /// Notes that a buffer or global barrier was recorded on this list.
@@ -16892,12 +17233,12 @@ impl HostList {
     ) -> Option<ID3D12CommandList> {
         let list = self
             .behind_after
-            .get_or_init(|| host().and_then(|h| h.behind_list()))
+            .get_or_init(|| host().and_then(|h| h.behind_list_of(self.alloc_kind)))
             .as_ref()?;
         let mut lease_slot = self.behind_after_lease.lock().unwrap_or_else(|e| e.into_inner());
         *lease_slot = None;
         let lease = crate::submitzones::host(|| {
-            crate::allocators::open(crate::allocators::DIRECT, list)
+            crate::allocators::open(self.alloc_kind, list)
         })
         .ok()?;
         // SAFETY: freshly opened list; caller records commands on live objects.
@@ -24355,6 +24696,7 @@ pub(crate) mod pix_test_support {
             behind: OnceLock::new(),
             behind_after: OnceLock::new(),
             behind_after_lease: Mutex::new(None),
+            alloc_kind: crate::allocators::DIRECT,
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
             budget: OnceLock::new(),
@@ -25183,6 +25525,7 @@ mod list7_tests {
             behind: OnceLock::new(),
             behind_after: OnceLock::new(),
             behind_after_lease: Mutex::new(None),
+            alloc_kind: crate::allocators::DIRECT,
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
             budget: OnceLock::new(),
@@ -25294,6 +25637,34 @@ mod copy_list_retirement_tests {
         assert_eq!(dropped, vec!["lease-c"]);
         assert_eq!(kept, Some(("list-c", Some("list7-c"))));
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn deferred_wait_split_checks_all_step_variants_bracket_and_fill_steps() {
+        use crate::host::{Host, Step, StepFrom, Touch};
+        let mut other = Touch::default();
+        other.steps.insert(0x4000, vec![(0, 64)]);
+        other.writes.insert(0x5000, vec![(0, 64)]);
+        other.reads.insert(0x6000, vec![(0, 64)]);
+        other.card.insert(0x7000);
+        other.fills.insert(0x8000);
+
+        // `run_fills` checks `other.steps` (and `writes`/`card`), not only `writes`.
+        assert!(Host::fill_conflicts_with_touch(0x4000, &other));
+        assert!(Host::fill_conflicts_with_touch(0x5000, &other));
+        assert!(Host::fill_conflicts_with_touch(0x7000, &other));
+        assert!(!Host::fill_conflicts_with_touch(0x9000, &other));
+
+        // `!ready()` texture upload skip only skips when no texture is ready.
+        assert!(!Host::should_wait_behind_compute(false));
+        assert!(Host::should_wait_behind_compute(true));
+
+        // Exhaustive Step variants: Copy and Run conservatively conflict; Fill/Host/HostRead do not.
+        assert!(Host::step_conflicts_with_touch(&Step::Copy(0, 0, 16, StepFrom::CopyRegion), &other));
+        assert!(Host::step_conflicts_with_touch(&Step::Run(Box::new(|| {})), &other));
+        assert!(!Host::step_conflicts_with_touch(&Step::Fill(0, 0, 16, StepFrom::FillUpload), &other));
+        assert!(!Host::step_conflicts_with_touch(&Step::Host(Box::new(|| {})), &other));
+        assert!(!Host::step_conflicts_with_touch(&Step::HostRead(0, 16, Box::new(|| {})), &other));
     }
 }
 

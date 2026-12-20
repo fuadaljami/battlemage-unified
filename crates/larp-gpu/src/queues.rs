@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -80,6 +82,74 @@ pub(crate) const COMPUTE: usize = 1;
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
 pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+
+/// Policy for `LARP_ASYNC_COMPUTE_QUEUE=0|auto|1`.
+/// Defaults to `auto` strictly on Intel Arc Alchemist (`is_intel_xe_hpg()`),
+/// and `0` (`DIRECT`) on Battlemage (Xe2), NVIDIA, and AMD (`#2246` / `3885d975`
+/// XeSS-FG `CCS0` RT-BLAS TDR guardrail).
+fn parse_real_compute_queue(value: Option<&str>, is_xe_hpg: bool, fg_active: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("auto") => !fg_active,
+        _ => is_xe_hpg && !fg_active,
+    }
+}
+
+fn fg_active_for_compute_queue() -> bool {
+    if let Ok(v) = std::env::var("LARP_XESS_FG") {
+        let v = v.trim();
+        if matches!(v, "0" | "off" | "false") {
+            return false;
+        }
+        if matches!(v, "1" | "on" | "true") {
+            return true;
+        }
+    }
+    if let Ok(v) = std::env::var("LARP_FRAME_GENERATION") {
+        if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "none") {
+            return false;
+        }
+    }
+    crate::dlssfg::asked_count() != 0
+}
+
+pub(crate) fn real_compute_queue() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_ASYNC_COMPUTE_QUEUE").ok();
+        let xe_hpg = crate::host::is_intel_xe_hpg();
+        let fg_active = fg_active_for_compute_queue();
+        let on = !one() && parse_real_compute_queue(raw.as_deref(), xe_hpg, fg_active);
+        if on {
+            tracing::info!(
+                mode = raw.as_deref().map(str::trim).unwrap_or("auto"),
+                "host queues: hardware COMPUTE queue enabled (CCS0, D3D12_COMMAND_LIST_TYPE_COMPUTE)"
+            );
+        } else if (raw.as_deref().map(str::trim) == Some("auto") || (raw.is_none() && xe_hpg)) && fg_active {
+            tracing::info!(
+                "host queues: hardware COMPUTE queue deferred to DIRECT while FG is active (LARP_ASYNC_COMPUTE_QUEUE=auto)"
+            );
+        }
+        on
+    })
+}
+
+pub(crate) fn compute_queue_type() -> D3D12_COMMAND_LIST_TYPE {
+    if real_compute_queue() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        COMPUTE_TYPE
+    }
+}
+
+pub(crate) fn alloc_kind_for_title(kind: u32) -> usize {
+    if kind == 2 && real_compute_queue() {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -457,7 +527,28 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{parse_one_queue, parse_real_compute_queue};
+
+    #[test]
+    fn async_compute_queue_policy_defaults_auto_only_on_alchemist_and_off_when_fg_active() {
+        // Default unset: strictly auto on Alchemist (CCS0 iff FG inactive), 0 on B580/NV/AMD.
+        assert!(parse_real_compute_queue(None, true, false));
+        assert!(!parse_real_compute_queue(None, true, true));
+        assert!(!parse_real_compute_queue(None, false, false));
+        assert!(!parse_real_compute_queue(None, false, true));
+
+        // Explicit auto: CCS0 iff FG inactive.
+        assert!(parse_real_compute_queue(Some("auto"), true, false));
+        assert!(!parse_real_compute_queue(Some("auto"), true, true));
+        assert!(parse_real_compute_queue(Some("auto"), false, false));
+        assert!(!parse_real_compute_queue(Some("auto"), false, true));
+
+        // Explicit 0/1 overrides.
+        assert!(!parse_real_compute_queue(Some("0"), true, false));
+        assert!(!parse_real_compute_queue(Some("off"), true, false));
+        assert!(parse_real_compute_queue(Some("1"), false, true));
+        assert!(parse_real_compute_queue(Some("on"), true, true));
+    }
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {

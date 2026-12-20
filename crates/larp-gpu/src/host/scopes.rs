@@ -65,6 +65,31 @@ pub(super) fn fence_groups<T, E>(
     Ok((marks, send(&lists[start..], start, true)?))
 }
 
+/// Executes a single fence group's `lists` (starting at submission index `base`),
+/// inserting `on_wait` right before `split` when `wait_at` falls in `[base, base + lists.len())`.
+pub(super) fn execute_group_with_wait<T>(
+    group: &[T],
+    base: usize,
+    wait_at: &mut Option<usize>,
+    mut on_wait: impl FnMut(),
+    mut exec: impl FnMut(&[T], usize),
+) {
+    if let Some(split) = *wait_at
+        && split >= base
+        && split < base + group.len()
+    {
+        *wait_at = None;
+        let rel = split - base;
+        if rel > 0 {
+            exec(&group[..rel], base);
+        }
+        on_wait();
+        exec(&group[rel..], base + rel);
+        return;
+    }
+    exec(group, base);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +198,76 @@ mod tests {
                 vec![],
                 41,
             )
+        );
+    }
+
+    #[test]
+    fn deferred_wait_splits_fence_group_and_preserves_scope_cuts_and_marks() {
+        #[derive(Debug, PartialEq)]
+        enum Ev {
+            Exec(Vec<&'static str>),
+            Wait,
+            Signal(u64),
+        }
+        let run = |scopes: &Scopes, lists: &[&'static str], ends: &[usize], split: Option<usize>| {
+            let events = std::cell::RefCell::new(Vec::new());
+            let mut fence = 10u64;
+            let mut wait_at = split;
+            let (marks, last) = fence_groups(lists, ends, |group, base, _last| {
+                execute_group_with_wait(
+                    group,
+                    base,
+                    &mut wait_at,
+                    || events.borrow_mut().push(Ev::Wait),
+                    |chunk, chunk_base| {
+                        scopes.execute(chunk, chunk_base, |call| events.borrow_mut().push(Ev::Exec(call.to_vec())));
+                    },
+                );
+                fence += 1;
+                events.borrow_mut().push(Ev::Signal(fence));
+                Ok::<_, std::convert::Infallible>(fence)
+            })
+            .unwrap();
+            assert_eq!(wait_at, None);
+            (events.into_inner(), marks, last)
+        };
+
+        // Split inside a single group with a scope cut in the suffix.
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(1, [false, false])]);
+        scopes.title(1, [(2, [false, false])]);
+        scopes.title(2, [(2, [true, false])]);
+        assert_eq!(
+            run(&scopes, &["a", "b", "c"], &[], Some(1)),
+            (vec![Ev::Exec(vec!["a"]), Ev::Wait, Ev::Exec(vec!["b"]), Ev::Exec(vec!["c"]), Ev::Signal(11)], vec![], 11),
+        );
+
+        // Split on a fence-group boundary places the wait right after the earlier signal.
+        let scopes = Scopes::default();
+        assert_eq!(
+            run(&scopes, &["a", "b", "c"], &[1], Some(1)),
+            (
+                vec![Ev::Exec(vec!["a"]), Ev::Signal(11), Ev::Wait, Ev::Exec(vec!["b", "c"]), Ev::Signal(12)],
+                vec![11],
+                12,
+            ),
+        );
+
+        // Split inside the second fence group preserves both signals.
+        assert_eq!(
+            run(&scopes, &["a", "b", "c"], &[1], Some(2)),
+            (
+                vec![
+                    Ev::Exec(vec!["a"]),
+                    Ev::Signal(11),
+                    Ev::Exec(vec!["b"]),
+                    Ev::Wait,
+                    Ev::Exec(vec!["c"]),
+                    Ev::Signal(12),
+                ],
+                vec![11],
+                12,
+            ),
         );
     }
 }
