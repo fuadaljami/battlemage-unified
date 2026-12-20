@@ -7214,6 +7214,12 @@ impl<'a> Lower<'a> {
         let nan_3 = self.is_nan_f32(third);
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
+        // Keep IGC from contracting the NaN correction into floating FMNMX.
+        if exact_f16() {
+            let (a, b) = (self.as_int(least), self.as_int(median));
+            let r = self.s.m.select(c, nan, a, b);
+            return self.as_float(r);
+        }
         self.s.m.select(c, nan, least, median)
     }
 
@@ -20940,6 +20946,19 @@ mod exact_f16_tests {
             r
         };
         r | ((x >> 16) & 0x8000)
+    }
+
+    #[test]
+    fn med3_integer_select_dxil() {
+        let words = [
+            s_mov_b32(5, 0x80), s_load_dwordx4(8, 4)[0], s_load_dwordx4(8, 4)[1],
+            vop1(1, 1, 0), vop1(1, 2, 1), vop1(1, 3, 128),
+            (0x35 << 26) | (0x157 << 16), (259 << 18) | (258 << 9) | 257,
+            buffer_store_dword(0, 8, 0)[0], buffer_store_dword(0, 8, 0)[1], S_ENDPGM,
+        ];
+        let off = lower_f16_cs(&words, 0);
+        assert_eq!(blake3::hash(&off).to_hex().as_str(), "5f88bb3e2341e38336d983a0193bcbc639a32629f053075082bca3928560fede");
+        assert_ne!(off, lower_f16_cs(&words, INTEL_EXACT_F16));
     }
 
     #[test]

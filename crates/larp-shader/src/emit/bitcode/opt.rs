@@ -951,6 +951,8 @@ impl Module {
                             && let Op::Select(c, a, b) = self.insts[s as usize].op
                             && self.can_free_bitcast(a, from, ty)
                             && self.can_free_bitcast(b, from, ty)
+                            // Preserve med3's integer NaN fixup on Intel.
+                            && !(self.int_bits(from) == Some(32) && crate::emit::lower::exact_f16())
                         {
                             let a2 = self.free_bitcast(a, from, ty).expect("pre-checked a");
                             let b2 = self.free_bitcast(b, from, ty).expect("pre-checked b");
@@ -5771,6 +5773,7 @@ mod tests {
 
     #[test]
     fn bitcast_select_fold() {
+        let forms = crate::emit::lower::TEST_INTEL_FORMS.replace(Some(0));
         // 1. Fold `bitcast(select(c, bc(fa), undef_i)) -> select(c, fa, undef_f)`.
         let mut k = kit();
         let (i32t, f32t) = (k.m.int(32), k.m.float());
@@ -5787,6 +5790,14 @@ mod tests {
         k.m.terminate(k.b, Term::Ret);
 
         let V::Inst(sel_id) = bc_sel else { unreachable!() };
+        crate::emit::lower::TEST_INTEL_FORMS.set(Some(crate::emit::lower::INTEL_EXACT_F16));
+        let mut changed = false;
+        assert_eq!(k.m.simplify(sel_id, &mut changed), None);
+        assert!(!changed);
+        let V::Inst(id) = sel else { unreachable!() };
+        assert_eq!(k.m.insts[id as usize].ty, i32t);
+        assert!(matches!(k.m.insts[id as usize].op, Op::Select(..)));
+        crate::emit::lower::TEST_INTEL_FORMS.set(Some(0));
         k.m.optimise(FOLD | DEAD);
         assert!(matches!(
             k.m.insts[sel_id as usize].op,
@@ -5816,6 +5827,7 @@ mod tests {
             consts_before,
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
+        crate::emit::lower::TEST_INTEL_FORMS.set(forms);
     }
 
     struct RawFuseKit {
