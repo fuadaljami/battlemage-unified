@@ -3073,8 +3073,8 @@ pub(crate) fn copy_into_block(
         match copy_bracket(layout_in_parts(this, &copy, subresource)) {
             CopyBracket::Invalid => return false,
             CopyBracket::Unbracketed => None,
-            CopyBracket::Around(l) => Some(crate::barriers::around(
-                texture,
+            CopyBracket::Around(l) => Some(crate::barriers::around_texture(
+                &copy,
                 [subresource, 0, 0, 0, 0, 0],
                 l,
                 crate::barriers::ACCESS_COPY_SOURCE,

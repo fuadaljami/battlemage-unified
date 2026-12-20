@@ -188,7 +188,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
-    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    let [to, back] = crate::barriers::around_texture(&host_texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     list.note_barrier_none(
         &host_texture,
         to.sync[0] == crate::barriers::SYNC_NONE,

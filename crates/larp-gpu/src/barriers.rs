@@ -594,12 +594,22 @@ pub(crate) fn bracket_copy_queue(texture: &crate::resource::HostTexture) -> Opti
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     use windows::core::Interface;
-    // SAFETY: plain query on a live resource.
-    let simultaneous = (unsafe { texture.GetDesc() }.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS).0 != 0;
-    let layout = if simultaneous { LAYOUT_COMMON } else { layout };
-    let mut pair = around_raw(texture.as_raw(), sub, layout, access);
+    around_raw(texture.as_raw(), sub, layout, access)
+}
+
+/// Like [`around`], honoring cached `ALLOW_SIMULTANEOUS_ACCESS` on `copy`
+/// (keeping layout at `LAYOUT_COMMON` without issuing a `GetDesc` COM call).
+pub(crate) fn around_texture(
+    copy: &crate::resource::HostTexture,
+    sub: [u32; 6],
+    layout: u32,
+    access: u32,
+) -> [Texture; 2] {
+    use windows::core::Interface;
+    let simultaneous = copy.simultaneous();
+    let effective = if simultaneous { LAYOUT_COMMON } else { layout };
+    let mut pair = around_raw(copy.texture.as_raw(), sub, effective, access);
     if simultaneous {
         pair[0].layout = [LAYOUT_COMMON, LAYOUT_COMMON];
         pair[1].layout = [LAYOUT_COMMON, LAYOUT_COMMON];

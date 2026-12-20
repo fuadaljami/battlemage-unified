@@ -10538,14 +10538,8 @@ impl Host {
         self.counted_list(true, alloc_kind)
     }
 
-    /// A new list, closed and on no allocator, as one given back is
-    /// ([`HostList::release`]): [`HostList::reset`] opens it.
-    #[track_caller]
-    pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false, crate::allocators::DIRECT)
-    }
-
-    /// A new closed list of `alloc_kind` (`DIRECT` or `COMPUTE`).
+    /// A new closed list of `alloc_kind` (`DIRECT` or `COMPUTE`), as one given
+    /// back is ([`HostList::release`]): [`HostList::reset`] opens it.
     #[track_caller]
     pub(crate) fn new_closed_list_of(&self, alloc_kind: usize) -> windows::core::Result<HostList> {
         self.counted_list(false, alloc_kind)
