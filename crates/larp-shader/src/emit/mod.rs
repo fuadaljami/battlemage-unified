@@ -126,7 +126,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     BARY_CLIP, BARY_CLIP_ROWS, BARY_TRI, BARY_TRI_ROW,
-    INTEL_ATOMIC_ADD_REDUCE, INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_SIZE_UNIFORM,
+    INTEL_ATOMIC_ADD_REDUCE, INTEL_EARLY_DEPTH_RECOVER, INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_SIZE_UNIFORM,
     INTEL_WAVE16_AGNOSTIC, INTEL_WAVE16_EXTENDED, INTEL_WAVE16_WIDE_SKIP,
     host_barycentrics, host_doubles, host_intel_xe_hpg, host_min_wave, set_bary_approx,
     set_bary_emulate, set_host_barycentrics, set_host_doubles, set_host_intel_xe_hpg,

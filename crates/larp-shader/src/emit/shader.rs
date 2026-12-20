@@ -332,6 +332,7 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    pub quad_mask: bool,
     /// Every UAV globally coherent (`Lower`: a compute program that hands data between its
     /// threads through memory across group barriers).
     pub coherent_views: bool,
@@ -424,6 +425,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            quad_mask: false,
             coherent_views: false,
             threads: None,
             wave_size: None,
@@ -879,6 +881,7 @@ impl Shader {
             reduced_atomics = self.m.reduce_uniform_atomic_adds(threads);
         }
         let used = self.m.usage();
+        self.recover_early_depth(&used);
         if passes != 0 {
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1355,10 +1358,67 @@ impl Shader {
     }
 }
 
+impl Shader {
+    fn recover_early_depth(&mut self, used: &super::bitcode::opt::Usage) {
+        // Preserve explicit console early tests. Only infer additional ones
+        // from the final reachable IR, including when optimisation is off.
+        if self.pixel
+            && super::intel_forms() & super::INTEL_EARLY_DEPTH_RECOVER != 0
+            && !self.quad_mask && !self.ordered_views
+            && !used.wave_ops && !used.discard && !used.uav_writes
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17..=20))
+            && !self.inputs.iter().any(|i| i.kind == 14)
+        {
+            self.flags |= flags::EARLY_DEPTH;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
+
+    #[test]
+    fn early_depth_recovery_requires_safe_pixel_ir() {
+        use crate::emit::bitcode::Term;
+        use crate::emit::lower::{TEST_INTEL_FORMS, INTEL_EARLY_DEPTH_RECOVER};
+        let check = |mut s: Shader| {
+            s.m.terminate(s.entry, Term::Ret);
+            s.recover_early_depth(&s.m.usage());
+            s.flags & flags::EARLY_DEPTH != 0
+        };
+        let prev = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!check(Shader::new(true)));
+        TEST_INTEL_FORMS.set(Some(INTEL_EARLY_DEPTH_RECOVER));
+        assert!(check(Shader::new(true)));
+        assert!(!check(Shader::new(false)));
+        for (name, op) in [
+            ("waveGetLaneIndex", 111), ("discard", 82), ("rawBufferStore.i32", 140),
+            ("bufferUpdateCounter", 81), ("textureStoreSample.f32", 225),
+            ("atomicBinOp.i64", 78), ("writeSamplerFeedback", 174), ("barrier", 80),
+        ] {
+            let mut s = Shader::new(true);
+            s.op(s.entry, name, Attr::NoUnwind, s.t.i32, op, &[]);
+            assert!(!check(s), "{name}");
+        }
+        for ordered in [false, true] {
+            let mut s = Shader::new(true);
+            s.ordered_views = ordered;
+            s.quad_mask = !ordered;
+            assert!(!check(s));
+        }
+        for (input, kind) in [(true, 14), (false, 14), (false, 17), (false, 18), (false, 19), (false, 20)] {
+            let mut s = Shader::new(true);
+            let sig = if input { &mut s.inputs } else { &mut s.outputs };
+            sig.push(SigElement {
+                name: String::new(), index: 0, kind, comp: 9, interp: 0, row: None,
+                col: 0, cols: 1, usage: 1, half: false,
+            });
+            assert!(!check(s));
+        }
+        TEST_INTEL_FORMS.set(prev);
+    }
 
     /// Pure decision table for `LARP_HEAP_FIRST_LANE`: on by default on Windows
     /// AMD only, off on NVIDIA and under Wine, and explicitly overrideable.

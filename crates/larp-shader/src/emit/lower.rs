@@ -2820,6 +2820,8 @@ pub const INTEL_WAVE16_EXTENDED: u32 = 524288;
 /// Wave-reduce fire-and-forget `atomicBinOp.i32(Add)` writes whose resource handle and
 /// coordinates/offsets are formally proven wave-uniform on native Windows Intel compute shaders.
 pub const INTEL_ATOMIC_ADD_REDUCE: u32 = 1048576;
+/// Opt-in until PSOs with alpha-to-coverage can be distinguished at translation.
+pub const INTEL_EARLY_DEPTH_RECOVER: u32 = 1 << 21;
 
 pub(super) fn xe2_forms(intel: bool, wine: bool, xe_hpg: bool, min_wave: u32) -> u32 {
     if !cfg!(windows) || !intel || wine {
@@ -2951,7 +2953,7 @@ pub fn intel_forms() -> u32 {
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return normalize_intel_forms(forms);
     }
-    static ASKED: std::sync::OnceLock<([Option<bool>; 3], Option<LdsWaveFenceMode>)> =
+    static ASKED: std::sync::OnceLock<([Option<bool>; 4], Option<LdsWaveFenceMode>)> =
         std::sync::OnceLock::new();
     let (asked, lds_asked) = ASKED.get_or_init(|| {
         (
@@ -2959,6 +2961,7 @@ pub fn intel_forms() -> u32 {
                 intel_form_asked("LARP_COMMITTED_GUARD"),
                 intel_form_asked("LARP_TABLE_ATOMICS"),
                 intel_form_asked("LARP_RAY_ORDERED"),
+                intel_form_asked("LARP_EARLY_DEPTH_RECOVER"),
             ],
             parse_lds_wave_fence(std::env::var("LARP_LDS_WAVE_FENCE").ok().as_deref()),
         )
@@ -2972,6 +2975,11 @@ pub fn intel_forms() -> u32 {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
         }
+    }
+    // host_blend_for preserves the title's AlphaToCoverageEnable. Forcing
+    // early tests can change coverage, so require explicit opt-in.
+    if cfg!(windows) && intel && !wine && asked[3] == Some(true) {
+        forms |= INTEL_EARLY_DEPTH_RECOVER;
     }
     match lds_wave_fence_for(*lds_asked, intel, wine) {
         LdsWaveFenceMode::Off => {}
@@ -3766,6 +3774,7 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
+        s.quad_mask = quad_mask;
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
             // (in a row of its own after the program's)
             let row = s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
@@ -20277,7 +20286,8 @@ mod intel_form_tests {
             | INTEL_WAVE64_BALLOT_CACHE
             | INTEL_KEEP_OLD
             | INTEL_SCALAR_LOAD_FUSE
-            | INTEL_RAW_LOAD_FUSE;
+            | INTEL_RAW_LOAD_FUSE
+            | super::INTEL_EARLY_DEPTH_RECOVER;
         assert_eq!(normalize_intel_forms(all_bits), all_bits);
 
         let was = TEST_INTEL_FORMS.replace(Some(0));

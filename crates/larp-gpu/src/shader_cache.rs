@@ -659,6 +659,7 @@ fn xe2_forms_and_min_wave_scope_the_build_key() {
         INTEL_WAVE16_WIDE_SKIP,
         INTEL_WAVE16_EXTENDED,
         INTEL_ATOMIC_ADD_REDUCE,
+        INTEL_EARLY_DEPTH_RECOVER,
     ] {
         assert_ne!(key(bit - 1, 16), key(bit | (bit - 1), 16));
         assert_ne!(key(bit, 8), key(bit, 16));

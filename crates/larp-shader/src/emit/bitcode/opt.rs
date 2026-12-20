@@ -109,6 +109,8 @@ const NON_UNIFORM_INDEX: u8 = 2;
 pub(crate) struct Usage {
     /// A wave or quad operation.
     pub wave_ops: bool,
+    pub discard: bool,
+    pub uav_writes: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
     /// A typed load of several components from a UAV.
@@ -351,6 +353,8 @@ struct FixedFuncs {
 #[derive(Clone, Copy)]
 enum UsageCall {
     Other,
+    Discard,
+    Write,
     Wave,
     Heap,
     Atomic64,
@@ -2163,6 +2167,13 @@ impl Module {
                 UsageCall::Heap
             } else if name.starts_with("atomic") && name.ends_with(".i64") {
                 UsageCall::Atomic64
+            } else if name == "discard" {
+                UsageCall::Discard
+            } else if ["bufferStore", "textureStore", "rawBufferStore", "atomicBinOp",
+                "atomicCompareExchange", "bufferUpdateCounter", "writeSamplerFeedback", "barrier"]
+                .iter().any(|prefix| name.starts_with(prefix))
+            {
+                UsageCall::Write
             } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                 UsageCall::TypedLoad
             } else {
@@ -2206,6 +2217,7 @@ impl Module {
                     u.native_16bit |= native16(ty);
                 });
                 let Op::Call(f, args) = &inst.op else {
+                    u.uav_writes |= matches!(inst.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..));
                     continue;
                 };
                 match call_kind[*f as usize] {
@@ -2214,7 +2226,12 @@ impl Module {
                         Some((_, 0)) => u.heap_views = true,
                         _ => u.heap_samplers = true,
                     },
-                    UsageCall::Atomic64 => u.atomic64 = true,
+                    UsageCall::Atomic64 => {
+                        u.atomic64 = true;
+                        u.uav_writes = true;
+                    }
+                    UsageCall::Discard => u.discard = true,
+                    UsageCall::Write => u.uav_writes = true,
                     UsageCall::TypedLoad => {
                         u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                             |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
