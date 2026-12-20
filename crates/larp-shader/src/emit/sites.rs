@@ -397,6 +397,44 @@ pub(crate) fn site(n: u32) -> Option<&'static Site> {
     TABLE.iter().flat_map(|e| e.sites.iter()).nth(n as usize)
 }
 
+pub(super) fn field_mask(loads: &[(usize, Field)]) -> u32 {
+    loads.iter().filter_map(|(_, f)| f.slot()).fold(0, |mask, slot| mask | (1 << slot))
+}
+
+/// Paired sites write the same registers under complementary guards. Pair indices
+/// are local to the program, whereas synthetic instructions carry global ordinals.
+pub(super) fn committed_field_mask(ordinal: u32) -> u32 {
+    let mut n = ordinal as usize;
+    for program in TABLE {
+        if let Some(site) = program.sites.get(n) {
+            let mut mask = field_mask(site.loads);
+            if let Some(other) = site.pair {
+                mask |= field_mask(self::site(first_ordinal(program.hash) + other as u32).unwrap().loads);
+            }
+            return mask;
+        }
+        n -= program.sites.len();
+    }
+    unreachable!("unknown synthetic site")
+}
+
+#[test]
+fn paired_masks_include_both_writers() {
+    let mut checked = 0;
+    for program in TABLE {
+        let base = first_ordinal(program.hash);
+        for (i, site) in program.sites.iter().enumerate() {
+            if let Some(j) = site.pair {
+                let union = field_mask(site.loads) | field_mask(program.sites[j].loads);
+                assert_eq!(committed_field_mask(base + i as u32), union);
+                assert_eq!(committed_field_mask(base + j as u32), union);
+                checked += usize::from(base != 0 && union != 0);
+            }
+        }
+    }
+    assert!(checked > 0);
+}
+
 /// The structure view of the site with ordinal `n`: the place of its view load among the
 /// distinct view loads of its program's sites, in table order ([`SLOT_RTAS`]).
 pub fn view_slot(n: u32) -> Option<u32> {
