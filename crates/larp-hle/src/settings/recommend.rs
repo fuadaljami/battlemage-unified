@@ -39,7 +39,7 @@ pub enum Family {
     AmdOther,
     /// Arc B-series.
     ArcB,
-    /// Arc A-series: lacks a D3D12 feature the layer needs.
+    /// Arc A-series (Alchemist): experimental via software SV_Barycentrics emulation.
     ArcA,
     IntelOther,
     Unknown,
@@ -222,10 +222,6 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
             advice.push(if hw.vram_mb < 3000 { Advice::Integrated } else { Advice::NoRayTracing });
             true
         }
-        Family::ArcA => {
-            advice.push(Advice::ArcA);
-            true
-        }
         Family::IntelOther | Family::Unknown => {
             advice.push(Advice::Integrated);
             true
@@ -238,6 +234,8 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
     if !unsupported && hw.os != Os::SteamDeck {
         if family == Family::ArcB {
             advice.push(Advice::ArcB);
+        } else if family == Family::ArcA {
+            advice.push(Advice::ArcA);
         }
         // The console: Series S renders to 1080p with smaller pools.
         if tier <= Tier::Gb12 {
@@ -921,7 +919,6 @@ mod tests {
         for (name, vendor, vram, advice) in [
             ("NVIDIA GeForce GTX 1660 SUPER", Vendor::Nvidia, 6144, Advice::NoRayTracing),
             ("AMD Radeon RX 5700 XT", Vendor::Amd, 8176, Advice::NoRayTracing),
-            ("Intel(R) Arc(TM) A770 Graphics", Vendor::Intel, 16256, Advice::ArcA),
             ("Intel(R) UHD Graphics 770", Vendor::Intel, 128, Advice::Integrated),
             ("AMD Radeon(TM) Graphics", Vendor::Amd, 512, Advice::Integrated),
             ("", Vendor::Other, 0, Advice::Integrated),
@@ -935,6 +932,31 @@ mod tests {
         let p = propose(&deck, None);
         assert!(p.lines.is_empty());
         assert_eq!(p.advice.first(), Some(&Advice::SteamDeck));
+    }
+
+    #[test]
+    fn arc_a_series_follows_memory_tier_with_experimental_advice() {
+        let a750 = propose(&pc("Intel(R) Arc(TM) A750 Graphics", Vendor::Intel, 8031), None);
+        assert_eq!(a750.family, Family::ArcA);
+        assert_eq!(a750.tier, Tier::Gb8);
+        assert_eq!(value(&a750, "console"), Some("series-s"));
+        assert_eq!(value(&a750, "upscaler_mode"), Some("balanced"));
+        assert_eq!(value(&a750, "texture_detail"), Some("1 level down"));
+        assert_eq!(value(&a750, "stream_budget"), Some("default"));
+        assert_eq!(value(&a750, "card_budget"), Some("default"));
+        assert_eq!(value(&a750, "frame_generation"), None);
+        assert!(a750.advice.contains(&Advice::ArcA));
+
+        let a770 = propose(&pc("Intel(R) Arc(TM) A770 Graphics", Vendor::Intel, 16200), None);
+        assert_eq!(a770.family, Family::ArcA);
+        assert_eq!(a770.tier, Tier::Gb16);
+        assert_eq!(value(&a770, "console"), None);
+        assert_eq!(value(&a770, "upscaler_mode"), Some("quality"));
+        assert_eq!(value(&a770, "texture_detail"), None);
+        assert_eq!(value(&a770, "stream_budget"), Some("default"));
+        assert_eq!(value(&a770, "card_budget"), Some("default"));
+        assert_eq!(value(&a770, "frame_generation"), None);
+        assert!(a770.advice.contains(&Advice::ArcA));
     }
 
     /// The shader heap is advice (it needs Administrator), by the card's

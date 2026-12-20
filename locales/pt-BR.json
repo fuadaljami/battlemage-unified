@@ -334,7 +334,7 @@
         "pool.upload": "upload, staging",
         "recommend.advice": "Dicas (o larp não altera isto):",
         "recommend.advice.amd_menus": "If the pause menu, map or phone close by themselves, set the VRAM limit to default and the stream budget to 3000.",
-        "recommend.advice.arc_a": "Intel Arc A-series cards lack a D3D12 feature larp needs and cannot start the game.",
+        "recommend.advice.arc_a": "Intel Arc A-series detected. Support is experimental (software SV_Barycentrics emulation); settings follow graphics memory.",
         "recommend.advice.arc_b": "Intel Arc série B detectada. Estas configurações são baseadas na memória de vídeo. Experimente as configurações recomendadas no inicializador Battlemage.",
         "recommend.advice.cpu": "The game is limited by the processor: with 8 threads or fewer expect 15 to 25 frames a second whatever the graphics settings.",
         "recommend.advice.deck": "There are no player reports from a Steam Deck yet, so no settings are recommended for it.",
