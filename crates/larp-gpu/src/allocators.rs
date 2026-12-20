@@ -140,6 +140,18 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
+/// Global idle allocator cap for the shared `FREE` pool.
+/// Leaves Battlemage (`per_list`) and large cards (`!small_card`) unbounded.
+fn global_idle_cap(small_card: bool, per_list: bool, over_target: bool) -> usize {
+    if !small_card || per_list {
+        usize::MAX
+    } else if over_target {
+        12
+    } else {
+        16
+    }
+}
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
@@ -150,7 +162,22 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let cap = global_idle_cap(
+        crate::cardmem::small_card(),
+        per_list(),
+        crate::cardmem::over_target(),
+    );
+    let excess = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = &mut free[kind];
+        bucket.push(pooled);
+        if bucket.len() > cap {
+            bucket.split_off(cap)
+        } else {
+            Vec::new()
+        }
+    };
+    drop(excess);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -167,7 +194,18 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::{drain_preserving_capacity, per_list_for};
+    use super::{drain_preserving_capacity, global_idle_cap, per_list_for};
+
+    #[test]
+    fn global_idle_cap_leaves_battlemage_unbounded_and_caps_small_card_shared() {
+        assert_eq!(global_idle_cap(false, false, false), usize::MAX);
+        assert_eq!(global_idle_cap(false, false, true), usize::MAX);
+        assert_eq!(global_idle_cap(false, true, false), usize::MAX);
+        assert_eq!(global_idle_cap(true, true, false), usize::MAX);
+        assert_eq!(global_idle_cap(true, true, true), usize::MAX);
+        assert_eq!(global_idle_cap(true, false, false), 16);
+        assert_eq!(global_idle_cap(true, false, true), 12);
+    }
 
     #[test]
     fn per_list_defaults_and_overrides() {

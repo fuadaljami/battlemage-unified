@@ -355,14 +355,40 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     may
 }
 
-/// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`), as far as is known
-/// now: on a UMA host, on a card whose budget is under [`share_under`], and
-/// from the first placement of the pool whose members need it
-/// ([`share_pool_of`]). `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes`
-/// or `false`/`off`/`no`) says it for the run, whatever the card.
+/// Alias pool sharing mode (`LARP_ALIAS_SHARE=0|buffers|uav|1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AliasShare {
+    None,
+    BuffersOnly,
+    Uav,
+    All,
+}
+
+/// Whether the host copies of all eligible resources in the title's alias pool
+/// share memory as the title's resources share pages (`crate::poolheap`), as
+/// far as is known now.
 pub(crate) fn share_pool() -> bool {
-    share_pool_why().is_some()
+    share_pool_why().is_some() && shared_mode() == AliasShare::All
+}
+
+/// Whether the host copies of 2D non-RT/DS UAV textures in the title's alias
+/// pool share memory (`crate::poolheap`): `LARP_ALIAS_SHARE=uav` or `all`/`1`.
+pub(crate) fn share_pool_uav() -> bool {
+    share_pool_why().is_some() && matches!(shared_mode(), AliasShare::Uav | AliasShare::All)
+}
+
+/// Whether the host copies of buffers in the title's alias pool share memory
+/// (`crate::poolheap`): where the pool shares in any non-`None` mode.
+pub(crate) fn share_pool_buffers() -> bool {
+    share_pool_why().is_some() && shared_mode() != AliasShare::None
+}
+
+fn shared_mode_for(asked: Option<AliasShare>, is_xe_hpg: bool, small_card: bool) -> AliasShare {
+    asked.unwrap_or(if is_xe_hpg && small_card { AliasShare::Uav } else { AliasShare::All })
+}
+
+fn shared_mode() -> AliasShare {
+    shared_mode_for(asked_mode(), crate::host::is_intel_xe_hpg(), small_card())
 }
 
 /// As [`share_pool`], with the reason.
@@ -389,10 +415,25 @@ fn parse_bool_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     }
 }
 
-fn share_asked() -> Option<bool> {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| parse_bool_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
+fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<AliasShare> {
+    const WORDS: [&str; 12] = ["1", "true", "on", "yes", "all", "uav", "buffers", "0", "false", "off", "no", "none"];
+    match larp_core::switch::word_in("LARP_ALIAS_SHARE", value, &WORDS) {
+        Some("1" | "true" | "on" | "yes" | "all") => Some(AliasShare::All),
+        Some("uav") => Some(AliasShare::Uav),
+        Some("buffers") => Some(AliasShare::BuffersOnly),
+        Some("0" | "false" | "off" | "no" | "none") => Some(AliasShare::None),
+        _ => None,
+    }
+}
+
+fn asked_mode() -> Option<AliasShare> {
+    static ASKED: std::sync::LazyLock<Option<AliasShare>> =
+        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
     *ASKED
+}
+
+fn share_asked() -> Option<bool> {
+    asked_mode().map(|mode| mode != AliasShare::None)
 }
 
 fn by_card() -> Option<&'static str> {
@@ -405,18 +446,22 @@ fn by_card() -> Option<&'static str> {
     let budget = if asked.is_none() && !uma { figures().map(|f| f.budget) } else { None };
     let decision = share_decision(asked, uma, budget, crate::host::on_wine())?;
     *DECIDED.get_or_init(|| {
+        let said = match (decision.share, shared_mode()) {
+            (false, _) | (true, AliasShare::None) => "off",
+            (true, AliasShare::BuffersOnly) => "on for buffers",
+            (true, AliasShare::Uav) => "on for buffers and 2D UAV textures",
+            (true, AliasShare::All) => "on",
+        };
         match decision.source {
             ShareSource::Override => tracing::info!(
-                "alias pool: host memory sharing {} (LARP_ALIAS_SHARE)",
-                if decision.share { "on" } else { "off" }
+                "alias pool: host memory sharing {said} (LARP_ALIAS_SHARE)"
             ),
             ShareSource::Uma => {
-                tracing::info!("alias pool: host memory sharing on (UMA host); LARP_ALIAS_SHARE=0 turns it off");
+                tracing::info!("alias pool: host memory sharing {said} (UMA host); LARP_ALIAS_SHARE=0 turns it off");
             }
             ShareSource::Budget { budget, threshold } => tracing::info!(
-                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}){}; \
-                 LARP_ALIAS_SHARE=1 or 0 sets it",
-                if decision.share { "on" } else { "off" },
+                "alias pool: host memory sharing {said} (card budget {} MB, threshold {} MB, wine {}){}; \
+                 LARP_ALIAS_SHARE=1, uav, buffers or 0 sets it",
                 budget >> 20,
                 threshold >> 20,
                 crate::host::on_wine(),
@@ -857,5 +902,22 @@ mod tests {
         assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
         assert_eq!(why(None, false, Some(gib(12)), false), None);
         assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
+    }
+
+    #[test]
+    fn alias_share_uav_defaults_only_to_small_card_alchemist() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_alias_share_override(Some(OsStr::new("uav"))), Some(AliasShare::Uav));
+        assert_eq!(parse_alias_share_override(Some(OsStr::new(" UAV "))), Some(AliasShare::Uav));
+        assert_eq!(parse_alias_share_override(Some(OsStr::new("buffers"))), Some(AliasShare::BuffersOnly));
+        assert_eq!(parse_alias_share_override(Some(OsStr::new("all"))), Some(AliasShare::All));
+        assert_eq!(parse_alias_share_override(Some(OsStr::new("none"))), Some(AliasShare::None));
+        assert_eq!(parse_alias_share_override(Some(OsStr::new("invalid"))), None);
+        assert_eq!(shared_mode_for(None, true, true), AliasShare::Uav);
+        assert_eq!(shared_mode_for(None, true, false), AliasShare::All);
+        assert_eq!(shared_mode_for(None, false, true), AliasShare::All);
+        assert_eq!(shared_mode_for(None, false, false), AliasShare::All);
+        assert_eq!(shared_mode_for(Some(AliasShare::BuffersOnly), true, true), AliasShare::BuffersOnly);
+        assert_eq!(shared_mode_for(Some(AliasShare::Uav), false, false), AliasShare::Uav);
     }
 }

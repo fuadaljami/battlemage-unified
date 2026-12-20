@@ -64,8 +64,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -97,7 +98,7 @@ struct Layout {
     /// Which placement of the pool it is of
     /// (`crate::regions::pool_placements`).
     placement: u64,
-    heaps: Vec<ID3D12Heap>,
+    heaps: Vec<Option<ID3D12Heap>>,
     places: HashMap<usize, Place>,
 }
 
@@ -105,7 +106,7 @@ struct Layout {
 /// reservation. Nothing is placed in its heaps any more.
 struct Replaced {
     placement: u64,
-    heaps: Vec<ID3D12Heap>,
+    heaps: Vec<Option<ID3D12Heap>>,
     slots: usize,
     looks: u64,
     due: u64,
@@ -280,7 +281,7 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
         s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
         s.publish();
-        (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
+        (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().flatten().map(raw)).collect::<Vec<_>>())
     };
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
@@ -288,7 +289,7 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
 
 pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
     let of = |r: &Replaced| {
-        let theirs = |heap: usize| r.heaps.iter().any(|own| raw(own) == heap);
+        let theirs = |heap: usize| r.heaps.iter().flatten().any(|own| raw(own) == heap);
         heaps.iter().zip(slots).filter(|&(&heap, _)| theirs(heap)).map(|(_, &n)| n).reduce(|a, b| a + b)
     };
     let ended = {
@@ -306,14 +307,14 @@ fn raw(heap: &ID3D12Heap) -> usize {
 }
 
 fn left(layout: &Replaced) -> usize {
-    layout.heaps.iter().map(|heap| crate::host::references(heap).saturating_sub(1) as usize).sum()
+    layout.heaps.iter().flatten().map(|heap| crate::host::references(heap).saturating_sub(1) as usize).sum()
 }
 
 impl Ended {
     fn say(self) {
         let Replaced { placement, heaps, slots, looks, .. } = self.layout;
         // SAFETY: plain queries of live heaps.
-        let bytes: u64 = heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
+        let bytes: u64 = heaps.iter().flatten().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
         drop(heaps);
         tracing::info!(
             "alias pool: the title replaced its placement {placement}, {} MB shared: {slots} view slots let go of what they \
@@ -446,6 +447,56 @@ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     }
 }
 
+fn intel_can_alias_texture(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && desc.SampleDesc.Count <= 1
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 == 0
+}
+
+/// Strict 2D-only UAV texture eligibility for `LARP_ALIAS_SHARE=uav`.
+/// Rejects BUFFER, TEXTURE1D, TEXTURE3D (`bcb59421` volumetric/fog corruption fix),
+/// MSAA, render targets, and depth-stencil textures.
+fn is_uav_only_texture(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.SampleDesc.Count <= 1
+        && (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 == 0
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0
+}
+
+fn texture_eligible_for(desc: &D3D12_RESOURCE_DESC, intel: bool, share_all: bool, share_uav: bool, by_need: bool) -> bool {
+    if intel && !intel_can_alias_texture(desc) {
+        return false;
+    }
+    if share_all || by_need {
+        return true;
+    }
+    share_uav && is_uav_only_texture(desc)
+}
+
+fn texture_eligible(desc: &D3D12_RESOURCE_DESC, intel: bool, by_need: bool) -> bool {
+    texture_eligible_for(
+        desc,
+        intel,
+        crate::cardmem::share_pool(),
+        crate::cardmem::share_pool_uav(),
+        by_need,
+    )
+}
+
+fn placed_texture_flags_for(desc: &D3D12_RESOURCE_DESC, intel: bool) -> D3D12_RESOURCE_FLAGS {
+    if intel && intel_can_alias_texture(desc) {
+        desc.Flags | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+    } else {
+        desc.Flags
+    }
+}
+
+/// On Intel Arc, aliased placed textures add `ALLOW_SIMULTANEOUS_ACCESS` so the driver disables
+/// hardware CCS compression metadata across aliased pool members.
+pub(crate) fn placed_texture_flags(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_FLAGS {
+    placed_texture_flags_for(desc, crate::host::is_intel())
+}
+
 fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count, a.SampleDesc.Quality, a.Flags)
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
@@ -453,7 +504,12 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
+    let by_need = crate::cardmem::may_share_by_need();
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        if !crate::cardmem::share_pool_buffers() && !by_need {
+            return None;
+        }
+    } else if !texture_eligible(desc, crate::host::is_intel(), by_need) {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -492,7 +548,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    Some((layout.heaps[place.heap].as_ref()?.clone(), place.offset))
 }
 
 enum Why {
@@ -531,20 +587,29 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         alignment: u64,
         heap: usize,
     }
+    let intel = crate::host::is_intel();
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
-    let one_heap = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            (&raw mut options).cast(),
-            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
-        )
-    }
-    .is_ok()
+    // On Intel Arc, always separate RT/DS, non-RT/DS textures, and buffers into distinct heaps.
+    let one_heap = !intel
+        && unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+            )
+        }
+        .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let by_need = crate::cardmem::may_share_by_need();
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
+        if m.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            && !texture_eligible(&m.desc, intel, by_need)
+        {
+            continue;
+        }
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
         for page in under(address, m.end) {
@@ -557,21 +622,29 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
+            let mut query_desc = m.desc;
+            query_desc.Flags = placed_texture_flags_for(&m.desc, intel);
             // SAFETY: a plain query on a live device.
-            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[query_desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
                 by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
             // than that.
-            let castable = castable_info(host, &m.desc, &m.casts);
+            let castable = castable_info(host, &query_desc, &m.casts);
             (
                 info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        // Keep buffers in a separate heap from textures even on Tier 2.
+        let heap = if one_heap {
+            usize::from(m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        } else {
+            kind(&m.desc)
+        };
+        ones.push(One { address, desc: m.desc, size, alignment, heap });
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     let budget = crate::cardmem::figures().map(|f| f.budget);
@@ -599,7 +672,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // with it.
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-    let heaps_n = if one_heap { 1 } else { 3 };
+    let heaps_n = if one_heap { 2 } else { 3 };
     let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
     let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
     let mut offsets = vec![0u64; ones.len()];
@@ -620,13 +693,17 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
-        [D3D12_HEAP_FLAG_NONE; 3]
+        [D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE]
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
-    let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut heaps: Vec<Option<ID3D12Heap>> = Vec::with_capacity(heaps_n);
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
+        if there.is_empty() {
+            heaps.push(None);
+            continue;
+        }
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
         let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
         let desc = D3D12_HEAP_DESC {
@@ -657,7 +734,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
-        heaps.push(heap);
+        heaps.push(Some(heap));
     }
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
@@ -726,4 +803,61 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    fn desc(dim: D3D12_RESOURCE_DIMENSION, flags: D3D12_RESOURCE_FLAGS, samples: u32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: dim,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn uav_alias_accepts_2d_uav_and_rejects_texture3d_rt_ds_msaa() {
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let ds = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+        let tex2d_uav = desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, uav, 1);
+        assert!(is_uav_only_texture(&tex2d_uav));
+        assert!(texture_eligible_for(&tex2d_uav, true, false, true, false));
+        assert!(texture_eligible_for(&tex2d_uav, false, false, true, false));
+        assert!(placed_texture_flags_for(&tex2d_uav, true).contains(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
+        assert!(!placed_texture_flags_for(&tex2d_uav, false).contains(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
+
+        // Reject BUFFER, TEXTURE1D, TEXTURE3D (bcb59421), MSAA, RT, DS, and non-UAV textures.
+        for rejected in [
+            desc(D3D12_RESOURCE_DIMENSION_BUFFER, uav, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE1D, uav, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE3D, uav, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, uav, 4),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, uav | rt, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, uav | ds, 1),
+            desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAGS(0), 1),
+        ] {
+            assert!(!is_uav_only_texture(&rejected), "must reject {rejected:?}");
+            assert!(!texture_eligible_for(&rejected, true, false, true, false));
+            assert!(!texture_eligible_for(&rejected, false, false, true, false));
+        }
+
+        // Intel placed textures never alias depth-stencil or MSAA even in full-share mode.
+        assert!(!intel_can_alias_texture(&desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, ds, 1)));
+        assert!(!intel_can_alias_texture(&desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, uav, 2)));
+        assert!(texture_eligible_for(&desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, rt, 1), true, true, false, false));
+        assert!(!texture_eligible_for(&desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, ds, 1), true, true, false, false));
+    }
 }

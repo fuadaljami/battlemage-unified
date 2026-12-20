@@ -594,8 +594,17 @@ pub(crate) fn bracket_copy_queue(texture: &crate::resource::HostTexture) -> Opti
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     use windows::core::Interface;
-    around_raw(texture.as_raw(), sub, layout, access)
+    // SAFETY: plain query on a live resource.
+    let simultaneous = (unsafe { texture.GetDesc() }.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS).0 != 0;
+    let layout = if simultaneous { LAYOUT_COMMON } else { layout };
+    let mut pair = around_raw(texture.as_raw(), sub, layout, access);
+    if simultaneous {
+        pair[0].layout = [LAYOUT_COMMON, LAYOUT_COMMON];
+        pair[1].layout = [LAYOUT_COMMON, LAYOUT_COMMON];
+    }
+    pair
 }
 
 fn around_raw(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
@@ -1375,6 +1384,21 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        if copy.simultaneous() {
+            // Simultaneous-access textures stay in LAYOUT_COMMON and forbid FLAG_DISCARD.
+            if let Some((sync, access)) = simultaneous_texture_barrier(before, after) {
+                self.textures.push(Texture {
+                    sync,
+                    access,
+                    layout: [LAYOUT_COMMON, LAYOUT_COMMON],
+                    resource: copy.texture.as_raw(),
+                    sub: r.sub,
+                    flags: 0,
+                });
+                self.says.push((at, written_layout(r.layout[1]), terminal));
+            }
+            return;
+        }
         let mut zeros = false;
         // (Only an entry out of the undefined layout takes a texture into
         // use: the others cost no query of the resource.)
@@ -1392,13 +1416,20 @@ impl Read {
                 list.into_iter().for_each(|list| list.push(self.textures.len()));
             }
         }
+        let (flags, sync_before) = uav_acquire_flags_and_sync(
+            crate::cardmem::share_pool_uav(),
+            copy.pooled(),
+            before,
+            after,
+            r.flags,
+        );
         self.textures.push(Texture {
-            sync: [before.2, after.2],
+            sync: [sync_before, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
             sub: r.sub,
-            flags: r.flags,
+            flags,
         });
         self.says.push((at, zeros || written_layout(r.layout[1]), terminal));
     }
@@ -4058,6 +4089,43 @@ mod zeroing_tests {
 
 fn should_zero_entry(direct: bool, layout: [u32; 2], pooled: bool) -> bool {
     direct && layout[0] == LAYOUT_UNDEFINED && layout[1] != LAYOUT_UNDEFINED && pooled
+}
+
+fn simultaneous_texture_barrier(
+    before: (u32, u32, u32),
+    after: (u32, u32, u32),
+) -> Option<([u32; 2], [u32; 2])> {
+    if before.2 == SYNC_NONE && after.2 == SYNC_NONE {
+        return None;
+    }
+    let (sync0, access0) = if before.2 == SYNC_NONE { (SYNC_ALL, ACCESS_COMMON) } else { (before.2, before.1) };
+    let (sync1, access1) = if after.2 == SYNC_NONE { (SYNC_ALL, ACCESS_COMMON) } else { (after.2, after.1) };
+    Some(([sync0, sync1], [access0, access1]))
+}
+
+fn uav_acquire_flags_and_sync(
+    share_uav: bool,
+    pooled: bool,
+    before: (u32, u32, u32),
+    after: (u32, u32, u32),
+    flags: u32,
+) -> (u32, u32) {
+    const FLAG_DISCARD: u32 = 1;
+    let acquire_undefined = share_uav
+        && pooled
+        && before.0 == LAYOUT_UNDEFINED
+        && after.0 != LAYOUT_UNDEFINED
+        && before.1 == ACCESS_NO_ACCESS;
+    if acquire_undefined {
+        let sync_before = if before.2 == SYNC_NONE && after.2 != SYNC_NONE {
+            SYNC_ALL
+        } else {
+            before.2
+        };
+        (flags | FLAG_DISCARD, sync_before)
+    } else {
+        (flags, before.2)
+    }
 }
 
 /// What becomes of a texture in the alias pool's heap
