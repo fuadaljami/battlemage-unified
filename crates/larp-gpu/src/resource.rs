@@ -1308,6 +1308,141 @@ pub(crate) struct HostTexture {
     rest: Option<u32>,
     /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
     pooled: bool,
+    /// Evictable committed pageable handle (`LARP_OPT_VRAM_EVICT`, small-card Alchemist only).
+    cold_pageable: Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>,
+    /// Last frame this texture was accessed.
+    last_used: std::sync::atomic::AtomicU64,
+    /// Whether `ID3D12Device::Evict` currently has this texture evicted.
+    cold_evicted: std::sync::atomic::AtomicBool,
+    /// Whether an SRV or UAV has ever been created for this texture.
+    has_shader_view: std::sync::atomic::AtomicBool,
+}
+
+const COLD_EVICT_FRAMES: u64 = 180;
+static COLD_TEXTURES: std::sync::Mutex<Vec<std::sync::Weak<HostTexture>>> = std::sync::Mutex::new(Vec::new());
+static COLD_DEMOTE_OP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static COLD_EVICTED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn vram_evict_on_for(asked: Option<&str>, is_xe_hpg: bool, small_card: bool) -> bool {
+    match asked.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => true,
+        _ => is_xe_hpg && small_card,
+    }
+}
+
+fn vram_evict_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = vram_evict_on_for(
+            std::env::var("LARP_OPT_VRAM_EVICT").ok().as_deref(),
+            crate::host::is_intel_xe_hpg(),
+            crate::cardmem::small_card(),
+        );
+        if on {
+            tracing::info!(
+                frames = COLD_EVICT_FRAMES,
+                "textures: cold committed non-SRV/UAV texture eviction enabled (LARP_OPT_VRAM_EVICT=0: off)"
+            );
+        }
+        on
+    })
+}
+
+fn can_evict_cold(
+    simultaneous: bool,
+    has_rest: bool,
+    has_shader_view: bool,
+    has_pageable: bool,
+    last_used: u64,
+    frame: u64,
+) -> bool {
+    !simultaneous
+        && !has_rest
+        && !has_shader_view
+        && has_pageable
+        && frame.saturating_sub(last_used) >= COLD_EVICT_FRAMES
+}
+
+/// Marks a title texture's host copy as having a shader view (SRV/UAV),
+/// permanently exempting it from cold eviction.
+pub(crate) fn note_shader_view(this: This) {
+    if this.is_null() {
+        return;
+    }
+    if let Some((host, _)) = hosted_fast(this) {
+        host.has_shader_view.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Once a second: on small-card Alchemist (`LARP_OPT_VRAM_EVICT`), evicts cold
+/// (`>= 180` frames unused) committed non-SRV/UAV, non-simultaneous textures
+/// while within 256 MiB of the VRAM target. Reuses synchronously call
+/// `MakeResident` via [`HostTexture::touch`].
+pub(crate) fn demote_cold_textures() -> usize {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if !vram_evict_enabled() {
+        return 0;
+    }
+    let pressure = crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(256 << 20) > f.target());
+    if !pressure {
+        if let Ok(mut reg) = COLD_TEXTURES.try_lock()
+            && reg.len() > 256
+        {
+            reg.retain(|w| w.strong_count() > 0);
+        }
+        return 0;
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return 0;
+    };
+    let frame = crate::frame::current();
+    let mut to_evict = Vec::new();
+    {
+        let mut reg = COLD_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        reg.retain(|w| {
+            let Some(t) = w.upgrade() else {
+                return false;
+            };
+            if to_evict.len() < 128
+                && !t.cold_evicted.load(Acquire)
+                && can_evict_cold(
+                    t.simultaneous(),
+                    t.rest.is_some(),
+                    t.has_shader_view.load(Acquire),
+                    t.cold_pageable.is_some(),
+                    t.last_used.load(Relaxed),
+                    frame,
+                )
+            {
+                to_evict.push(t);
+            }
+            true
+        });
+    }
+    let mut evicted = 0usize;
+    for t in to_evict {
+        let Some(pageable) = t.cold_pageable.as_ref() else {
+            continue;
+        };
+        let _op = COLD_DEMOTE_OP.lock().unwrap_or_else(|e| e.into_inner());
+        if !t.cold_evicted.load(Acquire)
+            && can_evict_cold(
+                t.simultaneous(),
+                t.rest.is_some(),
+                t.has_shader_view.load(Acquire),
+                true,
+                t.last_used.load(Acquire),
+                frame,
+            )
+            && crate::residency::evict_pageable(&host.device, pageable) == crate::residency::ApplyStatus::Applied
+        {
+            t.cold_evicted.store(true, Release);
+            COLD_EVICTED_BYTES.fetch_add(t.bytes, Relaxed);
+            evicted += 1;
+        }
+    }
+    evicted
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1696,7 +1831,9 @@ fn hosted_fast<'a>(this: This) -> Option<(&'a HostTexture, Option<&'a Twin>)> {
     // SAFETY: `made_twin` is published before `made_texture` with `Release`
     // and both `Arc` allocations remain live inside `made` until `Drop`
     // clears `made_texture` first.
-    Some((unsafe { &*texture }, (!twin.is_null()).then(|| unsafe { &*twin })))
+    let host = unsafe { &*texture };
+    host.touch();
+    Some((host, (!twin.is_null()).then(|| unsafe { &*twin })))
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1766,6 +1903,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         COPIES_MADE.fetch_add(1, Relaxed);
         let host = std::sync::Arc::new(host);
+        if host.cold_pageable.is_some() {
+            COLD_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&host));
+        }
         // A texture of the title's events: filled whole from title memory
         // now (what its last event left there), ahead of the next
         // submission, and fed from then on. Under the lock: a thread that
@@ -1786,6 +1926,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
+    }
+    if let Some((host, _)) = made.as_ref()
+        && make
+    {
+        host.touch();
     }
     made.clone()
 }
@@ -2059,6 +2204,13 @@ impl HostTexture {
         };
         let bytes = host_bytes(desc);
         let pooled = crate::poolheap::pooled(&texture);
+        let simultaneous = flags & (windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 as u32) != 0;
+        let cold_pageable = if vram_evict_enabled() && !pooled && !simultaneous {
+            use windows::core::Interface;
+            texture.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>().ok()
+        } else {
+            None
+        };
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -2075,7 +2227,35 @@ impl HostTexture {
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
             pooled,
+            cold_pageable,
+            last_used: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+            cold_evicted: std::sync::atomic::AtomicBool::new(false),
+            has_shader_view: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn touch(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.cold_pageable.is_none() {
+            return;
+        }
+        let frame = crate::frame::current();
+        if self.last_used.load(Relaxed) != frame {
+            self.last_used.store(frame, Release);
+        }
+        if !self.cold_evicted.load(Acquire) {
+            return;
+        }
+        let _op = COLD_DEMOTE_OP.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.cold_evicted.load(Acquire) {
+            return;
+        }
+        if let (Some(host), Some(pageable)) = (crate::host::host_if_initialized(), self.cold_pageable.as_ref()) {
+            let _ = crate::residency::make_resident_pageable(&host.device, pageable);
+        }
+        self.cold_evicted.store(false, Release);
+        let _ = COLD_EVICTED_BYTES.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(self.bytes)));
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -2249,6 +2429,10 @@ impl HostTexture {
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
             pooled: false,
+            cold_pageable: None,
+            last_used: std::sync::atomic::AtomicU64::new(0),
+            cold_evicted: std::sync::atomic::AtomicBool::new(false),
+            has_shader_view: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -4623,5 +4807,26 @@ mod resource_desc1_tests {
             drop(Box::from_raw(tex_ptr));
             drop(Box::from_raw(twin_ptr));
         }
+    }
+
+    #[test]
+    fn cold_evict_skips_srv_simultaneous_and_recent_textures() {
+        use super::{COLD_EVICT_FRAMES, can_evict_cold, vram_evict_on_for};
+        // Default strictly to small-card Alchemist.
+        assert!(vram_evict_on_for(None, true, true));
+        assert!(!vram_evict_on_for(None, true, false));
+        assert!(!vram_evict_on_for(None, false, true));
+        assert!(!vram_evict_on_for(None, false, false));
+        assert!(!vram_evict_on_for(Some("0"), true, true));
+        assert!(vram_evict_on_for(Some("1"), false, false));
+
+        // Eligible: non-simultaneous, no rest, no SRV/UAV, committed pageable, >= 180f idle.
+        assert!(can_evict_cold(false, false, false, true, 100, 100 + COLD_EVICT_FRAMES));
+        // Reject SRV/UAV-viewed, simultaneous-access, rest, non-pageable (pooled), and recent (< 180f).
+        assert!(!can_evict_cold(false, false, true, true, 100, 400));
+        assert!(!can_evict_cold(true, false, false, true, 100, 400));
+        assert!(!can_evict_cold(false, true, false, true, 100, 400));
+        assert!(!can_evict_cold(false, false, false, false, 100, 400));
+        assert!(!can_evict_cold(false, false, false, true, 100, 100 + COLD_EVICT_FRAMES - 1));
     }
 }

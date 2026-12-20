@@ -615,6 +615,103 @@ fn depth_stencil_writes(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
         || (d.StencilEnable.as_bool() && d.StencilWriteMask != 0)
 }
 
+/// Safe holder for a host pipeline's D3D12 PSO.
+/// Battlemage (Xe2), NVIDIA, and AMD always use [`PsoSlot::Static`] (zero locks,
+/// zero overhead). Small-card Alchemist (`< 10 GiB`) under `LARP_PIPELINE_TRIM`
+/// uses [`PsoSlot::Trimmable`].
+pub(crate) enum PsoSlot {
+    Static(ID3D12PipelineState),
+    Trimmable(std::sync::RwLock<Option<ID3D12PipelineState>>),
+}
+
+/// Borrowed static PSO or cloned COM handle from a trimmable slot.
+pub(crate) enum PsoRef<'a> {
+    Static(&'a ID3D12PipelineState),
+    Owned(ID3D12PipelineState),
+}
+
+impl std::ops::Deref for PsoRef<'_> {
+    type Target = ID3D12PipelineState;
+
+    #[inline]
+    fn deref(&self) -> &ID3D12PipelineState {
+        match self {
+            PsoRef::Static(p) => p,
+            PsoRef::Owned(p) => p,
+        }
+    }
+}
+
+impl PsoSlot {
+    #[inline]
+    pub(crate) fn new(pso: ID3D12PipelineState, trimmable: bool) -> Self {
+        if trimmable {
+            PsoSlot::Trimmable(std::sync::RwLock::new(Some(pso)))
+        } else {
+            PsoSlot::Static(pso)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> Option<PsoRef<'_>> {
+        match self {
+            PsoSlot::Static(p) => Some(PsoRef::Static(p)),
+            PsoSlot::Trimmable(lock) => lock
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .map(PsoRef::Owned),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn raw_ptr(&self) -> Option<usize> {
+        use windows::core::Interface;
+        match self {
+            PsoSlot::Static(p) => Some(p.as_raw() as usize),
+            PsoSlot::Trimmable(lock) => lock
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|p| p.as_raw() as usize),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_present(&self) -> bool {
+        match self {
+            PsoSlot::Static(_) => true,
+            PsoSlot::Trimmable(lock) => lock.read().unwrap_or_else(|e| e.into_inner()).is_some(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take(&self) -> Option<ID3D12PipelineState> {
+        match self {
+            PsoSlot::Static(_) => None,
+            PsoSlot::Trimmable(lock) => lock.write().unwrap_or_else(|e| e.into_inner()).take(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_pso(self) -> ID3D12PipelineState {
+        match self {
+            PsoSlot::Static(p) => p,
+            PsoSlot::Trimmable(lock) => lock
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("freshly created trimmable pipeline slot must hold a PSO"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn put(&self, pso: ID3D12PipelineState) {
+        if let PsoSlot::Trimmable(lock) = self {
+            *lock.write().unwrap_or_else(|e| e.into_inner()) = Some(pso);
+        }
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -624,7 +721,7 @@ pub(crate) struct HostPipeline {
     pub(crate) has_depth: bool,
     /// Whether the pipeline can write depth or stencil.
     pub(crate) depth_writes: bool,
-    pub(crate) pso: ID3D12PipelineState,
+    pub(crate) pso: PsoSlot,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -1002,7 +1099,7 @@ impl HostPipeline {
                 mesh: false,
                 has_depth: false,
                 depth_writes: false,
-                pso,
+                pso: PsoSlot::new(pso, false),
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -1091,7 +1188,7 @@ impl HostPipeline {
                 mesh: true,
                 has_depth: g.depth_format.0 != 0,
                 depth_writes: depth_stencil_writes(&g.depth),
-                pso,
+                pso: PsoSlot::new(pso, super::make::trim_on()),
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -1272,7 +1369,7 @@ impl HostPipeline {
             mesh: false,
             has_depth: g.depth_format.0 != 0,
             depth_writes: depth_stencil_writes(&g.depth),
-            pso,
+            pso: PsoSlot::new(pso, super::make::trim_on()),
             root,
             stages: bound,
             name: format!("{shaders:?}"),

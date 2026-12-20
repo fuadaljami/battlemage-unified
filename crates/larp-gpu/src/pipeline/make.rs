@@ -279,6 +279,12 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// Last draw timestamp in ms for `LARP_PIPELINE_TRIM` (small-card Alchemist only).
+    used_ms: AtomicU64,
+    /// Serializes trim take vs recreate on `PsoSlot::Trimmable`.
+    trim_lock: Mutex<()>,
+    /// Whether this pipeline has been registered in `TRIMMABLE`.
+    trim_listed: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -357,6 +363,9 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            used_ms: AtomicU64::new(0),
+            trim_lock: Mutex::new(()),
+            trim_listed: AtomicBool::new(false),
         }
     }
 
@@ -379,6 +388,25 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            used_ms: AtomicU64::new(0),
+            trim_lock: Mutex::new(()),
+            trim_listed: AtomicBool::new(false),
+        }
+    }
+
+    /// Builds a fresh host pipeline (PR #376-scoped via `blobs::` inside `HostPipeline::new`).
+    fn host(&self) -> Option<HostPipeline> {
+        match &self.base {
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            Some(base) => {
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                if let Some(p) = &made {
+                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_made(p.quad_stage);
+                }
+                made
+            }
         }
     }
 
@@ -429,18 +457,7 @@ impl Pending {
             done.notify_all();
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
-                }
-                made
-            }
-        };
+        let host = || self.host();
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk`): at a start after the
@@ -1292,7 +1309,192 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get()?.as_ref()?;
+    if trim_on() && !made.compute {
+        return ensure_trimmed_pso(p, made);
+    }
+    Some(made)
+}
+
+/// Graphics pipelines a draw has used, for the VRAM trim ([`trim_second`]).
+static TRIMMABLE: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+static TRIMMED: AtomicU64 = AtomicU64::new(0);
+static MADE_AGAIN: AtomicU64 = AtomicU64::new(0);
+const TRIM_IDLE_MS: u64 = 60_000;
+const TRIM_PER_SECOND: usize = 64;
+
+fn trim_on_for(asked: Option<&str>, is_xe_hpg: bool, small_card: bool) -> bool {
+    if !is_xe_hpg {
+        return false;
+    }
+    match asked.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => true,
+        _ => small_card,
+    }
+}
+
+/// Whether graphics pipeline trimming is active. Strictly `false` on Battlemage,
+/// NVIDIA, and AMD (which always use `PsoSlot::Static`); defaults `true` only
+/// on `is_intel_xe_hpg() && cardmem::small_card()`.
+pub(super) fn trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = trim_on_for(
+            std::env::var("LARP_PIPELINE_TRIM").ok().as_deref(),
+            crate::host::is_intel_xe_hpg(),
+            crate::cardmem::small_card(),
+        );
+        if on {
+            tracing::info!(
+                idle_s = TRIM_IDLE_MS / 1000,
+                per_second = TRIM_PER_SECOND,
+                "pipelines: graphics pipelines unused for 60s are trimmed while over VRAM target (LARP_PIPELINE_TRIM=0: kept)"
+            );
+        }
+        on
+    })
+}
+
+fn ensure_trimmed_pso<'a>(p: &Arc<Pending>, made: &'a HostPipeline) -> Option<&'a HostPipeline> {
+    let now = crate::host::now_ms().max(1);
+    if !p.trim_listed.swap(true, Ordering::Relaxed) {
+        TRIMMABLE.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
+    }
+    if made.pso.is_present() {
+        p.used_ms.store(now, Ordering::Relaxed);
+        return Some(made);
+    }
+    let _guard = p.trim_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if made.pso.is_present() {
+        p.used_ms.store(now, Ordering::Release);
+        return Some(made);
+    }
+    let again = p.host()?;
+    made.pso.put(again.pso.into_pso());
+    p.used_ms.store(now, Ordering::Release);
+    MADE_AGAIN.fetch_add(1, Ordering::Relaxed);
+    Some(made)
+}
+
+fn trim_pick(used: &[(usize, u64)], cutoff: u64, most: usize) -> Vec<usize> {
+    let mut old: Vec<(usize, u64)> = used.iter().copied().filter(|&(_, u)| u != 0 && u < cutoff).collect();
+    old.sort_unstable_by_key(|&(_, u)| u);
+    old.into_iter().take(most).map(|(i, _)| i).collect()
+}
+
+/// Once a second: while over VRAM target on small-card Alchemist, releases PSOs
+/// of graphics pipelines unused for [`TRIM_IDLE_MS`] (up to [`TRIM_PER_SECOND`]).
+pub(crate) fn trim_second() {
+    if !trim_on() {
+        return;
+    }
+    let figures = crate::cardmem::figures();
+    let now = crate::host::now_ms();
+    if let Some(f) = figures
+        && f.used > f.target()
+    {
+        let cutoff = now.saturating_sub(TRIM_IDLE_MS);
+        let candidates: Vec<Arc<Pending>> = {
+            let list = TRIMMABLE.lock().unwrap_or_else(|e| e.into_inner());
+            let used: Vec<(usize, u64)> =
+                list.iter().enumerate().map(|(i, p)| (i, p.used_ms.load(Ordering::Relaxed))).collect();
+            trim_pick(&used, cutoff, TRIM_PER_SECOND)
+                .into_iter()
+                .map(|i| list[i].clone())
+                .collect()
+        };
+        for p in candidates {
+            let _guard = p.trim_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let u = p.used_ms.load(Ordering::Acquire);
+            if u == 0 || u >= cutoff {
+                continue;
+            }
+            if let Some(Some(made)) = p.made.get()
+                && let Some(pso) = made.pso.take()
+            {
+                p.used_ms.store(0, Ordering::Release);
+                TRIMMED.fetch_add(1, Ordering::Relaxed);
+                crate::host::retire(pso);
+            }
+        }
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let said = SAID.load(Ordering::Relaxed);
+    if now.saturating_sub(said) >= 30_000
+        && SAID.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let listed = TRIMMABLE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let (used, budget) = figures.map_or((0, 0), |f| (f.used >> 20, f.budget >> 20));
+        tracing::info!(
+            "pipelines: VRAM trim: trimmed {} so far, recreated {}; {listed} trimmable graphics pipelines; VRAM {used}/{budget} MiB",
+            TRIMMED.load(Ordering::Relaxed),
+            MADE_AGAIN.load(Ordering::Relaxed),
+        );
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use std::sync::RwLock;
+
+    #[test]
+    fn trim_on_gates_strictly_to_small_card_alchemist() {
+        // Default: ONLY is_intel_xe_hpg() && small_card() is true.
+        assert!(trim_on_for(None, true, true));
+        assert!(!trim_on_for(None, true, false));
+        assert!(!trim_on_for(None, false, true));
+        assert!(!trim_on_for(None, false, false));
+
+        // Explicit off disables even on small-card Alchemist.
+        assert!(!trim_on_for(Some("0"), true, true));
+        assert!(!trim_on_for(Some(" OFF "), true, true));
+
+        // Explicit on can enable large-card Alchemist, never B580/NV/AMD (!is_xe_hpg).
+        assert!(trim_on_for(Some("1"), true, false));
+        assert!(!trim_on_for(Some("1"), false, true));
+        assert!(!trim_on_for(Some("1"), false, false));
+
+        let used = [(0, 5_000), (1, 0), (2, 1_000), (3, 90_000), (4, 3_000)];
+        assert_eq!(trim_pick(&used, 60_000, 2), vec![2, 4]);
+        assert!(trim_pick(&used, 500, 10).is_empty());
+    }
+
+    #[test]
+    fn trimmable_slot_safe_concurrent_take_and_repopulate() {
+        // Safe concurrent take/read/repopulate model mirroring PsoSlot::Trimmable (zero UnsafeCell).
+        let slot: Arc<RwLock<Option<u64>>> = Arc::new(RwLock::new(Some(1)));
+        let trim_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let slot = slot.clone();
+            let done = done.clone();
+            threads.push(std::thread::spawn(move || {
+                let mut seen = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    if let Some(v) = *slot.read().unwrap_or_else(|e| e.into_inner()) {
+                        assert!(v >= 1);
+                        seen += 1;
+                    }
+                }
+                seen
+            }));
+        }
+        let mut next = 2u64;
+        for _ in 0..200 {
+            let _g = trim_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _taken = slot.write().unwrap_or_else(|e| e.into_inner()).take();
+            *slot.write().unwrap_or_else(|e| e.into_inner()) = Some(next);
+            next += 1;
+        }
+        done.store(true, Ordering::Relaxed);
+        for t in threads {
+            let _ = t.join().expect("reader thread panicked");
+        }
+        assert_eq!(*slot.read().unwrap_or_else(|e| e.into_inner()), Some(next - 1));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

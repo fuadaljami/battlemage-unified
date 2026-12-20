@@ -4119,6 +4119,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                         at,
                     )
                 };
+                crate::resource::note_shader_view(resource);
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
                 Some((Some(texture.clone()), 0))
             } else if let (Some((data, len)), Some(desc)) =
@@ -4187,6 +4188,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     at,
                 )
             };
+            crate::resource::note_shader_view(resource);
             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
             Some((Some(texture.clone()), 0))
         }

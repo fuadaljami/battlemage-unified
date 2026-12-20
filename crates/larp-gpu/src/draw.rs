@@ -4089,8 +4089,11 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
+        let Some(pso) = p.pso.get() else {
+            return false;
+        };
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            crate::cardzones::mark(list, pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -4100,7 +4103,7 @@ impl State {
         // On an Intel card under Windows (`crate::mesh_rest`), never leave a mesh
         // pipeline bound when switching heaps, leaving mesh for a non-mesh
         // pipeline, or switching to a different mesh pipeline after one drew.
-        let pso_raw = p.pso.as_raw() as usize;
+        let pso_raw = pso.as_raw() as usize;
         if !p.mesh || self.host_heaps != self.heaps {
             list.leave_mesh();
         } else if list.mesh_drawn() && list.mesh_pipeline() != pso_raw {
@@ -4143,15 +4146,15 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
-            unsafe { list.list_state().SetPipelineState(&p.pso) };
+            unsafe { list.list_state().SetPipelineState(&*pso) };
             self.host_pipeline = pso_raw;
             self.pso_set = true;
             if p.mesh {
                 list.mesh_bound(pso_raw, root);
             }
             list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
+            // The title may release (or trim) the pipeline before it submits the list.
+            list.keep_pipeline(&pso);
             list.keep(&p.root);
         }
         for stage in &p.stages {
@@ -6050,14 +6053,17 @@ impl State {
             return self.bind(list, p, false) && self.host_rests == list.rests();
         }
         self.rested(list);
-        let pso_raw = p.pso.as_raw() as usize;
+        let Some(pso) = p.pso.get() else {
+            return false;
+        };
+        let pso_raw = pso.as_raw() as usize;
         // SAFETY: an open list with the matching graphics root signature bound.
-        unsafe { list.list_state().SetPipelineState(&p.pso) };
+        unsafe { list.list_state().SetPipelineState(&*pso) };
         self.host_pipeline = pso_raw;
         self.pso_set = true;
         list.mesh_bound(pso_raw, root);
         list.used_pipeline(&p.name);
-        list.keep(&p.pso);
+        list.keep_pipeline(&pso);
         list.keep(&p.root);
         self.host_rests == list.rests()
     }
@@ -6112,7 +6118,9 @@ impl State {
         } else {
             p
         };
-        let pso_raw = p.pso.as_raw() as usize;
+        let Some(pso_raw) = p.pso.raw_ptr() else {
+            return false;
+        };
         let root = p.root.as_raw() as usize;
         list.mesh_pipeline() == pso_raw
             && self.host_pipeline == pso_raw

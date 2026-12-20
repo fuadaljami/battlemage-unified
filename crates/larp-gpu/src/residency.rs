@@ -164,6 +164,36 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     }
 }
 
+/// Outcome of a residency priority/eviction/make-resident call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApplyStatus {
+    Applied,
+    Unsupported,
+    Failed,
+}
+
+/// Evicts `pageable` from resident VRAM (`ID3D12Device::Evict`).
+pub(crate) fn evict_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable) -> ApplyStatus {
+    let objects = [Some(pageable.clone())];
+    // SAFETY: valid 1-element array holding a live pageable.
+    match unsafe { device.Evict(&objects) } {
+        Ok(()) => ApplyStatus::Applied,
+        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => ApplyStatus::Unsupported,
+        Err(_) => ApplyStatus::Failed,
+    }
+}
+
+/// Synchronously restores `pageable` to resident VRAM (`ID3D12Device::MakeResident`).
+pub(crate) fn make_resident_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable) -> ApplyStatus {
+    let objects = [Some(pageable.clone())];
+    // SAFETY: valid 1-element array holding a live pageable.
+    match unsafe { device.MakeResident(&objects) } {
+        Ok(()) => ApplyStatus::Applied,
+        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => ApplyStatus::Unsupported,
+        Err(_) => ApplyStatus::Failed,
+    }
+}
+
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
 /// placed inside it).
 pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {

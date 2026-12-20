@@ -1667,6 +1667,8 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::pipeline::trim_second();
+    crate::resource::demote_cold_textures();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -17342,6 +17344,12 @@ impl HostList {
         {
             deferred.kept.push(object);
         }
+    }
+
+    /// Keeps a pipeline state object alive until the list is reset (even if
+    /// `LARP_PIPELINE_TRIM` trims it from its `PsoSlot::Trimmable` slot).
+    pub(crate) fn keep_pipeline(&self, pso: &ID3D12PipelineState) {
+        self.keep(pso);
     }
 
     #[cfg(test)]
