@@ -5543,6 +5543,19 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST_SMALL_CARD: u64 = 32 << 20;
+const SPARE_MOST_SMALL_CARD_OVER: u64 = 16 << 20;
+const SCRATCH_CARD_MOST_SMALL_CARD: u64 = 24 << 20;
+
+fn scratch_spare_most(small_card: bool, over_target: bool) -> u64 {
+    if !small_card {
+        SPARE_MOST
+    } else if over_target {
+        SPARE_MOST_SMALL_CARD_OVER
+    } else {
+        SPARE_MOST_SMALL_CARD
+    }
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -5576,7 +5589,9 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    let allow_card = !crate::cardmem::small_card()
+        || SCRATCH_ON_CARD[1].load(Ordering::Relaxed).saturating_add(size) <= SCRATCH_CARD_MOST_SMALL_CARD;
+    if allow_card && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -6941,8 +6956,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let small = crate::cardmem::small_card();
+        let spare_most = scratch_spare_most(small, small && crate::cardmem::over_target());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, spare_most) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);

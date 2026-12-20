@@ -266,11 +266,23 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block.saturating_mul(COMPACT_SLACK_BLOCKS) && (card_over || free.saturating_mul(4) >= heaps)
+    let min_free = if block <= (8 << 20) {
+        block.saturating_mul(COMPACT_SLACK_BLOCKS).max(COMPACT_MIN_FREE_BYTES)
+    } else {
+        block.saturating_mul(COMPACT_SLACK_BLOCKS)
+    };
+    let frac_ok = if block <= (8 << 20) {
+        free.saturating_mul(10) >= heaps
+    } else {
+        free.saturating_mul(4) >= heaps
+    };
+    block != 0 && free >= min_free && (card_over || frac_ok)
 }
 
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
 const COMPACT_SLACK_BLOCKS: u64 = 3;
+/// Minimum free-byte floor for small-block (`<= 8 MiB`) pre-target compaction.
+const COMPACT_MIN_FREE_BYTES: u64 = 64 << 20;
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
 /// allocator's heaps (the rest are heaps of one texture); `None` before
@@ -454,6 +466,23 @@ mod tests {
         // Two heaps' worth free is below COMPACT_SLACK_BLOCKS even over target.
         assert!(!super::compaction_wanted(40 * B, 38 * B, B, true));
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
+    }
+
+    #[cfg(test)]
+    mod compaction_tests {
+        #[test]
+        fn small_blocks_compact_earlier_before_target() {
+            const B: u64 = 4 << 20;
+            let heaps = 330 * B; // 1320 MiB
+            assert!(!crate::texheap::compaction_wanted(heaps, heaps - (60 << 20), B, false));
+            assert!(!crate::texheap::compaction_wanted(heaps, heaps - (100 << 20), B, false));
+            assert!(crate::texheap::compaction_wanted(heaps, heaps - (140 << 20), B, false));
+            assert!(crate::texheap::compaction_wanted(heaps, heaps - (64 << 20), B, true));
+            // 64 MiB B580 blocks keep the 25% threshold.
+            const B64: u64 = 64 << 20;
+            assert!(!crate::texheap::compaction_wanted(40 * B64, 34 * B64, B64, false)); // 15% < 25%
+            assert!(crate::texheap::compaction_wanted(40 * B64, 30 * B64, B64, false)); // 25%
+        }
     }
 
     #[test]

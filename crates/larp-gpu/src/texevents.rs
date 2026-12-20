@@ -109,6 +109,16 @@ const BOUND: u64 = 256 << 20;
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+const ARENA_SMALL_CARD: u64 = 8 << 20;
+const OWN_UPLOAD_SMALL_CARD: u64 = 4 << 20;
+
+fn upload_sizes(small_card: bool) -> (u64, u64) {
+    if small_card {
+        (ARENA_SMALL_CARD, OWN_UPLOAD_SMALL_CARD)
+    } else {
+        (ARENA, OWN_UPLOAD)
+    }
+}
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -1448,6 +1458,7 @@ struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    len: u64,
 }
 
 #[derive(Default)]
@@ -1496,9 +1507,10 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (arena_len, _) = upload_sizes(crate::cardmem::small_card());
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena_len)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Made::Arena(Arena { buffer, data, used: 0, len: arena_len })
         }
     })
 }
@@ -1511,16 +1523,17 @@ impl Queue {
     /// (the made arena, or the one it replaced) is handed back, to be let go
     /// after the lock.
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
+        let (_, own_upload) = upload_sizes(crate::cardmem::small_card());
+        if len > own_upload {
             return match made {
                 Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
                 _ => Err(Want::Own(len)),
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > a.len) {
             match made {
-                Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
+                Some(Made::Arena(a)) if len <= a.len => self.arena.replace(a).map(Made::Arena),
                 _ => return Err(Want::Arena),
             }
         } else {
@@ -1529,7 +1542,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping (`a.len` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }

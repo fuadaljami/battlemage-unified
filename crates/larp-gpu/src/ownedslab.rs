@@ -36,12 +36,39 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// The bytes of a heap.
 const HEAP: u64 = 16 << 20;
+const HEAP_SMALL_CARD: u64 = 512 << 10;
 /// The largest copy placed: one heap holds 16 of them at least.
 const LARGEST: u64 = 1 << 20;
+const LARGEST_SMALL_CARD: u64 = 256 << 10;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+const SLACK_SMALL_CARD: u64 = 4 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlabConfig {
+    heap: u64,
+    largest: u64,
+    slack: u64,
+}
+
+impl SlabConfig {
+    const DEFAULT: SlabConfig = SlabConfig { heap: HEAP, largest: LARGEST, slack: SLACK };
+    const SMALL_CARD: SlabConfig = SlabConfig {
+        heap: HEAP_SMALL_CARD,
+        largest: LARGEST_SMALL_CARD,
+        slack: SLACK_SMALL_CARD,
+    };
+
+    fn current() -> SlabConfig {
+        if crate::cardmem::small_card() {
+            SlabConfig::SMALL_CARD
+        } else {
+            SlabConfig::DEFAULT
+        }
+    }
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -60,11 +87,12 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    heap: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.heap, Relaxed);
     }
 }
 
@@ -84,20 +112,28 @@ impl Drop for Placed {
 /// Where in a heap whose next free offset is `next` a buffer of `size`
 /// bytes goes (the offset, and the next free one after it); `None` if it
 /// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+fn fit_in(next: u64, size: u64, heap: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(ALIGN)?;
     let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= heap).then_some((at, end))
+}
+
+#[cfg(test)]
+fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+    fit_in(next, size, HEAP)
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
+fn may_grow_cfg(live: u64, kept: u64, size: u64, over_target: bool, cfg: SlabConfig) -> bool {
+    let want = live.saturating_add(size);
+    let cap = if over_target {
+        let extra = if cfg.heap <= (1 << 20) { want / 5 } else { want / 2 };
+        want.saturating_add(extra).saturating_add(cfg.heap)
+    } else {
+        want.saturating_mul(2).saturating_add(cfg.slack)
+    };
+    kept.saturating_add(cfg.heap) <= cap
 }
 
 /// The heap placed in now, and its next free offset.
@@ -126,15 +162,21 @@ impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; no placement
     /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+    fn place_cfg(
+        &mut self,
+        size: u64,
+        over_target: bool,
+        cfg: SlabConfig,
+        make: impl FnOnce(u64) -> Option<H>,
+    ) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
-        if size == 0 || size > LARGEST {
+        if size == 0 || size > cfg.largest {
             return out;
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit_in(n.next, bytes, n.book.heap)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -148,13 +190,13 @@ impl<H: Clone> Slabs<H> {
         // The last heap is let go here: the copies in it hold it. Its book
         // goes now (an atomic); the heap is dropped by the caller after unlock.
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow_cfg(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, over_target, cfg) {
             return out;
         }
-        let Some(heap) = make() else { return out };
-        let Some((at, end)) = fit(0, bytes) else { return out };
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        let Some(heap) = make(cfg.heap) else { return out };
+        let Some((at, end)) = fit_in(0, bytes, cfg.heap) else { return out };
+        counts.kept.fetch_add(cfg.heap, Relaxed);
+        let book = Arc::new(Book { counts, heap: cfg.heap });
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -167,6 +209,11 @@ impl<H: Clone> Slabs<H> {
         });
         out.placed = Some((heap, at, placed));
         out
+    }
+
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+        self.place_cfg(size, false, SlabConfig::DEFAULT, |_| make())
     }
 }
 
@@ -182,10 +229,12 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !on() {
         return None;
     }
+    let cfg = SlabConfig::current();
+    let over_target = crate::cardmem::small_card() && crate::cardmem::over_target();
     let p = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make);
+        .place_cfg(size, over_target, cfg, make);
     // Drop any replaced ID3D12Heap outside SLABS so driver release never stalls placements.
     drop(p.gone);
     p.placed
@@ -204,10 +253,10 @@ fn on() -> bool {
     })
 }
 
-fn make() -> Option<ID3D12Heap> {
+fn make(heap_bytes: u64) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes,
         Properties: D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -228,8 +277,9 @@ fn make() -> Option<ID3D12Heap> {
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
+        heap_kib = heap_bytes >> 10,
         live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (COUNTS.kept.load(Relaxed) + heap_bytes) >> 20,
         "host copies: a heap made for copies of memory the GPU owns"
     );
     Some(heap)
@@ -401,5 +451,32 @@ mod tests {
         assert_eq!(drops_first.load(Relaxed), drops_before + 1, "replaced heap drops after unlock");
         drop(alive);
         drop(second.placed);
+    }
+
+    #[test]
+    fn small_card_slabs_use_512k_heaps_and_tight_over_target_cap() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let (_, _, p1) = slabs
+            .place_cfg(ALIGN, false, SlabConfig::SMALL_CARD, |bytes| {
+                assert_eq!(bytes, HEAP_SMALL_CARD);
+                Some(1)
+            })
+            .placed
+            .unwrap();
+        assert_eq!(c.kept.load(Relaxed), HEAP_SMALL_CARD);
+        assert!(
+            slabs
+                .place_cfg(LARGEST_SMALL_CARD + ALIGN, false, SlabConfig::SMALL_CARD, |_| Some(2))
+                .placed
+                .is_none()
+        );
+        // Over-target cap on SMALL_CARD: 1.2x + 512 KiB (100 MiB -> ~120.5 MiB).
+        assert!(may_grow_cfg(100 << 20, 115 << 20, ALIGN, true, SlabConfig::SMALL_CARD));
+        assert!(!may_grow_cfg(100 << 20, 125 << 20, ALIGN, true, SlabConfig::SMALL_CARD));
+        drop(p1);
+        drop(slabs.now.take());
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
     }
 }

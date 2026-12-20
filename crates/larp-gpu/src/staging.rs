@@ -31,11 +31,25 @@ use crate::host::host;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
+const ARENA_SMALL_CARD: u64 = 8 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-/// Idle retention window for spare upload arenas (60 s, avoiding churn during
-/// brief pauses).
+const ARENA_PIECE_MOST_SMALL_CARD: u64 = 2 << 20;
+/// Idle retention window for spare upload arenas (60 s default; 2 s on small card over target).
 const IDLE_MS: u64 = 60_000;
+const IDLE_MS_SMALL_OVER: u64 = 2_000;
+
+fn arena_sizes(small_card: bool) -> (u64, u64) {
+    if small_card {
+        (ARENA_SMALL_CARD, ARENA_PIECE_MOST_SMALL_CARD)
+    } else {
+        (ARENA, ARENA_PIECE_MOST)
+    }
+}
+
+fn idle_ms(small_card: bool, over_target: bool) -> u64 {
+    if small_card && over_target { IDLE_MS_SMALL_OVER } else { IDLE_MS }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -55,6 +69,8 @@ struct Arena {
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
+    /// Total capacity of `buffer` in bytes.
+    len: u64,
     usage: Usage,
 }
 
@@ -73,8 +89,13 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    fn expired_after(&mut self, finished: u64, now: u64, limit_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= limit_ms
+    }
+
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
     }
 }
 
@@ -109,7 +130,8 @@ impl Staging {
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        let (_, piece_most) = arena_sizes(crate::cardmem::small_card());
+        if len > piece_most {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
@@ -118,7 +140,7 @@ impl Staging {
             let free = self
                 .arenas
                 .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished) && piece <= a.len));
             let Some(i) = free else {
                 return Err(want(false));
             };
@@ -143,10 +165,11 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        let (_, piece_most) = arena_sizes(crate::cardmem::small_card());
+        if len > piece_most {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, len: made.len, usage: Usage::default() });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
@@ -175,7 +198,8 @@ impl Staging {
     }
 
     fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
+        self.current
+            .is_some_and(|i| self.arenas[i].as_ref().is_some_and(|a| a.used + piece <= a.len))
     }
 
     /// A piece of `piece` bytes (on 16) from the current arena, which has
@@ -206,9 +230,11 @@ impl Staging {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let small = crate::cardmem::small_card();
+        let limit_ms = idle_ms(small, small && crate::cardmem::over_target());
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, limit_ms)) {
                 released.push(slot.take().unwrap().buffer);
             }
         }
@@ -262,7 +288,8 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
+        let (arena_len, _) = arena_sizes(crate::cardmem::small_card());
+        let bytes = if self.own { self.len } else { arena_len };
         let (buffer, data) = allocate_staging(
             crate::host::on_wine(),
             || crate::cardmem::may_place(bytes),
@@ -311,6 +338,19 @@ mod tests {
         assert!(!usage.expired(1, 100));
         assert!(!usage.expired(1, 100 + 59_999));
         assert!(usage.expired(1, 100 + 60_000));
+    }
+
+    #[test]
+    fn small_card_staging_scales_arenas_and_tightens_idle_when_over_target() {
+        assert_eq!(arena_sizes(false), (ARENA, ARENA_PIECE_MOST));
+        assert_eq!(arena_sizes(true), (ARENA_SMALL_CARD, ARENA_PIECE_MOST_SMALL_CARD));
+        assert_eq!(idle_ms(false, true), IDLE_MS);
+        assert_eq!(idle_ms(true, false), IDLE_MS);
+        assert_eq!(idle_ms(true, true), IDLE_MS_SMALL_OVER);
+        let mut usage = Usage { waiting: 0, sent_in: 1, idle_since: None };
+        assert!(!usage.expired_after(1, 100, IDLE_MS_SMALL_OVER));
+        assert!(!usage.expired_after(1, 100 + 1_999, IDLE_MS_SMALL_OVER));
+        assert!(usage.expired_after(1, 100 + 2_000, IDLE_MS_SMALL_OVER));
     }
 
     #[test]
