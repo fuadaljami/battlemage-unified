@@ -256,6 +256,47 @@ const AUTO_STREAM_BUDGET_FLOOR: u64 = 1536 << 20;
 /// avoid mip-heap `E_OUTOFMEMORY` on 16 GB shared-memory systems).
 const UMA_STREAM_BUDGET_FLOOR: u64 = 2400 << 20;
 
+/// Extra streamed-category VRAM reserves on physical `< 10 GiB` discrete cards so
+/// active frame generation and LiteGi BVHs stay under the 8 GB DXGI budget without WDDM paging.
+const FG_SMALL_CARD_RESERVE: u64 = 320 << 20;
+const LITE_GI_SMALL_CARD_RESERVE: u64 = 256 << 20;
+/// Lowering below 2200 MiB triggers constant texture eviction storms on 8 GB cards.
+const SMALL_CARD_MIN_CATEGORY_TARGET: u64 = 2200 << 20;
+
+fn auto_stream_budget_for_mode(
+    asked: u64,
+    process_budget: u64,
+    physical: u64,
+    is_uma: bool,
+    lite_gi: bool,
+    frame_gen: bool,
+) -> u64 {
+    let treat_as_uma =
+        is_uma || (physical > 0 && physical < (1 << 30) && process_budget > physical.saturating_mul(2));
+    let base = auto_stream_budget(asked, process_budget, physical, is_uma);
+    let reserve = if !treat_as_uma && physical > 0 && physical < AUTO_STREAM_BUDGET_GATE {
+        u64::from(lite_gi) * LITE_GI_SMALL_CARD_RESERVE + u64::from(frame_gen) * FG_SMALL_CARD_RESERVE
+    } else {
+        0
+    };
+    if reserve > 0 && base > SMALL_CARD_MIN_CATEGORY_TARGET {
+        base.saturating_sub(reserve).max(SMALL_CARD_MIN_CATEGORY_TARGET) & !0xFFFF
+    } else {
+        base
+    }
+}
+
+#[cfg(test)]
+fn auto_category_target_for_mode(
+    asked: u64,
+    process_budget: u64,
+    physical: u64,
+    lite_gi: bool,
+    frame_gen: bool,
+) -> u64 {
+    auto_stream_budget_for_mode(asked, process_budget, physical, false, lite_gi, frame_gen)
+}
+
 /// The pool budget to lower the title's to: the launch's own where it asked
 /// for one, else — on a UMA adapter whose WDDM local budget is under 10 GiB,
 /// or on a discrete card whose dedicated memory is under 10 GiB — a third of
@@ -327,13 +368,28 @@ fn budget_from(from: u8) -> &'static str {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let raw_asked = ASKED.load(Relaxed) & !0xFFFF;
+    let from = if raw_asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let is_uma = crate::host::is_uma_if_ready();
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical, is_uma);
+    // `larp-amd` does not yet expose `LARP_RT=gi` (`LiteGi`); keep `lite_gi = false` here until wired.
+    let lite_gi = false;
+    let frame_gen = crate::dlssfg::asked_count() > 0;
+    let asked = auto_stream_budget_for_mode(raw_asked, process, physical, is_uma, lite_gi, frame_gen);
+    let treat_as_uma =
+        is_uma || (physical > 0 && physical < (1 << 30) && process > physical.saturating_mul(2));
+    let small = !treat_as_uma && physical > 0 && physical < AUTO_STREAM_BUDGET_GATE;
+    let source = match (raw_asked != 0, small && lite_gi, small && frame_gen) {
+        (true, true, true) => "--stream-budget minus LiteGi+FG VRAM reserve",
+        (false, true, true) => "auto for this card's memory minus LiteGi+FG VRAM reserve",
+        (true, true, false) => "--stream-budget minus 256 MB LiteGi BVH reserve",
+        (false, true, false) => "auto for this card's memory minus 256 MB LiteGi BVH reserve",
+        (true, false, true) => "--stream-budget minus 320 MB FG VRAM reserve",
+        (false, false, true) => "auto for this card's memory minus 320 MB FG VRAM reserve",
+        (true, false, false) => "--stream-budget",
+        (false, false, false) => "auto for this card's memory",
+    };
     if asked == 0 {
         return;
     }
@@ -1831,6 +1887,27 @@ mod tests {
         assert_eq!(
             auto_stream_budget(0, 8382 * MIB, 128 * MIB, false),
             ((8382 * MIB) / 3) & !0xFFFF
+        );
+    }
+
+    #[test]
+    fn auto_category_target_for_mode_reserves_fg_and_lite_gi_only_below_10_gib() {
+        const MIB: u64 = 1 << 20;
+        // 8 GiB discrete card applies LiteGi (256 MiB) and FG (320 MiB) reserves, floored at 2200 MiB.
+        assert_eq!(auto_category_target_for_mode(3000 * MIB, 7300 * MIB, 8 << 30, true, false), 2744 * MIB);
+        assert_eq!(auto_category_target_for_mode(3000 * MIB, 7300 * MIB, 8 << 30, false, true), 2680 * MIB);
+        assert_eq!(auto_category_target_for_mode(3000 * MIB, 7300 * MIB, 8 << 30, true, true), 2424 * MIB);
+        assert_eq!(auto_category_target_for_mode(2400 * MIB, 7300 * MIB, 8 << 30, true, false), 2200 * MIB);
+        assert_eq!(auto_category_target_for_mode(2400 * MIB, 7300 * MIB, 8 << 30, false, true), 2200 * MIB);
+        assert_eq!(auto_category_target_for_mode(2000 * MIB, 7300 * MIB, 8 << 30, true, true), 2000 * MIB);
+        // 12 GB Arc B580 returns zero reserve and stays completely untouched (native 3977 MB auto / asked).
+        assert_eq!(auto_category_target_for_mode(0, 11 << 30, 12 << 30, true, true), 0);
+        assert_eq!(auto_category_target_for_mode(3000 * MIB, 11 << 30, 12 << 30, true, true), 3000 * MIB);
+        assert_eq!(auto_category_target_for_mode(3000 * MIB, 16 << 30, 16 << 30, true, true), 3000 * MIB);
+        // UMA iGPU preserves its 2400 MiB floor untouched.
+        assert_eq!(
+            auto_stream_budget_for_mode(0, 3 << 30, 128 * MIB, true, true, true),
+            UMA_STREAM_BUDGET_FLOOR
         );
     }
 

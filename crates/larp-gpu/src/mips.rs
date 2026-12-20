@@ -1796,6 +1796,11 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Whether the card was over its soft budget target at the last look.
+    over_target: bool,
+    /// Whether the card actually exceeded the hard DXGI budget (`used > budget`);
+    /// when false, a small LRU floor stays warm to prevent destroy+reupload storms.
+    over_budget: bool,
 }
 
 impl Store {
@@ -1896,29 +1901,39 @@ impl Store {
                     .into()
             });
             self.limit = kept_limit(None, kept_cap());
+            self.over_target = false;
+            self.over_budget = false;
             self.trim_to_limit(frame);
             return;
         };
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        self.over_target = asked > 0;
+        self.over_budget = f.used > f.budget;
         self.limit = kept_limit(Some(f.target()), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
+        let floor = kept_soft_floor(self.limit, self.over_budget);
         let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
         let Some(holes) = free_block_bytes(credits_holes(dedicated), crate::texheap::bytes) else {
             return;
         };
         let mut short = kept_deficit(asked, going, holes);
-        while short > 0 {
+        while short > 0 && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             short = short.saturating_sub(bytes);
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
+        let cap = if self.over_target {
+            kept_soft_floor(self.limit, self.over_budget)
+        } else {
+            self.limit
+        };
+        while cap == 0 || self.kept_bytes > cap {
             if self.drop_oldest(frame).is_none() {
                 break;
             }
@@ -1968,6 +1983,95 @@ impl Store {
     }
 }
 
+/// Small LRU shock absorber kept while VRAM is between the soft target and the
+/// hard DXGI budget so panning/mip cycling does not destroy and re-upload textures every frame.
+const KEPT_SOFT_FLOOR: u64 = 24 << 20;
+
+fn kept_soft_floor(limit: u64, over_budget: bool) -> u64 {
+    if over_budget { 0 } else { limit.min(KEPT_SOFT_FLOOR) }
+}
+
+/// Pacing and anti-ping-pong planner for aside/back texture migration.
+/// Staged ahead of `cardmem::to_move` / `change_places` wiring in `larp-amd`.
+#[allow(dead_code)]
+const PLACES_EVERY: u64 = 8;
+#[allow(dead_code)]
+const PLACES_EVERY_SMALL_ASIDE: u64 = 12;
+#[allow(dead_code)]
+const PLACES_EVERY_SMALL_BACK: u64 = 16;
+#[allow(dead_code)]
+const PLACES_MOST_BYTES: u64 = 64 << 20;
+#[allow(dead_code)]
+const PLACES_MOST_BYTES_SMALL: u64 = 16 << 20;
+#[allow(dead_code)]
+const PLACES_MOST_TEXTURES: usize = 32;
+#[allow(dead_code)]
+const PLACES_MOST_TEXTURES_SMALL: usize = 12;
+#[allow(dead_code)]
+const BACK_MOST_TEXTURES: usize = 128;
+#[allow(dead_code)]
+const BACK_MOST_TEXTURES_SMALL: usize = 24;
+#[allow(dead_code)]
+const BACK_MOST_REFUSED: u32 = 64;
+/// Cooldown after moving textures aside before moving any back, preventing
+/// 8-frame PCIe ping-pong while VRAM hovers near the hard budget ceiling.
+#[allow(dead_code)]
+const ASIDE_TO_BACK_COOLDOWN: u64 = 120;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceMove {
+    Aside(u64),
+    Back(u64),
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlacesPlan {
+    aside: bool,
+    wanted: u64,
+    most_bytes: u64,
+    most_textures: usize,
+    most_refused: u32,
+    next_every: u64,
+}
+
+#[allow(dead_code)]
+fn places_plan(
+    change: PlaceMove,
+    small_card: bool,
+    over_target: bool,
+    frame: u64,
+    last_aside_frame: u64,
+) -> Option<PlacesPlan> {
+    match change {
+        PlaceMove::Aside(wanted) => Some(PlacesPlan {
+            aside: true,
+            wanted,
+            most_bytes: wanted.min(if small_card { PLACES_MOST_BYTES_SMALL } else { PLACES_MOST_BYTES }),
+            most_textures: if small_card { PLACES_MOST_TEXTURES_SMALL } else { PLACES_MOST_TEXTURES },
+            most_refused: COMPACT_MOST_REFUSED,
+            next_every: if small_card { PLACES_EVERY_SMALL_ASIDE } else { PLACES_EVERY },
+        }),
+        PlaceMove::Back(wanted) => {
+            if last_aside_frame != 0 && frame.saturating_sub(last_aside_frame) < ASIDE_TO_BACK_COOLDOWN {
+                return None;
+            }
+            if small_card && wanted == 0 && over_target {
+                return None;
+            }
+            Some(PlacesPlan {
+                aside: false,
+                wanted,
+                most_bytes: if small_card { PLACES_MOST_BYTES_SMALL } else { PLACES_MOST_BYTES },
+                most_textures: if small_card { BACK_MOST_TEXTURES_SMALL } else { BACK_MOST_TEXTURES },
+                most_refused: BACK_MOST_REFUSED,
+                next_every: if small_card { PLACES_EVERY_SMALL_BACK } else { PLACES_EVERY },
+            })
+        }
+    }
+}
+
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
@@ -1998,7 +2102,41 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{
+        KEPT_SOFT_FLOOR, PlaceMove, kept_limit, kept_soft_floor, parse_kept_cap, places_plan,
+    };
+
+    #[test]
+    fn kept_soft_floor_retains_small_lru_under_hard_budget_and_drops_past_budget() {
+        assert_eq!(kept_soft_floor(64 << 20, false), KEPT_SOFT_FLOOR);
+        assert_eq!(kept_soft_floor(8 << 20, false), 8 << 20);
+        assert_eq!(kept_soft_floor(0, false), 0);
+        assert_eq!(kept_soft_floor(64 << 20, true), 0);
+    }
+
+    #[test]
+    fn places_plan_prevents_aside_back_ping_pong_and_paces_small_cards() {
+        let small_aside = places_plan(PlaceMove::Aside(128 << 20), true, true, 100, 0).unwrap();
+        assert_eq!(
+            (small_aside.most_bytes, small_aside.most_textures, small_aside.next_every),
+            (16 << 20, 12, 12)
+        );
+        // Cooldown blocks immediate Back after an Aside move on all cards.
+        assert_eq!(places_plan(PlaceMove::Back(128 << 20), true, false, 150, 100), None);
+        assert_eq!(places_plan(PlaceMove::Back(128 << 20), false, false, 219, 100), None);
+        // After cooldown: small card skips Back(0) while over target.
+        assert_eq!(places_plan(PlaceMove::Back(0), true, true, 220, 100), None);
+        let small_back = places_plan(PlaceMove::Back(64 << 20), true, true, 220, 100).unwrap();
+        assert_eq!(
+            (small_back.most_bytes, small_back.most_textures, small_back.next_every),
+            (16 << 20, 24, 16)
+        );
+        let large_back = places_plan(PlaceMove::Back(0), false, true, 220, 100).unwrap();
+        assert_eq!(
+            (large_back.most_bytes, large_back.most_textures, large_back.next_every),
+            (64 << 20, 128, 8)
+        );
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
