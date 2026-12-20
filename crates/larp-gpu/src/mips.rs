@@ -2338,7 +2338,7 @@ fn check_compaction(frame: u64) {
     }
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::BLOCK, card_over) {
+    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block_bytes(), card_over) {
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
@@ -3577,7 +3577,7 @@ mod compaction_tests {
 
     #[test]
     fn proactive_compaction_engages_on_sparse_fragmentation_and_scales_budget_only_when_over_target() {
-        use crate::texheap::{BLOCK as B, compaction_wanted};
+        use crate::texheap::{BLOCK_LARGE as B, compaction_wanted};
         let target = 7000 << 20;
         let budget = |used, heaps: u64, taken: u64| {
             let over = compaction_pressure(Some((used, target)))?;

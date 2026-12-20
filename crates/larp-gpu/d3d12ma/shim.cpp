@@ -143,19 +143,27 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The pool of a non-committed texture: targets apart, then by 4 KiB alignment and size.
-static int pool_for(bool target, bool on_small, UINT64 size) {
-    if (target) return 1;
-    if (on_small) return 2;
+// On small cards (block <= 8 MiB), unify 64 KiB non-RT into pool [0] to eliminate
+// 1.3 MiB tails in pool [3]; on >= 10 GiB (B580 64 MiB), keep 3-tier segregation.
+static int pool_for(bool target, bool on_small, UINT64 size, UINT64 block) {
+    if (target) return 1;                 // RT / DS (ALLOW_ONLY_RT_DS_TEXTURES — NEVER mixed!)
+    if (on_small) return 2;               // 4 KiB-aligned <= 128 KiB (2 MiB on 8 GB, 16 MiB on B580)
+    if (block <= (8ULL << 20)) return 0;  // 8 GB: unified 64K non-RT 4 MiB pool
     if (size <= MEDIUM_MOST) return 0;
     if (size <= LARGE_MOST) return 3;
     return 4;
 }
 
 // A pool's heap size for pools of `block` bytes.
+// B580 (block = 64 MiB): [32, 64, 16, 32, 64] MiB — bit-for-bit identical.
+// Small card (block = 4 MiB): [4, 4, 2, 4, 4] MiB (pools [3]/[4] lazy -> 0 bytes).
 static UINT64 block_for_pool(UINT64 block, int pool) {
     if (pool < 0 || pool >= 5) return block;
-    const UINT64 tiny_block = block >= (16ULL << 20) ? (block / 4) : block;
-    const UINT64 med_block  = block >= (16ULL << 20) ? (block / 2) : block;
+    const UINT64 tiny_block =
+        block >= (16ULL << 20) ? (block / 4) :
+        block >= (4ULL << 20)  ? (block / 2) : block;
+    const UINT64 med_block =
+        block >= (16ULL << 20) ? (block / 2) : block;
     const UINT64 sizes[5] = { med_block, block, tiny_block, med_block, block };
     return sizes[pool];
 }
@@ -241,8 +249,8 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
     desc.pAdapter = adapter;
-    // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
-    desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
+    // Includes DEFAULT_POOLS_NOT_ZEROED | MSAA_TEXTURES_ALWAYS_COMMITTED (never SINGLETHREADED).
+    desc.Flags = D3D12MA_RECOMMENDED_ALLOCATOR_FLAGS;
     Heaps* made = new Heaps();
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
@@ -315,8 +323,8 @@ extern "C" int larp_d3d12ma_info_key_equal(const D3D12_RESOURCE_DESC* a, const D
     return key_of(a) == key_of(b) ? 1 : 0;
 }
 
-extern "C" int larp_d3d12ma_pool_for(int target, int on_small, UINT64 size) {
-    return pool_for(target != 0, on_small != 0, size);
+extern "C" int larp_d3d12ma_pool_for(int target, int on_small, UINT64 size, UINT64 block) {
+    return pool_for(target != 0, on_small != 0, size, block);
 }
 
 extern "C" UINT64 larp_d3d12ma_block_for_pool(UINT64 block, int pool) {
@@ -363,6 +371,55 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
     return hr;
 }
 
+// Direct CreateCommittedResource for oversized (> block) or MSAA textures so D3D12
+// avoids hidden 4 MiB MSAA heap-alignment rounding bloat and preserves native fast-clear/CCS/HiZ.
+static HRESULT create_committed(
+    ID3D12Device* device,
+    const D3D12_HEAP_PROPERTIES& hp,
+    const D3D12_RESOURCE_DESC* desc,
+    D3D12_RESOURCE_STATES state,
+    ID3D12Resource** out)
+{
+    *out = nullptr;
+    D3D12_RESOURCE_DESC d = *desc;
+    d.Alignment = 0; // Never carry 4K small-alignment into committed/MSAA CreateCommittedResource.
+    // NEVER pass ALLOW_ONLY_* / DENY_* to CreateCommittedResource (E_INVALIDARG per D3D12 spec).
+    HRESULT hr = device->CreateCommittedResource(
+        &hp, D3D12MA_RECOMMENDED_HEAP_FLAGS, &d, state, nullptr, IID_PPV_ARGS(out));
+    if (FAILED(hr)) {
+        hr = device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(out));
+    }
+    return hr;
+}
+
+// Try placing in free space of existing card pools (`NEVER_ALLOCATE`): primary first,
+// then on non-RT textures try remaining active non-RT pools with identical heap flags.
+// NEVER cross-allocate into or out of RT/DS pool [1].
+static HRESULT try_free_card(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info,
+                             bool target, int primary, D3D12MA::Allocation** out, int* out_pool) {
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = heaps->pools[primary];
+    in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+    HRESULT hr = heaps->allocator->AllocateMemory(&in, info, out);
+    if (SUCCEEDED(hr)) {
+        *out_pool = primary;
+        return hr;
+    }
+    if (target) return hr;
+    static const int NON_RT_POOLS[4] = { 0, 2, 3, 4 };
+    for (int p : NON_RT_POOLS) {
+        if (p == primary || !heaps->pools[p] || heaps->sizes[p] < info->SizeInBytes) continue;
+        in.CustomPool = heaps->pools[p];
+        hr = heaps->allocator->AllocateMemory(&in, info, out);
+        if (SUCCEEDED(hr)) {
+            *out_pool = p;
+            return hr;
+        }
+    }
+    return hr;
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
@@ -372,24 +429,28 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     *texture = nullptr;
     *how = 0;
     const bool target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    if (info->SizeInBytes > heaps->block || desc->SampleDesc.Count > 1) {
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        *how = 2;
+        return create_committed(device, hp, desc, state, texture);
+    }
     D3D12MA::Allocation* allocation = nullptr;
     HRESULT hr;
-    int pool = -1;
-    if (info->SizeInBytes > heaps->block || desc->SampleDesc.Count > 1) {
-        D3D12MA::ALLOCATION_DESC own = {};
-        own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-        own.ExtraHeapFlags = holds(target);
-        own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
-        hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
-        *how = 2;
-    } else {
-        pool = pool_for(target, on_small, info->SizeInBytes);
+    int pool = pool_for(target, on_small, info->SizeInBytes, heaps->block);
+    if (grow) {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
-                   (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
         hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-        if (FAILED(hr) && !grow) {
+    } else {
+        int chosen = pool;
+        hr = try_free_card(heaps, info, target, pool, &allocation, &chosen);
+        if (SUCCEEDED(hr)) {
+            pool = chosen;
+        } else {
+            D3D12MA::ALLOCATION_DESC in = {};
+            in.CustomPool = heaps->pools[pool];
             in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
             hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
             *how = 1;
@@ -437,13 +498,18 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     return guarded([&] { return texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved); });
 }
 
-// The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
-// allocator's own counts; no pass over its heaps).
+// Strictly pooled card heaps (`pools[0..5]`): direct `CreateCommittedResource` textures
+// (`how & 3 == 2`) are tracked separately via `hostmem::committed_sized`.
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
-    D3D12MA::Budget own = {};
-    heaps->allocator->GetBudget(&own, nullptr);
-    *all = own.Stats.BlockBytes;
-    *taken = own.Stats.AllocationBytes;
+    *all = 0;
+    *taken = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        if (!pool) continue;
+        D3D12MA::Statistics s = {};
+        pool->GetStatistics(&s);
+        *all += s.BlockBytes;
+        *taken += s.AllocationBytes;
+    }
 }
 
 // The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What

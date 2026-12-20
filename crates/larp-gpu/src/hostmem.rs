@@ -191,6 +191,12 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     tag(resource, pool, place_of(heap), bytes);
 }
 
+/// `resource`, made committed at `place` with known allocation size `bytes`,
+/// is counted into `pool` until the host destroys it.
+pub(crate) fn committed_sized(pool: Pool, place: Place, resource: &ID3D12Resource, bytes: u64) {
+    tag(resource, pool, place, bytes);
+}
+
 /// `heap`, made for `pool` and used whole by it, is counted into it until
 /// the host destroys it.
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {

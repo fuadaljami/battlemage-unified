@@ -261,7 +261,7 @@ pub(crate) fn over_target() -> bool {
 pub(crate) const SPARE_MOST: u64 = 1 << 30;
 /// The bytes of empty streamed-texture heaps kept together on default 64 MiB blocks.
 #[allow(dead_code)]
-pub(crate) const SPARE_LEAST: u64 = 2 * crate::texheap::BLOCK;
+pub(crate) const SPARE_LEAST: u64 = 2 * crate::texheap::BLOCK_LARGE;
 
 /// Empty-heap retention target for a given `block` size:
 /// - `block <= 4 MiB`: floor `2 * block` (8 MiB), cap `4 * block` (16 MiB)

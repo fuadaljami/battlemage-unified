@@ -9,7 +9,7 @@
 //! is there already asks the kernel for nothing.
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
-//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
+//! built by `build.rs`), behind the functions here: heaps of [`block_bytes`]
 //! bytes in two pools of the layer's, by what they may hold
 //! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
 //! one size), and a piece taken back when the host destroys the texture
@@ -78,9 +78,39 @@ unsafe extern "C" {
     ) -> HRESULT;
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// Default heap block size on >= 10 GiB GPUs (e.g. 12 GB Arc B580).
+pub(crate) const BLOCK_LARGE: u64 = 64 << 20;
+/// Default heap block size on < 10 GiB GPUs (e.g. 8 GB cards).
+pub(crate) const BLOCK_SMALL_CARD: u64 = 4 << 20;
+const BLOCK_MIN: u64 = 2 << 20;
+const BLOCK_MAX: u64 = 256 << 20;
+
+/// Active block size populated once `allocator(host)` initializes (0 until then).
+static ACTIVE_BLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Resolves the texheap block size in bytes from `small_card` and optional `LARP_TEX_BLOCK_MB`.
+pub(crate) fn resolve_block_bytes(small_card: bool, env_mb: Option<&std::ffi::OsStr>) -> u64 {
+    if let Some(mb) = env_mb
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+    {
+        return (mb.saturating_mul(1 << 20)).clamp(BLOCK_MIN, BLOCK_MAX);
+    }
+    if small_card { BLOCK_SMALL_CARD } else { BLOCK_LARGE }
+}
+
+/// Returns the active texheap block size without latching pre-init defaults.
+pub(crate) fn block_bytes() -> u64 {
+    let active = ACTIVE_BLOCK.load(std::sync::atomic::Ordering::Acquire);
+    if active != 0 {
+        return active;
+    }
+    resolve_block_bytes(
+        crate::cardmem::small_card(),
+        std::env::var_os("LARP_TEX_BLOCK_MB").as_deref(),
+    )
+}
 
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
@@ -98,6 +128,8 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            let small = crate::cardmem::small_card_for(host.adapter_memory());
+            let block = resolve_block_bytes(small, std::env::var_os("LARP_TEX_BLOCK_MB").as_deref());
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -105,17 +137,21 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    let flags = INFO_CACHE | NARROW_SEARCH;
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, flags, &mut allocator).ok()?;
+                    // Keep INFO_CACHE everywhere; keep NARROW_SEARCH on >= 10 GiB (B580 untouched)
+                    // and disable it on small_card() so tight 4 MiB packing searches exhaustively.
+                    let flags = if small { INFO_CACHE } else { INFO_CACHE | NARROW_SEARCH };
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, flags, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
             match made {
                 Ok(allocator) => {
+                    ACTIVE_BLOCK.store(block, std::sync::atomic::Ordering::Release);
                     tracing::info!(
+                        small_card = small,
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block >> 20
                     );
                     Some(allocator)
                 }
@@ -141,7 +177,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_bytes());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -178,9 +214,18 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
-    crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    let tex = unsafe { ID3D12Resource::from_raw(texture) };
+    if (how & 3) == 2 && (how & 8) == 0 {
+        crate::hostmem::committed_sized(
+            crate::hostmem::Pool::Streamed,
+            crate::hostmem::Place::Card,
+            &tex,
+            bytes,
+        );
+    }
+    crate::made::at("texture placed in a heap", bytes);
+    Some(tex)
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -317,8 +362,9 @@ mod tests {
     use windows::core::Interface;
 
     use super::{
-        BLOCK, INFO_CACHE, NARROW_SEARCH, larp_d3d12ma_bytes, larp_d3d12ma_create, larp_d3d12ma_sparse,
-        larp_d3d12ma_texture, larp_d3d12ma_where,
+        BLOCK_LARGE, BLOCK_SMALL_CARD, INFO_CACHE, NARROW_SEARCH, larp_d3d12ma_bytes,
+        larp_d3d12ma_create, larp_d3d12ma_sparse, larp_d3d12ma_texture, larp_d3d12ma_where,
+        resolve_block_bytes,
     };
 
     /// Serializes tests that exercise the process-global `fail_growths` hook or `growth()`.
@@ -334,7 +380,7 @@ mod tests {
 
     unsafe extern "C" {
         fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
-        fn larp_d3d12ma_pool_for(target: i32, on_small: i32, size: u64) -> i32;
+        fn larp_d3d12ma_pool_for(target: i32, on_small: i32, size: u64, block: u64) -> i32;
         fn larp_d3d12ma_block_for_pool(block: u64, pool: i32) -> u64;
         fn larp_d3d12ma_fail_growths(count: i32);
         fn larp_d3d12ma_sparse_test(
@@ -349,44 +395,64 @@ mod tests {
     }
 
     #[test]
-    fn pool_for_routes_all_five_tiers() {
+    fn resolve_block_bytes_defaults_and_clamps_env_override() {
+        use std::ffi::OsStr;
+        assert_eq!(resolve_block_bytes(false, None), BLOCK_LARGE);
+        assert_eq!(resolve_block_bytes(true, None), BLOCK_SMALL_CARD);
+        assert_eq!(resolve_block_bytes(false, Some(OsStr::new(""))), BLOCK_LARGE);
+        assert_eq!(resolve_block_bytes(true, Some(OsStr::new("0"))), BLOCK_SMALL_CARD);
+        assert_eq!(resolve_block_bytes(true, Some(OsStr::new("abc"))), BLOCK_SMALL_CARD);
+        assert_eq!(resolve_block_bytes(false, Some(OsStr::new("1"))), 2 << 20);
+        assert_eq!(resolve_block_bytes(false, Some(OsStr::new(" 8 "))), 8 << 20);
+        assert_eq!(resolve_block_bytes(true, Some(OsStr::new("512"))), 256 << 20);
+    }
+
+    #[test]
+    fn pool_for_routes_all_five_tiers_64mib_and_unifies_4mib() {
         const MIB: u64 = 1 << 20;
         // SAFETY: pure C helper taking scalar values.
         unsafe {
-            // Render/depth targets always route to pool 1.
-            assert_eq!(larp_d3d12ma_pool_for(1, 0, 4 << 10), 1);
-            assert_eq!(larp_d3d12ma_pool_for(1, 1, 64 << 10), 1);
-            assert_eq!(larp_d3d12ma_pool_for(1, 0, 21 * MIB), 1);
+            // B580 (64 MiB): Render/depth targets always route to pool 1.
+            assert_eq!(larp_d3d12ma_pool_for(1, 0, 4 << 10, BLOCK_LARGE), 1);
+            assert_eq!(larp_d3d12ma_pool_for(1, 1, 64 << 10, BLOCK_LARGE), 1);
+            assert_eq!(larp_d3d12ma_pool_for(1, 0, 21 * MIB, BLOCK_LARGE), 1);
 
-            // 4 KiB-aligned non-RT small textures route to pool 2.
-            assert_eq!(larp_d3d12ma_pool_for(0, 1, 4 << 10), 2);
-            assert_eq!(larp_d3d12ma_pool_for(0, 1, 64 << 10), 2);
-            assert_eq!(larp_d3d12ma_pool_for(0, 1, 128 << 10), 2);
+            // B580 (64 MiB): 4 KiB-aligned non-RT small textures route to pool 2.
+            assert_eq!(larp_d3d12ma_pool_for(0, 1, 4 << 10, BLOCK_LARGE), 2);
+            assert_eq!(larp_d3d12ma_pool_for(0, 1, 64 << 10, BLOCK_LARGE), 2);
+            assert_eq!(larp_d3d12ma_pool_for(0, 1, 128 << 10, BLOCK_LARGE), 2);
 
-            // Medium non-RT (<= 1 MiB) routes to pool 0.
-            assert_eq!(larp_d3d12ma_pool_for(0, 0, 64 << 10), 0);
-            assert_eq!(larp_d3d12ma_pool_for(0, 0, MIB), 0);
+            // B580 (64 MiB): exact 3-tier non-RT segregation.
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 64 << 10, BLOCK_LARGE), 0);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, MIB, BLOCK_LARGE), 0);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, MIB + 1, BLOCK_LARGE), 3);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 2 * MIB, BLOCK_LARGE), 3);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 4 * MIB, BLOCK_LARGE), 3);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 4 * MIB + 1, BLOCK_LARGE), 4);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 21 * MIB, BLOCK_LARGE), 4);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, BLOCK_LARGE, BLOCK_LARGE), 4);
 
-            // Large non-RT (1..4 MiB) routes to pool 3.
-            assert_eq!(larp_d3d12ma_pool_for(0, 0, MIB + 1), 3);
-            assert_eq!(larp_d3d12ma_pool_for(0, 0, 2 * MIB), 3);
-            assert_eq!(larp_d3d12ma_pool_for(0, 0, 4 * MIB), 3);
-
-            // Xlarge non-RT (> 4 MiB, including ~21 MiB 4K BC7 mip chains) routes to pool 4.
-            assert_eq!(larp_d3d12ma_pool_for(0, 0, 4 * MIB + 1), 4);
-            assert_eq!(larp_d3d12ma_pool_for(0, 0, 21 * MIB), 4);
-            assert_eq!(larp_d3d12ma_pool_for(0, 0, BLOCK), 4);
+            // Small card (4 MiB): RT/DS stays in pool 1, 4K tiny stays in pool 2,
+            // all 64K non-RT unify into pool 0.
+            assert_eq!(larp_d3d12ma_pool_for(1, 0, 2 * MIB, BLOCK_SMALL_CARD), 1);
+            assert_eq!(larp_d3d12ma_pool_for(0, 1, 64 << 10, BLOCK_SMALL_CARD), 2);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 64 << 10, BLOCK_SMALL_CARD), 0);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 2 * MIB, BLOCK_SMALL_CARD), 0);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 4 * MIB, BLOCK_SMALL_CARD), 0);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 8 * MIB, 8 * MIB), 0);
         }
     }
 
     #[test]
-    fn block_for_pool_matches_64mib_sizes() {
+    fn block_for_pool_matches_64mib_and_4mib_sizes() {
         const MIB: u64 = 1 << 20;
-        let expected = [32 * MIB, 64 * MIB, 16 * MIB, 32 * MIB, 64 * MIB];
         // SAFETY: pure C helper taking scalar values.
-        let actual: [u64; 5] =
-            std::array::from_fn(|pool| unsafe { larp_d3d12ma_block_for_pool(BLOCK, pool as i32) });
-        assert_eq!(actual, expected);
+        let large: [u64; 5] =
+            std::array::from_fn(|pool| unsafe { larp_d3d12ma_block_for_pool(BLOCK_LARGE, pool as i32) });
+        assert_eq!(large, [32 * MIB, 64 * MIB, 16 * MIB, 32 * MIB, 64 * MIB]);
+        let small: [u64; 5] =
+            std::array::from_fn(|pool| unsafe { larp_d3d12ma_block_for_pool(BLOCK_SMALL_CARD, pool as i32) });
+        assert_eq!(small, [4 * MIB, 4 * MIB, 2 * MIB, 4 * MIB, 4 * MIB]);
     }
 
     #[test]
@@ -440,7 +506,7 @@ mod tests {
     // LarpCity PR #5691: heap compaction.
     #[test]
     fn compaction_waits_for_stranded_space() {
-        const B: u64 = BLOCK;
+        const B: u64 = BLOCK_LARGE;
         // Full heaps, or one heap's worth free: nothing to gain.
         assert!(!super::compaction_wanted(20 * B, 20 * B, B, false));
         assert!(!super::compaction_wanted(20 * B, 19 * B, B, false));
@@ -458,7 +524,7 @@ mod tests {
     // LarpCity PR #5691: heap compaction.
     #[test]
     fn past_the_cards_target_the_slack_alone_decides() {
-        const B: u64 = BLOCK;
+        const B: u64 = BLOCK_LARGE;
         // 31 heaps with 4 heaps' worth free: under a quarter, taken only when the card is over.
         let (heaps, taken) = (31 * B, 27 * B);
         assert!(!super::compaction_wanted(heaps, taken, B, false));
@@ -674,6 +740,38 @@ mod tests {
             let (mut sparse, mut count, mut free) = ([0u64; 8], 9, 9);
             larp_d3d12ma_sparse(heaps, 500, sparse.as_mut_ptr(), 8, &mut count, &mut free);
             assert_eq!((count, free), (0, 0), "pool-4 sparse heap must not match pool-0 denser free space");
+
+            // Oversized texture (> 16 MiB) must use direct CreateCommittedResource (`how & 3 == 2`)
+            // and stay out of pooled `larp_d3d12ma_bytes`.
+            let before_taken = taken();
+            let huge_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 2048,
+                Height: 2560,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let (mut huge, mut huge_bytes, mut huge_how, mut huge_saved) = (std::ptr::null_mut(), 0, 0, 0);
+            larp_d3d12ma_texture(
+                heaps,
+                device.as_raw(),
+                &huge_desc,
+                D3D12_RESOURCE_STATE_COMMON.0,
+                1,
+                &mut huge,
+                &mut huge_bytes,
+                &mut huge_how,
+                &mut huge_saved,
+            )
+            .ok()
+            .expect("oversized committed texture");
+            assert_eq!(huge_how & 3, 2);
+            assert!(huge_bytes > 16 << 20);
+            assert_eq!(taken(), before_taken, "committed texture must not enter pooled stats");
+            drop(ID3D12Resource::from_raw(huge));
 
             drop(held);
             assert_eq!(taken(), 0);
