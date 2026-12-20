@@ -380,6 +380,25 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
+/// Computes the merged `[u64; 2]` cross-queue wait when coalescing the next
+/// ready `Held::Run` separated by already-met `Held::Value` waits. Returns
+/// `None` if merging would increase the wait on `other_q`.
+fn can_coalesce_after(
+    current: [u64; 2],
+    waits_after: &[[u64; 2]],
+    next_after: [u64; 2],
+    other_q: usize,
+) -> Option<[u64; 2]> {
+    let mut merged = current;
+    for a in waits_after {
+        merged[0] = merged[0].max(a[0]);
+        merged[1] = merged[1].max(a[1]);
+    }
+    merged[0] = merged[0].max(next_after[0]);
+    merged[1] = merged[1].max(next_after[1]);
+    (merged[other_q] <= current[other_q]).then_some(merged)
+}
+
 fn drain_held(all: bool, evicted: &mut crate::host::RecycledBindBuffers) {
     drain_held_with(all, evicted, emit_pix_op);
 }
@@ -444,7 +463,7 @@ fn drain_held_with(
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -456,28 +475,58 @@ fn drain_held_with(
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after, evicted);
+                            let host_q = crate::queues::for_kind(kind);
+                            let other_q = 1 - host_q;
+                            // Coalesce adjacent ready `Held::Run` parts separated only by
+                            // already-met `Held::Value` waits that do not raise the cross-queue
+                            // wait on `other_q`. Stops on `all` (force), unmet `Held::Value`,
+                            // `Held::Signal`, `Held::Pix`, `Held::Wait`, or `other_q` increase.
+                            while !all {
+                                let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                                let Some(Held::Run(_, _, next_after)) = held.get(waits) else {
+                                    break;
+                                };
+                                let mut waits_after = Vec::with_capacity(waits);
+                                let mut all_met = true;
+                                for h in &held[..waits] {
+                                    if let Held::Value(w) = h
+                                        && let Some(a) = value_met(w)
+                                    {
+                                        waits_after.push(a);
+                                    } else {
+                                        all_met = false;
+                                        break;
+                                    }
+                                }
+                                if !all_met {
+                                    break;
+                                }
+                                let Some(merged_after) =
+                                    can_coalesce_after(after, &waits_after, *next_after, other_q)
+                                else {
+                                    break;
+                                };
+                                held.drain(..waits);
+                                let Held::Run(next_lists, next_order, _) = held.remove(0) else {
+                                    unreachable!();
+                                };
+                                #[cfg(feature = "diagnostics")]
+                                if waits > 0 {
+                                    crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                                }
+                                let base = lists.len();
+                                lists.extend(next_lists);
+                                order.extend(next_order.into_iter().map(|i| i + base));
+                                after = merged_after;
+                            }
+                            // Not waited for: the host keeps the lists
+                            // until they are settled.
+                            host.execute_late(lists, order, host_q, after, evicted);
                         } else {
                             let _ = after;
                             let ran = {
@@ -1936,6 +1985,19 @@ mod tests {
 
     /// Suspend returns only once what was sent to the card has landed: with
     /// a flight being landed, it waits for the landing to end.
+    #[test]
+    fn held_run_coalescing_stops_on_unmet_or_other_queue_increase() {
+        use super::can_coalesce_after;
+        // Same-queue bump allowed; other_q unchanged.
+        assert_eq!(can_coalesce_after([10, 5], &[[12, 4]], [15, 5], 1), Some([15, 5]));
+        // Reject when a met wait or next Run raises other_q wait.
+        assert_eq!(can_coalesce_after([10, 5], &[[12, 6]], [15, 5], 1), None);
+        assert_eq!(can_coalesce_after([10, 5], &[[10, 5]], [10, 6], 1), None);
+        // Symmetric when other_q is queue 0.
+        assert_eq!(can_coalesce_after([5, 10], &[[5, 14]], [4, 20], 0), Some([5, 20]));
+        assert_eq!(can_coalesce_after([5, 10], &[[6, 10]], [5, 10], 0), None);
+    }
+
     #[test]
     #[ignore = "requires a D3D12 adapter"]
     fn suspend_returns_once_the_flights_in_the_air_have_landed() {

@@ -53,6 +53,16 @@ static HOST_NATIVE_16BIT: std::sync::atomic::AtomicBool =
 static HOST_RAW_BARYCENTRICS_FALSE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Packed `(WaveLaneCountMin << 16) | WaveLaneCountMax` from `D3D12_OPTIONS1` (0: unknown).
+static WAVE_LANE_RANGE: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the host adapter's `(WaveLaneCountMin, WaveLaneCountMax)` once D3D12 initializes.
+pub(crate) fn wave_lane_range() -> Option<(u32, u32)> {
+    let packed = WAVE_LANE_RANGE.load(Ordering::Relaxed);
+    let (min, max) = (packed >> 16, packed & 0xffff);
+    (min != 0 && max >= min).then_some((min, max))
+}
+
 /// Stores the host adapter's vendor id. A vendor of 0 (not known) leaves what is stored.
 #[cfg(test)]
 #[allow(dead_code)]
@@ -4102,6 +4112,12 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
             larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
+            if o1.WaveLaneCountMin != 0 && o1.WaveLaneCountMax >= o1.WaveLaneCountMin {
+                WAVE_LANE_RANGE.store(
+                    (o1.WaveLaneCountMin.min(0xffff) << 16) | o1.WaveLaneCountMax.min(0xffff),
+                    Ordering::Relaxed,
+                );
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

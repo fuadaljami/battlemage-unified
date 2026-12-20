@@ -1293,6 +1293,47 @@ fn added_v06_replacements_and_untouched_matmul_identities() {
 #[cfg(test)]
 mod matmul_parity;
 
+/// The wave lanes a DXIL container declares, as `PSV0`'s runtime info has them
+/// (minimum and maximum expected wave lane count, bytes 16..24 of the info):
+/// both the `[WaveSize]` of a compute program that declares one, `(0, 0)` for
+/// one that declares none. `None` for a container without that info.
+pub(crate) fn wave_lanes(dxil: &[u8]) -> Option<(u32, u32)> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    let word = |at: usize| psv.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    let info = word(0)? as usize;
+    if info < 24 {
+        return None;
+    }
+    Some((word(4 + 16)?, word(4 + 20)?))
+}
+
+/// Refuses a compute shader replacement whose declared `[WaveSize]` (`PSV0`
+/// `(min, max)`) has no overlap with the host adapter's supported
+/// `(WaveLaneCountMin, WaveLaneCountMax)` range (e.g. `[WaveSize(16)]` on
+/// NVIDIA `32..=32` or AMD `32..=64`).
+fn wave_range_refusal(stage: &str, declared: Option<(u32, u32)>, host: Option<(u32, u32)>) -> Option<String> {
+    if stage != "compute" {
+        return None;
+    }
+    let (dmin, dmax) = declared?;
+    if dmin == 0 && dmax == 0 {
+        return None;
+    }
+    let (hmin, hmax) = host?;
+    if hmin == 0 || hmax < hmin {
+        return None;
+    }
+    let supported = match (dmin, dmax) {
+        (lo, 0) => lo <= hmax,
+        (0, hi) => hi >= hmin,
+        (lo, hi) => lo <= hmax && hi >= hmin,
+    };
+    (!supported).then(|| {
+        format!("it declares wave lanes ({dmin}..={dmax}), outside host supported range ({hmin}..={hmax})")
+    })
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1357,6 +1398,16 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    if let Some(why) = wave_range_refusal(stage, wave_lanes(&file.bytes), crate::host::wave_lane_range()) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: {why}; the translation is used"
+        );
+        return None;
+    }
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -2574,5 +2625,25 @@ mod shadow_ray_tile_sync_tests {
         assert!(check(&[start, "}}", SYNC, end].concat()));
         assert!(!check(&[start, "}", SYNC, "}", end].concat()));
         assert!(!check(&[start, SYNC, "}}", end].concat()));
+    }
+
+    #[test]
+    fn wave_range_refusal_checks_overlap_with_host_range() {
+        use super::wave_range_refusal;
+        // Non-compute, undeclared (0, 0), or unknown host range never refuse.
+        assert!(wave_range_refusal("pixel", Some((16, 16)), Some((32, 32))).is_none());
+        assert!(wave_range_refusal("compute", Some((0, 0)), Some((32, 32))).is_none());
+        assert!(wave_range_refusal("compute", None, Some((32, 32))).is_none());
+        assert!(wave_range_refusal("compute", Some((16, 16)), None).is_none());
+        // Exact match or overlap succeeds.
+        assert!(wave_range_refusal("compute", Some((16, 16)), Some((16, 32))).is_none());
+        assert!(wave_range_refusal("compute", Some((32, 32)), Some((32, 64))).is_none());
+        assert!(wave_range_refusal("compute", Some((16, 32)), Some((32, 32))).is_none());
+        // Disjoint range refuses (e.g. [WaveSize(16)] on NVIDIA 32..=32 or AMD 32..=64).
+        assert!(wave_range_refusal("compute", Some((16, 16)), Some((32, 32))).is_some());
+        assert!(wave_range_refusal("compute", Some((16, 16)), Some((32, 64))).is_some());
+        assert!(wave_range_refusal("compute", Some((64, 64)), Some((16, 32))).is_some());
+        assert!(wave_range_refusal("compute", Some((64, 0)), Some((16, 32))).is_some());
+        assert!(wave_range_refusal("compute", Some((0, 16)), Some((32, 64))).is_some());
     }
 }

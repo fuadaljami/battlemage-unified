@@ -2088,8 +2088,8 @@ mod tests {
 
     #[test]
     fn xess_status_text_uses_i18n_keys() {
-        assert_eq!(super::xess_status_text(Some("2.1.0")), "XeSS 2.1.0 answers.");
-        assert_eq!(super::xess_status_text(None), "XeSS answers.");
+        assert_eq!(super::xess_status_text(Some("2.1.0")), "XeSS 2.1.0 ready.");
+        assert_eq!(super::xess_status_text(None), "XeSS ready.");
     }
 
     #[test]

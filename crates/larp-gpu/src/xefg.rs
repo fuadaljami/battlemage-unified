@@ -590,6 +590,7 @@ struct Running {
     interpolated: u32,
     most: u32,
     enabled: bool,
+    smoothed_ms: Option<f32>,
     meter: Meter,
 }
 
@@ -817,6 +818,7 @@ pub(crate) fn swap_chain(
         interpolated,
         most,
         enabled: false,
+        smoothed_ms: None,
         meter: Meter::new(),
     });
     ACTIVE_UI_MODE.0.store(params.ui_mode, Release);
@@ -834,6 +836,7 @@ pub(crate) fn before_resize() {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
+    r.smoothed_ms = None;
     r.cycle.reset_for_resize();
     set_enabled(api, r, false);
 }
@@ -910,6 +913,20 @@ fn frame_render_time_ms(elapsed_ms: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Smooths `frame_render_time` with a 0.75 / 0.25 EMA, resetting immediately on
+/// history reset or when no prior sample exists.
+fn smooth_render_time_ms(prev: Option<f32>, sample_ms: f32, reset: bool) -> (Option<f32>, f32) {
+    let sample = frame_render_time_ms(sample_ms);
+    if sample == 0.0 {
+        return (if reset { None } else { prev }, 0.0);
+    }
+    let smoothed = match prev.filter(|_| !reset) {
+        Some(p) if p.is_finite() && p > 0.0 => 0.75 * p + 0.25 * sample,
+        _ => sample,
+    };
+    (Some(smoothed), smoothed)
 }
 
 // Only the presenter can claim a sleep, in increasing id order.
@@ -1314,13 +1331,16 @@ pub(crate) fn tag(
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
     let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
     let motion_scale = input.vectors_scale.map(|v| if v == 0.0 || !v.is_finite() { 1.0 } else { v });
+    let reset_history = input.reset || !r.enabled;
+    let (next_ema, smoothed_frame_ms) = smooth_render_time_ms(r.smoothed_ms, frame_ms, reset_history);
+    r.smoothed_ms = next_ema;
     let constants = FrameConstants {
         view,
         projection,
         jitter: input.jitter,
         motion_scale,
-        reset_history: u32::from(input.reset || !r.enabled),
-        frame_render_time: frame_ms,
+        reset_history: u32::from(reset_history),
+        frame_render_time: smoothed_frame_ms,
     };
     {
         static TAGS: AtomicU64 = AtomicU64::new(0);
@@ -1974,5 +1994,19 @@ mod tests {
         assert!(!loading.submit_marked);
         loading.advance();
         assert!(!loading.submit_marked);
+    }
+
+    #[test]
+    fn xefg_ema_smooths_and_resets() {
+        use super::smooth_render_time_ms;
+        // First sample seeds directly.
+        assert_eq!(smooth_render_time_ms(None, 20.0, false), (Some(20.0), 20.0));
+        // Subsequent sample applies 0.75 / 0.25 EMA.
+        assert_eq!(smooth_render_time_ms(Some(20.0), 12.0, false), (Some(18.0), 18.0));
+        // Reset snaps immediately to new sample.
+        assert_eq!(smooth_render_time_ms(Some(20.0), 10.0, true), (Some(10.0), 10.0));
+        // Non-finite or zero sample reports 0.0 and clears state only on reset.
+        assert_eq!(smooth_render_time_ms(Some(20.0), f32::NAN, false), (Some(20.0), 0.0));
+        assert_eq!(smooth_render_time_ms(Some(20.0), 0.0, true), (None, 0.0));
     }
 }
