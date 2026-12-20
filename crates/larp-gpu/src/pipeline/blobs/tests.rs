@@ -533,3 +533,56 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn raw_blob_bytes_handles_null_zero_and_oversize_without_ub() {
+    let sample = [1u8, 2, 3, 4];
+    // SAFETY: null, zero-length, and oversize cases return `&[]` without dereferencing.
+    unsafe {
+        assert_eq!(raw_blob_bytes(std::ptr::null(), 0), &[]);
+        assert_eq!(raw_blob_bytes(std::ptr::null(), 16), &[]);
+        assert_eq!(raw_blob_bytes(sample.as_ptr(), 0), &[]);
+        assert_eq!(raw_blob_bytes(sample.as_ptr(), (isize::MAX as usize).saturating_add(1)), &[]);
+        assert_eq!(raw_blob_bytes(sample.as_ptr(), sample.len()), &sample);
+    }
+}
+
+#[test]
+fn unless_on_disk_resets_warming_on_panic_unwind() {
+    let before = WARMING.get();
+    let result = std::panic::catch_unwind(|| {
+        unless_on_disk(true, || {
+            WARMING.set((WarmScope::NonCompute, true));
+            panic!("boom inside unless_on_disk");
+        })
+    });
+    assert!(result.is_err());
+    assert!(WARMING.get() == before);
+
+    // Nested calls restore the outer scope and passed flag on unwind too.
+    let (_, outer_passed) = unless_on_disk(true, || {
+        WARMING.set((WarmScope::NonCompute, true));
+        let inner = std::panic::catch_unwind(|| {
+            unless_on_disk(false, || -> () {
+                panic!("boom inside nested unless_on_disk");
+            })
+        });
+        assert!(inner.is_err());
+        assert!(WARMING.get() == (WarmScope::NonCompute, true));
+    });
+    assert!(outer_passed);
+    assert!(WARMING.get() == before);
+}
+
+#[test]
+fn intel_igc_limit_for_scales_3_4_6_by_ram() {
+    assert_eq!(intel_igc_limit_for(Some(0)), 3);
+    assert_eq!(intel_igc_limit_for(Some(8)), 3);
+    assert_eq!(intel_igc_limit_for(Some(16)), 3);
+    assert_eq!(intel_igc_limit_for(Some(17)), 4);
+    assert_eq!(intel_igc_limit_for(Some(24)), 4);
+    assert_eq!(intel_igc_limit_for(Some(25)), 6);
+    assert_eq!(intel_igc_limit_for(Some(32)), 6);
+    assert_eq!(intel_igc_limit_for(Some(64)), 6);
+    assert_eq!(intel_igc_limit_for(None), 6);
+}

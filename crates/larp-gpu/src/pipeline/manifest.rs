@@ -401,6 +401,9 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
@@ -1426,5 +1429,19 @@ mod tests {
         let entries = decode(&bytes, &tuned.identity())
             .expect("v0.7-frontier runtime-only switch invalidated the manifest");
         assert_eq!(entries.get(&name(1)), Some(&name(2)));
+    }
+
+    #[test]
+    fn manifest_write_whole_creates_missing_parent_dir() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-manifest-mkdir-{}-{nonce}", std::process::id()));
+        let nested = root.join("deep").join("sub").join(FILE);
+        assert!(!nested.parent().unwrap().exists());
+
+        let payload = b"manifest-parent-dir-test";
+        write_whole(&nested, payload).unwrap();
+        assert_eq!(std::fs::read(&nested).unwrap(), payload);
+        assert_eq!(std::fs::read_dir(nested.parent().unwrap()).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

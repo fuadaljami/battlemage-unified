@@ -44,10 +44,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::make::{Stage, blob_state, stage};
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
 #[cfg(test)]
@@ -272,9 +273,7 @@ fn vkd3d_host() -> Option<&'static str> {
         };
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
-            // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            let bytes = blob_bytes(&blob);
             // Version, vendor, device (12 bytes), a checksum of the
             // contents (4), then build, interface key and UUID (32).
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
@@ -514,6 +513,15 @@ pub(crate) fn on_disk(name: &str) -> bool {
     store().is_some_and(|store| store.on_disk(name))
 }
 
+/// Restores a thread's prior `WARMING` state even if the wrapped closure unwinds.
+struct Reset((WarmScope, bool));
+
+impl Drop for Reset {
+    fn drop(&mut self) {
+        WARMING.set(self.0);
+    }
+}
+
 /// `make`'s result and whether it was passed over: with `warming`, a
 /// pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
@@ -522,9 +530,9 @@ pub(crate) fn on_disk(name: &str) -> bool {
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
     let scope = if warming { WarmScope::NonCompute } else { WarmScope::Off };
-    WARMING.set((scope, false));
+    let _reset = Reset(WARMING.replace((scope, false)));
     let made = make();
-    let (_, passed) = WARMING.replace((WarmScope::Off, false));
+    let (_, passed) = WARMING.get();
     (made, passed)
 }
 
@@ -532,10 +540,16 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
 /// blob is already on disk or queued for the writer (offline `larp warm`, where
 /// no pipeline stays resident in memory).
 pub(crate) fn unless_on_disk_any<T>(make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((WarmScope::All, false));
+    let _reset = Reset(WARMING.replace((WarmScope::All, false)));
     let made = make();
-    let (_, passed) = WARMING.replace((WarmScope::Off, false));
+    let (_, passed) = WARMING.get();
     (made, passed)
+}
+
+/// Whether this thread is currently making a pipeline a title thread waited for
+/// ([`in_play`]).
+fn in_play_now() -> bool {
+    IN_PLAY_NOW.with(std::cell::Cell::get)
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -563,7 +577,7 @@ pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
 /// [`in_play`]: with its blob or compiled without one, and the time in the
 /// driver's creation call.
 fn note_in_play(from_blob: bool, driver: Duration) {
-    if IN_PLAY_NOW.with(std::cell::Cell::get) {
+    if in_play_now() {
         count_creation(from_blob, driver);
     } else {
         super::make::worker_creation(from_blob, driver);
@@ -728,6 +742,97 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// Minimum free physical RAM (2.5 GiB) before background Intel IGC compiles wait.
+const IGC_MIN_FREE_BYTES: u64 = 2560 << 20;
+
+/// Leaf gate limiting concurrent Intel Windows driver (`igc-default64.dll`)
+/// pipeline compilations. Never nested with `QUEUE_GATE`, `store.pending`, or `WRITER`.
+static IGC_GATE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Concurrent Intel IGC compile cap scaled by installed physical RAM (GiB).
+fn intel_igc_limit_for(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(0..=16) => 3,
+        Some(17..=24) => 4,
+        _ => 6,
+    }
+}
+
+/// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a zeroed MEMORYSTATUSEX with `dwLength` initialized to its exact size.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `mem` lives through the call.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+        Some(mem.ullTotalPhys >> 30)
+    } else {
+        None
+    }
+}
+
+/// Effective IGC compile cap (`0` = unlimited on AMD/NVIDIA/Wine).
+fn intel_igc_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if !crate::host::is_intel() {
+            return 0;
+        }
+        let ram_gib = total_ram_gib();
+        let limit = intel_igc_limit_for(ram_gib);
+        tracing::info!(
+            limit,
+            ram_gib = ?ram_gib,
+            min_free_mb = IGC_MIN_FREE_BYTES >> 20,
+            "pipeline blobs: Intel IGC compile gate enabled"
+        );
+        limit
+    })
+}
+
+fn igc_memory_short() -> bool {
+    crate::host::available_physical_ram().is_some_and(|avail| avail < IGC_MIN_FREE_BYTES)
+}
+
+/// RAII permit acquired around `Create*PipelineState` on Intel GPUs.
+///
+/// Forward-progress invariant: background compiles only wait on memory pressure
+/// while `active > 0`, so an in-flight `Drop` always decrements and wakes waiters.
+struct IgcPermit(bool);
+
+impl IgcPermit {
+    fn acquire() -> Self {
+        Self::acquire_with(intel_igc_limit(), in_play_now(), igc_memory_short)
+    }
+
+    fn acquire_with(limit: usize, foreground: bool, memory_short: impl Fn() -> bool) -> Self {
+        if limit == 0 {
+            return Self(false);
+        }
+        let (lock, cvar) = &IGC_GATE;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= limit || (!foreground && *active > 0 && memory_short()) {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self(true)
+    }
+}
+
+impl Drop for IgcPermit {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let (lock, cvar) = &IGC_GATE;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        drop(active);
+        cvar.notify_all();
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -736,7 +841,16 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    pipeline_in(
+        store(),
+        name,
+        kind,
+        |cached| {
+            let _igc = IgcPermit::acquire();
+            create(cached)
+        },
+        cached_blob,
+    )
 }
 
 fn pipeline_in<T>(
@@ -873,16 +987,31 @@ pub(super) fn simulate_creation(refuse: bool, delay: Duration) {
     .unwrap();
 }
 
+/// Converts a raw `ID3DBlob` pointer/length pair to a byte slice without UB.
+///
+/// Returns `&[]` when `ptr` is null, `len` is zero, or `len > isize::MAX as usize`.
+///
+/// # Safety
+/// When `ptr` is non-null and `0 < len <= isize::MAX as usize`, `ptr` must be
+/// valid for reads of `len` initialized bytes for the lifetime `'a`.
+unsafe fn raw_blob_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        return &[];
+    }
+    // SAFETY: checked non-null, non-zero, and within `isize::MAX`; caller
+    // guarantees `ptr` points to `len` initialized bytes alive for `'a`.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    // SAFETY: a live `ID3DBlob` owns its buffer bytes until it is released.
+    unsafe { raw_blob_bytes(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
+}
+
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     // SAFETY: a live pipeline; the blob is copied out before it is released.
     let blob = unsafe { pso.GetCachedBlob()? };
-    let size = unsafe { blob.GetBufferSize() };
-    if size == 0 {
-        return Ok(Arc::from([]));
-    }
-    // SAFETY: the nonempty blob owns these bytes until it is released.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), size) };
-    Ok(Arc::from(bytes))
+    Ok(Arc::from(blob_bytes(&blob)))
 }
 
 /// What the writer is given.
