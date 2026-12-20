@@ -18885,11 +18885,12 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 const BUFFERS: u32 = 2;
+const XEFG_BUFFERS: u32 = 4;
+static ACTIVE_SWAP_BUFFERS: AtomicU32 = AtomicU32::new(BUFFERS);
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
-fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+/// The count used to create the live chain, independent of live FG toggles.
+pub(crate) fn swap_buffers() -> u32 {
+    ACTIVE_SWAP_BUFFERS.load(Ordering::Acquire)
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -19039,8 +19040,8 @@ enum SwapChainOwner {
 }
 
 /// Single swap-chain owner precedence matrix:
-/// 1. Native Windows Intel with XeSS-FG + XeLL DLLs present and `frame_generator = auto | xess` -> `XeFg`
-/// 2. Else Streamline (NVIDIA) when ready -> `Streamline`
+/// 1. Streamline when ready
+/// 2. Native Windows Intel with XeSS-FG requested and installed
 /// 3. Else Native Windows AMD with opt-in `LARP_FSR_PROXY=1` and SDR `R8G8B8A8_UNORM` -> `FsrProxy`
 /// 4. Else standard DXGI swap chain -> `Standard`
 #[cfg_attr(not(test), allow(dead_code))]
@@ -19054,12 +19055,12 @@ fn choose_swap_chain_owner(
     fsr_proxy_env: Option<&str>,
     format: DXGI_FORMAT,
 ) -> SwapChainOwner {
+    if slfg_ready {
+        return SwapChainOwner::Streamline;
+    }
     let xefg_installed = crate::xefg::supported_for(vendor_id, on_wine) && xefg_dlls_present;
     if crate::dlssfg::xess_wanted_for(asked_generator, xefg_installed) {
         return SwapChainOwner::XeFg;
-    }
-    if slfg_ready {
-        return SwapChainOwner::Streamline;
     }
     if crate::fsrfg::parse_proxy_setting(fsr_proxy_env, is_amd, on_wine)
         && format == DXGI_FORMAT_R8G8B8A8_UNORM
@@ -19128,6 +19129,10 @@ fn swap_chain_owner_precedence_matrix_enforces_single_owner() {
     let nvidia = 0x10de;
     let amd = 0x1002;
 
+    assert_eq!(
+        choose_swap_chain_owner(intel, false, 0, true, true, false, None, sdr),
+        SwapChainOwner::Streamline
+    );
     // Intel + xess/auto + DLLs -> XeFG.
     assert_eq!(
         choose_swap_chain_owner(intel, false, 0, true, false, false, None, sdr),
@@ -21872,7 +21877,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(swap_buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -22329,7 +22334,7 @@ impl Host {
                 !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
                 Ordering::Relaxed,
             );
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -22338,26 +22343,23 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffers(),
+                BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
             let graphics_queue = &self.queues[crate::queues::GRAPHICS];
-            let standard = || -> windows::core::Result<IDXGISwapChain3> {
+            let standard = |desc: &DXGI_SWAP_CHAIN_DESC1| -> windows::core::Result<IDXGISwapChain3> {
                 factory
-                    .CreateSwapChainForHwnd(graphics_queue, hwnd, &desc, None, None)?
+                    .CreateSwapChainForHwnd(graphics_queue, hwnd, desc, None, None)?
                     .cast::<IDXGISwapChain3>()
             };
-            // Single swap-chain owner invariant:
-            // 1. Native Windows Intel XeSS-FG (`xefg::wanted_at_create() && xefg::installed()`)
-            // 2. Else NVIDIA Streamline (`slfg`)
-            // 3. Else opt-in native Windows AMD FSR proxy (`LARP_FSR_PROXY=1`, SDR only)
-            // 4. Else standard DXGI swap chain.
-            let owner = if crate::xefg::wanted_at_create() && crate::xefg::installed() {
-                SwapChainOwner::XeFg
-            } else if crate::slfg::ready() {
+            let owner = if crate::slfg::ready() {
+                desc.BufferCount = crate::slfg::buffers();
                 SwapChainOwner::Streamline
+            } else if crate::xefg::wanted_at_create() && crate::xefg::installed() {
+                desc.BufferCount = XEFG_BUFFERS;
+                SwapChainOwner::XeFg
             } else if crate::fsrfg::proxy_enabled(self.is_amd(), on_wine())
                 && format == DXGI_FORMAT_R8G8B8A8_UNORM
             {
@@ -22368,7 +22370,10 @@ impl Host {
             let (swap_chain, fsr_proxy) = match owner {
                 SwapChainOwner::XeFg => match crate::xefg::swap_chain(&factory, &self.device, graphics_queue, hwnd, &desc) {
                     Some(chain) => (chain, None),
-                    None => (standard()?, None),
+                    None => {
+                        desc.BufferCount = BUFFERS;
+                        (standard(&desc)?, None)
+                    }
                 },
                 SwapChainOwner::Streamline => {
                     let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
@@ -22383,19 +22388,20 @@ impl Host {
                         }
                         Some(Err(e)) => {
                             crate::slfg::swap_chain_made(false, Some(&e));
-                            (standard()?, None)
+                            (standard(&desc)?, None)
                         }
-                        None => (standard()?, None),
+                        None => (standard(&desc)?, None),
                     }
                 }
                 SwapChainOwner::FsrProxy => {
                     match crate::fsrfg::Proxy::create(self.is_amd(), &factory, graphics_queue, hwnd, &desc) {
                         Some((chain, proxy)) => (chain, Some(proxy)),
-                        None => (standard()?, None),
+                        None => (standard(&desc)?, None),
                     }
                 }
-                SwapChainOwner::Standard => (standard()?, None),
+                SwapChainOwner::Standard => (standard(&desc)?, None),
             };
+            ACTIVE_SWAP_BUFFERS.store(desc.BufferCount, Ordering::Release);
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
