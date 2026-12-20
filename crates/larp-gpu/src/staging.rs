@@ -38,6 +38,9 @@ const ARENA_PIECE_MOST_SMALL_CARD: u64 = 2 << 20;
 /// Idle retention window for spare upload arenas (60 s default; 2 s on small card over target).
 const IDLE_MS: u64 = 60_000;
 const IDLE_MS_SMALL_OVER: u64 = 2_000;
+/// Maximum idle spare arenas retained (excluding the `current` arena).
+const MAX_IDLE_ARENAS: usize = 4;
+const MAX_IDLE_ARENAS_SMALL_OVER: usize = 2;
 
 fn arena_sizes(small_card: bool) -> (u64, u64) {
     if small_card {
@@ -49,6 +52,55 @@ fn arena_sizes(small_card: bool) -> (u64, u64) {
 
 fn idle_ms(small_card: bool, over_target: bool) -> u64 {
     if small_card && over_target { IDLE_MS_SMALL_OVER } else { IDLE_MS }
+}
+
+fn max_idle_arenas(small_card: bool, over_target: bool) -> usize {
+    if small_card && over_target { MAX_IDLE_ARENAS_SMALL_OVER } else { MAX_IDLE_ARENAS }
+}
+
+fn trim_slots<T>(
+    slots: &mut Vec<Option<T>>,
+    current: Option<usize>,
+    finished: u64,
+    now: u64,
+    limit_ms: u64,
+    max_idle: usize,
+    mut usage_mut: impl FnMut(&mut T) -> &mut Usage,
+) -> Vec<T> {
+    let mut released = Vec::new();
+    let mut reusable_spares: Vec<(u64, usize)> = Vec::new();
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if Some(i) == current {
+            continue;
+        }
+        let Some(item) = slot.as_mut() else {
+            continue;
+        };
+        let usage = usage_mut(item);
+        if usage.expired_after(finished, now, limit_ms) {
+            released.push(slot.take().unwrap());
+        } else if usage.reusable(finished) {
+            let since = *usage.idle_since.get_or_insert(now);
+            reusable_spares.push((since, i));
+        }
+    }
+    if reusable_spares.len() > max_idle {
+        // Drop oldest-idle spares first; break ties by highest index so trailing `None`s pop.
+        reusable_spares.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let excess = reusable_spares.len() - max_idle;
+        for &(_, i) in &reusable_spares[..excess] {
+            if let Some(item) = slots[i].take() {
+                released.push(item);
+            }
+        }
+    }
+    while slots.last().is_some_and(Option::is_none) {
+        slots.pop();
+    }
+    if slots.is_empty() {
+        slots.shrink_to_fit();
+    }
+    released
 }
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -231,14 +283,13 @@ impl Staging {
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
         let small = crate::cardmem::small_card();
-        let limit_ms = idle_ms(small, small && crate::cardmem::over_target());
-        let mut released = Vec::new();
-        for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, limit_ms)) {
-                released.push(slot.take().unwrap().buffer);
-            }
-        }
-        released
+        let over = small && crate::cardmem::over_target();
+        let limit_ms = idle_ms(small, over);
+        let max_idle = max_idle_arenas(small, over);
+        trim_slots(&mut self.arenas, self.current, finished, now, limit_ms, max_idle, |a| &mut a.usage)
+            .into_iter()
+            .map(|a| a.buffer)
+            .collect()
     }
 }
 
@@ -351,6 +402,67 @@ mod tests {
         assert!(!usage.expired_after(1, 100, IDLE_MS_SMALL_OVER));
         assert!(!usage.expired_after(1, 100 + 1_999, IDLE_MS_SMALL_OVER));
         assert!(usage.expired_after(1, 100 + 2_000, IDLE_MS_SMALL_OVER));
+    }
+
+    #[test]
+    fn trim_caps_idle_arenas_pops_trailing_nones_and_shrinks_when_empty() {
+        assert_eq!(max_idle_arenas(false, false), 4);
+        assert_eq!(max_idle_arenas(false, true), 4);
+        assert_eq!(max_idle_arenas(true, false), 4);
+        assert_eq!(max_idle_arenas(true, true), 2);
+        // Existing 60 s / 2 s idle thresholds remain untouched.
+        assert_eq!(IDLE_MS, 60_000);
+        assert_eq!(IDLE_MS_SMALL_OVER, 2_000);
+
+        struct Dummy {
+            id: usize,
+            usage: Usage,
+        }
+        let mk = |id, idle_since| Some(Dummy { id, usage: Usage { waiting: 0, sent_in: 1, idle_since } });
+
+        // 1 current + 6 reusable spares on B580 (cap = 4): trims 2 highest-index spares and pops trailing Nones.
+        let mut slots = vec![mk(0, None), mk(1, Some(10)), mk(2, Some(20)), mk(3, Some(20)), mk(4, Some(20)), mk(5, Some(20)), mk(6, Some(20))];
+        let released: Vec<usize> = trim_slots(&mut slots, Some(0), 1, 20, IDLE_MS, max_idle_arenas(false, false), |d| &mut d.usage)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        // Oldest idle (id 1 at t=10) + highest index tie (id 6 at t=20) released; trailing None popped.
+        assert_eq!(released, vec![1, 6]);
+        assert_eq!(slots.len(), 6);
+        assert!(slots[1].is_none(), "middle None preserves live indices");
+        assert!(slots[5].is_some());
+
+        // Small card over target (cap = 2): trims 2 more spares (ids 5 and 4) and pops trailing Nones.
+        let released: Vec<usize> = trim_slots(&mut slots, Some(0), 1, 20, IDLE_MS_SMALL_OVER, max_idle_arenas(true, true), |d| &mut d.usage)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(released, vec![5, 4]);
+        assert_eq!(slots.len(), 4);
+        assert!(slots[0].is_some() && slots[1].is_none() && slots[2].is_some() && slots[3].is_some());
+
+        // Busy spare (waiting > 0) is never trimmed even over cap.
+        let mut busy_slots = vec![
+            mk(0, None),
+            Some(Dummy { id: 1, usage: Usage { waiting: 1, sent_in: 1, idle_since: None } }),
+            mk(2, Some(10)),
+            mk(3, Some(10)),
+            mk(4, Some(10)),
+        ];
+        let released: Vec<usize> = trim_slots(&mut busy_slots, Some(0), 1, 10, IDLE_MS, 2, |d| &mut d.usage)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(released, vec![4]);
+        assert!(busy_slots[1].is_some());
+        assert_eq!(busy_slots.len(), 4);
+
+        // When all slots expire (no current), trailing Nones pop and capacity shrinks to 0.
+        let mut all_idle = vec![mk(0, Some(0)), mk(1, Some(0))];
+        let released = trim_slots(&mut all_idle, None, 1, IDLE_MS, IDLE_MS, 4, |d| &mut d.usage);
+        assert_eq!(released.len(), 2);
+        assert!(all_idle.is_empty());
+        assert_eq!(all_idle.capacity(), 0);
     }
 
     #[test]

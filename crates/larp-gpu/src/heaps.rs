@@ -66,9 +66,11 @@ const HEAP: u64 = 128 << 20;
 const COMPACT_HEAP: u64 = 32 << 20;
 const HEAP_CARD_SMALL_CARD: u64 = 4 << 20;
 const HEAP_PC_SMALL_CARD: u64 = 8 << 20;
+const FIXED_TILE_HEAP: u64 = 4 << 20;
 const DEFAULT_SPARE: usize = 1;
 const COMPACT_SPARE: usize = 3;
 const MOST: u64 = 32 << 20;
+const KINDS: usize = 5;
 
 const COMPACT_WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
 
@@ -95,7 +97,9 @@ fn card_compact() -> bool {
 }
 
 fn heap_size_for(compact: bool, small_card: bool, kind: Kind) -> u64 {
-    if small_card {
+    if kind == Kind::CardTilesFixed {
+        FIXED_TILE_HEAP
+    } else if small_card {
         if kind == Kind::Card { HEAP_CARD_SMALL_CARD } else { HEAP_PC_SMALL_CARD }
     } else if compact {
         COMPACT_HEAP
@@ -108,15 +112,23 @@ fn piece_cap_for(compact: bool, small_card: bool, kind: Kind) -> u64 {
     MOST.min(heap_size_for(compact, small_card, kind))
 }
 
+fn tiles_kind_for(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
+    if kind == Kind::Card && pool == crate::hostmem::Pool::RayTracing && len <= FIXED_TILE_HEAP {
+        Kind::CardTilesFixed
+    } else {
+        kind
+    }
+}
+
 fn spare_heaps_for(compact: bool) -> usize {
     if compact { COMPACT_SPARE } else { DEFAULT_SPARE }
 }
 
 fn spare_for_put_back(base_spare: usize, small_card: bool, over_target: bool, kind: Kind) -> usize {
-    if small_card && over_target && matches!(kind, Kind::ReadBack | Kind::Shared) {
-        0
-    } else {
-        base_spare
+    match kind {
+        Kind::CardTilesFixed => if small_card { 0 } else { 1 },
+        Kind::ReadBack | Kind::Shared if small_card && over_target => 0,
+        _ => base_spare,
     }
 }
 
@@ -147,7 +159,7 @@ fn piece_len(size: u64) -> Option<u64> {
 const STEP: u64 = 64 << 10;
 
 /// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
@@ -159,12 +171,20 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// Card-local 4 MiB heaps dedicated to fixed-size sparse ray-tracing tile
+    /// chunks (`Pool::RayTracing`, `<= FIXED_TILE_HEAP`) so long-lived RT tiles
+    /// do not pin 128 MiB general card heaps.
+    CardTilesFixed = 4,
 }
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if matches!(self, Kind::Card | Kind::CardTilesFixed) {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        }
     }
 
     fn from_index(index: usize) -> Option<Kind> {
@@ -173,6 +193,7 @@ impl Kind {
             1 => Some(Kind::Upload),
             2 => Some(Kind::ReadBack),
             3 => Some(Kind::Shared),
+            4 => Some(Kind::CardTilesFixed),
             _ => None,
         }
     }
@@ -268,6 +289,15 @@ enum CreationNotice {
 }
 
 impl HeapCreation {
+    /// Whether a new heap creation may start now, without mutating state.
+    fn may_begin(&self, now: impl FnOnce() -> Instant) -> bool {
+        match *self {
+            Self::Ready(_) => true,
+            Self::Cooling(_, until) => now() >= until,
+            Self::Retrying(_) | Self::Refused => false,
+        }
+    }
+
     /// Open one retry after the cooldown. The caller holds the pool lock.
     fn begin(&mut self, now: impl FnOnce() -> Instant) -> Option<u64> {
         match *self {
@@ -329,8 +359,8 @@ enum HeapRequest<T> {
 }
 
 impl<T: Clone> Pool<T> {
-    /// Take an existing fit before consulting the growth cooldown.
-    fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+    /// Try to satisfy `len` from an existing heap without mutating `creation`.
+    fn take_existing(&mut self, len: u64) -> Option<(T, usize, u64)> {
         let fullest = self
             .heaps
             .iter()
@@ -345,21 +375,36 @@ impl<T: Clone> Pool<T> {
             && let Some(h) = self.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
-            return Some(HeapRequest::Existing(h.heap.clone(), i, at));
+            return Some((h.heap.clone(), i, at));
+        }
+        None
+    }
+
+    /// Take an existing fit before consulting the growth cooldown.
+    fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+        if let Some((heap, i, at)) = self.take_existing(len) {
+            return Some(HeapRequest::Existing(heap, i, at));
         }
         self.creation.begin(now).map(HeapRequest::Grow)
     }
 }
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new(
-    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 4],
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new(
+    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; KINDS],
 );
+
+/// Serializes `CreateHeap` per heap kind so concurrent misses share the newly
+/// installed heap instead of racing to create duplicate heaps.
+///
+/// Strict lock order: `GROWTH[kind]` -> `POOLS`. Never acquire `GROWTH` while
+/// holding `POOLS`, and never hold `POOLS` across `CreateHeap` or residency calls.
+static GROWTH: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -368,28 +413,44 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
-/// `POOLS` protects the table only: the heap is made with no lock held, so
-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
-/// host gives back ([`put_back`]) or another take that finds room. The made
-/// heap is then installed under the lock, in a free number looked for again
-/// (one may have been released meanwhile), with its first piece cut from it.
-/// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once can make a heap each.
-/// Out of memory pauses growth of that kind and admits one retry at a time.
+/// `POOLS` protects the table only: the heap is made with `POOLS` unlocked so
+/// that a creation (a driver call of up to 128 MiB) never holds up the buffers
+/// the host gives back ([`put_back`]) or another fast-path take that finds room.
+/// `GROWTH[kind]` serializes creations of the same kind (strict lock order
+/// `GROWTH[kind]` -> `POOLS`), re-running [`Pool::request`] after acquiring
+/// `GROWTH[kind]` so concurrent misses reuse the heap just installed instead of
+/// creating redundant ones. Out of memory pauses growth of that kind and admits
+/// one retry at a time.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    let attempt = match pools()[kind as usize].request(len, Instant::now)? {
-        HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
-        HeapRequest::Grow(attempt) => attempt,
-    };
     let size = heap_size(kind);
     if len > size {
         return None;
     }
+    // Fast path: reuse an existing heap without taking `GROWTH[kind]`, and
+    // skip slow-path serialization when creation is cooling or refused (without
+    // mutating `Cooling -> Retrying`).
+    {
+        let mut p = pools();
+        let pool = &mut p[kind as usize];
+        if let Some(existing) = pool.take_existing(len) {
+            return Some(existing);
+        }
+        if !pool.creation.may_begin(Instant::now) {
+            return None;
+        }
+    }
+    let _growth = GROWTH[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    let attempt = match pools()[kind as usize].request(len, Instant::now)? {
+        HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
+        HeapRequest::Grow(attempt) => attempt,
+    };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardTilesFixed => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -403,7 +464,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
+    // SAFETY: plain creation (`POOLS` is unlocked while `GROWTH[kind]` is held).
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
         let error = made.err().map(|err| err.code());
@@ -428,7 +489,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        if matches!(kind, Kind::Card | Kind::CardTilesFixed) {
+            crate::residency::Priority::Critical
+        } else {
+            crate::residency::Priority::Low
+        },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
@@ -474,6 +539,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let base_spare = spare_heaps();
         let small = crate::cardmem::small_card();
         let spare = match Kind::from_index(kind) {
+            Some(k @ Kind::CardTilesFixed) => spare_for_put_back(base_spare, small, false, k),
             Some(k) if small && matches!(k, Kind::ReadBack | Kind::Shared) => {
                 spare_for_put_back(base_spare, true, crate::cardmem::over_target(), k)
             }
@@ -495,7 +561,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let place = Kind::from_index(kind).map_or(crate::hostmem::Place::Pc, Kind::place);
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -506,17 +572,22 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
 /// how many were given back. Called when frame generation re-arms under VRAM
 /// pressure so an idle spare heap does not block context recreation.
 pub(crate) fn trim_for_watch() -> u64 {
-    let gone: Vec<Heap> = {
+    let gone: Vec<(Kind, Heap)> = {
         let mut pools = pools();
-        let pool = &mut pools[Kind::Card as usize];
-        pool.heaps
-            .iter_mut()
-            .filter_map(|slot| slot.take_if(|h| h.empty()))
-            .collect()
+        let mut gone = Vec::new();
+        for kind in [Kind::Card, Kind::CardTilesFixed] {
+            let pool = &mut pools[kind as usize];
+            for slot in &mut pool.heaps {
+                if let Some(h) = slot.take_if(|h| h.empty()) {
+                    gone.push((kind, h));
+                }
+            }
+        }
+        gone
     };
     let n = gone.len() as u64;
-    for h in gone {
-        crate::hostmem::heap_of_pieces_gone(Kind::Card.place(), h.size);
+    for (kind, h) in gone {
+        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -699,6 +770,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
+    let kind = tiles_kind_for(kind, pool, len);
     let cap = piece_cap_for(card_compact(), crate::cardmem::small_card(), kind);
     if len == 0 || !len.is_multiple_of(STEP) || len > cap {
         return None;
@@ -948,5 +1020,63 @@ mod tests {
         assert_eq!(spare_for_put_back(1, true, false, Kind::ReadBack), 1);
         assert_eq!(spare_for_put_back(1, false, true, Kind::ReadBack), 1);
         assert_eq!(spare_for_put_back(1, false, true, Kind::Shared), 1);
+    }
+
+    #[test]
+    fn card_tiles_fixed_routes_rt_tiles_uses_4mib_card_heaps_and_proper_spares() {
+        use crate::hostmem::{Place, Pool as MemPool};
+
+        assert_eq!(Kind::from_index(4), Some(Kind::CardTilesFixed));
+        assert_eq!(Kind::from_index(5), None);
+        assert_eq!(Kind::CardTilesFixed.place(), Place::Card);
+        assert_eq!(Kind::from_index(Kind::CardTilesFixed as usize).unwrap().place(), Place::Card);
+
+        // Fixed 4 MiB heap & piece cap on both large cards (B580 12 GB), compact, and small cards.
+        for compact in [false, true] {
+            for small in [false, true] {
+                assert_eq!(heap_size_for(compact, small, Kind::CardTilesFixed), FIXED_TILE_HEAP);
+                assert_eq!(piece_cap_for(compact, small, Kind::CardTilesFixed), FIXED_TILE_HEAP);
+            }
+        }
+
+        // Only RayTracing card tiles <= 4 MiB route to CardTilesFixed.
+        assert_eq!(tiles_kind_for(Kind::Card, MemPool::RayTracing, 64 << 10), Kind::CardTilesFixed);
+        assert_eq!(tiles_kind_for(Kind::Card, MemPool::RayTracing, 1 << 20), Kind::CardTilesFixed);
+        assert_eq!(tiles_kind_for(Kind::Card, MemPool::RayTracing, FIXED_TILE_HEAP), Kind::CardTilesFixed);
+        assert_eq!(tiles_kind_for(Kind::Card, MemPool::RayTracing, FIXED_TILE_HEAP + STEP), Kind::Card);
+        assert_eq!(tiles_kind_for(Kind::Card, MemPool::Geometry, 1 << 20), Kind::Card);
+        assert_eq!(tiles_kind_for(Kind::Upload, MemPool::RayTracing, 1 << 20), Kind::Upload);
+
+        // Spare cap: 0 on small_card, 1 on large cards (B580), regardless of compact base_spare.
+        assert_eq!(spare_for_put_back(1, true, false, Kind::CardTilesFixed), 0);
+        assert_eq!(spare_for_put_back(3, true, true, Kind::CardTilesFixed), 0);
+        assert_eq!(spare_for_put_back(1, false, false, Kind::CardTilesFixed), 1);
+        assert_eq!(spare_for_put_back(3, false, true, Kind::CardTilesFixed), 1);
+    }
+
+    #[test]
+    fn fast_path_may_begin_does_not_strand_cooling_retrying_transition() {
+        let start = Instant::now();
+        let mut pool: Pool<u8> = Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) };
+        let attempt = match pool.request(STEP, || start) {
+            Some(HeapRequest::Grow(a)) => a,
+            _ => panic!("expected grow"),
+        };
+        assert_eq!(pool.creation.failed(attempt, OOM, || start), Some(CreationNotice::OutOfMemory));
+        assert!(!pool.creation.may_begin(|| start + HEAP_RETRY_DELAY - Duration::from_millis(1)));
+
+        // Fast-path check after cooldown must return true WITHOUT mutating Cooling -> Retrying.
+        let due = start + HEAP_RETRY_DELAY;
+        assert!(pool.take_existing(STEP).is_none());
+        assert!(pool.creation.may_begin(|| due));
+        // Slow-path request after acquiring GROWTH[kind] transitions Cooling -> Retrying once.
+        let retry = match pool.request(STEP, || due) {
+            Some(HeapRequest::Grow(a)) => a,
+            other => panic!("expected retry grow after may_begin, got {other:?}"),
+        };
+        // Installing a heap allows a second thread re-checking under GROWTH[kind] to hit Existing.
+        pool.heaps.push(Some(Heap { heap: 42u8, size: FIXED_TILE_HEAP, free: Free::first_taken(FIXED_TILE_HEAP, STEP) }));
+        assert!(pool.creation.succeeded(retry));
+        assert_eq!(pool.request(STEP, unexpected_clock), Some(HeapRequest::Existing(42, 0, STEP)));
     }
 }
