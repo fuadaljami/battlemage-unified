@@ -687,6 +687,61 @@ fn committed_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str)
 
 static TIER: AtomicU64 = AtomicU64::new(0);
 
+/// Diagnostic histogram of effective `!top` BLAS build flags observed on `!small_card()`
+/// adapters (diagnostic logging only; never mutates build flags).
+/// Buckets `0..64` cover exact 6-bit combinations of D3D12 build flags (`0x00..=0x3f`);
+/// bucket `64` counts any flags with higher bits set.
+const BLAS_FLAG_BUCKETS: usize = 65;
+static BLAS_FLAG_HIST: [AtomicU64; BLAS_FLAG_BUCKETS] = [const { AtomicU64::new(0) }; BLAS_FLAG_BUCKETS];
+static BLAS_FLAG_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Mask of build flags that make a non-update BLAS ineligible for static `PREFER_FAST_TRACE`:
+/// `ALLOW_UPDATE (0x01) | PREFER_FAST_TRACE (0x04) | PREFER_FAST_BUILD (0x08) | MINIMIZE_MEMORY (0x10) | PERFORM_UPDATE (0x20)`.
+const BLAS_STATIC_EXCLUDE_MASK: u32 = 0x01 | 0x04 | 0x08 | 0x10 | 0x20;
+
+fn blas_flag_bucket(flags: u32) -> usize {
+    if flags < 64 { flags as usize } else { 64 }
+}
+
+fn should_log_blas_flag_histogram(total: u64) -> bool {
+    matches!(total, 64 | 512 | 2048) || (total > 2048 && total.is_multiple_of(8192))
+}
+
+fn format_blas_flag_histogram(counts: &[u64; BLAS_FLAG_BUCKETS]) -> (u64, String) {
+    let mut static_unflagged = 0u64;
+    let mut parts = Vec::new();
+    for (i, &n) in counts.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        if i < 64 {
+            let f = i as u32;
+            if f & BLAS_STATIC_EXCLUDE_MASK == 0 {
+                static_unflagged += n;
+            }
+            parts.push(format!("{f:#04x}={n}"));
+        } else {
+            parts.push(format!("other={n}"));
+        }
+    }
+    (static_unflagged, parts.join(", "))
+}
+
+fn note_blas_build_flags(flags: u32) {
+    BLAS_FLAG_HIST[blas_flag_bucket(flags)].fetch_add(1, Ordering::Relaxed);
+    let total = BLAS_FLAG_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    if should_log_blas_flag_histogram(total) {
+        let snap = std::array::from_fn(|i| BLAS_FLAG_HIST[i].load(Ordering::Relaxed));
+        let (static_unflagged, hist) = format_blas_flag_histogram(&snap);
+        tracing::info!(
+            total,
+            static_unflagged,
+            histogram = %hist,
+            "host ray tracing: !top BLAS build-flag histogram"
+        );
+    }
+}
+
 const C_BUILDS: usize = 0;
 const C_UPDATES: usize = 1;
 const C_REHYDRATES: usize = 2;
@@ -3632,6 +3687,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 _ => C_BUILDS,
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            if !job.top && !crate::cardmem::small_card() {
+                note_blas_build_flags(flags);
+            }
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));
@@ -6107,5 +6165,35 @@ mod live_parts_tests {
         assert!(!remake_target_is_live(Some((false, gpu)), gpu));
         // Replaced by a new TLAS at a different GPU address: must not overwrite with stale `Shown`.
         assert!(!remake_target_is_live(Some((true, gpu + 0x1000)), gpu));
+    }
+
+    #[test]
+    fn blas_flag_histogram_buckets_counts_static_unflagged_and_cadence() {
+        use super::{
+            BLAS_FLAG_BUCKETS, blas_flag_bucket, format_blas_flag_histogram, should_log_blas_flag_histogram,
+        };
+        assert_eq!(blas_flag_bucket(0x00), 0);
+        assert_eq!(blas_flag_bucket(0x02), 2);
+        assert_eq!(blas_flag_bucket(0x3f), 63);
+        assert_eq!(blas_flag_bucket(0x40), 64);
+
+        let mut counts = [0u64; BLAS_FLAG_BUCKETS];
+        counts[blas_flag_bucket(0x00)] = 10; // static unflagged
+        counts[blas_flag_bucket(0x02)] = 25; // static unflagged (ALLOW_COMPACTION only)
+        counts[blas_flag_bucket(0x04)] = 40; // already PREFER_FAST_TRACE
+        counts[blas_flag_bucket(0x05)] = 7;  // ALLOW_UPDATE | PREFER_FAST_TRACE
+        counts[blas_flag_bucket(0x21)] = 3;  // PERFORM_UPDATE | ALLOW_UPDATE
+        counts[blas_flag_bucket(0x80)] = 1;  // unexpected high bit -> other
+        let (static_unflagged, formatted) = format_blas_flag_histogram(&counts);
+        assert_eq!(static_unflagged, 35);
+        assert_eq!(formatted, "0x00=10, 0x02=25, 0x04=40, 0x05=7, 0x21=3, other=1");
+
+        assert!(!should_log_blas_flag_histogram(1));
+        assert!(should_log_blas_flag_histogram(64));
+        assert!(should_log_blas_flag_histogram(512));
+        assert!(should_log_blas_flag_histogram(2048));
+        assert!(!should_log_blas_flag_histogram(4096));
+        assert!(should_log_blas_flag_histogram(8192));
+        assert!(should_log_blas_flag_histogram(16384));
     }
 }

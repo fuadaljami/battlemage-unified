@@ -632,9 +632,9 @@ fn flags_of(ctx_flags: u32, has_exposure: bool, has_reactive: bool) -> u32 {
     if !is_hdr {
         flags |= FLAG_LDR_INPUT_COLOR;
     }
-    if has_exposure && (ctx_flags & FFX_AUTO_EXPOSURE == 0) {
+    if is_hdr && has_exposure && (ctx_flags & FFX_AUTO_EXPOSURE == 0) {
         flags |= FLAG_EXPOSURE_SCALE_TEXTURE;
-    } else if is_hdr {
+    } else if is_hdr && (ctx_flags & FFX_AUTO_EXPOSURE != 0) {
         flags |= FLAG_ENABLE_AUTOEXPOSURE;
     }
     if has_reactive {
@@ -678,15 +678,29 @@ fn legacy_state(state: u32) -> u32 {
 /// Pre-XeSS HDR color sanitizer (default on for HDR float inputs):
 /// - Zeroes stale/uninitialized sub-rect border texels (`id.x >= width || id.y >= height`)
 ///   so non-native scale boundaries never bleed into XMX blocks.
-/// - Replaces NaN/±Inf and isolated HDR firefly spikes (`mx > 1024` or
-///   `mx > hdr_cap && mx > mn * 8 + 16`) with a clamped 4-neighbor average.
-/// - Clamps negative channels to `0` and hue-preserving caps HDR luminance at `SANITIZE_HDR_CAP`.
+/// - Replaces NaN/±Inf and isolated HDR firefly spikes (`mx > cap * 16` or
+///   `mx > cap && mx > mn * 8 + cap * 0.25`) with a clamped 4-neighbor average.
+/// - Clamps negative channels to `0` and hue-preserving caps HDR luminance at
+///   `cap = SANITIZE_HDR_CAP * clamp(pre_exposure, 2^-6, 2^6)` in pre-exposed space.
 const SANITIZE_HDR_CAP: f32 = 64.0;
+const SANITIZE_PRE_EXPOSURE_MIN: f32 = 1.0 / 64.0;
+const SANITIZE_PRE_EXPOSURE_MAX: f32 = 64.0;
 const SANITIZE_THREADS: u32 = 8;
 const SANITIZE_CONSTANTS: u32 = 5;
 /// Ring buffer of shader-visible descriptor pairs `[SRV(t0), UAV(u0)]` (32 in-flight dispatches).
 const SANITIZE_VIEWS: u32 = 64;
 const SANITIZE_PAIRS: usize = (SANITIZE_VIEWS / 2) as usize;
+
+/// Adaptive HDR sanitizer cap in raw pre-exposed `C_in` space:
+/// `64.0 * clamp(P, 2^-6, 2^6)` (bit-identical to `64.0` when `P = 1.0` or invalid).
+fn sanitize_hdr_cap(pre_exposure: f32) -> f32 {
+    let p = if pre_exposure > 0.0 && pre_exposure.is_finite() {
+        pre_exposure.clamp(SANITIZE_PRE_EXPOSURE_MIN, SANITIZE_PRE_EXPOSURE_MAX)
+    } else {
+        1.0
+    };
+    SANITIZE_HDR_CAP * p
+}
 
 const SANITIZE_HLSL: &str = r#"
 Texture2D<float4> src : register(t0);
@@ -702,8 +716,8 @@ bool is_firefly_rgb(float3 rgb, float cap) {
     if (is_nonfinite_rgb(rgb)) return true;
     float mx = max(rgb.x, max(rgb.y, rgb.z));
     float mn = max(0.0, min(rgb.x, min(rgb.y, rgb.z)));
-    if (mx > 1024.0) return true;
-    if (mx > cap && mx > mn * 8.0 + 16.0) return true;
+    if (mx > cap * 16.0) return true;
+    if (mx > cap && mx > mn * 8.0 + cap * 0.25) return true;
     return false;
 }
 
@@ -789,15 +803,16 @@ fn hdr_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 /// Computes root constants `[dispatch_w, dispatch_h, tex_w, tex_h, hdr_cap_bits]` and
 /// 8x8 thread-group counts covering the full `(tex_w, tex_h)` texture (including border clear).
-fn sanitize_constants(render: [u32; 2], tex: [u32; 2]) -> Option<([u32; 5], [u32; 2])> {
+fn sanitize_constants(render: [u32; 2], tex: [u32; 2], pre_exposure: f32) -> Option<([u32; 5], [u32; 2])> {
     let [tex_w, tex_h] = tex;
     let dispatch_w = render[0].min(tex_w);
     let dispatch_h = render[1].min(tex_h);
     if dispatch_w == 0 || dispatch_h == 0 {
         return None;
     }
+    let cap = sanitize_hdr_cap(pre_exposure);
     let groups = [tex_w.div_ceil(SANITIZE_THREADS), tex_h.div_ceil(SANITIZE_THREADS)];
-    Some(([dispatch_w, dispatch_h, tex_w, tex_h, SANITIZE_HDR_CAP.to_bits()], groups))
+    Some(([dispatch_w, dispatch_h, tex_w, tex_h, cap.to_bits()], groups))
 }
 
 /// Holds `reset_history` across initial zero-jitter black/loading frames AND on the first frame
@@ -1075,6 +1090,7 @@ fn record_sanitize(
     slot: &mut Option<SanitizeScratch>,
     color_tex: &ID3D12Resource,
     render: Size2,
+    pre_exposure: f32,
 ) -> Option<ID3D12Resource> {
     if !sanitize_enabled() {
         return None;
@@ -1092,7 +1108,7 @@ fn record_sanitize(
     let srv_fmt = hdr_srv_format(desc.Format)?;
     let tex_w = u32::try_from(desc.Width).ok()?;
     let tex_h = desc.Height;
-    let (constants, groups) = sanitize_constants([render.x, render.y], [tex_w, tex_h])?;
+    let (constants, groups) = sanitize_constants([render.x, render.y], [tex_w, tex_h], pre_exposure)?;
     let uav_fmt = choose_sanitize_uav_format(&host.device, srv_fmt);
 
     let needs_alloc = slot
@@ -1455,8 +1471,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     title.jitter,
                     &mut next_had_nonzero_jitter,
                 );
-                let sanitized = host[COLOR]
-                    .and_then(|color_tex| record_sanitize(list, &mut xess_state.sanitizer, color_tex, render));
+                let sanitized = host[COLOR].and_then(|color_tex| {
+                    record_sanitize(list, &mut xess_state.sanitizer, color_tex, render, title.pre_exposure)
+                });
                 // SAFETY: `host[COLOR]` is a live D3D12 texture resource when present.
                 let input_format = host[COLOR].map_or(0, |tex| unsafe { tex.GetDesc().Format.0 });
                 if xess_state.contract_tracker.should_log(InputContract::new(
@@ -1486,7 +1503,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     color: color_raw,
                     velocity: raw(MOTION),
                     depth: raw(DEPTH),
-                    exposure_scale: if has_exposure { raw(EXPOSURE) } else { null_mut() },
+                    exposure_scale: if flags & FLAG_EXPOSURE_SCALE_TEXTURE != 0 { raw(EXPOSURE) } else { null_mut() },
                     responsive_mask: if has_reactive { raw(REACTIVE) } else { null_mut() },
                     output: out_raw,
                     jitter_x: title.jitter[0],
@@ -1626,6 +1643,12 @@ mod tests {
         let ldr_auto = flags_of(FFX_DISPLAY_RESOLUTION_MV | FFX_AUTO_EXPOSURE, true, false);
         assert_eq!(ldr_auto, FLAG_HIGH_RES_MV | FLAG_LDR_INPUT_COLOR);
 
+        // Case E: LDR input must never enable FLAG_EXPOSURE_SCALE_TEXTURE even if an exposure texture is supplied.
+        let ldr_with_exp = flags_of(0, true, false);
+        assert_eq!(ldr_with_exp, FLAG_LDR_INPUT_COLOR);
+        assert_eq!(ldr_with_exp & FLAG_EXPOSURE_SCALE_TEXTURE, 0);
+        assert_eq!(ldr_with_exp & FLAG_ENABLE_AUTOEXPOSURE, 0);
+
         let ldr_no_exp = flags_of(0, false, false);
         assert_eq!(ldr_no_exp, FLAG_LDR_INPUT_COLOR);
         assert_eq!(ldr_no_exp & FLAG_ENABLE_AUTOEXPOSURE, 0);
@@ -1633,8 +1656,14 @@ mod tests {
         let hdr_with_exp = flags_of(FFX_HDR, true, false);
         assert_eq!(hdr_with_exp, FLAG_EXPOSURE_SCALE_TEXTURE);
 
-        let no_exp = flags_of(FFX_HDR, false, false);
-        assert_eq!(no_exp, FLAG_ENABLE_AUTOEXPOSURE);
+        // Case D: HDR with neither exposure texture nor FFX_AUTO_EXPOSURE sets neither exposure flag
+        // (XeSS uses exposureScaleValue = 1.0, matching FFX E = 1.0).
+        let hdr_manual_default = flags_of(FFX_HDR, false, false);
+        assert_eq!(hdr_manual_default, 0);
+
+        // HDR with FFX_AUTO_EXPOSURE sets FLAG_ENABLE_AUTOEXPOSURE regardless of has_exposure.
+        assert_eq!(flags_of(FFX_HDR | FFX_AUTO_EXPOSURE, false, false), FLAG_ENABLE_AUTOEXPOSURE);
+        assert_eq!(flags_of(FFX_HDR | FFX_AUTO_EXPOSURE, true, false), FLAG_ENABLE_AUTOEXPOSURE);
     }
 
     #[test]
@@ -1843,21 +1872,41 @@ mod tests {
         assert_eq!(hdr_srv_format(DXGI_FORMAT_R10G10B10A2_UNORM), None);
         assert_eq!(hdr_srv_format(DXGI_FORMAT_UNKNOWN), None);
 
+        // Adaptive cap: 64.0 * clamp(P, 2^-6, 2^6), bit-identical to 64.0 at P = 1.0 or invalid P.
+        assert_eq!(sanitize_hdr_cap(1.0).to_bits(), 64.0f32.to_bits());
+        assert_eq!(sanitize_hdr_cap(0.25), 16.0);
+        assert_eq!(sanitize_hdr_cap(4.0), 256.0);
+        assert_eq!(sanitize_hdr_cap(1.0 / 64.0), 1.0);
+        assert_eq!(sanitize_hdr_cap(1e-5), 1.0); // clamped at 2^-6
+        assert_eq!(sanitize_hdr_cap(64.0), 4096.0);
+        assert_eq!(sanitize_hdr_cap(1e5), 4096.0); // clamped at 2^6
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(sanitize_hdr_cap(bad).to_bits(), 64.0f32.to_bits(), "bad={bad:?}");
+        }
+        // At P = 1.0, HLSL scaled thresholds match the historical 1024.0 and +16.0 exactly.
+        let cap1 = sanitize_hdr_cap(1.0);
+        assert_eq!(cap1 * 16.0, 1024.0);
+        assert_eq!(cap1 * 0.25, 16.0);
+
         // Sub-rect Balanced render (1136x640) inside 1920x1080 dispatches over full texture so border clears.
-        let (consts, groups) = sanitize_constants([1136, 640], [1920, 1080]).expect("valid extent");
+        let (consts, groups) = sanitize_constants([1136, 640], [1920, 1080], 1.0).expect("valid extent");
         assert_eq!(consts, [1136, 640, 1920, 1080, 64.0f32.to_bits()]);
         assert_eq!(groups, [240, 135]);
 
+        // Pre-exposure scaling propagates directly into root constant slot 4.
+        let (consts, _) = sanitize_constants([1136, 640], [1920, 1080], 4.0).expect("scaled extent");
+        assert_eq!(consts[4], 256.0f32.to_bits());
+
         // Render larger than backing texture clamps active extent cleanly; non-multiple-of-8 rounds up.
-        let (consts, groups) = sanitize_constants([1920, 1080], [1285, 723]).expect("clamped extent");
+        let (consts, groups) = sanitize_constants([1920, 1080], [1285, 723], 1.0).expect("clamped extent");
         assert_eq!(consts, [1285, 723, 1285, 723, 64.0f32.to_bits()]);
         assert_eq!(groups, [161, 91]);
 
         // Zero dimensions reject cleanly.
-        assert!(sanitize_constants([0, 640], [1920, 1080]).is_none());
-        assert!(sanitize_constants([1136, 0], [1920, 1080]).is_none());
-        assert!(sanitize_constants([1136, 640], [0, 1080]).is_none());
-        assert!(sanitize_constants([1136, 640], [1920, 0]).is_none());
+        assert!(sanitize_constants([0, 640], [1920, 1080], 1.0).is_none());
+        assert!(sanitize_constants([1136, 0], [1920, 1080], 1.0).is_none());
+        assert!(sanitize_constants([1136, 640], [0, 1080], 1.0).is_none());
+        assert!(sanitize_constants([1136, 640], [1920, 0], 1.0).is_none());
 
         // HLSL source must compile cleanly via D3DCompile (cs_5_1).
         let bytecode = crate::host::compile(SANITIZE_HLSL, s!("main"), s!("cs_5_1"))
