@@ -214,6 +214,12 @@ fn asked_for() -> u64 {
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
+    if which == OWN {
+        crate::mip_bias::clear_scale();
+    } else {
+        let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
+        crate::mip_bias::seed_initial_scale(scale);
+    }
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -233,7 +239,13 @@ pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
 /// grid: [`render_size`]); from any thread, taken at the title's frame
 /// reset.
 pub fn ask_scale(scale: f64) {
-    ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    let s = scale as f32;
+    ASKED_SCALE.store(s.to_bits(), Relaxed);
+    if ASKED_UPSCALER.load(Relaxed) != OWN {
+        crate::mip_bias::seed_initial_scale(s);
+    } else {
+        crate::mip_bias::clear_scale();
+    }
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -1410,6 +1422,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
+    crate::mip_bias::clear_scale();
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
     FFX_OK
 }
@@ -1764,7 +1777,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(xess) = &ctx.xess {
         return crate::xess::dispatch(xess, ctx.flags, desc, title_list);
     }
-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let Some(ngx) = NGX.get() else {
+        crate::mip_bias::clear_scale();
+        return FFX_ERROR;
+    };
+    crate::mip_bias::set_scale(render[0], render[1], upscale[0], upscale[1]);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;

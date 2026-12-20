@@ -1,0 +1,474 @@
+//! `LARP_MIP_BIAS`: an opt-in texture LOD bias added to the dynamic samplers
+//! the title makes (`CreateSampler` and `CreateSamplerX`), off by default.
+//! Unset or empty: the title's own bias, the descriptor untouched.
+//!
+//! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
+//!   = NativeBias + log2(render width / display width) - 1.0`): the title's
+//!   bias plus `log2(ratio) - 1`, only while an upscaler (DLSS/XeSS/FSR) is
+//!   active with `ratio < 1.0` (else `0.0` — never bias native!). At 720 to
+//!   1080, 1440, 2160: -1.585, -2.0, -2.585.
+//! - `auto-soft`: `log2(ratio)` only (Intel's XeSS / AMD FSR formula; also the
+//!   guide's bound when `auto` flickers): -0.585, -1.0, -1.585.
+//! - a number (`-1.5`, `0.5`): that offset.
+//!
+//! Interaction with `LARP_SAMPLER_LOD_BIAS2`:
+//! `crates/larp-gpu/src/sampler.rs` implements `LARP_SAMPLER_LOD_BIAS2` (on by
+//! default), which applies the console title's own hardware secondary bias
+//! (`words[12]`, `LOD_BIAS_SEC`, clamped to `[-2.0, 1.9375]`) — NOT an
+//! upscaler offset. `adjust_console` preserves `crate::sampler::console(words)`
+//! directly so `LARP_MIP_BIAS` stacks on top of the title's native bias
+//! without silently dropping `words[12]` or conflicting with
+//! `LARP_SAMPLER_LOD_BIAS2`.
+//!
+//! Kept as the title made them: comparison samplers, minimum and maximum
+//! reduction samplers, samplers whose LOD range is flat (no mip filter, or
+//! `min_lod >= max_lod`), and point samplers (point minification and
+//! magnification, not anisotropic). Static samplers in root signatures are
+//! never modified, and raw CPU descriptor handles are never stored for replay.
+//!
+//! Timing: `seed_initial_scale(ratio)` seeds the configured upscaler preset
+//! ratio after config load (before boot-time `CreateSampler` runs); the first
+//! `dlss`/`xess`/`fsr` dispatch overwrites it via `set_scale(rw, rh, dw, dh)`
+//! and prevents later preset seeds from clobbering live dimensions.
+//! One INFO line logs the mode; once, after 30 s or 256 samplers, a second logs
+//! the histogram of incoming title biases and changed/kept counts, after which
+//! the enabled path is lock-free.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+/// The environment variable name.
+pub(crate) const SWITCH: &str = "LARP_MIP_BIAS";
+
+/// Samplers seen after which the summary is logged (or [`SUMMARY_AFTER`]).
+const SUMMARY_SAMPLERS: u64 = 256;
+const SUMMARY_AFTER: Duration = Duration::from_secs(30);
+/// The most an offset can be (the D3D12 range's size).
+const MAX_OFFSET: f32 = 16.0;
+
+/// The scene's width/height over the display's while DLSS/XeSS/FSR is active,
+/// as f32 bits (`0`: upscaler off, native, or unknown). Updated by
+/// `seed_initial_scale` before first dispatch and `set_scale` on dispatch.
+static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
+/// Set once `set_scale` has received real dispatch dimensions so preset seeding
+/// cannot overwrite live runtime dimensions afterwards.
+static DISPATCH_SEEN: AtomicBool = AtomicBool::new(false);
+/// Set once the one-time histogram summary has been logged so steady-state
+/// sampler creation never touches the stats mutex.
+static SUMMARISED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Mode {
+    Off,
+    Auto,
+    AutoSoft,
+    Offset(f32),
+}
+
+/// The mode a value names; anything unreadable is off.
+pub(crate) fn parse(value: &str) -> Mode {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("auto") {
+        return Mode::Auto;
+    }
+    if value.eq_ignore_ascii_case("auto-soft") {
+        return Mode::AutoSoft;
+    }
+    match value.parse::<f32>() {
+        Ok(v) if v.is_finite() => Mode::Offset(v.clamp(-MAX_OFFSET, MAX_OFFSET)),
+        _ => Mode::Off,
+    }
+}
+
+/// The mode configured by `LARP_MIP_BIAS` at startup.
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+}
+
+/// Computes the active render/display ratio from exact dispatch dimensions.
+/// Returns `None` for invalid dimensions or native/supersampled rendering
+/// (`ratio >= 1.0`), ensuring native never receives a mip bias offset.
+pub(crate) fn ratio_from_dims(rw: u32, rh: u32, dw: u32, dh: u32) -> Option<f32> {
+    if rw == 0 || rh == 0 || dw == 0 || dh == 0 {
+        return None;
+    }
+    let rx = rw as f32 / dw as f32;
+    let ry = rh as f32 / dh as f32;
+    let ratio = rx.min(ry);
+    (ratio.is_finite() && ratio > 0.0 && ratio < 1.0).then_some(ratio)
+}
+
+/// Updates the active render-to-display ratio from real upscaler dispatch
+/// dimensions (`dlss`, `xess`, `fsr`). Overwrites any boot-time preset seed
+/// and guards `ratio >= 1.0 -> 0.0`.
+pub(crate) fn set_scale(rw: u32, rh: u32, dw: u32, dh: u32) {
+    DISPATCH_SEEN.store(true, Relaxed);
+    let bits = ratio_from_dims(rw, rh, dw, dh).map_or(0, f32::to_bits);
+    RENDER_RATIO.store(bits, Relaxed);
+}
+
+/// Clears the active render-to-display ratio when the upscaler turns off.
+pub(crate) fn clear_scale() {
+    RENDER_RATIO.store(0, Relaxed);
+}
+
+/// Seeds an initial render-to-display ratio after config load (before boot-time
+/// `CreateSampler` runs). `set_scale` overwrites it on the first dispatch.
+pub(crate) fn seed_initial_scale(ratio: f32) {
+    if DISPATCH_SEEN.load(Relaxed) {
+        return;
+    }
+    let bits = if ratio.is_finite() && ratio > 0.0 && ratio < 1.0 {
+        ratio.to_bits()
+    } else {
+        0
+    };
+    RENDER_RATIO.store(bits, Relaxed);
+}
+
+fn render_ratio() -> Option<f32> {
+    let bits = RENDER_RATIO.load(Relaxed);
+    (bits != 0).then(|| f32::from_bits(bits))
+}
+
+fn describe(mode: Mode) -> String {
+    match mode {
+        Mode::Off => "off, the title's own bias".into(),
+        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on (<1.0), else 0".into(),
+        Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on (<1.0), else 0".into(),
+        Mode::Offset(v) => format!("offset {v:+.3}"),
+    }
+}
+
+/// The offset to add for `mode`, given the scene's width over the display's
+/// (`None` or `>= 1.0`: upscaler off or native -> `0.0`). Always finite.
+pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
+    let log = |ratio: Option<f32>| {
+        ratio
+            .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0)
+            .map(f32::log2)
+    };
+    let v = match mode {
+        Mode::Off => 0.0,
+        Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
+        Mode::AutoSoft => log(ratio).unwrap_or(0.0),
+        Mode::Offset(v) => v,
+    };
+    if v.is_finite() {
+        v.clamp(-MAX_OFFSET, MAX_OFFSET)
+    } else {
+        0.0
+    }
+}
+
+/// What became of one sampler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Changed,
+    /// The offset was 0 or the sum clamped back to the same bias.
+    Same,
+    Comparison,
+    Reduction,
+    FlatLod,
+    Point,
+}
+
+/// `desc` with `offset` added to its bias, or as it was when it is one of the
+/// kinds kept.
+fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
+    let filter = desc.Filter.0;
+    let reduction = (filter >> 7) & 3;
+    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
+        Verdict::Comparison
+    } else if reduction != 0 {
+        Verdict::Reduction
+    } else if desc.MinLOD >= desc.MaxLOD {
+        Verdict::FlatLod
+    } else if filter & 0x40 == 0 && filter & 0x14 == 0 {
+        Verdict::Point
+    } else if offset == 0.0 {
+        Verdict::Same
+    } else {
+        let bias = if desc.MipLODBias.is_nan() { 0.0 } else { desc.MipLODBias };
+        let new = (bias + offset).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+        if new == desc.MipLODBias {
+            Verdict::Same
+        } else {
+            desc.MipLODBias = new;
+            Verdict::Changed
+        }
+    };
+    (desc, verdict)
+}
+
+/// Bucket edges of the title's own biases (upper bounds, the last open).
+const EDGES: [f32; 6] = [-1.0, -0.5, -0.01, 0.01, 0.5, 1.0];
+const LABELS: [&str; 7] = ["<-1", "-1..-0.5", "-0.5..0", "0", "0..0.5", "0.5..1", ">1"];
+
+#[derive(Default)]
+struct Stats {
+    first: Option<Instant>,
+    announced: bool,
+    summarised: bool,
+    total: u64,
+    buckets: [u64; 7],
+    changed: u64,
+    same: u64,
+    kept: [u64; 4],
+}
+
+impl Stats {
+    fn add(&mut self, own: f32, verdict: Verdict) {
+        self.total += 1;
+        let own = if own.is_nan() { 0.0 } else { own };
+        self.buckets[EDGES.iter().position(|&e| own < e).unwrap_or(EDGES.len())] += 1;
+        match verdict {
+            Verdict::Changed => self.changed += 1,
+            Verdict::Same => self.same += 1,
+            Verdict::Comparison => self.kept[0] += 1,
+            Verdict::Reduction => self.kept[1] += 1,
+            Verdict::FlatLod => self.kept[2] += 1,
+            Verdict::Point => self.kept[3] += 1,
+        }
+    }
+
+    fn summary(&self) -> String {
+        let hist = LABELS
+            .iter()
+            .zip(self.buckets)
+            .map(|(l, n)| format!("{l}: {n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "LARP_MIP_BIAS: {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}",
+            self.total, self.changed, self.same, self.kept[0], self.kept[1], self.kept[2], self.kept[3]
+        )
+    }
+}
+
+fn stats() -> &'static Mutex<Stats> {
+    static STATS: OnceLock<Mutex<Stats>> = OnceLock::new();
+    STATS.get_or_init(Mutex::default)
+}
+
+/// Decodes a console sampler via `crate::sampler::console`, preserving the
+/// title's native `LARP_SAMPLER_LOD_BIAS2` secondary bias (`words[12]`) when
+/// enabled; when `words[12] == 0` (or `LARP_SAMPLER_LOD_BIAS2=0`), this
+/// round-trips `words[11]` bit-for-bit.
+fn console_desc(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    crate::sampler::console(words)
+}
+
+pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    adjust(console_desc(words))
+}
+
+/// The dynamic sampler the title made, with the switch's offset on its bias.
+/// Off (the default): `desc` as it came, at the cost of one `OnceLock` read.
+pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let mode = mode();
+    if mode == Mode::Off {
+        return desc;
+    }
+    let ratio = render_ratio();
+    let (out, verdict) = apply(desc, offset(mode, ratio));
+    if SUMMARISED.load(Relaxed) {
+        return out;
+    }
+    let mut stats = stats().lock().unwrap_or_else(|e| e.into_inner());
+    let first = *stats.first.get_or_insert_with(Instant::now);
+    if !stats.announced {
+        stats.announced = true;
+        tracing::info!(
+            "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
+            describe(mode),
+            offset(mode, ratio),
+            ratio.map_or("n/a, upscaler off/native".to_string(), |r| format!("{r:.3}"))
+        );
+    }
+    stats.add(desc.MipLODBias, verdict);
+    if !stats.summarised && (stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER) {
+        stats.summarised = true;
+        SUMMARISED.store(true, Relaxed);
+        tracing::info!("{}", stats.summary());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static SCALE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn desc(words: impl FnOnce(&mut [u32; 27])) -> D3D12_SAMPLER_DESC {
+        let mut w = [0u32; 27];
+        w[1] = 1; // bilinear
+        w[2] = 1;
+        w[3] = 2; // linear mips
+        w[10] = 1000.0f32.to_bits();
+        words(&mut w);
+        console_desc(&w)
+    }
+
+    #[test]
+    fn the_switch_parses() {
+        assert_eq!(parse(""), Mode::Off);
+        assert_eq!(parse("nonsense"), Mode::Off);
+        assert_eq!(parse("NaN"), Mode::Off);
+        assert_eq!(parse("inf"), Mode::Off);
+        assert_eq!(parse(" auto "), Mode::Auto);
+        assert_eq!(parse("AUTO-SOFT"), Mode::AutoSoft);
+        assert_eq!(parse("-1.5"), Mode::Offset(-1.5));
+        assert_eq!(parse("0.5"), Mode::Offset(0.5));
+        assert_eq!(parse("-99"), Mode::Offset(-MAX_OFFSET));
+    }
+
+    #[test]
+    fn the_offsets_follow_the_guide_and_never_bias_native() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let r = |render: f32, display: f32| Some(render / display);
+        assert!(close(offset(Mode::Auto, r(720.0, 1080.0)), -1.585));
+        assert!(close(offset(Mode::Auto, r(720.0, 1440.0)), -2.0));
+        assert!(close(offset(Mode::Auto, r(720.0, 2160.0)), -2.585));
+        assert!(close(offset(Mode::AutoSoft, r(720.0, 1080.0)), -0.585));
+        assert!(close(offset(Mode::AutoSoft, r(720.0, 1440.0)), -1.0));
+        assert!(close(offset(Mode::AutoSoft, r(720.0, 2160.0)), -1.585));
+        // Without upscaler, native (1.0), supersampled (>1.0), or unusable ratio: 0.0.
+        for ratio in [None, Some(0.0), Some(-1.0), Some(1.0), Some(1.25), Some(f32::NAN), Some(f32::INFINITY)] {
+            assert_eq!(offset(Mode::Auto, ratio), 0.0, "{ratio:?}");
+            assert_eq!(offset(Mode::AutoSoft, ratio), 0.0, "{ratio:?}");
+        }
+        assert_eq!(offset(Mode::Offset(0.5), None), 0.5);
+        assert_eq!(offset(Mode::Offset(f32::NAN), None), 0.0);
+        assert_eq!(offset(Mode::Off, r(720.0, 1080.0)), 0.0);
+    }
+
+    #[test]
+    fn console_words_11_round_trips_and_preserves_secondary_bias() {
+        // words[12] == 0 -> exact round-trip of words[11].
+        for raw in [-2.5f32, -0.75, 0.0, 0.25, 1.5] {
+            let d = desc(|w| w[11] = raw.to_bits());
+            assert_eq!(d.MipLODBias.to_bits(), raw.to_bits());
+        }
+        // words[12] != 0 -> LARP_SAMPLER_LOD_BIAS2 stays intact unless disabled via env.
+        let both = desc(|w| {
+            w[11] = (-0.5f32).to_bits();
+            w[12] = 0.25f32.to_bits();
+        });
+        assert_eq!(both.MipLODBias, -0.25);
+    }
+
+    #[test]
+    fn the_offset_adds_to_the_titles_bias_and_clamps() {
+        let own = desc(|w| w[11] = (-0.5f32).to_bits());
+        let (d, v) = apply(own, -1.5);
+        assert_eq!((d.MipLODBias, v), (-2.0, Verdict::Changed));
+        let mut back = d;
+        back.MipLODBias = own.MipLODBias;
+        assert_eq!(format!("{back:?}"), format!("{own:?}"));
+        let (d, _) = apply(own, -100.0);
+        assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
+        let (d, _) = apply(own, 100.0);
+        assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
+        let (d, v) = apply(own, 0.0);
+        assert_eq!((d.MipLODBias, v), (-0.5, Verdict::Same));
+        let at_min = desc(|w| w[11] = (-16.0f32).to_bits());
+        assert_eq!(apply(at_min, -1.0).1, Verdict::Same);
+    }
+
+    #[test]
+    fn the_kinds_kept_keep_the_titles_bias() {
+        let bias = 0.25f32.to_bits();
+        let kept = |d: D3D12_SAMPLER_DESC, why: Verdict| {
+            let (out, v) = apply(d, -2.0);
+            assert_eq!(v, why);
+            assert_eq!(out.MipLODBias, 0.25);
+        };
+        kept(desc(|w| (w[11], w[16]) = (bias, 4)), Verdict::Comparison);
+        kept(desc(|w| (w[11], w[5]) = (bias, 1)), Verdict::Reduction);
+        kept(desc(|w| (w[11], w[5]) = (bias, 2)), Verdict::Reduction);
+        kept(desc(|w| (w[11], w[3]) = (bias, 0)), Verdict::FlatLod);
+        kept(desc(|w| (w[11], w[9], w[10]) = (bias, 3.0f32.to_bits(), 3.0f32.to_bits())), Verdict::FlatLod);
+        kept(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 0)), Verdict::Point);
+        assert_eq!(apply(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 1)), -2.0).1, Verdict::Changed);
+        assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
+    }
+
+    #[test]
+    fn unset_leaves_the_descriptor_alone() {
+        if mode() != Mode::Off {
+            return;
+        }
+        for d in [
+            desc(|w| w[11] = (-0.75f32).to_bits()),
+            desc(|w| w[16] = 4),
+            desc(|w| w[3] = 0),
+        ] {
+            assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
+        }
+        assert_eq!(stats().lock().unwrap_or_else(|e| e.into_inner()).total, 0);
+    }
+
+    #[test]
+    fn the_histogram_buckets_the_titles_biases() {
+        let mut s = Stats::default();
+        for (own, v) in [
+            (-2.0, Verdict::Changed),
+            (-1.0, Verdict::Changed),
+            (0.0, Verdict::Same),
+            (0.0, Verdict::Point),
+            (0.4, Verdict::Comparison),
+            (7.0, Verdict::Reduction),
+            (f32::NAN, Verdict::FlatLod),
+        ] {
+            s.add(own, v);
+        }
+        assert_eq!(s.buckets, [1, 1, 0, 3, 1, 0, 1]);
+        assert_eq!((s.total, s.changed, s.same, s.kept), (7, 2, 1, [1, 1, 1, 1]));
+        assert!(s.summary().contains("7 samplers"));
+    }
+
+    #[test]
+    fn seed_initial_scale_is_overridden_by_set_scale_and_native_clears_to_zero() {
+        let _guard = SCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        DISPATCH_SEEN.store(false, Relaxed);
+        RENDER_RATIO.store(0, Relaxed);
+
+        // Before first dispatch: preset seed populates ratio; native/invalid clears.
+        seed_initial_scale(1.0 / 1.5);
+        assert_eq!(render_ratio(), Some(1.0 / 1.5));
+        seed_initial_scale(1.0);
+        assert_eq!(render_ratio(), None);
+        seed_initial_scale(1.0 / 2.0);
+        assert_eq!(render_ratio(), Some(0.5));
+
+        // First real dispatch overwrites seed and locks out further preset seeds.
+        set_scale(1280, 720, 1920, 1080);
+        assert!((render_ratio().unwrap() - (1280.0 / 1920.0)).abs() < 1e-6);
+        seed_initial_scale(1.0 / 3.0);
+        assert!((render_ratio().unwrap() - (1280.0 / 1920.0)).abs() < 1e-6);
+
+        // Native (1:1) and supersampled dimensions clear ratio to None (0.0 bias).
+        set_scale(1920, 1080, 1920, 1080);
+        assert_eq!(render_ratio(), None);
+        set_scale(2560, 1440, 1920, 1080);
+        assert_eq!(render_ratio(), None);
+        // Zero/degenerate dims clear to None.
+        set_scale(0, 720, 1920, 1080);
+        assert_eq!(render_ratio(), None);
+
+        // Active dispatch followed by clear_scale() resets to None.
+        set_scale(960, 540, 1920, 1080);
+        assert_eq!(render_ratio(), Some(0.5));
+        clear_scale();
+        assert_eq!(render_ratio(), None);
+
+        DISPATCH_SEEN.store(false, Relaxed);
+        RENDER_RATIO.store(0, Relaxed);
+    }
+}

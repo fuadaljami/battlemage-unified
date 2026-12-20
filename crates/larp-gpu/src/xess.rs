@@ -1402,6 +1402,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         if missing.is_empty() && title.render[0] > 0 && title.render[1] > 0 && title.upscale[0] > 0 && title.upscale[1] > 0 {
             let output = Size2 { x: title.upscale[0], y: title.upscale[1] };
             let render = Size2 { x: title.render[0], y: title.render[1] };
+            crate::mip_bias::set_scale(render.x, render.y, output.x, output.y);
             let has_exposure = host[EXPOSURE].is_some() && (ctx_flags & FFX_AUTO_EXPOSURE == 0);
             let has_reactive = use_reactive && host[REACTIVE].is_some();
             let flags = flags_of(ctx_flags, has_exposure, has_reactive);
