@@ -64,6 +64,16 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_aside_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_has_aside(heaps: *mut c_void) -> i32;
+    fn larp_d3d12ma_aside_probe(
+        heaps: *mut c_void,
+        size: *mut u64,
+        local_delta: *mut u64,
+        nonlocal_delta: *mut u64,
+        cpp: *mut u32,
+        on_wine: *mut i32,
+    ) -> i32;
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
@@ -76,6 +86,55 @@ unsafe extern "C" {
         texture: *mut *mut c_void,
         bytes: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_move(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        old_tex: *mut c_void,
+        state: i32,
+        to: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+    ) -> HRESULT;
+}
+
+/// Outcome of [`move_to`], separating `S_FALSE` (already in target pool) from refusal.
+pub(crate) enum MoveResult {
+    Moved(ID3D12Resource, u64),
+    AlreadyThere,
+    Refused,
+}
+
+/// Target memory placement for [`move_to`].
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoveTo {
+    Card = 0,
+    Aside = 1,
+    CardFree = 2,
+}
+
+/// `LARP_ASIDE` override mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AsideMode {
+    Off,
+    Auto,
+    On,
+}
+
+pub(crate) fn parse_aside_mode(env: Option<&std::ffi::OsStr>) -> AsideMode {
+    match env.and_then(|v| v.to_str()).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0") | Some("off") | Some("false") => AsideMode::Off,
+        Some("1") | Some("on") | Some("true") => AsideMode::On,
+        _ => AsideMode::Auto,
+    }
+}
+
+/// Whether `how` represents a direct `CreateCommittedResource` on the card
+/// (`how & 3 == 2`) rather than a pooled heap or L0 `ASIDE` (`how & 8 != 0`).
+#[inline]
+pub(crate) fn is_card_committed(how: u32) -> bool {
+    (how & 3) == 2 && (how & 8) == 0
 }
 
 /// Default heap block size on >= 10 GiB GPUs (e.g. 12 GB Arc B580).
@@ -114,6 +173,8 @@ pub(crate) fn block_bytes() -> u64 {
 
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
+const ASIDE_OFF: u32 = 4;
+const ASIDE_ON: u32 = 8;
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -139,7 +200,13 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let mut allocator = std::ptr::null_mut();
                     // Keep INFO_CACHE everywhere; keep NARROW_SEARCH on >= 10 GiB (B580 untouched)
                     // and disable it on small_card() so tight 4 MiB packing searches exhaustively.
-                    let flags = if small { INFO_CACHE } else { INFO_CACHE | NARROW_SEARCH };
+                    let aside_mode = parse_aside_mode(std::env::var_os("LARP_ASIDE").as_deref());
+                    let aside_flag = match aside_mode {
+                        AsideMode::Off => ASIDE_OFF,
+                        AsideMode::On => ASIDE_ON,
+                        AsideMode::Auto => 0,
+                    };
+                    let flags = (if small { INFO_CACHE } else { INFO_CACHE | NARROW_SEARCH }) | aside_flag;
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, flags, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
@@ -147,8 +214,35 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             match made {
                 Ok(allocator) => {
                     ACTIVE_BLOCK.store(block, std::sync::atomic::Ordering::Release);
+                    // SAFETY: allocator is live.
+                    let aside = unsafe { larp_d3d12ma_has_aside(allocator.0) } != 0;
+                    let (mut p_size, mut p_local, mut p_nonlocal, mut p_cpp, mut p_wine) =
+                        (0u64, 0u64, 0u64, 0u32, 0i32);
+                    // SAFETY: allocator is live; out pointers are ours.
+                    let probed = unsafe {
+                        larp_d3d12ma_aside_probe(
+                            allocator.0,
+                            &mut p_size,
+                            &mut p_local,
+                            &mut p_nonlocal,
+                            &mut p_cpp,
+                            &mut p_wine,
+                        )
+                    } != 0;
+                    if probed {
+                        tracing::info!(
+                            aside,
+                            probe_mb = p_size >> 20,
+                            local_delta_mb = p_local >> 20,
+                            nonlocal_delta_mb = p_nonlocal >> 20,
+                            cpu_page_property = p_cpp,
+                            on_wine = p_wine != 0,
+                            "placed textures: L0 ASIDE probe result (LARP_ASIDE)"
+                        );
+                    }
                     tracing::info!(
                         small_card = small,
+                        aside,
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
                         block >> 20
@@ -177,7 +271,14 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(block_bytes());
+    let may_grow = crate::cardmem::may_grow(block_bytes());
+    let grow = if may_grow {
+        1
+    } else if crate::cardmem::small_card_for(host.adapter_memory()) && has_aside() {
+        2
+    } else {
+        0
+    };
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -186,7 +287,7 @@ pub(crate) fn texture(
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            grow,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -204,10 +305,12 @@ pub(crate) fn texture(
         });
         return None;
     }
-    match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
-        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
-        _ => {}
+    if how & 8 == 0 {
+        match how & 3 {
+            1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+            2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+            _ => {}
+        }
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
     if how & 4 != 0 {
@@ -216,7 +319,7 @@ pub(crate) fn texture(
     }
     // SAFETY: a reference the call gave us.
     let tex = unsafe { ID3D12Resource::from_raw(texture) };
-    if (how & 3) == 2 && (how & 8) == 0 {
+    if is_card_committed(how) {
         crate::hostmem::committed_sized(
             crate::hostmem::Pool::Streamed,
             crate::hostmem::Place::Card,
@@ -240,6 +343,70 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
     Some([heaps, taken])
+}
+
+/// The bytes of the L0 `ASIDE` overflow pools and committed textures (`[heaps, taken]`).
+pub(crate) fn aside_bytes() -> Option<[u64; 2]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut heaps, mut taken) = (0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe { larp_d3d12ma_aside_bytes(allocator.0, &mut heaps, &mut taken) };
+    Some([heaps, taken])
+}
+
+/// Whether `MEMORY_POOL_L0` `ASIDE` overflow pools passed the live probe and are ready.
+pub(crate) fn has_aside() -> bool {
+    let Some(Some(allocator)) = ALLOCATOR.get() else {
+        return false;
+    };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_has_aside(allocator.0) != 0 }
+}
+
+/// Moves a sampled-only texture between Card (`DEFAULT`) and L0 `ASIDE`.
+pub(crate) fn move_to(
+    host: &crate::host::Host,
+    old: &ID3D12Resource,
+    to: MoveTo,
+) -> MoveResult {
+    use windows::Win32::Foundation::S_FALSE;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    let Some(Some(allocator)) = ALLOCATOR.get() else {
+        return MoveResult::Refused;
+    };
+    let mut texture = std::ptr::null_mut();
+    let (mut bytes, mut how) = (0u64, 0u32);
+    // SAFETY: the allocator, device, and `old` are live; out pointers are ours.
+    let hr = unsafe {
+        larp_d3d12ma_move(
+            allocator.0,
+            host.device.as_raw(),
+            old.as_raw(),
+            D3D12_RESOURCE_STATE_COPY_DEST.0,
+            to as i32,
+            &mut texture,
+            &mut bytes,
+            &mut how,
+        )
+    };
+    if hr == S_FALSE {
+        return MoveResult::AlreadyThere;
+    }
+    if hr != HRESULT(0) || texture.is_null() {
+        return MoveResult::Refused;
+    }
+    // SAFETY: a reference the call gave us.
+    let tex = unsafe { ID3D12Resource::from_raw(texture) };
+    if is_card_committed(how) {
+        crate::hostmem::committed_sized(
+            crate::hostmem::Pool::Streamed,
+            crate::hostmem::Place::Card,
+            &tex,
+            bytes,
+        );
+    }
+    crate::made::at("texture moved between card and aside", bytes);
+    MoveResult::Moved(tex, bytes)
 }
 
 /// The heap `texture` was placed in, as a number (never 0); `None` for a
@@ -362,9 +529,10 @@ mod tests {
     use windows::core::Interface;
 
     use super::{
-        BLOCK_LARGE, BLOCK_SMALL_CARD, INFO_CACHE, NARROW_SEARCH, larp_d3d12ma_bytes,
-        larp_d3d12ma_create, larp_d3d12ma_sparse, larp_d3d12ma_texture, larp_d3d12ma_where,
-        resolve_block_bytes,
+        ASIDE_OFF, AsideMode, BLOCK_LARGE, BLOCK_SMALL_CARD, INFO_CACHE, NARROW_SEARCH,
+        is_card_committed, larp_d3d12ma_aside_bytes, larp_d3d12ma_bytes, larp_d3d12ma_create,
+        larp_d3d12ma_has_aside, larp_d3d12ma_move, larp_d3d12ma_sparse, larp_d3d12ma_texture,
+        larp_d3d12ma_where, parse_aside_mode, resolve_block_bytes,
     };
 
     /// Serializes tests that exercise the process-global `fail_growths` hook or `growth()`.
@@ -392,6 +560,31 @@ mod tests {
             count: *mut u64,
             free: *mut u64,
         );
+    }
+
+    #[test]
+    fn aside_mode_parsing_and_card_committed_predicate() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_aside_mode(None), AsideMode::Auto);
+        assert_eq!(parse_aside_mode(Some(OsStr::new(""))), AsideMode::Auto);
+        assert_eq!(parse_aside_mode(Some(OsStr::new("auto"))), AsideMode::Auto);
+        assert_eq!(parse_aside_mode(Some(OsStr::new("0"))), AsideMode::Off);
+        assert_eq!(parse_aside_mode(Some(OsStr::new(" OFF "))), AsideMode::Off);
+        assert_eq!(parse_aside_mode(Some(OsStr::new("false"))), AsideMode::Off);
+        assert_eq!(parse_aside_mode(Some(OsStr::new("1"))), AsideMode::On);
+        assert_eq!(parse_aside_mode(Some(OsStr::new("On"))), AsideMode::On);
+        assert_eq!(parse_aside_mode(Some(OsStr::new("true"))), AsideMode::On);
+
+        // (how & 3) == 2 && (how & 8) == 0: only direct committed Card allocations.
+        assert!(!is_card_committed(0)); // pooled card
+        assert!(!is_card_committed(1)); // pooled card past target
+        assert!(is_card_committed(2)); // direct committed card
+        assert!(!is_card_committed(4)); // pooled 4K card
+        assert!(is_card_committed(6)); // direct committed with 4K bit
+        assert!(!is_card_committed(8)); // pooled L0 ASIDE
+        assert!(!is_card_committed(10)); // direct committed L0 ASIDE (8 | 2)
+        assert!(!is_card_committed(12)); // pooled 4K L0 ASIDE (8 | 4)
+        assert!(!is_card_committed(14)); // direct committed 4K L0 ASIDE (8 | 4 | 2)
     }
 
     #[test]
@@ -772,6 +965,62 @@ mod tests {
             assert!(huge_bytes > 16 << 20);
             assert_eq!(taken(), before_taken, "committed texture must not enter pooled stats");
             drop(ID3D12Resource::from_raw(huge));
+
+            // ASIDE_OFF skips probe and reports 0 aside bytes; move_to rejects RT/DS/UAV
+            // and returns S_FALSE when moving a Card texture to Card.
+            let mut off_heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(
+                device.as_raw(),
+                adapter.as_raw(),
+                4 << 20,
+                INFO_CACHE | ASIDE_OFF,
+                &mut off_heaps,
+            )
+            .ok()
+            .expect("aside-off allocator");
+            assert_eq!(larp_d3d12ma_has_aside(off_heaps), 0);
+            let (mut aa, mut at) = (9, 9);
+            larp_d3d12ma_aside_bytes(off_heaps, &mut aa, &mut at);
+            assert_eq!((aa, at), (0, 0));
+
+            let (mut mv, mut mv_bytes, mut mv_how) = (std::ptr::null_mut(), 0, 0);
+            let first_card = held[0].as_raw();
+            assert_eq!(
+                larp_d3d12ma_move(
+                    heaps,
+                    device.as_raw(),
+                    first_card,
+                    D3D12_RESOURCE_STATE_COPY_DEST.0,
+                    0,
+                    &mut mv,
+                    &mut mv_bytes,
+                    &mut mv_how,
+                ),
+                windows::Win32::Foundation::S_FALSE
+            );
+            assert!(mv.is_null());
+
+            let rt_desc = D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..small_desc
+            };
+            let mut rt_raw = std::ptr::null_mut();
+            place(&rt_desc, &mut rt_raw).ok().expect("rt texture");
+            let rt_tex = ID3D12Resource::from_raw(rt_raw);
+            assert_eq!(
+                larp_d3d12ma_move(
+                    heaps,
+                    device.as_raw(),
+                    rt_tex.as_raw(),
+                    D3D12_RESOURCE_STATE_COPY_DEST.0,
+                    1,
+                    &mut mv,
+                    &mut mv_bytes,
+                    &mut mv_how,
+                ),
+                windows::Win32::Foundation::E_INVALIDARG
+            );
+            drop(rt_tex);
 
             drop(held);
             assert_eq!(taken(), 0);

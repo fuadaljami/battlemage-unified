@@ -345,6 +345,9 @@ pub(crate) fn now() -> Account {
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
+    let [aside_heaps, aside_taken] = crate::texheap::aside_bytes().unwrap_or_default();
+    pools[Pool::Streamed as usize][Place::Pc as usize] += aside_taken;
+    free[Place::Pc as usize] += aside_heaps.saturating_sub(aside_taken);
     Account { pools, free, streamed_free }
 }
 

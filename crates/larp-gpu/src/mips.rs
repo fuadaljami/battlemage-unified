@@ -1992,40 +1992,26 @@ fn kept_soft_floor(limit: u64, over_budget: bool) -> u64 {
 }
 
 /// Pacing and anti-ping-pong planner for aside/back texture migration.
-/// Staged ahead of `cardmem::to_move` / `change_places` wiring in `larp-amd`.
-#[allow(dead_code)]
 const PLACES_EVERY: u64 = 8;
-#[allow(dead_code)]
 const PLACES_EVERY_SMALL_ASIDE: u64 = 12;
-#[allow(dead_code)]
 const PLACES_EVERY_SMALL_BACK: u64 = 16;
-#[allow(dead_code)]
 const PLACES_MOST_BYTES: u64 = 64 << 20;
-#[allow(dead_code)]
 const PLACES_MOST_BYTES_SMALL: u64 = 16 << 20;
-#[allow(dead_code)]
 const PLACES_MOST_TEXTURES: usize = 32;
-#[allow(dead_code)]
 const PLACES_MOST_TEXTURES_SMALL: usize = 12;
-#[allow(dead_code)]
 const BACK_MOST_TEXTURES: usize = 128;
-#[allow(dead_code)]
 const BACK_MOST_TEXTURES_SMALL: usize = 24;
-#[allow(dead_code)]
 const BACK_MOST_REFUSED: u32 = 64;
 /// Cooldown after moving textures aside before moving any back, preventing
 /// 8-frame PCIe ping-pong while VRAM hovers near the hard budget ceiling.
-#[allow(dead_code)]
 const ASIDE_TO_BACK_COOLDOWN: u64 = 120;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaceMove {
     Aside(u64),
     Back(u64),
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlacesPlan {
     aside: bool,
@@ -2036,7 +2022,6 @@ struct PlacesPlan {
     next_every: u64,
 }
 
-#[allow(dead_code)]
 fn places_plan(
     change: PlaceMove,
     small_card: bool,
@@ -2187,6 +2172,138 @@ pub(crate) fn submission() {
         with_mips(|m| m.store.trim());
     }
     check_compaction(frame);
+    check_places(frame);
+}
+
+/// Checks whether sampled-only textures should migrate between Card and L0 `ASIDE`,
+/// gated strictly on `texheap::has_aside()` and paced by [`places_plan`].
+fn check_places(frame: u64) {
+    if !crate::texheap::has_aside() {
+        return;
+    }
+    static NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
+    static LAST_ASIDE_FRAME: AtomicU64 = AtomicU64::new(0);
+    if frame < NEXT_FRAME.load(Relaxed) {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures() else { return };
+    let target = f.target();
+    let over_target = f.used > target;
+    let aside_taken = crate::texheap::aside_bytes().map_or(0, |[_, taken]| taken);
+    let change = if over_target {
+        PlaceMove::Aside(f.used.saturating_sub(target))
+    } else if aside_taken > 0 && f.used.saturating_add(64 << 20) < target {
+        PlaceMove::Back(target.saturating_sub(f.used))
+    } else {
+        return;
+    };
+    let small_card = crate::cardmem::small_card();
+    let last_aside = LAST_ASIDE_FRAME.load(Relaxed);
+    let Some(plan) = places_plan(change, small_card, over_target, frame, last_aside) else {
+        return;
+    };
+    let Ok(mut guard) = MIPS.try_lock() else { return };
+    let Some(m) = guard.as_mut() else { return };
+    let _zone = larp_tracy::zone!("mips: change places card/aside");
+    let moved = change_places(m, plan);
+    NEXT_FRAME.store(frame.saturating_add(plan.next_every), Relaxed);
+    if plan.aside && moved > 0 {
+        LAST_ASIDE_FRAME.store(frame, Relaxed);
+    }
+}
+
+/// Moves settled sampled-only textures between Card and L0 `ASIDE` via `texheap::move_to`,
+/// sharing `compact()`'s exact GPU copy + barrier + descriptor-rebind + fenced release path.
+fn change_places(m: &mut Mips, plan: PlacesPlan) -> usize {
+    let Some(host) = crate::host::host() else { return 0 };
+    struct Group {
+        hosted: Arc<Hosted>,
+        name: Option<Name>,
+        handles: Vec<u64>,
+    }
+    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
+    let mut blocked: HashSet<*const Hosted> = HashSet::new();
+    for (index, slot) in m.slots.iter().enumerate() {
+        let Some(r) = slot.record.as_ref() else { continue };
+        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
+        let desc = hosted.desc();
+        // Exclude RT/DS/UAV/MSAA textures before inspecting handles or calling move_to.
+        if (desc.Flags.0 & (0x1 | 0x2 | 0x4)) != 0 || desc.SampleDesc.Count != 1 {
+            continue;
+        }
+        let key = Arc::as_ptr(hosted);
+        let movable = r.changes.is_empty()
+            && hosted.settled()
+            && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent);
+        if !movable {
+            blocked.insert(key);
+            continue;
+        }
+        let handle = handle_of(index as u32, slot.generation);
+        groups
+            .entry(key)
+            .or_insert_with(|| Group { hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
+            .handles
+            .push(handle);
+    }
+    let order: Vec<Group> = groups
+        .into_iter()
+        .filter(|(key, g)| {
+            !blocked.contains(key)
+                && match g.name {
+                    Some(name) => m
+                        .store
+                        .by_name
+                        .get(&name)
+                        .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
+                    None => g.handles.len() == 1,
+                }
+        })
+        .map(|(_, g)| g)
+        .collect();
+    let target = if plan.aside {
+        crate::texheap::MoveTo::Aside
+    } else if plan.wanted == 0 {
+        crate::texheap::MoveTo::CardFree
+    } else {
+        crate::texheap::MoveTo::Card
+    };
+    let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    for g in order {
+        if moved >= plan.most_textures || bytes >= plan.most_bytes || refused >= plan.most_refused {
+            break;
+        }
+        let Some(old) = g.hosted.made() else { continue };
+        let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
+        let (texture, size) = match crate::texheap::move_to(host, old, target) {
+            crate::texheap::MoveResult::Moved(texture, size) => (texture, size),
+            crate::texheap::MoveResult::AlreadyThere => continue,
+            crate::texheap::MoveResult::Refused => {
+                refused += 1;
+                continue;
+            }
+        };
+        let new = g.hosted.moved(texture, size);
+        let mut ops = vec![Op::Copy {
+            from: g.hosted.clone(),
+            into: new.clone(),
+            subresources: (0..count).map(|i| (i, i)).collect(),
+        }];
+        for &handle in &g.handles {
+            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+            let Some((first, shape, _)) = r.shown.clone() else { continue };
+            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+            r.shown = Some((first, shape, new.clone()));
+        }
+        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
+            && Arc::ptr_eq(&s.hosted, &g.hosted)
+        {
+            s.hosted = new;
+        }
+        moved += 1;
+        bytes += size;
+    }
+    moved
 }
 
 // ---------------------------------------------------------------------------
