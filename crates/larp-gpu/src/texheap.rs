@@ -176,6 +176,14 @@ const NARROW_SEARCH: u32 = 2;
 const ASIDE_OFF: u32 = 4;
 const ASIDE_ON: u32 = 8;
 
+fn aside_flag_for(mode: AsideMode, small: bool) -> u32 {
+    match mode {
+        AsideMode::Off => ASIDE_OFF,
+        AsideMode::On => ASIDE_ON,
+        AsideMode::Auto => if small { 0 } else { ASIDE_OFF },
+    }
+}
+
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
@@ -201,11 +209,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     // Keep INFO_CACHE everywhere; keep NARROW_SEARCH on >= 10 GiB (B580 untouched)
                     // and disable it on small_card() so tight 4 MiB packing searches exhaustively.
                     let aside_mode = parse_aside_mode(std::env::var_os("LARP_ASIDE").as_deref());
-                    let aside_flag = match aside_mode {
-                        AsideMode::Off => ASIDE_OFF,
-                        AsideMode::On => ASIDE_ON,
-                        AsideMode::Auto => 0,
-                    };
+                    let aside_flag = aside_flag_for(aside_mode, small);
                     let flags = (if small { INFO_CACHE } else { INFO_CACHE | NARROW_SEARCH }) | aside_flag;
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, flags, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
@@ -529,10 +533,10 @@ mod tests {
     use windows::core::Interface;
 
     use super::{
-        ASIDE_OFF, AsideMode, BLOCK_LARGE, BLOCK_SMALL_CARD, INFO_CACHE, NARROW_SEARCH,
-        is_card_committed, larp_d3d12ma_aside_bytes, larp_d3d12ma_bytes, larp_d3d12ma_create,
-        larp_d3d12ma_has_aside, larp_d3d12ma_move, larp_d3d12ma_sparse, larp_d3d12ma_texture,
-        larp_d3d12ma_where, parse_aside_mode, resolve_block_bytes,
+        ASIDE_OFF, ASIDE_ON, AsideMode, BLOCK_LARGE, BLOCK_SMALL_CARD, INFO_CACHE, NARROW_SEARCH,
+        aside_flag_for, is_card_committed, larp_d3d12ma_aside_bytes, larp_d3d12ma_bytes,
+        larp_d3d12ma_create, larp_d3d12ma_has_aside, larp_d3d12ma_move, larp_d3d12ma_sparse,
+        larp_d3d12ma_texture, larp_d3d12ma_where, parse_aside_mode, resolve_block_bytes,
     };
 
     /// Serializes tests that exercise the process-global `fail_growths` hook or `growth()`.
@@ -585,6 +589,16 @@ mod tests {
         assert!(!is_card_committed(10)); // direct committed L0 ASIDE (8 | 2)
         assert!(!is_card_committed(12)); // pooled 4K L0 ASIDE (8 | 4)
         assert!(!is_card_committed(14)); // direct committed 4K L0 ASIDE (8 | 4 | 2)
+    }
+
+    #[test]
+    fn aside_flag_disables_auto_on_large_cards_and_honors_explicit_overrides() {
+        assert_eq!(aside_flag_for(AsideMode::Auto, false), ASIDE_OFF);
+        assert_eq!(aside_flag_for(AsideMode::Auto, true), 0);
+        assert_eq!(aside_flag_for(AsideMode::On, false), ASIDE_ON);
+        assert_eq!(aside_flag_for(AsideMode::On, true), ASIDE_ON);
+        assert_eq!(aside_flag_for(AsideMode::Off, false), ASIDE_OFF);
+        assert_eq!(aside_flag_for(AsideMode::Off, true), ASIDE_OFF);
     }
 
     #[test]

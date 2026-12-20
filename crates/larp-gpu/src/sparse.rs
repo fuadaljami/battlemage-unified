@@ -80,8 +80,8 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 const IDLE_US: u64 = 2_000_000;
 const IDLE_US_SMALL_CARD_OVER: u64 = 500_000;
 
-fn idle_us_for(small_card: bool, over_target: bool) -> u64 {
-    if small_card && over_target { IDLE_US_SMALL_CARD_OVER } else { IDLE_US }
+fn idle_us_for(small_card: bool, is_xe_hpg: bool, over_target: bool) -> u64 {
+    if small_card && is_xe_hpg && over_target { IDLE_US_SMALL_CARD_OVER } else { IDLE_US }
 }
 
 /// What a buffer is for, for the counts.
@@ -513,7 +513,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         let small = crate::cardmem::small_card();
-        let idle_us = idle_us_for(small, small && crate::cardmem::over_target());
+        let is_xe_hpg = crate::host::is_intel_xe_hpg();
+        let idle_us = idle_us_for(small, is_xe_hpg, small && is_xe_hpg && crate::cardmem::over_target());
         while let Some(&(at, id, c)) = idle.front() {
             if at + idle_us > now {
                 break;
@@ -694,10 +695,12 @@ mod tests {
     }
 
     #[test]
-    fn idle_unmap_shortens_only_on_small_card_over_target() {
-        assert_eq!(super::idle_us_for(false, false), 2_000_000);
-        assert_eq!(super::idle_us_for(false, true), 2_000_000);
-        assert_eq!(super::idle_us_for(true, false), 2_000_000);
-        assert_eq!(super::idle_us_for(true, true), 500_000);
+    fn idle_unmap_shortens_only_on_alchemist_small_card_over_target() {
+        assert_eq!(super::idle_us_for(false, false, false), 2_000_000);
+        assert_eq!(super::idle_us_for(false, true, true), 2_000_000);
+        assert_eq!(super::idle_us_for(true, false, false), 2_000_000);
+        assert_eq!(super::idle_us_for(true, false, true), 2_000_000);
+        assert_eq!(super::idle_us_for(true, true, false), 2_000_000);
+        assert_eq!(super::idle_us_for(true, true, true), 500_000);
     }
 }

@@ -356,9 +356,16 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 const WINDOW_MAPPED_MOST_SMALL_CARD: u64 = 24 << 20;
+const WINDOW_MAPPED_MOST_SMALL_NON_INTEL: u64 = 128 << 20;
 
-fn window_mapped_most(small_card: bool) -> u64 {
-    if small_card { WINDOW_MAPPED_MOST_SMALL_CARD } else { WINDOW_MAPPED_MOST }
+fn window_mapped_most(small_card: bool, is_xe_hpg: bool) -> u64 {
+    if !small_card {
+        WINDOW_MAPPED_MOST
+    } else if is_xe_hpg {
+        WINDOW_MAPPED_MOST_SMALL_CARD
+    } else {
+        WINDOW_MAPPED_MOST_SMALL_NON_INTEL
+    }
 }
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
@@ -423,7 +430,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    let most = window_mapped_most(crate::cardmem::small_card());
+    let most = window_mapped_most(crate::cardmem::small_card(), crate::host::is_intel_xe_hpg());
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
@@ -6052,6 +6059,14 @@ mod shadow_radix_tests {
         assert!(!shadow_radix_from(Some(" OFF ")));
         assert!(!shadow_radix_from(Some("false")));
         assert!(!shadow_radix_from(Some("No")));
+    }
+
+    #[test]
+    fn window_mapped_most_splits_alchemist_non_intel_and_large_cards() {
+        assert_eq!(window_mapped_most(false, false), 4096 << 20);
+        assert_eq!(window_mapped_most(false, true), 4096 << 20);
+        assert_eq!(window_mapped_most(true, true), 24 << 20);
+        assert_eq!(window_mapped_most(true, false), 128 << 20);
     }
 
     /// The radix's holder, read as its locked readers do (under the table's
