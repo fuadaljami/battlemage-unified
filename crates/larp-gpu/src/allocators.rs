@@ -27,24 +27,32 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// Whether each opened host list takes its own dedicated allocator instead of
-/// sharing one per thread/frame (`LARP_ALLOCATOR_PER_LIST`; on by default on an Intel
-/// card under Windows, `crate::host::is_intel`, off on every other host, whose lists
-/// take their allocators as before). From MaxiMaster3557's cnf-larp-arc-b580
-/// (`ed0a635e`, #2246).
+/// sharing one per thread/frame (`LARP_ALLOCATOR_PER_LIST`; on by default on
+/// Intel Arc Battlemage Xe2 under Windows, `is_intel && !is_xe_hpg`, off on
+/// Alchemist Xe-HPG and every other host, whose lists take their allocators as
+/// before). From MaxiMaster3557's cnf-larp-arc-b580 (`ed0a635e`, #2246).
 ///
 /// On Intel Arc Battlemage (`32.0.101.9175`), sharing one allocator across many
 /// lists grows its command memory past the first 64 KiB piece (`0x8000_xxxx_f000`),
 /// triggering `DXGI_ERROR_DEVICE_HUNG` GPU page faults; paired with
 /// `LARP_LIST_CUT`, one allocator per list keeps every allocator within its
 /// first piece and `FREE` keeps all allocators alive for reuse.
+fn per_list_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => is_intel && !is_xe_hpg,
+    }
+}
+
 fn per_list() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = match std::env::var("LARP_ALLOCATOR_PER_LIST").ok().as_deref().map(str::trim) {
-            Some("0" | "off" | "false") => false,
-            Some("1" | "on" | "true") => true,
-            _ => crate::host::is_intel(),
-        };
+        let on = per_list_for(
+            std::env::var("LARP_ALLOCATOR_PER_LIST").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
         if on {
             tracing::info!(
                 "command allocators: one allocator per host list (LARP_ALLOCATOR_PER_LIST=0: share per thread/frame)"
@@ -159,7 +167,32 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::{drain_preserving_capacity, per_list_for};
+
+    #[test]
+    fn per_list_defaults_and_overrides() {
+        // Battlemage (Xe2) keeps one allocator per host list by default.
+        assert!(per_list_for(None, true, false));
+        // Alchemist (Xe-HPG) defaults to shared allocators.
+        assert!(!per_list_for(None, true, true));
+        // NVIDIA / AMD stay shared by default.
+        assert!(!per_list_for(None, false, false));
+
+        // Explicit env overrides always win on both Battlemage and Alchemist.
+        for off in ["0", "off", "false", " 0 "] {
+            assert!(!per_list_for(Some(off), true, false));
+            assert!(!per_list_for(Some(off), true, true));
+            assert!(!per_list_for(Some(off), false, false));
+        }
+        for on in ["1", "on", "true", " 1 "] {
+            assert!(per_list_for(Some(on), true, false));
+            assert!(per_list_for(Some(on), true, true));
+            assert!(per_list_for(Some(on), false, false));
+        }
+        // Unrecognized values fall back to hardware defaults.
+        assert!(per_list_for(Some("maybe"), true, false));
+        assert!(!per_list_for(Some("maybe"), true, true));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {

@@ -558,32 +558,35 @@ const ESTIMATED_BYTES_PER_UNIT: u64 = 340;
 const INTEL_REPLAY_OVERHEAD: u32 = 8;
 const BARRIER_MAX_UNITS: u32 = 64;
 
-fn list_cut_for(asked: Option<&str>, is_intel: bool) -> u32 {
+fn list_cut_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> u32 {
+    let clamp_intel = is_intel && !is_xe_hpg;
     match asked.map(str::trim) {
         Some(v) => {
             let asked = v.parse::<u32>().unwrap_or(0);
-            if is_intel && asked > INTEL_LIST_CUT_MAX {
+            if clamp_intel && asked > INTEL_LIST_CUT_MAX {
                 INTEL_LIST_CUT_MAX
             } else {
                 asked
             }
         }
-        None if is_intel => INTEL_LIST_CUT_MAX,
+        None if clamp_intel => INTEL_LIST_CUT_MAX,
         None => 0,
     }
 }
 
-/// Work-unit cap per host list (`LARP_LIST_CUT`, default `192` on an Intel card under
-/// Windows, `crate::host::is_intel`, `0` = no cut on every other host) so no host list /
-/// allocator runs past the first 64 KiB piece of its command memory (the fork's
-/// `ed0a635e`, as [`keep_command_memory`]). On Intel, an explicit override above `192`
-/// is clamped down to `192` (`0` still disables). With 0, [`maybe_cut`] returns at once:
-/// a title's list is recorded into the host lists it was before.
+/// Work-unit cap per host list (`LARP_LIST_CUT`, default `192` on Intel Arc Battlemage
+/// Xe2 under Windows, `is_intel && !is_xe_hpg`, `0` = no cut on Alchemist Xe-HPG and
+/// every other host) so no Battlemage host list / allocator runs past the first 64 KiB
+/// piece of its command memory (the fork's `ed0a635e`, as [`keep_command_memory`]). On
+/// Battlemage, an explicit override above `192` is clamped down to `192` (`0` still
+/// disables). With 0, [`maybe_cut`] returns at once: a title's list is recorded into the
+/// host lists it was before.
 fn list_cut() -> u32 {
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
         let is_intel = crate::host::is_intel();
-        let units = list_cut_for(std::env::var("LARP_LIST_CUT").ok().as_deref(), is_intel);
+        let is_xe_hpg = crate::host::is_intel_xe_hpg();
+        let units = list_cut_for(std::env::var("LARP_LIST_CUT").ok().as_deref(), is_intel, is_xe_hpg);
         if units > 0 {
             let eff = effective_cut_limit(units, is_intel);
             tracing::warn!(
@@ -5190,15 +5193,20 @@ mod list_cut_tests {
     #[test]
     fn list_cut_defaults_and_overrides() {
         // AMD / NVIDIA stay disabled.
-        assert_eq!(list_cut_for(None, false), 0);
-        // Intel locks in 192 (its 64 KiB command-memory budget).
-        assert_eq!(list_cut_for(None, true), 192);
-        // An asked value is cut down to Intel's ceiling; 0 still disables.
-        assert_eq!(list_cut_for(Some("0"), true), 0);
-        assert_eq!(list_cut_for(Some("128"), true), 128);
-        assert_eq!(list_cut_for(Some("256"), true), 192);
-        assert_eq!(list_cut_for(Some(" 768 "), true), 192);
-        assert_eq!(list_cut_for(Some("1024"), false), 1024);
+        assert_eq!(list_cut_for(None, false, false), 0);
+        // Alchemist (Xe-HPG) defaults to 0 and honors explicit numeric overrides.
+        assert_eq!(list_cut_for(None, true, true), 0);
+        assert_eq!(list_cut_for(Some("128"), true, true), 128);
+        assert_eq!(list_cut_for(Some("256"), true, true), 256);
+        assert_eq!(list_cut_for(Some("0"), true, true), 0);
+        // Battlemage (Xe2) locks in 192 (its 64 KiB command-memory budget).
+        assert_eq!(list_cut_for(None, true, false), 192);
+        // An asked value is cut down to Battlemage's ceiling; 0 still disables.
+        assert_eq!(list_cut_for(Some("0"), true, false), 0);
+        assert_eq!(list_cut_for(Some("128"), true, false), 128);
+        assert_eq!(list_cut_for(Some("256"), true, false), 192);
+        assert_eq!(list_cut_for(Some(" 768 "), true, false), 192);
+        assert_eq!(list_cut_for(Some("1024"), false, false), 1024);
 
         // LARP_LIST_CUT_MESH defaults to 16 and clamps 4..=256.
         assert_eq!(list_cut_mesh_for(None), 16);
@@ -5327,7 +5335,7 @@ mod list_cut_tests {
 
     #[test]
     fn intel_barrier_budget_stays_below_the_first_command_page() {
-        let limit = list_cut_for(None, true);
+        let limit = list_cut_for(None, true, false);
         for current in 0..effective_cut_limit(limit, true) {
             for commands in 1..=BARRIER_MAX_UNITS {
                 let units = barrier_groups_units(1, commands, true);

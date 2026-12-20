@@ -272,6 +272,7 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
         match tier {
             Tier::Small | Tier::Gb6 => lines.push(line(Settings, "texture_detail", "2 levels down", Always, "recommend.why.tex_2", "docs/setup-and-quickstart.md; settings-by-spec: 2 reports (low confidence)")),
             Tier::Gb8 => lines.push(line(Settings, "texture_detail", "1 level down", Always, "recommend.why.tex_1", "settings-by-spec: pinned RTX 4060 preset with 6 confirmations, 3 more reports")),
+            Tier::Gb12 if hw.vram_mb < 11000 => lines.push(line(Settings, "texture_detail", "1 level down", Always, "recommend.why.tex_1", "10 GB cards (e.g. Arc B570, RTX 3080 10 GB) overflow their Windows DXGI budget at full textures")),
             _ => {}
         }
         // Frame generation, the built-in one, where the base rate carries it.
@@ -820,6 +821,19 @@ mod tests {
         }
     }
 
+    /// 10 GB cards (e.g. Arc B570 10074 MB, RTX 3080 10 GB) overflow their
+    /// Windows DXGI budget at full textures, while 12 GB+ cards keep full.
+    #[test]
+    fn ten_gb_cards_drop_texture_detail_while_twelve_gb_keeps_it_unset() {
+        let b570 = propose(&pc("Intel(R) Arc(TM) B570 Graphics", Vendor::Intel, 10074), None);
+        assert_eq!(b570.tier, Tier::Gb12);
+        assert_eq!(value(&b570, "texture_detail"), Some("1 level down"));
+
+        let b580 = propose(&pc("Intel(R) Arc(TM) B580 Graphics", Vendor::Intel, 12118), None);
+        assert_eq!(b580.tier, Tier::Gb12);
+        assert_eq!(value(&b580, "texture_detail"), None);
+    }
+
     /// RTX 20 and 30 have no DLSS frame generation of their own: none is
     /// turned on, and the tools that add it are advice, never an action.
     #[test]
@@ -829,6 +843,7 @@ mod tests {
         assert!(p.advice.contains(&Advice::ThirdPartyFrameGeneration));
         assert_eq!(value(&p, "console"), Some("series-s"));
         assert_eq!(value(&p, "upscaler_mode"), Some("quality"));
+        assert_eq!(value(&p, "texture_detail"), Some("1 level down"));
     }
 
     #[test]
