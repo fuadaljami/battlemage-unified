@@ -2822,6 +2822,34 @@ pub const INTEL_WAVE16_EXTENDED: u32 = 524288;
 pub const INTEL_ATOMIC_ADD_REDUCE: u32 = 1048576;
 /// Opt-in until PSOs with alpha-to-coverage can be distinguished at translation.
 pub const INTEL_EARLY_DEPTH_RECOVER: u32 = 1 << 21;
+/// Mode 1 lifts loop invariants. Mode 2 also shares duplicate branch reads.
+pub const INTEL_HOST_TABLE_HOIST: u32 = 1 << 22;
+pub const INTEL_HOST_TABLE_LCA: u32 = 1 << 23;
+
+fn table_forms(intel: bool, wine: bool, mode: Option<&str>) -> u32 {
+    if !cfg!(windows) || !intel || wine {
+        return 0;
+    }
+    match mode.map(str::trim) {
+        Some("0") => 0,
+        Some("1") => INTEL_HOST_TABLE_HOIST,
+        _ => INTEL_HOST_TABLE_HOIST | INTEL_HOST_TABLE_LCA,
+    }
+}
+
+#[test]
+fn table_forms_are_native_intel_only() {
+    for mode in [None, Some("0"), Some("1"), Some("2")] {
+        assert_eq!(table_forms(false, false, mode), 0);
+        assert_eq!(table_forms(true, true, mode), 0);
+    }
+    assert_eq!(table_forms(true, false, Some("0")), 0);
+    if cfg!(windows) {
+        assert_eq!(table_forms(true, false, Some("1")), INTEL_HOST_TABLE_HOIST);
+        assert_eq!(table_forms(true, false, None), INTEL_HOST_TABLE_HOIST | INTEL_HOST_TABLE_LCA);
+        assert_eq!(table_forms(true, false, Some("2")), table_forms(true, false, None));
+    }
+}
 
 pub(super) fn xe2_forms(intel: bool, wine: bool, xe_hpg: bool, min_wave: u32) -> u32 {
     if !cfg!(windows) || !intel || wine {
@@ -2967,7 +2995,9 @@ pub fn intel_forms() -> u32 {
         )
     });
     let (intel, wine, native16_cap) = (host_is_intel(), super::on_wine(), host_native_f16());
-    let mut forms = 0u32;
+    static TABLE_MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let mode = TABLE_MODE.get_or_init(|| std::env::var("LARP_INTEL_HOST_TABLE_HOIST").ok());
+    let mut forms = table_forms(intel, wine, mode.as_deref());
     for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_RAY_ORDERED]
         .into_iter()
         .zip(asked)
@@ -20287,7 +20317,9 @@ mod intel_form_tests {
             | INTEL_KEEP_OLD
             | INTEL_SCALAR_LOAD_FUSE
             | INTEL_RAW_LOAD_FUSE
-            | super::INTEL_EARLY_DEPTH_RECOVER;
+            | super::INTEL_EARLY_DEPTH_RECOVER
+            | super::INTEL_HOST_TABLE_HOIST
+            | super::INTEL_HOST_TABLE_LCA;
         assert_eq!(normalize_intel_forms(all_bits), all_bits);
 
         let was = TEST_INTEL_FORMS.replace(Some(0));
@@ -20571,7 +20603,7 @@ mod lds_fence_tests {
 }
 
 #[cfg(test)]
-mod exact_f16_tests {
+pub(super) mod exact_f16_tests {
     use super::{
         F16_RNE_K, F16_RNE_STEP, INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE,
         INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
@@ -20826,6 +20858,11 @@ mod exact_f16_tests {
             val.validate(&mut copy)
                 .unwrap_or_else(|e| panic!("dxil.dll rejected {label}: {e}"));
         }
+    }
+
+    pub(in crate::emit) fn check_table_dxil(dxil: &[u8]) {
+        assert_eq!(dxil_inspect(dxil).binop_extra_flags, 0, "no NSW, NUW or exact");
+        validate_dxil(dxil, "host table hoist");
     }
 
     fn lower_f16_cs(words: &[u32], forms: u32) -> Vec<u8> {

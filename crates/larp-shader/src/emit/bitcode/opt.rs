@@ -77,6 +77,9 @@ pub const ALL: u32 = MODULE | FIRST;
 pub const RAW_FUSE: u32 = 1024;
 /// Only requested with RAW_FUSE by the native Intel form. Outside MODULE and ALL.
 pub const BOUNDED_BIAS: u32 = 4096;
+/// Requested only by Shader::table_passes, outside MODULE and ALL.
+pub const HOST_TABLE_HOIST: u32 = 1 << 13;
+pub const HOST_TABLE_LCA: u32 = 1 << 14;
 
 /// A scalar load's guarded byte address, with the proof specific to its raw SRV.
 struct BiasProof {
@@ -364,6 +367,7 @@ enum UsageCall {
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
 struct Tree {
+    idom: Vec<usize>,
     order: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
@@ -532,6 +536,12 @@ impl Module {
                 }
             }
         }
+        if passes & HOST_TABLE_HOIST != 0 && self.hoist_tables(passes & HOST_TABLE_LCA != 0) {
+            if let Some(effects) = effects.as_deref() {
+                self.merge(passes & (REUSE | FIXED | LOADS), effects);
+            }
+            dead_clean = false;
+        }
         if passes & RAW_FUSE != 0 {
             let effects = effects.as_deref().expect("effects computed");
             let limits = (passes & BOUNDED_BIAS != 0).then(|| HeapLimits {
@@ -649,6 +659,7 @@ impl Module {
             children[idom[b]].push(b);
         }
         Tree {
+            idom,
             order,
             children,
             preds,
@@ -2599,6 +2610,262 @@ impl Module {
                 .iter()
                 .zip(expected)
                 .all(|(&id, &word)| self.int_k(V::Const(id)).is_some_and(|(_, k)| k == u64::from(word)))
+    }
+
+    /// Match both the raw SRV annotation and the complete root binding.
+    /// t252 is a bounded descriptor. The two root views need an offset proof.
+    fn host_table_read(&self, id: u32) -> bool {
+        use crate::emit::shader::{MEMORY_PAGES, SLOT_MEMORY, SLOT_STRIDES_COUNT};
+        let Op::Call(f, args) = &self.insts[id as usize].op else { return false };
+        let Some(func) = self.funcs.get(*f as usize) else { return false };
+        if !matches!(func.name.as_str(), "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32")
+            || effect(func) != Effect::Reads
+        {
+            return false;
+        }
+        let &[op, h, off, elem, mask, align] = args.as_slice() else { return false };
+        if self.int_k(op) != Some((32, 139)) || !self.is_undef(elem)
+            || self.int_k(align) != Some((32, 4))
+        {
+            return false;
+        }
+        let Some((8, bits @ (1 | 3 | 7 | 15))) = self.int_k(mask) else { return false };
+        let Some(raw) = self.raw_srv(h) else { return false };
+        let Some(&[bind, index, _]) = self.dx_args(raw, "dx.op.createHandleFromBinding", 217) else {
+            return false;
+        };
+        let Some((32, slot)) = self.int_k(index) else { return false };
+        let slot = slot as u32;
+        if !self.aggregate_is(bind, &[slot, slot, ROOT_CBV_SPACE, 0]) {
+            return false;
+        }
+        let bytes = match slot {
+            n if n == u32::from(SLOT_TABLES) => return true,
+            n if n == u32::from(SLOT_SHIFTS) => SLOT_STRIDES_COUNT * 4,
+            n if n == u32::from(SLOT_MEMORY) => MEMORY_PAGES * 8,
+            _ => return false,
+        };
+        self.known_u32_max(off, 10).is_some_and(|max| max <= bytes - 4 * bits.count_ones())
+    }
+
+    fn table_speculatable(&self, id: u32) -> bool {
+        let inst = &self.insts[id as usize];
+        match &inst.op {
+            // Op::Bin has no flag field. The writer emits exactly three
+            // operands (lhs, rhs, opcode), never NSW, NUW or exact.
+            Op::Bin(op, _, rhs) => {
+                let Some(width) = self.int_bits(inst.ty) else { return false };
+                match op {
+                    Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor => true,
+                    Bin::Shl | Bin::LShr | Bin::AShr => {
+                        let high = !u64::from(width - 1);
+                        self.int_k(*rhs).is_some_and(|(_, k)| k < u64::from(width))
+                            || matches!(self.defining_op(*rhs), Some(Op::Bin(Bin::And, a, b))
+                                if [*a, *b].iter().any(|&v| self.int_k(v).is_some_and(|(_, m)| m & high == 0)))
+                    }
+                    Bin::UDiv | Bin::SDiv | Bin::URem => false,
+                }
+            }
+            Op::Cmp(32..=41, ..) | Op::Select(..) | Op::Extract(..)
+            | Op::Cast(Cast::Bitcast | Cast::Trunc | Cast::ZExt | Cast::SExt, _) => true,
+            Op::Call(f, args) => {
+                let Some(func) = self.funcs.get(*f as usize) else { return false };
+                if self.host_table_read(id) {
+                    return true;
+                }
+                if effect(func) != Effect::Pure {
+                    return false;
+                }
+                match func.name.as_str() {
+                    "dx.op.cbufferLoadLegacy.i32" | "dx.op.cbufferLoadLegacy.f32"
+                    | "dx.op.getDimensions" | "dx.op.annotateHandle" => true,
+                    "dx.op.createHandleFromHeap" => {
+                        let &[_, index, sampler, _] = args.as_slice() else { return false };
+                        let limit = match self.int_k(sampler) {
+                            Some((1, 1)) => 2047,
+                            Some((1, 0)) => crate::emit::view_heap_limit(),
+                            _ => return false,
+                        };
+                        let bounded = match self.defining_op(index) {
+                            Some(Op::Bin(Bin::And, a, b)) => self.int_k(*a).is_some() || self.int_k(*b).is_some(),
+                            Some(Op::Call(f, args)) => self.match_umin_const(*f, args).is_some(),
+                            _ => self.int_k(index).is_some(),
+                        };
+                        bounded && self.known_u32_max(index, 3).is_some_and(|max| max <= limit)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    // Shader::op wraps every byte offset in a UMin. Never speculate
+    // a binary intrinsic. Materialize a constant cap as ICmp + Select.
+    fn table_cap(&self, id: u32) -> Option<(V, V)> {
+        let Op::Call(f, args) = &self.insts[id as usize].op else { return None };
+        if effect(self.funcs.get(*f as usize)?) != Effect::Pure {
+            return None;
+        }
+        self.match_umin_const(*f, args)?;
+        self.match_umin_args(*f, args)
+    }
+
+    fn hoist_tables(&mut self, share: bool) -> bool {
+        if self.blocks.len() < 2 || !self.funcs.iter().any(|f| f.name.starts_with("dx.op.rawBufferLoad.")) {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let mut depth = vec![0; self.blocks.len()];
+        let mut defs = vec![usize::MAX; self.insts.len()];
+        let mut loads = Vec::new();
+        for &b in &tree.order {
+            if b != 0 {
+                depth[b] = depth[tree.idom[b]] + 1;
+            }
+            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                defs[id as usize] = b;
+                if self.host_table_read(id) {
+                    loads.push(id);
+                }
+            }
+        }
+        if loads.is_empty() {
+            return false;
+        }
+        let common = |mut a: usize, mut b: usize| {
+            while a != b {
+                if depth[a] >= depth[b] {
+                    a = tree.idom[a];
+                } else {
+                    b = tree.idom[b];
+                }
+            }
+            a
+        };
+        // Natural loops only. A unique outside predecessor must dominate
+        // the header. A conditional entry is safe only for this whitelist.
+        let mut targets = vec![Vec::new(); self.blocks.len()];
+        for &header in tree.order.iter().skip(1) {
+            let (mut back, outside): (Vec<_>, Vec<_>) = tree.preds[header].iter().copied()
+                .partition(|&p| common(p, header) == header);
+            if back.is_empty() || outside.as_slice() != [tree.idom[header]] {
+                continue;
+            }
+            let pre = outside[0];
+            targets[header].push(pre);
+            while let Some(b) = back.pop() {
+                if targets[b].last() != Some(&pre) {
+                    targets[b].push(pre);
+                    back.extend(&tree.preds[b]);
+                }
+            }
+        }
+        // Classify before rewriting clamps. A replacement compare/select
+        // preserves the bound but known_u32_max need not rediscover it.
+        let mut eligible = vec![false; self.insts.len()];
+        let mut work = loads.clone();
+        while let Some(id) = work.pop() {
+            if eligible[id as usize] || !(self.table_speculatable(id) || self.table_cap(id).is_some()) {
+                continue;
+            }
+            eligible[id as usize] = true;
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                if let V::Inst(src) = v {
+                    work.push(src);
+                }
+            });
+        }
+        // Structural value numbers are only for grouping. No cross-branch
+        // SSA substitution here. merge() checks dominance after motion.
+        let mut groups = FxHashMap::default();
+        let mut numbers = FxHashMap::default();
+        if share {
+            let mut keys = InstSet::default();
+            let mut scratch = Vec::new();
+            let mut originals = Vec::new();
+            for &b in &tree.order {
+                for &id in &self.blocks[b].body {
+                    if !eligible[id as usize] {
+                        continue;
+                    }
+                    let mut inst = self.insts[id as usize].clone();
+                    map_operands(&mut inst.op, |v| numbers.get(&v).copied().unwrap_or(v));
+                    let k = scratch.len() as u32;
+                    scratch.push(inst);
+                    originals.push(id);
+                    if let Lookup::Hit(V::Inst(first)) = keys.get_or_insert(&scratch, &self.types, k) {
+                        numbers.insert(V::Inst(id), V::Inst(originals[first as usize]));
+                    }
+                }
+            }
+            for &id in &loads {
+                let key = numbers.get(&V::Inst(id)).copied().unwrap_or(V::Inst(id));
+                let b = defs[id as usize];
+                groups.entry(key).and_modify(|old| *old = common(*old, b)).or_insert(b);
+            }
+        }
+        let mut moved = false;
+        for root in loads {
+            let from = defs[root as usize];
+            let key = numbers.get(&V::Inst(root)).copied().unwrap_or(V::Inst(root));
+            let shared = groups.get(&key).copied();
+            let mut choices = targets[from].clone();
+            choices.extend(shared);
+            choices.sort_unstable_by_key(|&b| depth[b]);
+            for to in choices {
+                if from == to || common(from, to) != to {
+                    continue;
+                }
+                // Prove the entire backward slice before editing any block.
+                // Bound work and decline pathological address expressions.
+                let mut pending = vec![(root, false)];
+                let mut plan = Vec::new();
+                let mut valid = true;
+                while let Some((id, visited)) = pending.pop() {
+                    let b = defs[id as usize];
+                    if b == usize::MAX || plan.len() + pending.len() > 256 {
+                        valid = false;
+                        break;
+                    }
+                    if common(b, to) == b || plan.contains(&id) {
+                        continue;
+                    }
+                    if visited {
+                        plan.push(id);
+                        continue;
+                    }
+                    if !eligible[id as usize] {
+                        valid = false;
+                        break;
+                    }
+                    pending.push((id, true));
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(src) = v {
+                            pending.push((src, false));
+                        }
+                    });
+                }
+                if !valid {
+                    continue;
+                }
+                for id in plan {
+                    let old = defs[id as usize];
+                    self.blocks[old].body.retain(|&i| i != id);
+                    if let Some((a, b)) = self.table_cap(id) {
+                        let less = self.cmp(to, pred::IULT, a, b);
+                        defs.push(to);
+                        eligible.push(true);
+                        self.insts[id as usize].op = Op::Select(less, a, b);
+                    }
+                    self.blocks[to].body.push(id);
+                    defs[id as usize] = to;
+                    moved = true;
+                }
+                break;
+            }
+        }
+        moved
     }
 
     fn raw_srv(&self, h: V) -> Option<V> {
@@ -5998,6 +6265,132 @@ mod tests {
     }
 
     use crate::emit::shader::Shader;
+
+    fn table_loop() -> Shader {
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 1, 1]);
+        let b = s.entry;
+        let body = s.m.new_block();
+        let exit = s.m.new_block();
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let limit = s.m.bin(b, Bin::Shl, tid, four);
+        let mut offset = s.m.phi(body, s.t.i32);
+        let start = offset;
+        let uav = s.root_uav_handle(0);
+        let undef = s.m.undef(s.t.i32);
+        let one = s.m.i8(1);
+        for slot in [SLOT_TABLES, SLOT_SHIFTS, crate::emit::shader::SLOT_MEMORY] {
+            let h = s.root_srv_handle(slot);
+            let byte = s.m.bin(body, Bin::Add, zero, four);
+            let v = s.op(body, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret,
+                139, &[h, byte, undef, one, four]);
+            let f = s.m.extract(body, v, 0);
+            let x = s.m.cast(body, Cast::Bitcast, f, s.t.i32);
+            s.op(body, "rawBufferStore.i32", Attr::NoUnwind, s.t.void,
+                140, &[uav, offset, undef, x, undef, undef, undef, one, four]);
+            offset = s.m.bin(body, Bin::Add, offset, four);
+        }
+        s.m.set_phi(start, vec![(zero, b), (offset, body)]);
+        s.m.terminate(b, Term::Br(body));
+        let more = s.m.cmp(body, pred::IULT, offset, limit);
+        s.m.terminate(body, Term::CondBr(more, body, exit));
+        s.m.terminate(exit, Term::Ret);
+        s
+    }
+
+    #[test]
+    fn host_table_loops_and_off_bytes() {
+        use crate::emit::{INTEL_HOST_TABLE_HOIST, INTEL_HOST_TABLE_LCA};
+        assert_eq!((MODULE | ALL) & (HOST_TABLE_HOIST | HOST_TABLE_LCA), 0);
+        let on = INTEL_HOST_TABLE_HOIST | INTEL_HOST_TABLE_LCA;
+        for stage in 0..3 {
+            let mut s = table_loop();
+            match stage {
+                0 => {}
+                1 => { s.pixel = true; s.threads = None; }
+                _ => s.mesh = Some(crate::emit::shader::Mesh {
+                    max_vertices: 3, max_primitives: 1, topology: 2,
+                }),
+            }
+            let pass = s.table_passes(on);
+            assert_eq!(s.table_passes(0), 0);
+            s.m.optimise(MODULE | pass);
+            assert_eq!(raw_loads_in(&s.m, s.entry).len(), 3);
+            s.m.write();
+        }
+        let dxil = |forms| {
+            let prev = crate::emit::lower::TEST_INTEL_FORMS.replace(Some(forms));
+            let bytes = table_loop().finish();
+            crate::emit::lower::TEST_INTEL_FORMS.set(prev);
+            bytes
+        };
+        let off = dxil(0);
+        assert_eq!(off, dxil(INTEL_HOST_TABLE_LCA));
+        let active = dxil(on);
+        assert_ne!(active, off);
+        crate::emit::lower::exact_f16_tests::check_table_dxil(&active);
+    }
+
+    #[test]
+    fn host_table_sharing_requires_mode_two() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let left = s.m.new_block();
+        let right = s.m.new_block();
+        let h = s.root_srv_handle(SLOT_TABLES);
+        let zero = s.m.i32(0);
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let cond = s.m.cmp(entry, pred::NE, tid, zero);
+        s.m.terminate(entry, Term::CondBr(cond, left, right));
+        for arm in [left, right] {
+            let args = [h, tid, s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4)];
+            s.op(arm, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &args);
+            s.m.terminate(arm, Term::Ret);
+        }
+        assert!(!s.m.hoist_tables(false));
+        s.m.optimise(HOST_TABLE_HOIST | HOST_TABLE_LCA | REUSE | FIXED);
+        assert_eq!(raw_loads_in(&s.m, entry).len(), 1);
+        assert!(raw_loads_in(&s.m, left).is_empty());
+        assert!(raw_loads_in(&s.m, right).is_empty());
+        s.m.write();
+    }
+
+    #[test]
+    fn host_table_speculation_is_closed() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let (zero, one, mask, width) = (s.m.i32(0), s.m.i32(1), s.m.i32(31), s.m.i32(32));
+        let wave = s.op(b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
+        let amt = s.m.bin(b, Bin::And, wave, mask);
+        let f = s.m.f32(0);
+        let check = |s: &Shader, v: V| {
+            let V::Inst(id) = v else { unreachable!() };
+            s.m.table_speculatable(id)
+        };
+        assert!(!check(&s, wave));
+        for op in [Bin::Shl, Bin::LShr, Bin::AShr] {
+            let dynamic = s.m.bin(b, op, one, wave);
+            let bad = s.m.bin(b, op, one, width);
+            let safe = s.m.bin(b, op, one, amt);
+            assert!(!check(&s, dynamic));
+            assert!(!check(&s, bad));
+            assert!(check(&s, safe));
+        }
+        for op in [Cast::FpToSi, Cast::FpToUi] {
+            let cast = s.m.cast(b, op, f, s.t.i32);
+            assert!(!check(&s, cast));
+        }
+        let fp = s.m.bin(b, Bin::Add, f, f);
+        assert!(!check(&s, fp));
+        let handles = [s.root_uav_handle(SLOT_TABLES), s.root_srv_handle(SLOT_STRIDES)];
+        for h in handles {
+            let args = [h, zero, s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4)];
+            let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &args);
+            assert!(!check(&s, r));
+        }
+    }
 
     const LIMITS: HeapLimits = HeapLimits {
         title: 606_782,

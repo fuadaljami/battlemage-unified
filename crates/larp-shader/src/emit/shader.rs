@@ -866,6 +866,7 @@ impl Shader {
                     passes |= super::bitcode::opt::BOUNDED_BIAS;
                 }
             }
+            passes |= self.table_passes(super::intel_forms());
             self.m.optimise(passes);
         }
         if let Some((count, allow_uniform_first_read)) = wide_votes {
@@ -1359,6 +1360,17 @@ impl Shader {
 }
 
 impl Shader {
+    pub(super) fn table_passes(&self, forms: u32) -> u32 {
+        use super::bitcode::opt;
+        if forms & super::INTEL_HOST_TABLE_HOIST == 0
+            || !(self.pixel || self.threads.is_some() || self.mesh.is_some())
+        {
+            return 0;
+        }
+        let share = forms & super::INTEL_HOST_TABLE_LCA != 0;
+        opt::HOST_TABLE_HOIST | if share { opt::HOST_TABLE_LCA } else { 0 }
+    }
+
     fn recover_early_depth(&mut self, used: &super::bitcode::opt::Usage) {
         // Preserve explicit console early tests. Only infer additional ones
         // from the final reachable IR, including when optimisation is off.
