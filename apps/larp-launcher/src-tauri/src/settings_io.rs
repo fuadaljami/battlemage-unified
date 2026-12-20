@@ -1427,7 +1427,7 @@ fn safe_texture_detail(hw: &HardwareInfo) -> &'static str {
         VramTier::Vram8GbOrUnknown => "1 level down",
         VramTier::High => "full",
     };
-    if base == "full" && is_low_ram(hw) {
+    if base == "full" && (is_low_ram(hw) || effective_vram_mb(hw) <= 10_752) {
         "1 level down"
     } else {
         base
@@ -1488,14 +1488,20 @@ pub fn compute_preset_patch(
 
     match id {
         PresetId::B580Smooth => {
-            // Dedicated B580 12 GB Smooth profile: exact safe floor for 12 GB Arc
-            // (GI=medium floor, low shadows/volumetrics/hair, 512x256 water reflections,
+            // Dedicated B580 12 GB Smooth profile: Virage-proven +25.8% FPS trims
+            // (GI=medium floor, 512x256 water reflections, water_reflection_ssr=off,
+            // low volumetrics/grass/trees/tessellation/hair/local/soft shadows,
             // rt_dynamic_shadows/rt_lod_light_shadows off, Series S, uncapped stream_budget,
-            // frame_rate=60 — never writes frame_rate=30 or UI display labels).
+            // frame_rate=60 — never writes frame_rate=30 or UI display labels), plus
+            // object_detail_distance=1 (prevents 5m LOD popping) and
+            // directional_shadow_quality=medium (keeps outdoor sun shadows alive).
             apply_shared_quality_tier(&mut patch, "low");
             patch.settings.insert("global_illumination_quality".into(), "medium".into());
+            patch.settings.insert("directional_shadow_quality".into(), "medium".into());
+            patch.settings.insert("object_detail_distance".into(), "1".into());
             patch.settings.insert("water_reflection_res_x".into(), "512".into());
             patch.settings.insert("water_reflection_res_y".into(), "256".into());
+            patch.settings.insert("water_reflection_ssr".into(), "off".into());
             patch.settings.insert("rt_dynamic_shadows".into(), "off".into());
             patch.settings.insert("rt_lod_light_shadows".into(), "off".into());
             patch.settings.insert("volumetrics_lighting_quality".into(), "low".into());
@@ -1503,6 +1509,9 @@ pub fn compute_preset_patch(
             patch.settings.insert("local_shadow_quality".into(), "low".into());
             patch.settings.insert("hair_simulation_quality".into(), "low".into());
             patch.settings.insert("shadow_soft_shadows".into(), "low".into());
+            patch.settings.insert("grass_lod".into(), "0.5".into());
+            patch.settings.insert("tree_quality".into(), "low".into());
+            patch.settings.insert("tessellation".into(), "low".into());
             patch.settings.insert("motion_blur".into(), "off".into());
             patch.menu.insert("console".into(), "series-s".into());
             patch.menu.insert("stream_budget".into(), String::new());
@@ -1531,26 +1540,85 @@ pub fn compute_preset_patch(
             patch.settings.insert("frame_rate".into(), "60".into());
         }
         PresetId::Recommended => {
+            let is_alchemist =
+                hw.vendor == GpuVendor::Intel && (hw.device_id & 0xff00) == 0x5600;
             if is_uma_adapter(hw) {
-                // Integrated / UMA GPU (e.g. Intel Arc 130V/140V, Radeon 780M):
-                // never tier a 128 MB BIOS reservation as a 6 GB discrete card, and do not
-                // clear `stream_budget` to auto (preserves user overrides on UMA).
+                // Integrated / UMA GPU (e.g. Intel Arc 130V/140V, Arc B390, Radeon 780M):
+                // never tier a 128 MB BIOS reservation as a 6 GB discrete card.
                 apply_shared_quality_tier(&mut patch, "low");
+                patch.settings.insert("object_detail_distance".into(), "1".into());
+                patch.settings.insert("directional_shadow_quality".into(), "medium".into());
                 if hw.vendor == GpuVendor::Intel {
                     patch
                         .settings
                         .insert("global_illumination_quality".into(), "medium".into());
                 }
+                patch.settings.insert("motion_blur".into(), "off".into());
                 patch.menu.insert("console".into(), "series-s".into());
-                patch.settings.insert("texture_detail".into(), tex_detail.into());
+                patch.settings.insert("upscaler".into(), upscaler.into());
+                if is_low_ram(hw) {
+                    // <= 18 GB laptop UMA (e.g. Arc 130V/140V 16 GB): avoid world-load WDDM resets.
+                    patch.settings.insert("upscaler_mode".into(), "performance".into());
+                    patch.settings.insert("texture_detail".into(), "2 levels down".into());
+                    patch.settings.insert("frame_generation".into(), "off".into());
+                    patch.menu.insert("stream_budget".into(), "2560".into());
+                } else {
+                    // > 18 GB UMA (e.g. Arc B390 24–32 GB).
+                    patch.settings.insert("upscaler_mode".into(), "balanced".into());
+                    patch.settings.insert("texture_detail".into(), "1 level down".into());
+                    patch.settings.insert(
+                        "frame_generator".into(),
+                        if hw.vendor == GpuVendor::Intel && xess_fg_installed {
+                            "xess"
+                        } else {
+                            "default"
+                        }
+                        .into(),
+                    );
+                    patch.settings.insert(
+                        "frame_generation".into(),
+                        if hw.vendor == GpuVendor::Intel && xess_fg_installed {
+                            "2x"
+                        } else {
+                            "off"
+                        }
+                        .into(),
+                    );
+                    patch.menu.insert("stream_budget".into(), String::new());
+                }
+            } else if is_alchemist {
+                // Intel Arc Alchemist (Xe-HPG, 0x56xx: A580/A750 8 GB, A770 16 GB).
+                apply_shared_quality_tier(&mut patch, "low");
+                patch.settings.insert("global_illumination_quality".into(), "medium".into());
+                patch.settings.insert("directional_shadow_quality".into(), "medium".into());
+                patch.settings.insert("object_detail_distance".into(), "1".into());
+                patch.settings.insert("motion_blur".into(), "off".into());
+                patch.menu.insert("console".into(), "series-s".into());
+                patch.menu.insert("stream_budget".into(), String::new());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
-                patch.settings.insert("frame_generation".into(), "off".into());
+                patch.settings.insert("upscaler_sharpening".into(), "0.5".into());
+                if hw.vram_mb >= 14_000 {
+                    // A770 16 GB
+                    patch.settings.insert("texture_detail".into(), tex_detail.into());
+                    patch.settings.insert(
+                        "frame_generator".into(),
+                        if xess_fg_installed { "xess" } else { "default" }.into(),
+                    );
+                    patch.settings.insert(
+                        "frame_generation".into(),
+                        if xess_fg_installed { "2x" } else { "off" }.into(),
+                    );
+                } else {
+                    // A580 / A750 8 GB
+                    patch.settings.insert("texture_detail".into(), "1 level down".into());
+                    patch.settings.insert("frame_generation".into(), "off".into());
+                }
             } else if hw.vendor == GpuVendor::Intel && hw.vram_mb >= 9_500 {
-                // Intel Arc >= 9.5 GiB (B570 10 GB / B580 12 GB): shared Low base (keeps
-                // rt_dynamic_shadows=off and low grass/tessellation/trees to avoid 10k-draw stalls)
-                // + Series-S-stable Medium lighting/GI/shadows/volumetrics/water/hair tiers
-                // (prevents RTGI flicker) + Balanced upscaling with sharpening + Auto stream_budget
+                // Intel Arc Battlemage >= 9.5 GiB (B570 10 GB / B580 12 GB): shared Low base
+                // (keeps low grass/tessellation/trees) + Series-S-stable Medium lighting/GI/
+                // shadows/volumetrics/water (1024x512 + SSR)/hair + object_detail_distance=1 +
+                // rt_dynamic_shadows=on + Balanced upscaling with sharpening + Auto stream_budget
                 // (keeps native 3977 MB pool) + XeSS gated on actual DLL presence.
                 apply_shared_quality_tier(&mut patch, "low");
                 patch.settings.insert("global_illumination_quality".into(), "medium".into());
@@ -1566,6 +1634,8 @@ pub fn compute_preset_patch(
                 patch.settings.insert("water_reflection_ssr".into(), "on".into());
                 patch.settings.insert("hair_simulation_quality".into(), "medium".into());
                 patch.settings.insert("shadow_soft_shadows".into(), "medium".into());
+                patch.settings.insert("object_detail_distance".into(), "1".into());
+                patch.settings.insert("rt_dynamic_shadows".into(), "on".into());
                 patch.settings.insert("motion_blur".into(), "off".into());
                 patch.settings.insert("water_reflection_res_x".into(), "1024".into());
                 patch.settings.insert("water_reflection_res_y".into(), "512".into());
@@ -1828,7 +1898,8 @@ mod tests {
         let diff_fg = preset_preview(PresetId::Recommended, &cur, &b580, true, true);
         assert_eq!(get(&diff_fg, "console"), Some("series-s"));
         assert_eq!(get(&diff_fg, "stream_budget"), Some(""));
-        assert_eq!(get(&diff_fg, "rt_dynamic_shadows"), Some("off"));
+        assert_eq!(get(&diff_fg, "rt_dynamic_shadows"), Some("on"));
+        assert_eq!(get(&diff_fg, "object_detail_distance"), Some("1"));
         assert_eq!(get(&diff_fg, "global_illumination_quality"), Some("medium"));
         assert_eq!(get(&diff_fg, "directional_shadow_quality"), Some("medium"));
         assert_eq!(get(&diff_fg, "local_shadow_quality"), Some("medium"));
@@ -1853,11 +1924,13 @@ mod tests {
         assert_eq!(get(&diff_fg, "texture_detail"), Some("full"));
         assert_eq!(get(&diff_fg, "frame_rate"), Some("60"));
 
-        // B570 10 GB (~9,800 MiB reported VRAM) also receives the Intel B-series preset cleanly
-        let b570 = mock_hw(GpuVendor::Intel, 9_800);
+        // B570 10 GB (10074 MiB, 32 GB RAM) drops texture_detail to 1 level down
+        let b570 = mock_hw(GpuVendor::Intel, 10_074);
         let diff_b570 = preset_preview(PresetId::Recommended, &cur, &b570, true, true);
         assert_eq!(get(&diff_b570, "console"), Some("series-s"));
-        assert_eq!(get(&diff_b570, "rt_dynamic_shadows"), Some("off"));
+        assert_eq!(get(&diff_b570, "rt_dynamic_shadows"), Some("on"));
+        assert_eq!(get(&diff_b570, "object_detail_distance"), Some("1"));
+        assert_eq!(get(&diff_b570, "texture_detail"), Some("1 level down"));
         assert_eq!(get(&diff_b570, "water_quality"), Some("medium"));
         assert_eq!(get(&diff_b570, "water_lighting_quality"), Some("medium"));
         assert_eq!(get(&diff_b570, "water_reflection_ssr"), Some("on"));
@@ -1866,6 +1939,33 @@ mod tests {
         assert_eq!(get(&diff_b570, "motion_blur"), Some("off"));
         assert_eq!(get(&diff_b570, "upscaler"), Some("xess"));
         assert_eq!(get(&diff_b570, "upscaler_mode"), Some("balanced"));
+
+        // Intel Arc Alchemist A750 (8 GB, 0x56a1) & A770 (16 GB, 0x56a0)
+        let mut a750 = mock_hw(GpuVendor::Intel, 8192);
+        a750.device_id = 0x56a1;
+        let diff_a750 = preset_preview(PresetId::Recommended, &cur, &a750, true, true);
+        assert_eq!(get(&diff_a750, "console"), Some("series-s"));
+        assert_eq!(get(&diff_a750, "global_illumination_quality"), Some("medium"));
+        assert_eq!(get(&diff_a750, "directional_shadow_quality"), Some("medium"));
+        assert_eq!(get(&diff_a750, "object_detail_distance"), Some("1"));
+        assert_eq!(get(&diff_a750, "texture_detail"), Some("1 level down"));
+        assert_eq!(get(&diff_a750, "frame_generation"), Some("off"));
+        assert_eq!(get(&diff_a750, "upscaler_mode"), Some("balanced"));
+        assert_eq!(get(&diff_a750, "upscaler_sharpening"), Some("0.5"));
+        assert_eq!(get(&diff_a750, "frame_rate"), Some("60"));
+
+        let mut a770 = mock_hw(GpuVendor::Intel, 16384);
+        a770.device_id = 0x56a0;
+        let diff_a770 = preset_preview(PresetId::Recommended, &cur, &a770, true, true);
+        assert_eq!(get(&diff_a770, "console"), Some("series-s"));
+        assert_eq!(get(&diff_a770, "texture_detail"), Some("full"));
+        assert_eq!(get(&diff_a770, "frame_generator"), Some("xess"));
+        assert_eq!(get(&diff_a770, "frame_generation"), Some("2x"));
+        assert_eq!(get(&diff_a770, "object_detail_distance"), Some("1"));
+        assert_eq!(get(&diff_a770, "directional_shadow_quality"), Some("medium"));
+        let diff_a770_nofg = preset_preview(PresetId::Recommended, &cur, &a770, true, false);
+        assert_eq!(get(&diff_a770_nofg, "frame_generator"), Some("default"));
+        assert_eq!(get(&diff_a770_nofg, "frame_generation"), Some("off"));
 
         // B580 12 GB without libxess.dll (SR absent) and without XeSS-FG DLLs -> falls back to fsr + fg off
         let diff_nosdk = preset_preview(PresetId::Recommended, &cur, &b580, false, false);
@@ -1900,8 +2000,11 @@ mod tests {
         let patch = compute_preset_patch(PresetId::B580Smooth, &b580, true, true);
         let expected = [
             ("global_illumination_quality", "medium"),
+            ("directional_shadow_quality", "medium"),
+            ("object_detail_distance", "1"),
             ("water_reflection_res_x", "512"),
             ("water_reflection_res_y", "256"),
+            ("water_reflection_ssr", "off"),
             ("rt_dynamic_shadows", "off"),
             ("rt_lod_light_shadows", "off"),
             ("volumetrics_lighting_quality", "low"),
@@ -1909,6 +2012,9 @@ mod tests {
             ("local_shadow_quality", "low"),
             ("hair_simulation_quality", "low"),
             ("shadow_soft_shadows", "low"),
+            ("grass_lod", "0.5"),
+            ("tree_quality", "low"),
+            ("tessellation", "low"),
             ("frame_rate", "60"),
             ("upscaler", "xess"),
             ("upscaler_mode", "balanced"),
@@ -2305,49 +2411,61 @@ mod tests {
     }
 
     #[test]
-    fn uma_igpu_128mb_is_not_tiered_as_6gb_or_cleared_to_auto_stream_budget() {
-        let mut uma = mock_hw(GpuVendor::Intel, 128);
-        uma.gpu_name = Some("Intel(R) Arc(TM) 130V GPU".into());
-        uma.is_uma = true;
-        uma.local_budget_mb = 8382;
-        uma.total_ram_mb = 16384;
+    fn uma_igpu_128mb_scales_by_ram_and_prevents_wddm_reset() {
+        // 16 GB laptop UMA (Arc 130V) -> performance, 2 levels down, FG off, stream_budget=2560
+        let mut uma16 = mock_hw(GpuVendor::Intel, 128);
+        uma16.gpu_name = Some("Intel(R) Arc(TM) 130V GPU".into());
+        uma16.is_uma = true;
+        uma16.local_budget_mb = 8382;
+        uma16.total_ram_mb = 16384;
 
-        assert_eq!(vram_tier(&uma), VramTier::Vram8GbOrUnknown);
-        assert_eq!(safe_texture_detail(&uma), "1 level down");
+        assert_eq!(vram_tier(&uma16), VramTier::Vram8GbOrUnknown);
+        assert_eq!(safe_texture_detail(&uma16), "1 level down");
 
-        let patch = compute_preset_patch(PresetId::Recommended, &uma, true, false);
+        let patch = compute_preset_patch(PresetId::Recommended, &uma16, true, true);
         assert_eq!(
             patch.settings.get("global_illumination_quality").map(String::as_str),
             Some("medium")
         );
         assert_eq!(
+            patch.settings.get("directional_shadow_quality").map(String::as_str),
+            Some("medium")
+        );
+        assert_eq!(
+            patch.settings.get("object_detail_distance").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
             patch.settings.get("texture_detail").map(String::as_str),
-            Some("1 level down")
+            Some("2 levels down")
         );
         assert_eq!(patch.settings.get("upscaler").map(String::as_str), Some("xess"));
-        assert_eq!(patch.settings.get("upscaler_mode").map(String::as_str), Some("balanced"));
+        assert_eq!(patch.settings.get("upscaler_mode").map(String::as_str), Some("performance"));
         assert_eq!(patch.settings.get("frame_generation").map(String::as_str), Some("off"));
+        assert_eq!(patch.settings.get("motion_blur").map(String::as_str), Some("off"));
+        assert_eq!(patch.settings.get("frame_rate").map(String::as_str), Some("60"));
         assert_eq!(patch.menu.get("console").map(String::as_str), Some("series-s"));
-        assert!(
-            !patch.menu.contains_key("stream_budget"),
-            "Recommended on UMA must not clear stream_budget back to auto"
-        );
+        assert_eq!(patch.menu.get("stream_budget").map(String::as_str), Some("2560"));
 
-        // Even when XeSS-FG DLLs are installed, UMA Recommended never enables FG 4x/3x.
-        let patch_with_fg = compute_preset_patch(PresetId::Recommended, &uma, true, true);
-        assert_eq!(
-            patch_with_fg.settings.get("frame_generation").map(String::as_str),
-            Some("off")
-        );
+        // 24 GB+ UMA (Arc B390) -> balanced, 1 level down, XeSS 2x FG when DLLs installed, Auto stream_budget
+        let mut uma24 = mock_hw(GpuVendor::Intel, 128);
+        uma24.gpu_name = Some("Intel(R) Arc(TM) B390 GPU".into());
+        uma24.is_uma = true;
+        uma24.local_budget_mb = 12288;
+        uma24.total_ram_mb = 24576;
 
-        // Even if D3D12 UMA probe failed, a 128 MB iGPU on a 16 GB system is still treated as UMA.
-        let mut uma_fallback = mock_hw(GpuVendor::Intel, 128);
-        uma_fallback.is_uma = false;
-        uma_fallback.local_budget_mb = 0;
-        uma_fallback.total_ram_mb = 16384;
-        assert_eq!(vram_tier(&uma_fallback), VramTier::Vram8GbOrUnknown);
-        let fallback_patch = compute_preset_patch(PresetId::Recommended, &uma_fallback, true, false);
-        assert!(!fallback_patch.menu.contains_key("stream_budget"));
+        let patch24 = compute_preset_patch(PresetId::Recommended, &uma24, true, true);
+        assert_eq!(patch24.settings.get("upscaler_mode").map(String::as_str), Some("balanced"));
+        assert_eq!(patch24.settings.get("texture_detail").map(String::as_str), Some("1 level down"));
+        assert_eq!(patch24.settings.get("frame_generator").map(String::as_str), Some("xess"));
+        assert_eq!(patch24.settings.get("frame_generation").map(String::as_str), Some("2x"));
+        assert_eq!(patch24.settings.get("object_detail_distance").map(String::as_str), Some("1"));
+        assert_eq!(patch24.settings.get("directional_shadow_quality").map(String::as_str), Some("medium"));
+        assert_eq!(patch24.menu.get("stream_budget").map(String::as_str), Some(""));
+
+        let patch24_nofg = compute_preset_patch(PresetId::Recommended, &uma24, true, false);
+        assert_eq!(patch24_nofg.settings.get("frame_generator").map(String::as_str), Some("default"));
+        assert_eq!(patch24_nofg.settings.get("frame_generation").map(String::as_str), Some("off"));
     }
 
     #[test]

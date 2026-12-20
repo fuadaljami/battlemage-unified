@@ -80,6 +80,9 @@ export default function PlayPage() {
   const ctx = useLauncher();
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
   const [savingSkipIntro, setSavingSkipIntro] = useState(false);
+  const [savingConsole, setSavingConsole] = useState(false);
+  const [doctorAlertDismissed, setDoctorAlertDismissed] = useState(false);
+  const [savingCrashZip, setSavingCrashZip] = useState(false);
   const playMenuRef = useRef<HTMLDivElement>(null);
   const [warmMenuOpen, setWarmMenuOpen] = useState(false);
   const warmMenuRef = useRef<HTMLDivElement>(null);
@@ -133,6 +136,41 @@ export default function PlayPage() {
       ctx.notify(errText(e));
     } finally {
       setSavingSkipIntro(false);
+    }
+  };
+
+  const toggleConsoleProfile = async () => {
+    if (savingConsole) return;
+    const base = ctx.state?.launch ?? {
+      skipToIis: false,
+      consoleOverride: null,
+      streamBudgetOverride: null,
+      cardBudgetOverride: null,
+    };
+    const current = (base.consoleOverride ?? ctx.snap?.menu.console ?? "series-s").toLowerCase();
+    const next = current === "series-x" ? "series-s" : "series-x";
+    setSavingConsole(true);
+    try {
+      await ipc.saveLaunchPrefs({ ...base, consoleOverride: next });
+      await ctx.refreshBootstrap();
+      ctx.notify(`Console Profile: ${next === "series-x" ? "Series X" : "Series S"}`);
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setSavingConsole(false);
+    }
+  };
+
+  const handleSaveCrashZip = async () => {
+    if (savingCrashZip) return;
+    setSavingCrashZip(true);
+    try {
+      const r = await ipc.runZipLogs();
+      ctx.notify(r.archivePath ? `Saved log ZIP: ${r.archivePath}` : "Log ZIP saved.");
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setSavingCrashZip(false);
     }
   };
 
@@ -253,6 +291,20 @@ export default function PlayPage() {
     (ctx.state?.launch.consoleOverride ?? ctx.snap?.menu.console ?? "series-s").toLowerCase() === "series-x"
       ? "Series X"
       : "Series S";
+
+  // Smart Startup System Check alert (uses already-loaded ctx.doctor, zero extra cost)
+  const doctorAlerts = useMemo(() => {
+    const checks = ctx.doctor?.checks ?? [];
+    const problems = checks.filter((c) => c.severity === "problem");
+    const highWarnIds = new Set(["commit_limit", "rebar", "d3d12_agility", "gpu", "nv_shader_heap", "dev_mode"]);
+    const warnings = checks.filter((c) => c.severity === "warn" && highWarnIds.has(c.id));
+    const list = [...problems, ...warnings];
+    return {
+      list,
+      hasProblem: problems.length > 0,
+      first: list[0] ?? null,
+    };
+  }, [ctx.doctor]);
 
   const upscalerRaw = (ctx.snap?.settings.upscaler ?? "default").toLowerCase();
   const upscalerLabel =
@@ -456,6 +508,7 @@ export default function PlayPage() {
             {ctx.running ? (
               <button
                 type="button"
+                title={ctx.gameStatus.pid ? `PID ${ctx.gameStatus.pid}` : undefined}
                 className="h-12 px-6 rounded-lg font-semibold text-[14px] inline-flex items-center gap-2.5 cursor-pointer"
                 style={{
                   background: "var(--danger-soft)",
@@ -465,7 +518,7 @@ export default function PlayPage() {
                 onClick={() => void ctx.stopGame()}
               >
                 <Square size={15} fill="currentColor" />
-                <span>Stop Game{ctx.gameStatus.pid ? ` (PID ${ctx.gameStatus.pid})` : ""}</span>
+                <span>Stop Game</span>
               </button>
             ) : (
               <div ref={playMenuRef} className="relative inline-flex h-12 rounded-lg">
@@ -544,6 +597,28 @@ export default function PlayPage() {
                       className="my-1 mx-2"
                       style={{ borderTop: "var(--border-width) solid var(--border-subtle)" }}
                     />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={savingConsole}
+                      title="Overrides the target console profile on launch (Series S saves VRAM; Series X is full quality)."
+                      className="text-left px-3 py-2 rounded-md text-[12.5px] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-60 flex items-center justify-between gap-2"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void toggleConsoleProfile();
+                      }}
+                    >
+                      <span className="truncate">Console Profile</span>
+                      <span
+                        className="mono-sm text-[10px] font-semibold px-1.5 py-0.5 rounded flex-none"
+                        style={{
+                          background: consoleProfile === "Series X" ? "var(--accent-soft)" : "var(--bg-high)",
+                          color: consoleProfile === "Series X" ? "var(--accent-2)" : "var(--text-primary)",
+                        }}
+                      >
+                        {consoleProfile}
+                      </span>
+                    </button>
                     <button
                       type="button"
                       role="menuitemcheckbox"
@@ -762,6 +837,129 @@ export default function PlayPage() {
         </div>
       </section>
 
+      {/* Auto Post-Crash Diagnosis Card */}
+      {ctx.crashDiagnosis && !ctx.running && (
+        <div
+          className="l-card p-4 flex flex-col gap-2.5"
+          role="alert"
+          style={{
+            background: "var(--danger-soft)",
+            border: "1px solid var(--danger-line)",
+          }}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle size={17} style={{ color: "var(--danger)" }} className="flex-none mt-0.5" />
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="font-semibold text-[13.5px]" style={{ color: "var(--danger)" }}>
+                    Last Run Crash Diagnosis: {ctx.crashDiagnosis.title}
+                  </h2>
+                  {ctx.crashDiagnosis.exitCode != null && (
+                    <span className="mono-sm text-[10.5px] opacity-80" style={{ color: "var(--danger)" }}>
+                      Exit {ctx.crashDiagnosis.exitCode}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[12.5px] mt-1 break-words" style={{ color: "var(--text-primary)" }}>
+                  {ctx.crashDiagnosis.cause}
+                </p>
+                <p className="text-[12px] mt-0.5" style={{ color: "var(--text-muted)" }}>
+                  Fix: {ctx.crashDiagnosis.fix}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss crash diagnosis"
+              className="l-btn l-btn-ghost !min-h-[26px] !w-[26px] !p-0 flex-none"
+              onClick={ctx.dismissCrashDiagnosis}
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap pl-6">
+            {ctx.crashDiagnosis.actions.includes("launch_dred") && (
+              <button
+                type="button"
+                className="l-btn !min-h-[28px] !py-0 text-[12px]"
+                onClick={() => void ctx.startGame("debugDred30s")}
+              >
+                Relaunch Safe Mode (Debug + DRED)
+              </button>
+            )}
+            {ctx.crashDiagnosis.actions.includes("open_doctor") && (
+              <button
+                type="button"
+                className="l-btn !min-h-[28px] !py-0 text-[12px]"
+                onClick={() => ctx.setPage("doctor")}
+              >
+                Open System Check
+              </button>
+            )}
+            {ctx.crashDiagnosis.actions.includes("open_graphics_stream") && (
+              <button
+                type="button"
+                className="l-btn !min-h-[28px] !py-0 text-[12px]"
+                onClick={() => ctx.jumpTo("stream_budget", "graphics", "start")}
+              >
+                Fix Stream Budget
+              </button>
+            )}
+            {ctx.crashDiagnosis.actions.includes("save_zip") && (
+              <button
+                type="button"
+                disabled={savingCrashZip}
+                className="l-btn !min-h-[28px] !py-0 text-[12px]"
+                onClick={() => void handleSaveCrashZip()}
+              >
+                {savingCrashZip ? "Saving…" : "Save Crash & Log ZIP"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Smart Startup System Check Alert Strip (renders nothing when healthy) */}
+      {!ctx.running && !ctx.warming && !doctorAlertDismissed && doctorAlerts.first && (
+        <div
+          className="rounded-lg px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]"
+          role="status"
+          style={{
+            background: doctorAlerts.hasProblem ? "var(--danger-soft)" : "var(--warn-soft)",
+            border: `1px solid ${doctorAlerts.hasProblem ? "var(--danger-line)" : "var(--warn-line)"}`,
+            color: doctorAlerts.hasProblem ? "var(--danger)" : "var(--warn)",
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0 truncate">
+            <AlertTriangle size={14} className="flex-none" />
+            <span className="font-semibold flex-none">
+              {doctorAlerts.list.length} System {doctorAlerts.list.length === 1 ? "Check" : "Checks"}:
+            </span>
+            <span className="truncate opacity-95">
+              {doctorAlerts.first.title} — {doctorAlerts.first.detail}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 flex-none">
+            <button
+              type="button"
+              className="l-btn !min-h-[24px] !py-0 !px-2.5 text-[11.5px] whitespace-nowrap"
+              onClick={() => ctx.setPage("doctor")}
+            >
+              Open System Check →
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss system check alert"
+              className="l-btn l-btn-ghost !min-h-[24px] !w-[24px] !p-0"
+              onClick={() => setDoctorAlertDismissed(true)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Triggered Hardware Warnings Only */}
       {(rebarOff || vramHigh) && (
         <div className="flex flex-col gap-2">
@@ -845,8 +1043,8 @@ export default function PlayPage() {
               <History size={16} style={{ color: "var(--accent-2)" }} className="flex-none" />
               <div className="min-w-0">
                 <h2 className="font-semibold text-[14px] leading-tight">Saves &amp; Backups</h2>
-                <p className="text-[11.5px] truncate" style={{ color: "var(--text-muted)" }}>
-                  Profile: {ctx.state?.activeProfile ?? "default"} · {ctx.slots.length} slot(s) · {ctx.snapshots.length} snapshot(s)
+                <p className="text-[11.5px] whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+                  {ctx.state?.activeProfile ?? "default"} · {ctx.slots.length} {ctx.slots.length === 1 ? "slot" : "slots"} · {ctx.snapshots.length} {ctx.snapshots.length === 1 ? "backup" : "backups"}
                 </p>
               </div>
             </div>

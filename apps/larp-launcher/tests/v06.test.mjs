@@ -361,3 +361,41 @@ test("v0.6.1 Part C diagnostics, crashes.log bundle path, and Skip Intro toggle 
   assert.ok(palette.includes('label: "Save Crash & Log ZIP"'));
   assert.ok(palette.includes('ipc\n            .runZipLogs()') || palette.includes('runZipLogs()'));
 });
+
+test("v0.6.1-test presets, crash diagnosis, startup alert, PID cleanup, console switcher, and stepper labels", () => {
+  const srcRoot = path.join(repoRoot, "apps/larp-launcher/src");
+  const tauriRoot = path.join(repoRoot, "apps/larp-launcher/src-tauri");
+  const readSrc = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
+  const readLauncher = (rel) => fs.readFileSync(path.join(repoRoot, "apps/larp-launcher", rel), "utf8");
+
+  // Version bumped to 0.6.1-test in all 3 manifests
+  assert.equal(JSON.parse(readLauncher("package.json")).version, "0.6.1-test");
+  assert.equal(JSON.parse(readLauncher("src-tauri/tauri.conf.json")).version, "0.6.1-test");
+  assert.ok(fs.readFileSync(path.join(tauriRoot, "Cargo.toml"), "utf8").includes('version = "0.6.1-test"'));
+
+  // PlayPage: Crash Diagnosis card, Startup System Check alert strip, Console switcher, PID cleanup, concise Saves subtitle
+  const play = readSrc("pages/PlayPage.tsx");
+  assert.ok(play.includes("Last Run Crash Diagnosis:"));
+  assert.ok(play.includes("Open System Check →"));
+  assert.ok(play.includes("Console Profile"));
+  assert.ok(play.includes("consoleOverride: next"));
+  assert.ok(!play.includes("Stop Game{ctx.gameStatus.pid"));
+  assert.ok(play.includes("<span>Stop Game</span>"));
+  assert.ok(play.includes('backup" : "backups"'));
+
+  // App.tsx: PID removed from visible running banner & footer
+  const app = readSrc("App.tsx");
+  assert.ok(app.includes("Game running — settings locked"));
+  assert.ok(app.includes("Pre-compiling shaders — settings locked"));
+  assert.ok(!app.includes("Running${gameStatus.pid ? ` (PID"));
+  assert.ok(app.includes("refreshCrashDiagnosis"));
+  assert.ok(app.includes("refreshDoctor"));
+
+  // GraphicsPage: human-readable Auto / Off / On / Vendor (NGX) stepper labels
+  const gfx = readSrc("pages/GraphicsPage.tsx");
+  assert.ok(gfx.includes('if (!raw) return "Auto";'));
+  assert.ok(gfx.includes('if (lower === "ngx") return "Vendor (NGX)";'));
+  assert.ok(gfx.includes('if (lower === "0") return "Off";'));
+  assert.ok(gfx.includes('if (lower === "1") return "On";'));
+  assert.ok(gfx.includes("{displayLabel}"));
+});

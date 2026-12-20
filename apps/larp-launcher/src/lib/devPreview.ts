@@ -439,6 +439,7 @@ export function installDevPreviewIfNeeded(): void {
           return { ...state };
         case "read_splash":
         case "read_custom_hero_banner":
+        case "diagnose_last_crash":
           return null;
         case "plugin:event|listen":
           return nextCb++;

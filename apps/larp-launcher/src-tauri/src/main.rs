@@ -21,8 +21,8 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, async_runtime};
 
 use bench::{BenchProgressPayload, BenchReportDto, BenchRouteInfo};
 use doctor::{
-    CacheInfo, DevModeResult, DoctorReport, HardwareInfo, NvProfileResult, OpenFolderKind,
-    TesterBundleResult, TesterReportInput,
+    CacheInfo, CrashDiagnosis, DevModeResult, DoctorReport, HardwareInfo, NvProfileResult,
+    OpenFolderKind, TesterBundleResult, TesterReportInput,
 };
 use paths::{ResolvedPaths, SplashKind, resolve_paths, validate_data_dir, validate_larp_exe};
 use runner::{
@@ -1249,6 +1249,24 @@ async fn build_tester_report(app: State<'_, AppState>) -> Reply<String> {
 }
 
 #[tauri::command]
+async fn diagnose_last_crash(
+    app: State<'_, AppState>,
+    exit_code: Option<i32>,
+) -> Reply<Option<CrashDiagnosis>> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let resolved = st.resolved_paths();
+        let logs = resolved
+            .logs_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| st.data_dir.join("logs"));
+        Ok(doctor::diagnose_last_crash(&resolved, &logs, exit_code))
+    })
+    .await
+}
+
+#[tauri::command]
 async fn export_tester_bundle(app: State<'_, AppState>) -> Reply<TesterBundleResult> {
     let st = app.inner().clone();
     blocking(move || {
@@ -1387,6 +1405,7 @@ fn main() {
             start_presentmon_capture,
             run_zip_logs,
             run_larp_recommend,
+            diagnose_last_crash,
             build_tester_report,
             export_tester_bundle,
         ])

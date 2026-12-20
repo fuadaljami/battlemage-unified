@@ -10,6 +10,8 @@ import type {
   BootstrapPayload,
   CacheInfo,
   ConfiguredPaths,
+  CrashDiagnosis,
+  DoctorReport,
   GameStatusPayload,
   HardwareInfo,
   LauncherState,
@@ -104,6 +106,11 @@ export interface LauncherContextValue {
   t: (key: string) => string;
   uiT: UiTranslateFn;
   hardware: HardwareInfo | null;
+  doctor: DoctorReport | null;
+  refreshDoctor: () => Promise<DoctorReport | null>;
+  crashDiagnosis: CrashDiagnosis | null;
+  dismissCrashDiagnosis: () => void;
+  refreshCrashDiagnosis: (exitCode?: number | null) => Promise<CrashDiagnosis | null>;
   vramEstimate: VramEstimate;
   activeEnv: Record<string, string>;
   /** D4 read-only lock: true while the game, benchmark, or shader pre-compilation is running. */

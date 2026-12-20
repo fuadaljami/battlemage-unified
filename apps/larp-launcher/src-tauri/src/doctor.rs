@@ -1963,6 +1963,279 @@ pub fn create_tester_bundle_zip(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrashDiagnosis {
+    pub kind: String,
+    pub title: String,
+    pub cause: String,
+    pub fix: String,
+    pub exit_code: Option<i32>,
+    pub evidence_line: Option<String>,
+    pub dred_enabled: bool,
+    pub actions: Vec<String>,
+}
+
+const MAX_DIAG_PLAY_LOG_BYTES: u64 = 64 * 1024;
+const MAX_DIAG_CRASHES_LOG_BYTES: u64 = 16 * 1024;
+
+/// Decodes log bytes handling UTF-16 LE / BE BOMs cleanly (e.g. PowerShell-redirected `play.log`).
+pub fn decode_log_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let mut units = Vec::with_capacity((bytes.len() - 2) / 2);
+        for chunk in bytes[2..].chunks_exact(2) {
+            units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let mut units = Vec::with_capacity((bytes.len() - 2) / 2);
+        for chunk in bytes[2..].chunks_exact(2) {
+            units.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn find_after_ascii_ci<'a>(line: &'a str, needle: &str) -> Option<&'a str> {
+    let lower = line.to_ascii_lowercase();
+    let idx = lower.find(&needle.to_ascii_lowercase())?;
+    let after = idx + needle.len();
+    Some(line[after..].trim())
+}
+
+fn parse_stream_refusals(line: &str) -> Option<u64> {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("streamed memory:") || !lower.contains("refused") {
+        return None;
+    }
+    // Support forms like "refused 2470000", "refused=2470000", or "2,470,000 refused".
+    let clean_num = |tok: &str| -> Option<u64> {
+        let digits: String = tok.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            None
+        } else {
+            digits.parse::<u64>().ok()
+        }
+    };
+    let tokens: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | ';' | '(' | ')' | '[' | ']'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        if *tok == "refused" || *tok == "refusals" {
+            if let Some(prev) = i.checked_sub(1).and_then(|j| clean_num(tokens[j])) {
+                return Some(prev);
+            }
+            if let Some(next) = tokens.get(i + 1).and_then(|s| clean_num(s)) {
+                return Some(next);
+            }
+        }
+    }
+    None
+}
+
+fn is_fatal_log_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("known cause:")
+        || lower.contains("unhandled exception")
+        || lower.contains("host gpu failure")
+        || lower.contains("0x8007000e")
+        || lower.contains("e_outofmemory")
+        || lower.contains("0x887a0005")
+        || lower.contains("0x887a0006")
+        || lower.contains("0x887a0007")
+        || lower.contains("dxgi_error_device_hung")
+        || lower.contains("dxgi_error_device_reset")
+        || lower.contains("dxgi_error_device_removed")
+}
+
+/// Pure parser that inspects tails of `play.log` and `crashes.log` and classifies the most recent
+/// crash. Returns `None` on a clean run (exit code 0 or None with no fatal crash lines).
+pub fn diagnose_crash_logs(
+    play_log_tail: &str,
+    crashes_log_tail: &str,
+    exit_code: Option<i32>,
+) -> Option<CrashDiagnosis> {
+    let non_zero_exit = exit_code.is_some_and(|c| c != 0);
+    let play_lines: Vec<&str> = play_log_tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let crash_lines: Vec<&str> = crashes_log_tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let has_fatal_play_line = play_lines.iter().any(|l| is_fatal_log_line(l));
+    if !non_zero_exit && !has_fatal_play_line {
+        return None;
+    }
+
+    let all_lines: Vec<&str> = play_lines.iter().chain(crash_lines.iter()).copied().collect();
+    let dred_enabled = all_lines.iter().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("larp_d3d12_dred=1")
+            || low.contains("dred: on")
+            || low.contains("dred breadcrumbs")
+            || low.contains("dred page fault")
+    });
+
+    // 1. Explicit `known cause:` (+ optional `what helps:`) emitted by larp.exe.
+    if let Some((idx, line)) = all_lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, l)| find_after_ascii_ci(l, "known cause:").is_some())
+    {
+        let cause = find_after_ascii_ci(line, "known cause:")
+            .unwrap_or(line)
+            .to_owned();
+        let help = all_lines[idx + 1..]
+            .iter()
+            .take(4)
+            .find_map(|l| find_after_ascii_ci(l, "what helps:"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Save the Crash & Log ZIP and review the exact line above.".to_owned());
+        return Some(CrashDiagnosis {
+            kind: "known_cause".to_owned(),
+            title: "Known Issue Detected".to_owned(),
+            cause,
+            fix: help,
+            exit_code,
+            evidence_line: Some((*line).to_owned()),
+            dred_enabled,
+            actions: vec!["save_zip".to_owned(), "open_doctor".to_owned()],
+        });
+    }
+
+    // 2. Windows out of virtual memory / commit limit (0x8007000E / E_OUTOFMEMORY).
+    if let Some(line) = all_lines.iter().rev().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("0x8007000e") || low.contains("e_outofmemory")
+    }) {
+        return Some(CrashDiagnosis {
+            kind: "out_of_memory".to_owned(),
+            title: "Out of Windows Virtual Memory (Pagefile)".to_owned(),
+            cause: "Windows ran out of virtual commit memory (0x8007000E / E_OUTOFMEMORY).".to_owned(),
+            fix: "Increase your Windows pagefile so System Commit Limit is at least 48 GB, then relaunch.".to_owned(),
+            exit_code,
+            evidence_line: Some((*line).to_owned()),
+            dred_enabled,
+            actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
+        });
+    }
+
+    // 3. DXGI device hang / reset / removed (0x887A0005 / 0x887A0006 / 0x887A0007).
+    if let Some((code, line)) = all_lines.iter().rev().find_map(|l| {
+        let low = l.to_ascii_lowercase();
+        if low.contains("0x887a0005") || low.contains("dxgi_error_device_removed") {
+            Some(("0x887A0005", *l))
+        } else if low.contains("0x887a0006") || low.contains("dxgi_error_device_hung") {
+            Some(("0x887A0006", *l))
+        } else if low.contains("0x887a0007") || low.contains("dxgi_error_device_reset") {
+            Some(("0x887A0007", *l))
+        } else {
+            None
+        }
+    }) {
+        let dred_note = if dred_enabled {
+            "DRED breadcrumbs were enabled in this run."
+        } else {
+            "DRED was off — relaunch in Safe Mode (Debug + DRED) to capture the exact GPU fault."
+        };
+        return Some(CrashDiagnosis {
+            kind: "device_removed".to_owned(),
+            title: format!("GPU Driver Hang / Device Removed ({code})"),
+            cause: format!("The GPU driver reset or stopped responding ({code}). {dred_note}"),
+            fix: "Disable 3x Frame Generation if enabled, update your GPU driver, or capture a DRED log.".to_owned(),
+            exit_code,
+            evidence_line: Some(line.to_owned()),
+            dred_enabled,
+            actions: vec!["launch_dred".to_owned(), "save_zip".to_owned()],
+        });
+    }
+
+    // 4. High streaming refusals (>= 100,000).
+    if let Some((refusals, line)) = all_lines
+        .iter()
+        .rev()
+        .find_map(|l| parse_stream_refusals(l).filter(|&n| n >= 100_000).map(|n| (n, *l)))
+    {
+        return Some(CrashDiagnosis {
+            kind: "stream_budget".to_owned(),
+            title: "Streaming Budget Too Low".to_owned(),
+            cause: format!("Texture streaming hit {refusals} refusals because the configured budget starved the pool."),
+            fix: "Reset Stream Budget to Auto in Graphics → Memory & Advanced.".to_owned(),
+            exit_code,
+            evidence_line: Some(line.to_owned()),
+            dred_enabled,
+            actions: vec!["open_graphics_stream".to_owned(), "save_zip".to_owned()],
+        });
+    }
+
+    // 5. Generic non-zero crash fallback.
+    let fatal_line = all_lines
+        .iter()
+        .find(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("unhandled exception") || low.contains("host gpu failure")
+        })
+        .copied();
+    let code_label = exit_code
+        .map(|c| format!("exit code {c}"))
+        .unwrap_or_else(|| "a fatal error".to_owned());
+    let cause = fatal_line
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("The game exited unexpectedly with {code_label}."));
+    Some(CrashDiagnosis {
+        kind: "generic_crash".to_owned(),
+        title: "Last Run Ended Unexpectedly".to_owned(),
+        cause,
+        fix: "Save the Crash & Log ZIP and attach it to your bug report.".to_owned(),
+        exit_code,
+        evidence_line: fatal_line.map(str::to_owned),
+        dred_enabled,
+        actions: vec!["save_zip".to_owned()],
+    })
+}
+
+/// Reads the last ~64 KiB of `play.log` and ~16 KiB of `crashes.log` (`data\<title_id>\` first)
+/// and returns a structured diagnosis when the last run crashed or exited non-zero.
+pub fn diagnose_last_crash(
+    resolved: &ResolvedPaths,
+    logs_dir: &Path,
+    exit_code: Option<i32>,
+) -> Option<CrashDiagnosis> {
+    let larp_root = resolved.larp_root.as_deref().map(Path::new);
+    let settings_parent = resolved
+        .settings_ini
+        .as_deref()
+        .and_then(|p| Path::new(p).parent());
+
+    let play_path = [
+        Some(logs_dir.join("play.log")),
+        larp_root.map(|r| r.join("play.log")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file());
+
+    let crashes_path = [
+        settings_parent.map(|d| d.join("crashes.log")),
+        Some(logs_dir.join("crashes.log")),
+        larp_root.map(|r| r.join("crashes.log")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file());
+
+    let play_tail = play_path
+        .and_then(|p| read_file_or_tail(&p, MAX_DIAG_PLAY_LOG_BYTES).ok())
+        .map(|b| decode_log_bytes(&b))
+        .unwrap_or_default();
+    let crashes_tail = crashes_path
+        .and_then(|p| read_file_or_tail(&p, MAX_DIAG_CRASHES_LOG_BYTES).ok())
+        .map(|b| decode_log_bytes(&b))
+        .unwrap_or_default();
+
+    diagnose_crash_logs(&play_tail, &crashes_tail, exit_code)
+}
+
 /// Creates the tester bundle ZIP and reveals it in Windows Explorer (`explorer.exe /select,"<zip>"`).
 pub fn export_tester_bundle(
     resolved: &ResolvedPaths,
@@ -2534,5 +2807,75 @@ mod tests {
         drop(archive);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diagnose_crash_logs_covers_known_cause_oom_dxgi_stream_utf16_and_clean_exit() {
+        // Clean exit with no fatal lines -> None
+        assert_eq!(diagnose_crash_logs("INFO running fine\nframe=120\n", "", Some(0)), None);
+        assert_eq!(diagnose_crash_logs("INFO running fine\n", "", None), None);
+
+        // 1. Explicit known cause + what helps (missing ttdb_graphics.ttpf)
+        let play_kc = "ERROR known cause: missing ttdb_graphics.ttpf in game folder\n\
+                       ERROR what helps: Verify your game dump includes ttdb_graphics.ttpf and relaunch.\n";
+        let d_kc = diagnose_crash_logs(play_kc, "", Some(1)).expect("known cause diagnosed");
+        assert_eq!(d_kc.kind, "known_cause");
+        assert!(d_kc.cause.contains("ttdb_graphics.ttpf"));
+        assert!(d_kc.fix.contains("Verify your game dump"));
+
+        // 2. Out of memory (0x8007000E)
+        let d_oom = diagnose_crash_logs("ERROR CreateCommittedResource failed: 0x8007000E\n", "", Some(1))
+            .expect("OOM diagnosed");
+        assert_eq!(d_oom.kind, "out_of_memory");
+        assert!(d_oom.title.contains("Pagefile"));
+        assert!(d_oom.actions.contains(&"open_doctor".to_owned()));
+
+        // 3. DXGI device hung (0x887A0006) with DRED off and DRED on
+        let d_hang = diagnose_crash_logs("ERROR device removed: 0x887A0006 DXGI_ERROR_DEVICE_HUNG\n", "", Some(1))
+            .expect("device hung diagnosed");
+        assert_eq!(d_hang.kind, "device_removed");
+        assert!(d_hang.title.contains("0x887A0006"));
+        assert!(!d_hang.dred_enabled);
+        assert!(d_hang.cause.contains("DRED was off"));
+        assert!(d_hang.actions.contains(&"launch_dred".to_owned()));
+
+        let d_hang_dred = diagnose_crash_logs(
+            "INFO LARP_D3D12_DRED=1\nERROR 0x887A0006\n",
+            "",
+            Some(1),
+        )
+        .expect("dred hang diagnosed");
+        assert!(d_hang_dred.dred_enabled);
+        assert!(d_hang_dred.cause.contains("enabled"));
+
+        // 4. High streaming refusals (>= 100,000)
+        let d_stream = diagnose_crash_logs(
+            "WARN streamed memory: 2,470,000 refused in last minute\n",
+            "",
+            Some(1),
+        )
+        .expect("stream budget diagnosed");
+        assert_eq!(d_stream.kind, "stream_budget");
+        assert!(d_stream.actions.contains(&"open_graphics_stream".to_owned()));
+
+        // Low streaming refusals (< 100,000) fall back to generic non-zero crash
+        let d_low_stream = diagnose_crash_logs(
+            "WARN streamed memory: 120 refused in last minute\n",
+            "",
+            Some(2),
+        )
+        .expect("generic crash diagnosed");
+        assert_eq!(d_low_stream.kind, "generic_crash");
+
+        // 5. UTF-16 LE BOM decoding
+        let text = "ERROR host GPU failure: 0x887A0005\r\n";
+        let mut utf16 = vec![0xFFu8, 0xFE];
+        for unit in text.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let decoded = decode_log_bytes(&utf16);
+        let d_u16 = diagnose_crash_logs(&decoded, "", None).expect("utf16 fatal line diagnosed");
+        assert_eq!(d_u16.kind, "device_removed");
+        assert!(d_u16.title.contains("0x887A0005"));
     }
 }

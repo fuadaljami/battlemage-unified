@@ -494,6 +494,17 @@ export interface DoctorReport {
   checks: DoctorCheck[];
 }
 
+export interface CrashDiagnosis {
+  kind: string;
+  title: string;
+  cause: string;
+  fix: string;
+  exitCode: number | null;
+  evidenceLine: string | null;
+  dredEnabled: boolean;
+  actions: string[];
+}
+
 export interface DevModeResult {
   enabled: boolean;
   cancelled: boolean;
@@ -711,6 +722,10 @@ export const ipc = {
     invoke<PresentMonResult>("start_presentmon_capture"),
   runZipLogs: () => invoke<ZipLogsResult>("run_zip_logs"),
   runLarpRecommend: () => invoke<RecommendResult>("run_larp_recommend"),
+  diagnoseLastCrash: (exitCode?: number | null) =>
+    invoke<CrashDiagnosis | null>("diagnose_last_crash", {
+      exitCode: exitCode ?? null,
+    }),
   buildTesterReport: () => invoke<string>("build_tester_report"),
   exportTesterBundle: () => invoke<TesterBundleResult>("export_tester_bundle"),
 } as const;

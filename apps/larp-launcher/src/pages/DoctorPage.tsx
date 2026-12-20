@@ -79,7 +79,7 @@ function isPathOrSdkCheck(id: string, title: string): boolean {
 export default function DoctorPage() {
   const ctx = useLauncher();
   const { uiT } = ctx;
-  const [report, setReport] = useState<DoctorReport | null>(null);
+  const [report, setReport] = useState<DoctorReport | null>(() => ctx.doctor);
   const [busy, setBusy] = useState(false);
   const [diagOut, setDiagOut] = useState<string | null>(null);
   const [advOpen, setAdvOpen] = useState(false);
@@ -87,8 +87,9 @@ export default function DoctorPage() {
   const run = useCallback(async () => {
     setBusy(true);
     try {
-      const r = await ipc.doctorRun();
-      setReport(r);
+      const r = await ctx.refreshDoctor();
+      if (r) setReport(r);
+      else setReport(await ipc.doctorRun());
     } catch (e) {
       ctx.notify(ctx.uiT("doctor.failed", { error: errText(e) }));
     } finally {

@@ -219,6 +219,24 @@ function sanitizeSettingAbout(key: string, about: string): string {
   return cleaned || "Engine-controlled graphics option.";
 }
 
+function formatMenuChoiceLabel(key: string, value: string): string {
+  const raw = value.trim();
+  const lower = raw.toLowerCase();
+  if (!raw) return "Auto";
+  if (key === "fg_backend") {
+    if (lower === "ngx") return "Vendor (NGX)";
+    if (lower === "streamline") return "Streamline";
+    if (lower === "default" || lower === "auto") return "Auto (Default)";
+  }
+  if (key === "advisor" || key === "stretch" || key === "mfg_unlocker") {
+    if (lower === "0") return "Off";
+    if (lower === "1") return "On";
+  }
+  if (lower === "0" || lower === "off") return "Off";
+  if (lower === "1" || lower === "on") return "On";
+  return humanizeKey(raw);
+}
+
 function formatDefaultLabel(defaultValue: string): string {
   const trimmed = defaultValue.trim();
   if (!trimmed || trimmed.toLowerCase() === "default") return "Auto";
@@ -298,7 +316,7 @@ export default function GraphicsPage() {
             : "Launcher/runtime startup option stored in menu_style.ini.",
         kind: "start",
         choices: st.values.length
-          ? st.values.map((v) => ({ value: v.value, label: humanizeKey(v.value) }))
+          ? st.values.map((v) => ({ value: v.value, label: formatMenuChoiceLabel(st.key, v.value) }))
           : [{ value: "", label: "Auto" }],
         defaultValue: st.defaultValue,
         whenKind: "start",
@@ -1013,7 +1031,23 @@ function StepperRow({
     0,
     row.choices.findIndex((c) => c.value.toLowerCase() === value.toLowerCase()),
   );
-  const currentChoice = row.choices[idx] ?? { value, label: value || "Default" };
+  const currentChoice = row.choices[idx] ?? {
+    value,
+    label:
+      row.key === "stream_budget" || row.key === "card_budget"
+        ? value.trim() || "Auto"
+        : row.kind === "start"
+          ? formatMenuChoiceLabel(row.key, value)
+          : value || "Default",
+  };
+  const displayLabel =
+    !currentChoice.label.trim() && (row.key === "stream_budget" || row.key === "card_budget")
+      ? "Auto"
+      : row.key === "fg_backend"
+        ? formatMenuChoiceLabel(row.key, currentChoice.value)
+        : row.kind === "start" && (currentChoice.value === "0" || currentChoice.value === "1")
+          ? formatMenuChoiceLabel(row.key, currentChoice.value)
+          : currentChoice.label || "Auto";
 
   const step = (dir: -1 | 1) => {
     if (disabled || row.choices.length < 2) return;
@@ -1100,7 +1134,7 @@ function StepperRow({
           className="min-w-[116px] px-2 text-center mono-sm text-[11.5px] font-semibold truncate select-none"
           style={{ color: isDirty ? "var(--accent-2)" : "var(--text-primary)" }}
         >
-          {currentChoice.label}
+          {displayLabel}
         </span>
         <button
           type="button"

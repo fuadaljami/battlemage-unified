@@ -27,6 +27,8 @@ import {
   type BenchReportDto,
   type BootstrapPayload,
   type CacheInfo,
+  type CrashDiagnosis,
+  type DoctorReport,
   type GameStatusPayload,
   type GpuVendor,
   type HardwareInfo,
@@ -273,6 +275,8 @@ export default function App() {
   const [cacheInfo, setCacheInfo] = useState<CacheInfo | null>(null);
   const [sdkScan, setSdkScan] = useState<SdkScanResult | null>(null);
   const [hardware, setHardware] = useState<HardwareInfo | null>(null);
+  const [doctor, setDoctor] = useState<DoctorReport | null>(null);
+  const [crashDiagnosis, setCrashDiagnosis] = useState<CrashDiagnosis | null>(null);
   const [recommendedRows, setRecommendedRows] = useState<PresetDiffRow[]>([]);
   const [highlightKey, setHighlightKey] = useState<string | null>(null);
   const [jumpRequest, setJumpRequest] = useState<JumpRequest | null>(null);
@@ -422,17 +426,43 @@ export default function App() {
     };
   }, []);
 
-  // Load initial bench reports + custom hero banner after bootstrap unlocks
+  const refreshDoctor = useCallback(async (): Promise<DoctorReport | null> => {
+    try {
+      const r = await ipc.doctorRun();
+      setDoctor(r);
+      return r;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const refreshCrashDiagnosis = useCallback(async (exitCode?: number | null): Promise<CrashDiagnosis | null> => {
+    try {
+      const d = await ipc.diagnoseLastCrash(exitCode ?? null);
+      setCrashDiagnosis(d);
+      return d;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const dismissCrashDiagnosis = useCallback(() => {
+    setCrashDiagnosis(null);
+  }, []);
+
+  // Load initial bench reports + custom hero banner + doctor/crash diagnosis after bootstrap unlocks
   useEffect(() => {
     if (loading || !bootstrap) return;
     void refreshBenchReports();
     void ipc.benchStatus().then(setBenchProgress).catch(() => {});
+    void refreshDoctor();
+    void refreshCrashDiagnosis(null);
     if (bootstrap.state.customHeroBannerPath) {
       void ipc.readCustomHeroBanner().then(setCustomHeroBanner).catch(() => setCustomHeroBanner(null));
     } else {
       setCustomHeroBanner(null);
     }
-  }, [loading, bootstrap?.state.customHeroBannerPath, refreshBenchReports]);
+  }, [loading, bootstrap?.state.customHeroBannerPath, refreshBenchReports, refreshDoctor, refreshCrashDiagnosis]);
 
   const hydratorRef = useRef<BootstrapHydrator | null>(null);
   if (!hydratorRef.current) {
@@ -594,6 +624,13 @@ export default function App() {
         }
         void refreshRecommended();
         void refreshSaves();
+        if (payload.exitCode != null && payload.exitCode !== 0) {
+          void refreshCrashDiagnosis(payload.exitCode);
+        } else if (payload.error) {
+          void refreshCrashDiagnosis(payload.exitCode ?? -1);
+        } else if (payload.exitCode === 0) {
+          setCrashDiagnosis(null);
+        }
       })
     );
     track(
@@ -908,6 +945,7 @@ export default function App() {
       startingRef.current = true;
       setStarting(true);
       try {
+        setCrashDiagnosis(null);
         const s = await ipc.startGame(mode);
         setGameStatus(s);
         notify(s.message || uiTRef.current("toast.gameStarting"));
@@ -1183,6 +1221,11 @@ export default function App() {
     t,
     uiT,
     hardware,
+    doctor,
+    refreshDoctor,
+    crashDiagnosis,
+    dismissCrashDiagnosis,
+    refreshCrashDiagnosis,
     vramEstimate,
     activeEnv: bootstrap?.activeEnv ?? {},
     disabled,
@@ -1535,16 +1578,16 @@ export default function App() {
                   color: "var(--warn)",
                 }}
                 role="alert"
+                title={running && gameStatus.pid != null ? `PID ${gameStatus.pid}` : undefined}
               >
                 <Lock size={14} />
                 <span>
                   {benching
                     ? `Benchmark running${benchProgress?.currentZoneName ? ` · ${benchProgress.currentZoneName}` : ""} — settings locked`
-                    : uiT("shell.lockBanner")}
+                    : running
+                      ? "Game running — settings locked"
+                      : "Pre-compiling shaders — settings locked"}
                 </span>
-                {running && gameStatus.pid != null && (
-                  <span className="mono-sm font-normal opacity-80">PID {gameStatus.pid}</span>
-                )}
               </div>
             )}
 
@@ -1653,14 +1696,17 @@ export default function App() {
                 running ? "l-dot-ok" : warming || benching ? "l-dot-accent" : runtimeReady ? "l-dot-ok" : "l-dot-warn"
               }`}
             />
-            <span className="truncate">
+            <span
+              className="truncate"
+              title={running && gameStatus.pid != null ? `PID ${gameStatus.pid}` : undefined}
+            >
               v{appVersion} ·{" "}
               {running
-                ? `Running${gameStatus.pid ? ` (PID ${gameStatus.pid})` : ""}`
+                ? "Running"
                 : benching
                   ? "Benchmarking"
                   : warming
-                    ? "Warming shaders"
+                    ? "Pre-compiling…"
                     : runtimeReady
                       ? "Ready"
                       : "Setup required"}
