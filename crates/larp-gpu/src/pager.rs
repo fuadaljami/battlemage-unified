@@ -129,7 +129,10 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicU8, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -604,24 +607,22 @@ impl Locked {
     /// The most the pool may hold in the title's streaming pause
     /// ([`loan_ceiling`]), by the card's `room` at the `look` a settle took
     /// ([`crate::cardmem::room`]): set at the pause's first hand-out or
-    /// release with figures of the card, then at every new look lowered to
-    /// what that look gives with the use then, never raised and never under
-    /// the use. A ceiling of one look would not see the room fall as the
-    /// card's other memory grows over a long pause. Taking a look's room
-    /// again with the use grown since would count that growth twice before
-    /// the card shows it, so only a new look moves the ceiling, and only
-    /// down: the pool's own loads, once on the card, take from the room what
-    /// they add to the use, and leave the sum where it was.
+    /// release with figures of the card, then updated at every new look as
+    /// room falls or recovers, never under the current use. When `room == 0`
+    /// and L0 `ASIDE` overflow pools are active ([`crate::texheap::has_aside`]),
+    /// floors the ceiling to `used + LOAN_STEP` (capped at `OWN`) so texture
+    /// overflow into `L0 ASIDE` survives local L1 saturation without
+    /// deadlocking the streaming pause.
     fn pause_ceiling(&self, look: u64, room: u64) -> u64 {
+        let prev_look = CEILING_LOOK.load(Acquire);
         let ceiling = CEILING.load(Relaxed);
-        if ceiling != 0 && CEILING_LOOK.load(Relaxed) == look {
+        if ceiling != 0 && prev_look == look {
             return ceiling;
         }
         let used = self.used();
-        let fresh = loan_ceiling(used, OWN.load(Relaxed), Some(room));
-        let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(used) };
+        let ceiling = pause_ceiling_for(used, OWN.load(Relaxed), room, has_aside());
         CEILING.store(ceiling, Relaxed);
-        CEILING_LOOK.store(look, Relaxed);
+        CEILING_LOOK.store(look, Release);
         ceiling
     }
 
@@ -672,6 +673,7 @@ impl Locked {
                 return Pause::Off;
             }
             CEILING.store(0, Relaxed);
+            CEILING_LOOK.store(0, Release);
             if PAUSE_SAID.swap(0, Relaxed) != 0 {
                 tracing::info!(
                     loans = LOANS.load(Relaxed),
@@ -741,8 +743,24 @@ enum Pause {
 /// lends for.
 fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
     let ceiling = ceiling & !0xFFFF;
-    let need = used.checked_add(asked)?;
+    let need = used.checked_add(asked)?.checked_add(0xFFFF)? & !0xFFFF;
     (need <= ceiling).then(|| (need.saturating_add(LOAN_STEP) & !0xFFFF).max(budget).min(ceiling))
+}
+
+fn has_aside() -> bool {
+    #[cfg(test)]
+    if tests::T_HAS_ASIDE.load(Relaxed) {
+        return true;
+    }
+    crate::texheap::has_aside()
+}
+
+fn pause_ceiling_for(used: u64, own: u64, room: u64, has_aside: bool) -> u64 {
+    let mut fresh = loan_ceiling(used, own, Some(room));
+    if room == 0 && has_aside {
+        fresh = fresh.max(used.saturating_add(LOAN_STEP).min(own));
+    }
+    fresh.max(used)
 }
 
 /// The most the pool may hold in a streaming pause, at a look at the card:
@@ -2194,6 +2212,7 @@ mod tests {
     static TEST_PEAK: AtomicU64 = AtomicU64::new(0);
     static TEST_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
     static T_PAUSE: AtomicU8 = AtomicU8::new(0);
+    pub(super) static T_HAS_ASIDE: AtomicBool = AtomicBool::new(false);
 
     extern "system" fn test_lock(addr: usize) {
         // SAFETY: `addr` is the address of `TEST_TITLE_LOCK`.
@@ -2289,6 +2308,8 @@ mod tests {
         OWN.store(3977 * MIB, Relaxed);
         LOWERED.store(lowered, Relaxed);
         CEILING.store(0, Relaxed);
+        CEILING_LOOK.store(0, Release);
+        T_HAS_ASIDE.store(false, Relaxed);
         LOANS.store(0, Relaxed);
         PAUSE_SAID.store(0, Relaxed);
         unarm_lend();
@@ -2451,11 +2472,12 @@ mod tests {
     }
 
     /// Over a long pause the card's room can fall as its other memory
-    /// grows: a new look lowers the ceiling and a budget lent past it comes
-    /// back to it, never under the use; a look with more room does not raise
-    /// it again within the pause.
+    /// grows and later recover as textures/resources free up: each new look
+    /// updates the ceiling to match fresh room (never under the use), so a
+    /// temporary `room == 0` spike does not latch the ceiling and deadlock
+    /// streaming.
     #[test]
-    fn the_pause_ceiling_follows_a_falling_card_room_and_never_rises() {
+    fn the_pause_ceiling_follows_falling_and_recovering_card_room() {
         let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
         T_PAUSE.store(STREAMING_PAUSE, Relaxed);
         crate::cardmem::set_room(Some(400 * MIB));
@@ -2470,11 +2492,12 @@ mod tests {
         t.settle();
         assert_eq!(CEILING.load(Relaxed), 2100 * MIB);
         assert_eq!(TEST_BUDGET.load(Relaxed), 2100 * MIB);
-        // Room again: the ceiling stays where it fell in this pause.
+        // Room recovers during the same pause: the ceiling rises with fresh
+        // room so lending resumes instead of deadlocking at 2100 MiB.
         crate::cardmem::set_room(Some(1000 * MIB));
-        assert!(!t.lend(64 * MIB));
-        assert_eq!(CEILING.load(Relaxed), 2100 * MIB);
-        assert_eq!(TEST_BUDGET.load(Relaxed), 2100 * MIB);
+        assert!(t.lend(64 * MIB));
+        assert_eq!(CEILING.load(Relaxed), 3100 * MIB);
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2228 * MIB);
 
         // Over: back down with the use, to the lowered budget.
         T_PAUSE.store(0, Relaxed);
@@ -2482,6 +2505,62 @@ mod tests {
         t.settle();
         assert_eq!(CEILING.load(Relaxed), 0);
         assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MIB);
+    }
+
+    #[test]
+    fn loan_aligns_need_up_to_64kib_without_truncating_valid_loans() {
+        let k64 = 64 << 10;
+        // Sub-64 KiB request rounds need up to 64 KiB and preserves full LOAN_STEP above it.
+        assert_eq!(
+            loan(2000 * MIB, 4096, 2000 * MIB, 3977 * MIB),
+            Some(2000 * MIB + k64 + LOAN_STEP)
+        );
+        // Fits exact 64 KiB aligned ceiling without truncating below need.
+        assert_eq!(
+            loan(2000 * MIB, 4096, 2000 * MIB, 2000 * MIB + k64),
+            Some(2000 * MIB + k64)
+        );
+        // Unaligned `used + asked` exceeding one 64 KiB page requires two pages.
+        assert_eq!(
+            loan(2000 * MIB + 4096, k64, 2000 * MIB, 2000 * MIB + k64),
+            None
+        );
+        assert_eq!(
+            loan(2000 * MIB + 4096, k64, 2000 * MIB, 2000 * MIB + 2 * k64),
+            Some(2000 * MIB + 2 * k64)
+        );
+        // Near u64::MAX alignment overflow is safely refused.
+        assert_eq!(loan(u64::MAX - 0xFFFF, 1, 0, u64::MAX), None);
+    }
+
+    #[test]
+    fn pause_ceiling_survives_zero_room_when_l0_aside_is_available() {
+        // Pure helper checks: without aside, room==0 pins ceiling to used;
+        // with aside, room==0 floors to min(used + LOAN_STEP, own).
+        assert_eq!(pause_ceiling_for(2000 * MIB, 3977 * MIB, 0, false), 2000 * MIB);
+        assert_eq!(pause_ceiling_for(2000 * MIB, 3977 * MIB, 0, true), 2064 * MIB);
+        assert_eq!(pause_ceiling_for(3950 * MIB, 3977 * MIB, 0, true), 3977 * MIB);
+        assert_eq!(pause_ceiling_for(4000 * MIB, 3977 * MIB, 0, true), 4000 * MIB);
+        // Positive room still uses room directly.
+        assert_eq!(pause_ceiling_for(2000 * MIB, 3977 * MIB, 200 * MIB, true), 2200 * MIB);
+
+        // End-to-end streaming pause survival when local L1 room hits 0 with L0 ASIDE active.
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        T_HAS_ASIDE.store(true, Relaxed);
+        crate::cardmem::set_room(Some(0));
+        let t = Locked::take();
+        assert!(t.lend(32 * MIB));
+        assert_eq!(CEILING.load(Relaxed), 2064 * MIB);
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2064 * MIB);
+        assert_eq!(LOANS.load(Relaxed), 1);
+
+        // Once used approaches OWN, aside emergency ceiling stays capped at OWN.
+        TEST_USED.store(3950 * MIB, Relaxed);
+        crate::cardmem::set_room(Some(0));
+        assert!(t.lend(20 * MIB));
+        assert_eq!(CEILING.load(Relaxed), 3977 * MIB);
+        assert_eq!(TEST_BUDGET.load(Relaxed), 3977 * MIB);
     }
 
     /// With no figures of the card's memory, nothing is lent in the pause
@@ -2885,7 +2964,8 @@ mod tests {
             let mut room = Some(4096 * MIB);
             let mut held_since_look = start;
             let mut run = 0u64;
-            let mut last = (u64::MAX, 0u64);
+            let mut look_gen = 0u64;
+            let mut last = ((u64::MAX, u64::MAX), 0u64);
             for step in 0..3000 {
                 let (used0, budget0, loans0) = (TEST_USED.load(Relaxed), TEST_BUDGET.load(Relaxed), LOANS.load(Relaxed));
                 let paused0 = T_PAUSE.load(Relaxed) & STREAMING_PAUSE != 0;
@@ -2932,6 +3012,7 @@ mod tests {
                             if let Some(r) = look {
                                 room = r;
                                 held_since_look = used0 + small * page;
+                                look_gen += 1;
                                 between_looks += 1;
                             }
                             if toggle {
@@ -2978,6 +3059,7 @@ mod tests {
                     12 | 13 => {
                         room = if walk.below(8) == 0 { None } else { Some(walk.below(700) * MIB) };
                         crate::cardmem::set_room(room);
+                        look_gen += 1;
                         held_since_look = TEST_USED.load(Relaxed);
                     }
                     _ => {
@@ -3017,10 +3099,10 @@ mod tests {
                     assert!(budget <= (ceiling & !0xFFFF).max(up(used)), "{at}: the budget over the ceiling");
                     let most = (own.min(held_since_look + r) & !0xFFFF).max(held_since_look);
                     assert!(ceiling != 0 && ceiling <= most, "{at}: the ceiling past the use and the room ({most:#x})");
-                    if last.0 == run {
-                        assert!(ceiling <= last.1, "{at}: the ceiling rose within a pause");
+                    if last.0 == (run, look_gen) {
+                        assert_eq!(ceiling, last.1, "{at}: the ceiling changed on the same look");
                     }
-                    last = (run, ceiling);
+                    last = ((run, look_gen), ceiling);
                     held += u64::from(budget < lowered);
                 } else {
                     assert_eq!(ceiling, 0, "{at}: a ceiling out of the pause");
