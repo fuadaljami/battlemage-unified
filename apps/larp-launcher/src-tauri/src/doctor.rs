@@ -2051,32 +2051,97 @@ fn is_fatal_log_line(line: &str) -> bool {
         || lower.contains("dxgi_error_device_removed")
 }
 
-/// Pure parser that inspects tails of `play.log` and `crashes.log` and classifies the most recent
-/// crash. Returns `None` on a clean run (exit code 0 or None with no fatal crash lines).
-pub fn diagnose_crash_logs(
-    play_log_tail: &str,
-    crashes_log_tail: &str,
-    exit_code: Option<i32>,
-) -> Option<CrashDiagnosis> {
-    let non_zero_exit = exit_code.is_some_and(|c| c != 0);
-    let play_lines: Vec<&str> = play_log_tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let crash_lines: Vec<&str> = crashes_log_tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let has_fatal_play_line = play_lines.iter().any(|l| is_fatal_log_line(l));
-    if !non_zero_exit && !has_fatal_play_line {
-        return None;
+fn final_crash_block<'a, 'b>(crash_lines: &'b [&'a str]) -> &'b [&'a str] {
+    if let Some(start) = crash_lines
+        .iter()
+        .rposition(|l| l.to_ascii_lowercase().starts_with("unix time "))
+    {
+        &crash_lines[start..]
+    } else {
+        crash_lines
+    }
+}
+
+fn extract_dred_hanging_shader(lines: &[&str]) -> Option<String> {
+    let extract_tag = |text: &str| -> Option<String> {
+        let low = text.to_ascii_lowercase();
+        for prefix in ["indirect [", "dispatch [", "draw [", "mesh ["] {
+            if let Some(start) = low.find(prefix) {
+                let tail = &text[start..];
+                if let Some(end) = tail.find(']') {
+                    return Some(tail[..=end].trim().to_owned());
+                }
+            }
+        }
+        for prefix in ["[compute ", "[graphics ", "[mesh ", "[draw ", "[dispatch "] {
+            if let Some(start) = low.find(prefix) {
+                let tail = &text[start..];
+                if let Some(end) = tail.find(']') {
+                    return Some(tail[..=end].trim().to_owned());
+                }
+            }
+        }
+        None
+    };
+
+    // Pass 1: exact DRED `in_flight()` marker on `the first not finished`.
+    for line in lines.iter().rev() {
+        for seg in line.split(';').rev() {
+            let seg = seg.trim();
+            let low = seg.to_ascii_lowercase();
+            if !low.contains("the first not finished") {
+                continue;
+            }
+            if let Some(idx) = seg.find("): ") {
+                let marker = seg[idx + 3..].trim();
+                if !marker.is_empty() && !marker.to_ascii_lowercase().starts_with("no marker") {
+                    return Some(extract_tag(marker).unwrap_or_else(|| marker.to_owned()));
+                }
+            }
+            if let Some(tag) = extract_tag(seg) {
+                return Some(tag);
+            }
+        }
     }
 
-    let all_lines: Vec<&str> = play_lines.iter().chain(crash_lines.iter()).copied().collect();
-    let dred_enabled = all_lines.iter().any(|l| {
+    // Pass 2: shader/pass tag on any DRED/breadcrumb/hang line.
+    for line in lines.iter().rev() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("dred")
+            || low.contains("breadcrumb")
+            || low.contains("list stopped")
+            || low.contains("command ")
+            || low.contains("0x887a000")
+            || low.contains("dxgi_error_device_")
+        {
+            if let Some(tag) = extract_tag(line) {
+                return Some(tag);
+            }
+        }
+    }
+
+    None
+}
+
+fn has_dred_markers(lines: &[&str]) -> bool {
+    lines.iter().any(|l| {
         let low = l.to_ascii_lowercase();
         low.contains("larp_d3d12_dred=1")
             || low.contains("dred: on")
             || low.contains("dred breadcrumbs")
             || low.contains("dred page fault")
-    });
+            || low.contains("the first not finished")
+            || low.contains("a list stopped at command")
+    })
+}
 
+fn classify_crash_lines(
+    lines: &[&str],
+    exit_code: Option<i32>,
+    dred_enabled: bool,
+) -> Option<CrashDiagnosis> {
     // 1. Explicit `known cause:` (+ optional `what helps:`) emitted by larp.exe.
-    if let Some((idx, line)) = all_lines
+    if let Some((idx, line)) = lines
         .iter()
         .enumerate()
         .rev()
@@ -2085,7 +2150,7 @@ pub fn diagnose_crash_logs(
         let cause = find_after_ascii_ci(line, "known cause:")
             .unwrap_or(line)
             .to_owned();
-        let help = all_lines[idx + 1..]
+        let help = lines[idx + 1..]
             .iter()
             .take(4)
             .find_map(|l| find_after_ascii_ci(l, "what helps:"))
@@ -2104,7 +2169,7 @@ pub fn diagnose_crash_logs(
     }
 
     // 2. Windows out of virtual memory / commit limit (0x8007000E / E_OUTOFMEMORY).
-    if let Some(line) = all_lines.iter().rev().find(|l| {
+    if let Some(line) = lines.iter().rev().find(|l| {
         let low = l.to_ascii_lowercase();
         low.contains("0x8007000e") || low.contains("e_outofmemory")
     }) {
@@ -2121,7 +2186,7 @@ pub fn diagnose_crash_logs(
     }
 
     // 3. DXGI device hang / reset / removed (0x887A0005 / 0x887A0006 / 0x887A0007).
-    if let Some((code, line)) = all_lines.iter().rev().find_map(|l| {
+    if let Some((code, line)) = lines.iter().rev().find_map(|l| {
         let low = l.to_ascii_lowercase();
         if low.contains("0x887a0005") || low.contains("dxgi_error_device_removed") {
             Some(("0x887A0005", *l))
@@ -2133,15 +2198,23 @@ pub fn diagnose_crash_logs(
             None
         }
     }) {
+        let hanging_shader = extract_dred_hanging_shader(lines);
+        let dred_enabled = dred_enabled || hanging_shader.is_some();
         let dred_note = if dred_enabled {
             "DRED breadcrumbs were enabled in this run."
         } else {
             "DRED was off — relaunch in Safe Mode (Debug + DRED) to capture the exact GPU fault."
         };
+        let cause = match hanging_shader {
+            Some(shader) => format!(
+                "The GPU driver reset or stopped responding ({code}) at {shader}. {dred_note}"
+            ),
+            None => format!("The GPU driver reset or stopped responding ({code}). {dred_note}"),
+        };
         return Some(CrashDiagnosis {
             kind: "device_removed".to_owned(),
             title: format!("GPU Driver Hang / Device Removed ({code})"),
-            cause: format!("The GPU driver reset or stopped responding ({code}). {dred_note}"),
+            cause,
             fix: "Disable 3x Frame Generation if enabled, update your GPU driver, or capture a DRED log.".to_owned(),
             exit_code,
             evidence_line: Some(line.to_owned()),
@@ -2151,7 +2224,7 @@ pub fn diagnose_crash_logs(
     }
 
     // 4. High streaming refusals (>= 100,000).
-    if let Some((refusals, line)) = all_lines
+    if let Some((refusals, line)) = lines
         .iter()
         .rev()
         .find_map(|l| parse_stream_refusals(l).filter(|&n| n >= 100_000).map(|n| (n, *l)))
@@ -2168,13 +2241,48 @@ pub fn diagnose_crash_logs(
         });
     }
 
-    // 5. Generic non-zero crash fallback.
-    let fatal_line = all_lines
+    None
+}
+
+/// Pure parser that inspects tails of `play.log` and `crashes.log` and classifies the most recent
+/// crash. Returns `None` on a clean run (exit code 0 or None with no fatal crash lines).
+pub fn diagnose_crash_logs(
+    play_log_tail: &str,
+    crashes_log_tail: &str,
+    exit_code: Option<i32>,
+) -> Option<CrashDiagnosis> {
+    let non_zero_exit = exit_code.is_some_and(|c| c != 0);
+    let play_lines: Vec<&str> = play_log_tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let crash_lines: Vec<&str> = crashes_log_tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let has_fatal_play_line = play_lines.iter().any(|l| is_fatal_log_line(l));
+    if !non_zero_exit && !has_fatal_play_line {
+        return None;
+    }
+
+    // Always diagnose the current run's `play.log` before append-only `crashes.log`, so stale
+    // entries from earlier sessions cannot shadow a newer crash.
+    let play_dred = has_dred_markers(&play_lines);
+    if let Some(diag) = classify_crash_lines(&play_lines, exit_code, play_dred) {
+        return Some(diag);
+    }
+
+    // Fall back only to the final `unix time` block of `crashes.log`.
+    let last_crash_block = final_crash_block(&crash_lines);
+    let fallback_dred = play_dred || has_dred_markers(last_crash_block);
+    if let Some(diag) = classify_crash_lines(last_crash_block, exit_code, fallback_dred) {
+        return Some(diag);
+    }
+
+    // 5. Generic non-zero crash fallback (`play.log` first, then final `crashes.log` block).
+    let is_generic_fatal = |l: &&&str| {
+        let low = l.to_ascii_lowercase();
+        low.contains("unhandled exception") || low.contains("host gpu failure")
+    };
+    let fatal_line = play_lines
         .iter()
-        .find(|l| {
-            let low = l.to_ascii_lowercase();
-            low.contains("unhandled exception") || low.contains("host gpu failure")
-        })
+        .rev()
+        .find(is_generic_fatal)
+        .or_else(|| last_crash_block.iter().rev().find(is_generic_fatal))
         .copied();
     let code_label = exit_code
         .map(|c| format!("exit code {c}"))
@@ -2189,7 +2297,7 @@ pub fn diagnose_crash_logs(
         fix: "Save the Crash & Log ZIP and attach it to your bug report.".to_owned(),
         exit_code,
         evidence_line: fatal_line.map(str::to_owned),
-        dred_enabled,
+        dred_enabled: fallback_dred,
         actions: vec!["save_zip".to_owned()],
     })
 }
@@ -2877,5 +2985,57 @@ mod tests {
         let d_u16 = diagnose_crash_logs(&decoded, "", None).expect("utf16 fatal line diagnosed");
         assert_eq!(d_u16.kind, "device_removed");
         assert!(d_u16.title.contains("0x887A0005"));
+    }
+
+    #[test]
+    fn diagnose_crash_logs_prefers_play_log_over_stale_crashes_and_surfaces_dred_shader() {
+        let play_log = "INFO LARP_D3D12_DRED=1\n\
+                        ERROR host GPU failure: 0x887A0006 DXGI_ERROR_DEVICE_HUNG; a list stopped at command 12 of 40 (op 5 ExecuteIndirect); command 12 (op 5 ExecuteIndirect, the first not finished): indirect [compute 6f225b641c5b0708]; command 13 (op 6 Dispatch): dispatch [compute aabbccdd11223344]\n";
+        let stale_crashes = "unix time 1700000001, process 100\n\
+                             known cause: stale crash at +0x2279daa\n\
+                             what helps: old workaround\n";
+
+        let diag = diagnose_crash_logs(play_log, stale_crashes, Some(1)).expect("diagnosis");
+        assert_eq!(diag.kind, "device_removed");
+        assert!(diag.title.contains("0x887A0006"), "title: {}", diag.title);
+        assert!(
+            diag.cause.contains("indirect [compute 6f225b641c5b0708]"),
+            "cause should surface hanging DRED shader: {}",
+            diag.cause
+        );
+        assert!(!diag.cause.contains("+0x2279daa"), "stale crash shadowed play.log");
+        assert!(diag.dred_enabled);
+    }
+
+    #[test]
+    fn diagnose_crash_logs_fallback_reads_only_latest_unix_time_block() {
+        let clean_play = "INFO startup ok\nINFO shutting down\n";
+        let crashes = "unix time 1700000001, process 100\n\
+                       known cause: stale crash at +0x2279daa\n\
+                       what helps: ignore me\n\
+                       unix time 1700000999, process 200\n\
+                       ERROR unhandled exception 0xC0000005\n";
+
+        let diag = diagnose_crash_logs(clean_play, crashes, Some(1)).expect("fallback diagnosis");
+        assert_eq!(diag.kind, "generic_crash");
+        assert!(
+            diag.cause.contains("0xC0000005"),
+            "expected final block error, got: {}",
+            diag.cause
+        );
+        assert!(
+            !diag.cause.contains("+0x2279daa"),
+            "earlier unix time block leaked into diagnosis: {}",
+            diag.cause
+        );
+
+        let crashes_with_dxgi = "unix time 1700000001, process 100\n\
+                                 known cause: stale crash at +0x2279daa\n\
+                                 unix time 1700001000, process 201\n\
+                                 ERROR 0x887A0006; command 4 (op 5 ExecuteIndirect, the first not finished): indirect [compute 6f225b641c5b0708]\n";
+        let d2 = diagnose_crash_logs(clean_play, crashes_with_dxgi, Some(1)).expect("dxgi fallback");
+        assert_eq!(d2.kind, "device_removed");
+        assert!(d2.dred_enabled);
+        assert!(d2.cause.contains("indirect [compute 6f225b641c5b0708]"));
     }
 }
