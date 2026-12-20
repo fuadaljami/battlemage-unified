@@ -1246,26 +1246,27 @@ pub(crate) fn render_submit_start() {
     SUBMIT_SKIPS.fetch_add(1, Relaxed);
 }
 
-/// Tags the frame about to be presented on `copy` (the present copy list, never split by
-/// `LARP_LIST_CUT`): legacy-state depth, motion vectors, and camera/timing constants.
-///
-/// With `UI_MODE_AUTO`, XeSS-FG handles UI automatically without `RES_HUDLESS_COLOR`, so
-/// `_hudless` is intentionally unused and frames without a hudless capture are never dropped.
-///
-/// Returns any `(depth, vectors)` input textures taken so the caller can retire them after
-/// `copy` is submitted.
+/// Resources and claim needed until the SDK's present work completes.
+pub(crate) struct XefgTagged {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) lease: crate::dlssfg::XefgLease,
+}
+
+/// Tag on the present copy list. UI_MODE_AUTO needs no hudless tag.
+/// Once depth is tagged even partial failure may have recorded GPU work.
 pub(crate) fn tag(
     copy: &HostList,
     input: Option<XefgInputs>,
     _hudless: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, [u32; 2])>,
-) -> Option<(ID3D12Resource, ID3D12Resource)> {
+) -> Option<XefgTagged> {
     let presenter = presenter();
     let mut running = held();
     let Some(r) = running.as_mut() else {
-        return input.map(|i| (i.depth, i.vectors));
+        return None;
     };
     let Some(api) = api() else {
-        return input.map(|i| (i.depth, i.vectors));
+        return None;
     };
     let id = r.cycle.id;
     let frame_ms = r.cycle.seal(Instant::now());
@@ -1275,7 +1276,7 @@ pub(crate) fn tag(
     let want = asked();
     if want == 0 {
         set_enabled(api, r, false);
-        return input.map(|i| (i.depth, i.vectors));
+        return None;
     }
     let interpolated = (want - 1).clamp(1, r.most);
     if interpolated != r.interpolated {
@@ -1311,7 +1312,7 @@ pub(crate) fn tag(
         }
         failed(format!("init flag mismatch (context {:#x}, frame {:#x})", r.flags, want_flags));
         set_enabled(api, r, false);
-        return Some((input.depth, input.vectors));
+        return None;
     }
     if input.render.contains(&0)
         || input.vectors_size.contains(&0)
@@ -1319,7 +1320,7 @@ pub(crate) fn tag(
     {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
-        return Some((input.depth, input.vectors));
+        return None;
     }
     let tag_res = |kind: u32, res: &ID3D12Resource, res_size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
@@ -1372,18 +1373,18 @@ pub(crate) fn tag(
     let raw = copy.list().as_raw();
     // SAFETY: live context, open present copy list, and legacy-state resources kept alive on
     // `copy` and retired by the caller after submission.
-    let code = unsafe {
+    let (code, tagged_depth) = unsafe {
         let mut code = (api.tag_resource)(r.fg, raw, id, &tag_res(RES_DEPTH, &input.depth, input.render, rest));
-        if code == SUCCESS {
+        let tagged_depth = code == SUCCESS;
+        if tagged_depth {
             code = (api.tag_resource)(r.fg, raw, id, &tag_res(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
         }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
         }
-        code
+        (code, tagged_depth)
     };
-    copy.keep(&input.depth);
-    copy.keep(&input.vectors);
+    let tagged = XefgTagged { depth: input.depth, vectors: input.vectors, lease: input.lease };
     if code != SUCCESS {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1391,11 +1392,11 @@ pub(crate) fn tag(
         }
         failed(format!("tagging frame resources failed ({code})"));
         set_enabled(api, r, false);
-        return Some((input.depth, input.vectors));
+        return tagged_depth.then_some(tagged);
     }
     clear_failed();
     set_enabled(api, r, true);
-    Some((input.depth, input.vectors))
+    Some(tagged)
 }
 
 /// Reserve the wait once per id. Only marker hooks can run while the presenter sleeps.

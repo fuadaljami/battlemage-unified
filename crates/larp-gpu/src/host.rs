@@ -7541,6 +7541,7 @@ struct Deferred {
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
+    fg_writes: Vec<crate::dlssfg::CopyWrite>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
@@ -7617,6 +7618,7 @@ impl Deferred {
             kept_ids,
             copies_held,
             held,
+            fg_writes,
             refreshed,
             textures,
             writes,
@@ -7644,6 +7646,7 @@ impl Deferred {
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
+        fg_writes.clear();
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
@@ -15250,7 +15253,10 @@ impl Host {
                 }
                 // Each write counts from the signal behind its list's group.
                 let mark = marks.get(group).copied().unwrap_or(fence);
-                let deferred = list.deferred();
+                let mut deferred = list.deferred();
+                for write in deferred.fg_writes.drain(..) {
+                    write.submitted(&self.fences[queue], mark);
+                }
                 for &(_, at, [row, rows, pitch]) in &deferred.backs {
                     if row > 0 && rows > 0 {
                         let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
@@ -15386,6 +15392,12 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        // Synchronous lists have already completed on the graphics queue.
+        for list in runs.iter() {
+            for write in list.deferred().fg_writes.drain(..) {
+                write.submitted(&self.fences[crate::queues::GRAPHICS], submitted[crate::queues::GRAPHICS]);
+            }
         }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
@@ -17740,6 +17752,10 @@ impl HostList {
         self.deferred().kept_ids.insert(id)
     }
 
+    pub(crate) fn fg_write(&self, write: crate::dlssfg::CopyWrite) {
+        self.deferred().fg_writes.push(write);
+    }
+
     /// Keeps `thing` until the list is reset (after it has run, or without
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
@@ -19070,6 +19086,17 @@ fn choose_swap_chain_owner(
     SwapChainOwner::Standard
 }
 
+// Outlives presenter recreation and DRS. The present copy's own signal
+// precedes the SDK's internal lists, so it cannot retire their inputs.
+struct PresentUse {
+    fence: ID3D12Fence,
+    value: u64,
+    _held: Vec<Box<dyn std::any::Any + Send>>,
+    scratch: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
+}
+
+static PRESENT_USES: Mutex<Vec<PresentUse>> = Mutex::new(Vec::new());
+
 struct Presenter {
     /// Opt-in AMD FidelityFX proxy swap chain (`LARP_FSR_PROXY=1`).
     /// Must be declared BEFORE `swap_chain` so `Proxy::drop` drains and
@@ -19095,11 +19122,11 @@ struct Presenter {
 
 impl Presenter {
     fn xefg_hudless_for(&mut self, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-        if let Some((tex, s, f)) = self.xefg_hudless.as_ref()
-            && *s == size
-            && *f == format
+        if let Some((tex, s, f)) = self.xefg_hudless.take()
+            && s == size
+            && f == format
         {
-            return Some(tex.clone());
+            return Some(tex);
         }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -19112,11 +19139,7 @@ impl Presenter {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
         };
-        let tex = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST)?;
-        if let Some((old, _, _)) = self.xefg_hudless.replace((tex.clone(), size, format)) {
-            retire(old);
-        }
-        Some(tex)
+        crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST)
     }
 }
 
@@ -21947,6 +21970,18 @@ impl Host {
             retire((inp.depth, inp.vectors));
         }
         let p = presenter.as_mut()?;
+        {
+            let mut uses = PRESENT_USES.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the queue owns a reference to each fence being queried.
+            let done = uses.extract_if(.., |u| unsafe { u.fence.GetCompletedValue() >= u.value })
+                .collect::<Vec<_>>();
+            drop(uses);
+            for u in done {
+                if let Some(scratch) = u.scratch {
+                    p.xefg_hudless = Some(scratch);
+                }
+            }
+        }
         let streamline = !xess_fg && crate::slfg::live();
         if !streamline
             && !xess_fg
@@ -22051,6 +22086,8 @@ impl Host {
             // Tag only a legacy-state layer texture (`hudless::presented` when UI is baked
             // into `shown`, or our cached legacy-state scratch copy when UI is in `over`).
             let mut xefg_retire: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+            let mut tagged = None;
+            let mut used_scratch = None;
             if xess_fg {
                 if over.is_empty() {
                     if let Some((hudless_tex, lease)) = xefg_hudless_captured {
@@ -22066,7 +22103,7 @@ impl Host {
                             xefg_inputs.take(),
                             Some((&hudless_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hsize)),
                         ) {
-                            xefg_retire.push(Box::new(used_inputs));
+                            tagged = Some(used_inputs);
                         }
                         list.ResourceBarrier(&[transition(
                             &hudless_tex,
@@ -22077,7 +22114,7 @@ impl Host {
                         copy.hold(Box::new(lease.clone()));
                         xefg_retire.push(Box::new((hudless_tex, lease)));
                     } else if let Some(used_inputs) = crate::xefg::tag(copy, xefg_inputs.take(), None) {
-                        xefg_retire.push(Box::new(used_inputs));
+                        tagged = Some(used_inputs);
                     }
                 } else {
                     if let Some(captured) = xefg_hudless_captured {
@@ -22109,7 +22146,7 @@ impl Host {
                             xefg_inputs.take(),
                             Some((&scratch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, [width, height])),
                         ) {
-                            xefg_retire.push(Box::new(used_inputs));
+                            tagged = Some(used_inputs);
                         }
                         list.ResourceBarrier(&[transition(
                             &scratch,
@@ -22117,10 +22154,13 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )]);
                         copy.keep(&scratch);
-                        xefg_retire.push(Box::new(scratch));
+                        used_scratch = Some((scratch, [width, height], format));
                     } else if let Some(used_inputs) = crate::xefg::tag(copy, xefg_inputs.take(), None) {
-                        xefg_retire.push(Box::new(used_inputs));
+                        tagged = Some(used_inputs);
                     }
+                }
+                if let Some(t) = &tagged {
+                    copy.hold(Box::new((t.depth.clone(), t.vectors.clone())));
                 }
             }
             // The picture: the first plane, then the others over it. With
@@ -22177,12 +22217,10 @@ impl Host {
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
-                Some(i) => {
+                Some(_) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-                    let flown = self.execute_own(copy, textures);
-                    p.ahead[i].1 = flown;
-                    flown
+                    self.execute_own(copy, textures)
                 }
                 None => {
                     self.execute(&[copy]);
@@ -22192,9 +22230,6 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
-            if !xefg_retire.is_empty() {
-                retire(xefg_retire);
-            }
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
@@ -22238,6 +22273,35 @@ impl Host {
                 } else if streamline {
                     let _after = larp_tracy::zone!("SL after_present");
                     crate::slfg::after_present();
+                }
+                // All HRESULTs (including failures) reach this point. No
+                // fallible returns between tagging and this queue signal.
+                if tagged.is_some() || used_scratch.is_some() || !xefg_retire.is_empty() || streamline {
+                    let graphics = crate::queues::GRAPHICS;
+                    let fence = &self.fences[graphics];
+                    let value = {
+                        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                        self.signal(&mut submitted, graphics)
+                            .unwrap_or_else(|e| fail(format_args!("post-Present signal failed ({e})")))
+                    };
+                    if let Some(t) = tagged {
+                        t.lease.retire(fence, value);
+                        xefg_retire.push(Box::new((t.depth, t.vectors)));
+                    }
+                    if streamline && let Some(keep) = crate::dlssfg::finish_streamline(copy, fence, value) {
+                        xefg_retire.push(keep);
+                    }
+                    if used_scratch.is_some() || !xefg_retire.is_empty() {
+                        PRESENT_USES.lock().unwrap_or_else(|e| e.into_inner()).push(PresentUse {
+                            fence: fence.clone(),
+                            value,
+                            _held: xefg_retire,
+                            scratch: used_scratch,
+                        });
+                    }
+                }
+                if let Some(i) = slot {
+                    p.ahead[i].1 = flown;
                 }
                 if flown != 0 {
                     present_ahead(flown, air, raw_call, returned, pacing_start.elapsed());

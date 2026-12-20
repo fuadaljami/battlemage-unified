@@ -904,7 +904,7 @@ struct InputCopies {
 
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
-    copies: Arc<InputCopies>,
+    lease: CopyLease,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -919,7 +919,192 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+const MAX_INPUT_COPY_PAIRS: usize = 4;
+
+fn cap_for(buffers: u32) -> usize {
+    if buffers >= 4 { MAX_INPUT_COPY_PAIRS } else { 3 }
+}
+
+fn input_copy_cap() -> usize {
+    cap_for(crate::host::swap_buffers())
+}
+
+struct CopyPair<T = InputCopies, F = ID3D12Fence> {
+    copies: Arc<T>,
+    claims: usize,
+    write_fence: Option<(F, u64)>,
+    read_fence: Option<(F, u64)>,
+    streamline: Option<u64>,
+}
+
+impl<T, F> CopyPair<T, F> {
+    fn free(&mut self, present: u64, completed: impl Fn(&F) -> u64) -> bool {
+        for point in [&mut self.write_fence, &mut self.read_fence] {
+            if point.as_ref().is_some_and(|(f, value)| completed(f) >= *value) {
+                *point = None;
+            }
+        }
+        if self.streamline.is_some_and(|used| used < present) {
+            self.streamline = None;
+        }
+        self.claims == 0 && self.write_fence.is_none() && self.read_fence.is_none() && self.streamline.is_none()
+    }
+}
+
+struct CopyPool<T = InputCopies, F = ID3D12Fence> {
+    pairs: Vec<CopyPair<T, F>>,
+}
+
+impl<T, F> CopyPool<T, F> {
+    fn reset_if(&mut self, mismatch: impl FnOnce(&T) -> bool) -> Vec<CopyPair<T, F>> {
+        if self.pairs.first().is_some_and(|p| mismatch(&p.copies)) {
+            std::mem::take(&mut self.pairs)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn insert(&mut self, copies: &Arc<T>, cap: usize) -> bool {
+        if self.pairs.len() >= cap {
+            return false;
+        }
+        self.pairs.push(CopyPair {
+            copies: copies.clone(),
+            claims: 1,
+            write_fence: None,
+            read_fence: None,
+            streamline: None,
+        });
+        true
+    }
+
+    fn pair(&mut self, copies: &Arc<T>) -> Option<&mut CopyPair<T, F>> {
+        self.pairs.iter_mut().find(|p| Arc::ptr_eq(&p.copies, copies))
+    }
+}
+
+// Leaf lock below PENDING and SUBMITTED. DRS may detach the whole pool:
+// outstanding lists and present retirements independently own their resources.
+static COPIES: Mutex<CopyPool> = Mutex::new(CopyPool { pairs: Vec::new() });
+static SL_PRESENT: AtomicU64 = AtomicU64::new(0);
+
+struct CopyLease(Arc<InputCopies>);
+
+impl Drop for CopyLease {
+    fn drop(&mut self) {
+        if let Some(pair) = held(&COPIES).pair(&self.0) {
+            pair.claims -= 1;
+        }
+    }
+}
+
+impl CopyLease {
+    fn retire(self, fence: &ID3D12Fence, value: u64, streamline: Option<u64>) {
+        if let Some(pair) = held(&COPIES).pair(&self.0) {
+            pair.read_fence = Some((fence.clone(), value));
+            pair.streamline = streamline;
+        }
+        // Drop releases the claim after publishing the read.
+    }
+
+    fn writer(&self) -> CopyWrite {
+        if let Some(pair) = held(&COPIES).pair(&self.0) {
+            pair.claims += 1;
+        }
+        CopyWrite(self.0.clone())
+    }
+}
+
+/// A recorded write can outlive its pending input (replacement or a queue
+/// wait). Release this reservation at actual host submission or list reset.
+pub(crate) struct CopyWrite(Arc<InputCopies>);
+
+impl CopyWrite {
+    pub(crate) fn submitted(self, fence: &ID3D12Fence, value: u64) {
+        if let Some(pair) = held(&COPIES).pair(&self.0) {
+            pair.write_fence = Some((fence.clone(), value));
+        }
+    }
+}
+
+impl Drop for CopyWrite {
+    fn drop(&mut self) {
+        if let Some(pair) = held(&COPIES).pair(&self.0) {
+            pair.claims -= 1;
+        }
+    }
+}
+
+pub(crate) struct XefgLease(CopyLease);
+
+impl XefgLease {
+    pub(crate) fn retire(self, fence: &ID3D12Fence, value: u64) {
+        self.0.retire(fence, value, None);
+    }
+}
+
+// Streamline takes the inputs inside before_present on the presenting thread.
+// Its four-frame keep list owns only COM references, never pool claims.
+thread_local! {
+    static SL_INPUT: std::cell::RefCell<Option<CopyLease>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn finish_streamline(copy: &HostList, fence: &ID3D12Fence, value: u64) -> Option<Box<dyn std::any::Any + Send>> {
+    let seq = SL_PRESENT.fetch_add(1, Release) + 1;
+    let lease = SL_INPUT.take()?;
+    copy.hold(Box::new(lease.0.clone()));
+    let keep = lease.0.clone();
+    lease.retire(fence, value, Some(seq));
+    Some(Box::new(keep))
+}
+
+#[cfg(test)]
+#[test]
+fn copy_pool_grows_to_4_for_xefg_and_3_for_2buf() {
+    for (buffers, count) in [(4, 4), (2, 3)] {
+        let mut pool = CopyPool::<_, u64> { pairs: Vec::new() };
+        for i in 0..=count {
+            assert_eq!(pool.insert(&Arc::new(i), cap_for(buffers)), i < count);
+        }
+        assert_eq!(pool.pairs.len(), count);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_pool_resets_safely_on_format_change_with_live_leases() {
+    let mut pool = CopyPool::<_, u64> { pairs: Vec::new() };
+    let old = Arc::new(1);
+    assert!(pool.insert(&old, 3));
+    drop(pool.reset_if(|format| *format != 2));
+    let new = Arc::new(2);
+    assert!(pool.insert(&new, 3));
+    assert!(pool.pair(&old).is_none());
+    assert_eq!(Arc::strong_count(&old), 1);
+    assert_eq!(pool.pair(&new).unwrap().claims, 1);
+}
+
+#[cfg(test)]
+#[test]
+fn copy_pool_never_frees_until_both_write_and_read_fences_and_streamline_complete() {
+    let mut pair = CopyPair {
+        copies: Arc::new(()),
+        claims: 1,
+        write_fence: Some((0, 4)),
+        read_fence: Some((1, 6)),
+        streamline: Some(9),
+    };
+    assert!(!pair.free(9, |_| 0));
+    pair.claims = 0;
+    assert!(!pair.free(9, |_| 0));
+    assert!(!pair.free(9, |_| 4));
+    assert!(pair.write_fence.is_none() && pair.read_fence.is_some());
+    assert!(!pair.free(9, |_| 6));
+    assert!(pair.free(10, |_| 6));
+    pair.write_fence = Some((0, 7));
+    assert!(!pair.free(10, |_| 6));
+    assert!(pair.free(10, |_| 7));
+}
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -981,14 +1166,26 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<CopyLease> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let key = [depth_key, vectors_key];
+    let cap = input_copy_cap();
+    let evicted = held(&COPIES).reset_if(|c| c.made_for != key);
+    drop(evicted);
+    {
+        let mut pool = held(&COPIES);
+        let present = SL_PRESENT.load(Acquire);
+        for pair in &mut pool.pairs {
+            // SAFETY: query only, both fences are owned references.
+            if pair.copies.made_for == key && pair.free(present, |f| unsafe { f.GetCompletedValue() }) {
+                pair.claims = 1;
+                return Some(CopyLease(pair.copies.clone()));
+            }
+        }
+        if pool.pairs.len() >= cap {
+            return None;
+        }
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -1008,8 +1205,13 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
-    Some(made)
+    // Another recorder may have filled the pool or changed format during allocation.
+    let mut pool = held(&COPIES);
+    if pool.pairs.first().is_some_and(|p| p.copies.made_for != key) || !pool.insert(&made, cap) {
+        return None;
+    }
+    drop(pool);
+    Some(CopyLease(made))
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -1031,7 +1233,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     };
     let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(lease) = input_copies(depth, vectors) else { return };
+    let copies = &lease.0;
     const COPY_SOURCE: u32 = 0x800;
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     // Title textures (`rest().is_none()`) are bracketed into `LAYOUT_COPY_SOURCE`
@@ -1117,9 +1320,10 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         crate::barriers::record_textures(l7, &back_from_copy);
     }
     list.hold(Box::new(copies.clone()));
+    list.fg_write(lease.writer());
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
-        copies,
+        lease,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -1181,6 +1385,7 @@ pub(crate) fn submitted(lists: &[This]) {
 
 /// Inputs forwarded to Intel XeSS Frame Generation (`crate::xefg`) on present.
 pub(crate) struct XefgInputs {
+    pub(crate) lease: XefgLease,
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,
     pub(crate) render: [u32; 2],
@@ -1203,8 +1408,9 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         .and_then(|c| View::of(c, &i))
         .map(|v| (single(&v.from_world), single(&v.to_clip)));
     Some(XefgInputs {
-        depth: i.copies.depth.clone(),
-        vectors: i.copies.vectors.clone(),
+        depth: i.lease.0.depth.clone(),
+        vectors: i.lease.0.vectors.clone(),
+        lease: XefgLease(i.lease),
         render: i.render,
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
@@ -2315,8 +2521,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
-    map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
-    map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
+    map.set_resource(c"DLSSG.MVecs", inputs.lease.0.vectors.as_raw());
+    map.set_resource(c"DLSSG.Depth", inputs.lease.0.depth.as_raw());
     map.set_resource(
         c"DLSSG.HUDLess",
         e.hudless.map_or(std::ptr::null_mut(), |t| t.as_raw() as *mut c_void),
@@ -2599,7 +2805,8 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    let evicted = std::mem::take(&mut held(&COPIES).pairs);
+    drop(evicted);
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -2899,8 +3106,8 @@ pub(crate) fn present(
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
-                    depth: &inputs.copies.depth,
-                    vectors: &inputs.copies.vectors,
+                    depth: &inputs.lease.0.depth,
+                    vectors: &inputs.lease.0.vectors,
                     picture: &pictures.kept,
                     output: None,
                     size,
@@ -2978,8 +3185,8 @@ pub(crate) fn present(
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
+                            depth: &inputs.lease.0.depth,
+                            vectors: &inputs.lease.0.vectors,
                             picture: bare.unwrap_or(&pictures.kept),
                             output: Some(&pictures.generated[0]),
                             size,
@@ -3017,8 +3224,8 @@ pub(crate) fn present(
                             (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
                         });
                         let frame = crate::mvfg::Frame {
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
+                            depth: &inputs.lease.0.depth,
+                            vectors: &inputs.lease.0.vectors,
                             picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
@@ -3078,13 +3285,16 @@ pub(crate) fn present(
     let planes: Vec<_> = over.iter().map(|(plane, _)| plane.texture.clone()).collect();
     p.retire(Box::new((
         pictures.clone(),
-        inputs.copies.clone(),
+        inputs.lease.0.clone(),
         feature.clone(),
         hudless,
         shown.texture.clone(),
         planes,
         mvfg_history,
     )));
+    if ran {
+        inputs.lease.retire(&p.fence, p.sent, None);
+    }
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -3853,7 +4063,7 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     if !enabled {
         return None;
     }
-    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
+    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.lease.0.made_for) {
         if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
             return None;
         }
@@ -3868,9 +4078,9 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
     let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    Some(ForStreamline {
-        depth: inputs.copies.depth.clone(),
-        vectors: inputs.copies.vectors.clone(),
+    let frame = ForStreamline {
+        depth: inputs.lease.0.depth.clone(),
+        vectors: inputs.lease.0.vectors.clone(),
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         projection,
@@ -3880,8 +4090,10 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         reset: inputs.reset || anew,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
-        keep: Box::new(inputs.copies.clone()),
-    })
+        keep: Box::new(inputs.lease.0.clone()),
+    };
+    SL_INPUT.set(Some(inputs.lease));
+    Some(frame)
 }
 
 impl ForStreamline {
