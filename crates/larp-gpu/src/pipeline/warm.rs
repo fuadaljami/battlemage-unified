@@ -18,6 +18,180 @@ use super::make::Pending;
 
 /// Interval between progress callback notifications while workers run.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+/// Elapsed time without forward progress before the warm watchdog logs a stall warning.
+const STALL_WARN_AFTER: Duration = Duration::from_secs(30);
+/// Maximum number of slowest active workers included in a stall snapshot.
+const STALL_SNAPSHOT_LIMIT: usize = 8;
+
+/// Returns `(total_phys_mb, avail_phys_mb, commit_headroom_mb)` via `GlobalMemoryStatusEx`.
+fn memory_status_mb() -> (u64, u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: zeroed `MEMORYSTATUSEX` with `dwLength` initialized to its exact size.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `mem` lives through the call.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+        (mem.ullTotalPhys >> 20, mem.ullAvailPhys >> 20, mem.ullAvailPageFile >> 20)
+    } else {
+        (0, 0, 0)
+    }
+}
+
+/// Computes the RAM-safe default worker count matching the launcher's curve.
+fn recommended_warm_jobs(total_ram_mb: u64, logical_cores: usize) -> usize {
+    let ram_cap = if total_ram_mb <= 12_288 {
+        2
+    } else if total_ram_mb <= 18_432 {
+        4
+    } else if total_ram_mb <= 26_624 {
+        6
+    } else if total_ram_mb <= 36_864 {
+        8
+    } else {
+        12
+    };
+    let core_cap = if logical_cores >= 4 {
+        logical_cores - 1
+    } else {
+        logical_cores.max(1)
+    };
+    ram_cap.clamp(1, core_cap)
+}
+
+/// RAII guard tracking one worker's active item for stall diagnostics.
+struct InFlightGuard<'a> {
+    slot: &'a Mutex<Option<(String, Instant)>>,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn enter(slot: &'a Mutex<Option<(String, Instant)>>, key: String) -> Self {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, Instant::now()));
+        Self { slot }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogEvent {
+    None,
+    Stalled { stalled_secs: u64 },
+    Resumed { stalled_secs: u64 },
+}
+
+/// Pure stall-detection state machine ticked from the existing 200 ms progress loop.
+struct StallWatchdog {
+    last_done: usize,
+    last_progress: Instant,
+    last_warn_bucket: u64,
+}
+
+impl StallWatchdog {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_done: 0,
+            last_progress: now,
+            last_warn_bucket: 0,
+        }
+    }
+
+    fn observe(&mut self, done: usize, total: usize, now: Instant) -> WatchdogEvent {
+        if done != self.last_done {
+            let event = if self.last_warn_bucket > 0 {
+                WatchdogEvent::Resumed {
+                    stalled_secs: now.saturating_duration_since(self.last_progress).as_secs(),
+                }
+            } else {
+                WatchdogEvent::None
+            };
+            self.last_done = done;
+            self.last_progress = now;
+            self.last_warn_bucket = 0;
+            return event;
+        }
+        if done >= total {
+            return WatchdogEvent::None;
+        }
+        let stalled_secs = now.saturating_duration_since(self.last_progress).as_secs();
+        let bucket = stalled_secs / STALL_WARN_AFTER.as_secs();
+        if bucket > 0 && bucket > self.last_warn_bucket {
+            self.last_warn_bucket = bucket;
+            return WatchdogEvent::Stalled { stalled_secs };
+        }
+        WatchdogEvent::None
+    }
+}
+
+fn snapshot_in_flight(
+    in_flight: &[Mutex<Option<(String, Instant)>>],
+    now: Instant,
+) -> Vec<(usize, String, u64)> {
+    let mut active = Vec::new();
+    for (worker, slot) in in_flight.iter().enumerate() {
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, started)) = guard.as_ref() {
+            active.push((worker, key.clone(), now.saturating_duration_since(*started).as_secs()));
+        }
+    }
+    active.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    active.truncate(STALL_SNAPSHOT_LIMIT);
+    active
+}
+
+fn report_watchdog(
+    stage: &'static str,
+    watchdog: &mut StallWatchdog,
+    done: usize,
+    total: usize,
+    in_flight: &[Mutex<Option<(String, Instant)>>],
+) {
+    let now = Instant::now();
+    match watchdog.observe(done, total, now) {
+        WatchdogEvent::None => {}
+        WatchdogEvent::Stalled { stalled_secs } => {
+            let snapshot = snapshot_in_flight(in_flight, now);
+            let queued_writes = super::blobs::queued_writes();
+            let queued_mb = super::blobs::queued_bytes() >> 20;
+            let (_, avail_phys_mb, commit_headroom_mb) = memory_status_mb();
+            tracing::warn!(
+                stage,
+                stalled_secs,
+                done,
+                total,
+                queued_writes,
+                queued_mb,
+                avail_phys_mb,
+                commit_headroom_mb,
+                active = ?snapshot,
+                "warm: no progress for >=30s"
+            );
+        }
+        WatchdogEvent::Resumed { stalled_secs } => {
+            tracing::info!(stage, stalled_secs, done, total, "warm: progress resumed");
+        }
+    }
+}
+
+/// Temporarily raises the blob writer thread to normal priority during Stage 2
+/// and restores below-normal priority on drop.
+struct WriterPriorityGuard;
+
+impl WriterPriorityGuard {
+    fn normal() -> Self {
+        super::blobs::set_writer_normal_priority(true);
+        Self
+    }
+}
+
+impl Drop for WriterPriorityGuard {
+    fn drop(&mut self) {
+        super::blobs::set_writer_normal_priority(false);
+    }
+}
 
 /// Options controlling offline warming.
 #[derive(Clone, Copy, Debug, Default)]
@@ -118,7 +292,11 @@ pub fn warm_offline(
 
     let jobs = options
         .jobs
-        .unwrap_or_else(|| super::make::worker_count().1)
+        .unwrap_or_else(|| {
+            let (total_ram_mb, _, _) = memory_status_mb();
+            let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+            recommended_warm_jobs(total_ram_mb, cores)
+        })
         .max(1);
     tracing::info!(
         jobs,
@@ -143,6 +321,7 @@ pub fn warm_offline(
         }
         // Group pipelines by their primary shader hash so state variants sharing
         // a heavy shader compile back-to-back with warm driver ISA caches.
+        let _writer_priority = WriterPriorityGuard::normal();
         pipelines.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
         let stats = warm_pipelines(&pipelines, jobs, cancel, &on_progress);
         // Drain every queued blob write to disk BEFORE flushing the warm
@@ -275,6 +454,8 @@ fn warm_shaders(
     }
 
     let worker_count = jobs.min(total);
+    let in_flight: Vec<Mutex<Option<(String, Instant)>>> =
+        (0..worker_count).map(|_| Mutex::new(None)).collect();
     let remaining = Mutex::new(worker_count);
     let finished = Condvar::new();
 
@@ -283,6 +464,7 @@ fn warm_shaders(
             let next = &next;
             let done = &done;
             let failed = &failed;
+            let in_flight = &in_flight;
             let remaining = &remaining;
             let finished = &finished;
             let mut builder = std::thread::Builder::new().name(format!("larp-warm-sh-{i}"));
@@ -296,6 +478,11 @@ fn warm_shaders(
                     }
                     let idx = next.fetch_add(1, Ordering::Relaxed);
                     let Some(item) = shaders.get(idx) else { break };
+                    let key = match item {
+                        WarmShader::Resolved(shader) => format!("{}:{}", shader.stage, shader.hash),
+                        WarmShader::Unreferenced(_) => format!("unreferenced:{idx}"),
+                    };
+                    let _guard = InFlightGuard::enter(&in_flight[i], key);
                     let ok = match item {
                         WarmShader::Resolved(shader) => shader.translated().is_some(),
                         WarmShader::Unreferenced(bytes) => crate::shader_cache::host_shader(bytes).is_ok(),
@@ -321,6 +508,7 @@ fn warm_shaders(
         }
 
         let mut last_done = 0usize;
+        let mut watchdog = StallWatchdog::new(Instant::now());
         let mut left = remaining.lock().unwrap_or_else(|e| e.into_inner());
         while *left > 0 {
             let (guard, _) = finished
@@ -328,6 +516,7 @@ fn warm_shaders(
                 .unwrap_or_else(|e| e.into_inner());
             left = guard;
             let snap = snapshot();
+            report_watchdog("shaders", &mut watchdog, snap.done, snap.total, &in_flight);
             if snap.done != last_done {
                 last_done = snap.done;
                 on_progress(snap);
@@ -433,6 +622,8 @@ fn warm_pipelines(
     }
 
     let worker_count = jobs.min(total);
+    let in_flight: Vec<Mutex<Option<(String, Instant)>>> =
+        (0..worker_count).map(|_| Mutex::new(None)).collect();
     let remaining = Mutex::new(worker_count);
     let finished = Condvar::new();
 
@@ -442,6 +633,7 @@ fn warm_pipelines(
             let cached = &cached;
             let compiled = &compiled;
             let failed = &failed;
+            let in_flight = &in_flight;
             let remaining = &remaining;
             let finished = &finished;
             let mut builder = std::thread::Builder::new().name(format!("larp-warm-pso-{i}"));
@@ -455,6 +647,7 @@ fn warm_pipelines(
                     }
                     let idx = next.fetch_add(1, Ordering::Relaxed);
                     let Some(p) = pipelines.get(idx) else { break };
+                    let _guard = InFlightGuard::enter(&in_flight[i], p.key().to_owned());
                     match warm_one_pipeline(p) {
                         PipelineOutcome::Cached => {
                             cached.fetch_add(1, Ordering::Relaxed);
@@ -483,6 +676,7 @@ fn warm_pipelines(
         }
 
         let mut last_done = 0usize;
+        let mut watchdog = StallWatchdog::new(Instant::now());
         let mut left = remaining.lock().unwrap_or_else(|e| e.into_inner());
         while *left > 0 {
             let (guard, _) = finished
@@ -490,6 +684,7 @@ fn warm_pipelines(
                 .unwrap_or_else(|e| e.into_inner());
             left = guard;
             let snap = snapshot();
+            report_watchdog("pipelines", &mut watchdog, snap.done, snap.total, &in_flight);
             if snap.done != last_done {
                 last_done = snap.done;
                 on_progress(snap);
@@ -561,5 +756,53 @@ mod tests {
         assert_eq!(summary.shaders_done, 0);
         assert_eq!(summary.pipelines_done, 0);
         assert_eq!(updates.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn warm_watchdog_fires_at_30s_repeats_at_60s_and_resets_on_progress() {
+        let t0 = Instant::now();
+        let mut wd = StallWatchdog::new(t0);
+
+        // No warning before 30 s.
+        assert_eq!(wd.observe(0, 10, t0 + Duration::from_secs(29)), WatchdogEvent::None);
+        // Fires at 30 s, silent until 60 s.
+        assert_eq!(
+            wd.observe(0, 10, t0 + Duration::from_secs(30)),
+            WatchdogEvent::Stalled { stalled_secs: 30 }
+        );
+        assert_eq!(wd.observe(0, 10, t0 + Duration::from_secs(45)), WatchdogEvent::None);
+        // Repeats at 60 s.
+        assert_eq!(
+            wd.observe(0, 10, t0 + Duration::from_secs(60)),
+            WatchdogEvent::Stalled { stalled_secs: 60 }
+        );
+        // Progress emits Resumed and resets the timer & warning bucket.
+        assert_eq!(
+            wd.observe(1, 10, t0 + Duration::from_secs(65)),
+            WatchdogEvent::Resumed { stalled_secs: 65 }
+        );
+        assert_eq!(wd.observe(1, 10, t0 + Duration::from_secs(94)), WatchdogEvent::None);
+        assert_eq!(
+            wd.observe(1, 10, t0 + Duration::from_secs(95)),
+            WatchdogEvent::Stalled { stalled_secs: 30 }
+        );
+        // Completed stage never warns even after long elapsed time.
+        assert_eq!(
+            wd.observe(10, 10, t0 + Duration::from_secs(100)),
+            WatchdogEvent::Resumed { stalled_secs: 35 }
+        );
+        assert_eq!(wd.observe(10, 10, t0 + Duration::from_secs(200)), WatchdogEvent::None);
+
+        // CLI default worker count matches launcher RAM curve and core reserve.
+        assert_eq!(recommended_warm_jobs(0, 16), 2);
+        assert_eq!(recommended_warm_jobs(12_288, 16), 2);
+        assert_eq!(recommended_warm_jobs(16_384, 16), 4);
+        assert_eq!(recommended_warm_jobs(24_576, 16), 6);
+        assert_eq!(recommended_warm_jobs(32_768, 16), 8);
+        assert_eq!(recommended_warm_jobs(65_536, 16), 12);
+        assert_eq!(recommended_warm_jobs(65_536, 8), 7);
+        assert_eq!(recommended_warm_jobs(65_536, 4), 3);
+        assert_eq!(recommended_warm_jobs(65_536, 2), 2);
+        assert_eq!(recommended_warm_jobs(65_536, 0), 1);
     }
 }
