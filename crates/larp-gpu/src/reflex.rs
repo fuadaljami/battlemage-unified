@@ -165,13 +165,41 @@ pub fn status() -> String {
     }
 }
 
-/// The calls while the mode is on. A change of what is asked for is given
-/// to the driver first.
-/// The mode asked for; at least on while Streamline generates frames,
-/// which needs Reflex.
 fn wanted_now() -> u8 {
-    let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    wanted_for(
+        WANTED.load(Relaxed),
+        crate::slfg::live() && crate::dlssfg::asked_count() != 0,
+        crate::xefg::presents(),
+        sleep_enabled,
+    )
+}
+
+fn wanted_for(wanted: u8, streamline: bool, xefg: bool, sleep: impl FnOnce() -> bool) -> u8 {
+    if streamline {
+        return if wanted == Mode::Off as u8 { Mode::On as u8 } else { wanted };
+    }
+    if xefg {
+        return Mode::Off as u8;
+    }
+    if wanted != Mode::Off as u8 && !sleep() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("Reflex paused while pre-tick sleep is disabled to avoid Present stalls");
+        }
+        return Mode::Off as u8;
+    }
+    wanted
+}
+
+#[cfg(test)]
+#[test]
+fn reflex_pauses_while_xefg_presents_and_stays_on_for_slfg() {
+    let (off, on, boost) = (Mode::Off as u8, Mode::On as u8, Mode::Boost as u8);
+    assert_eq!(wanted_for(boost, false, true, || true), off);
+    assert_eq!(wanted_for(off, true, true, || false), on);
+    assert_eq!(wanted_for(boost, true, false, || false), boost);
+    assert_eq!(wanted_for(on, false, false, || false), off);
+    assert_eq!(wanted_for(on, false, false, || true), on);
 }
 
 fn api() -> Option<&'static Api> {
@@ -364,22 +392,11 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
-/// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
-/// Streamline PCL frame markers active (required by DLSS Frame Generation) while
-/// allowing one queued frame ahead so copy-queue work can overlap with graphics
-/// work instead of waiting behind the pre-tick sleep.
+/// Whether tick_begin invokes pre-tick sleep. Streamline generation still
+/// requires Reflex markers when sleep is disabled.
 fn sleep_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
-        if !on {
-            tracing::info!(
-                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
-            );
-        }
-        on
-    })
+    *ON.get_or_init(|| parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref()))
 }
 
 /// The title's update thread is about to run a game tick: the driver's

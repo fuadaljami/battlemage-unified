@@ -326,11 +326,13 @@ pub(crate) fn on() -> bool {
 
 /// Publish ownership and the UI mode together, including across recreation.
 const NOT_MADE: u32 = u32::MAX;
+static PRESENTS: AtomicBool = AtomicBool::new(false);
 static ACTIVE_UI_MODE: UiMode = UiMode(AtomicU32::new(NOT_MADE));
 
 struct UiMode(AtomicU32);
 
 impl UiMode {
+    #[cfg(test)]
     fn presents(&self) -> bool {
         self.0.load(Acquire) != NOT_MADE
     }
@@ -346,7 +348,7 @@ impl UiMode {
 
 /// Intel's swap chain presents in this run. Lock-free.
 pub fn presents() -> bool {
-    ACTIVE_UI_MODE.presents()
+    PRESENTS.load(Acquire)
 }
 
 pub(crate) fn ui_auto() -> bool {
@@ -682,6 +684,40 @@ fn held() -> MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn initial_interpolations(request: u32, most: u32, mut set: impl FnMut(u32) -> i32) -> (u32, u32) {
+    let mut active = request.clamp(1, most);
+    let mut limit = most;
+    loop {
+        let code = set(active);
+        if code == SUCCESS {
+            return (active, limit);
+        }
+        tracing::warn!(code, multiplier = active + 1, "XeSS frame generation: initial multiplier refused");
+        if active == 1 {
+            // No lower setting exists. Keep the SDK baseline and suppress retries.
+            return (1, 1);
+        }
+        active -= 1;
+        limit = active;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_init_failure_clamps_most_and_prevents_retry_thrash() {
+    let mut attempts = Vec::new();
+    let (active, most) = initial_interpolations(3, 3, |n| {
+        attempts.push(n);
+        if n == 1 { SUCCESS } else { -1 }
+    });
+    assert_eq!(attempts, [3, 2, 1]);
+    assert_eq!((active, most), (1, 1));
+    assert_eq!(3u32.clamp(1, most), active);
+    assert_eq!(initial_interpolations(3, 3, |n| if n == 3 { -1 } else { SUCCESS }), (2, 2));
+    assert_eq!(initial_interpolations(1, 3, |_| SUCCESS), (1, 3));
+    assert_eq!(initial_interpolations(3, 1, |_| -1), (1, 1));
+}
+
 /// Creates Intel's XeSS-FG proxy swap chain for `hwnd` on native Windows Intel when
 /// `frame_generator` is `auto` or `xess` and both DLLs exist.
 /// Returns `None` on non-Intel GPUs, Wine/Proton, missing DLLs, or initialization failure so
@@ -732,10 +768,11 @@ pub(crate) fn swap_chain(
         return None;
     }
     let flags = PREFERRED_INIT_FLAGS.load(Relaxed);
+    let max_interp_param = if crate::cardmem::small_card() { 1 } else { u32::MAX };
     let params = InitParams {
         application_swap_chain: null_mut(),
         init_flags: flags,
-        max_interpolated_frames: u32::MAX,
+        max_interpolated_frames: max_interp_param,
         creation_node_mask: 0,
         visible_node_mask: 0,
         temp_buffer_heap: null_mut(),
@@ -775,15 +812,16 @@ pub(crate) fn swap_chain(
     // SAFETY: live context and stack output struct.
     unsafe { (api.properties)(fg, &mut props) };
     let most = if api.set_interpolated.is_some() {
-        props.max_supported_interpolations.max(1)
+        props.max_supported_interpolations.max(1).min(max_interp_param)
     } else {
         1
     };
-    let interpolated = asked().saturating_sub(1).clamp(1, most);
-    if let Some(set_interpolated) = api.set_interpolated {
-        // SAFETY: live context.
-        let _ = unsafe { set_interpolated(fg, interpolated) };
-    }
+    let (active_interpolated, most) = if let Some(set) = api.set_interpolated {
+        // SAFETY: live context, generation not yet enabled.
+        initial_interpolations(asked().saturating_sub(1), most, |n| unsafe { set(fg, n) })
+    } else {
+        (1, 1)
+    };
     // SAFETY: SDK hands out an owned COM reference to `IDXGISwapChain4`.
     let swap_chain = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast::<IDXGISwapChain3>() {
         Ok(sc) => sc,
@@ -806,23 +844,26 @@ pub(crate) fn swap_chain(
         asked = asked(),
         most = most + 1,
         back_buffer = format_args!("{}x{} format {}", desc.Width, desc.Height, desc.Format.0),
-        multiplier = interpolated + 1,
+        multiplier = active_interpolated + 1,
         ui_mode = "auto",
         "XeSS frame generation: its swap chain presents"
     );
     let next_id = presenter();
-    *held() = Some(Running {
+    let mut running = held();
+    *running = Some(Running {
         fg,
         xell,
         cycle: MarkerCycle::new(*next_id),
         flags,
-        interpolated,
+        interpolated: active_interpolated,
         most,
         enabled: false,
         smoothed_ms: None,
         meter: Meter::new(),
     });
     ACTIVE_UI_MODE.0.store(params.ui_mode, Release);
+    PRESENTS.store(true, Release);
+    drop(running);
     if params.ui_mode == UI_MODE_AUTO {
         crate::hudless::discard_captures();
     }
@@ -847,8 +888,11 @@ pub(crate) fn before_resize() {
 /// before calling this so `xefgSwapChainDestroy` sees zero live swap-chain references.
 pub(crate) fn destroy() {
     let mut next_id = presenter();
-    let taken = held().take();
+    let mut running = held();
+    let taken = running.take();
+    PRESENTS.store(false, Release);
     ACTIVE_UI_MODE.0.store(NOT_MADE, Release);
+    drop(running);
     LAST_SHOWN_PER_FRAME.store(1, Relaxed);
     let Some(mut r) = taken else { return };
     *next_id = r.cycle.next_unused_id();
@@ -980,6 +1024,7 @@ struct MarkerCycle {
     sim_in_flight: Option<SimInFlight>,
     submit: SubmitPhase,
     submit_marked: bool,
+    present_marked: bool,
     active: Duration,
 }
 
@@ -993,6 +1038,7 @@ impl MarkerCycle {
             sim_in_flight: None,
             submit: SubmitPhase::Idle,
             submit_marked: false,
+            present_marked: false,
             active: Duration::ZERO,
         }
     }
@@ -1124,6 +1170,10 @@ impl MarkerCycle {
         true
     }
 
+    fn take_present_end(&mut self) -> bool {
+        std::mem::take(&mut self.present_marked)
+    }
+
     fn advance(&mut self) {
         let next = self.id.wrapping_add(1);
         if next == 0 {
@@ -1134,6 +1184,7 @@ impl MarkerCycle {
         self.current = std::mem::take(&mut self.next);
         self.submit = SubmitPhase::Idle;
         self.submit_marked = false;
+        self.present_marked = false;
         self.active = Duration::ZERO;
     }
 
@@ -1147,6 +1198,40 @@ impl MarkerCycle {
     }
 }
 
+// A missing render submission on frame zero must not suppress Present markers.
+fn present_start(close_submit: bool, mut mark: impl FnMut(u32) -> bool, set_id: impl FnOnce()) -> bool {
+    if close_submit {
+        mark(XELL_RENDERSUBMIT_END);
+    }
+    set_id();
+    mark(XELL_PRESENT_START)
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_frame0_present_start_end_pairing() {
+    let mut cycle = MarkerCycle::new(0);
+    let submitted = cycle.before_present(Instant::now());
+    assert!(!submitted);
+    let mut markers = Vec::new();
+    let id_set = std::cell::Cell::new(false);
+    cycle.present_marked = present_start(submitted && cycle.submit_marked, |marker| {
+        assert!(id_set.get());
+        markers.push(marker);
+        true
+    }, || id_set.set(true));
+    if cycle.take_present_end() {
+        markers.push(XELL_PRESENT_END);
+    }
+    assert_eq!(markers, [XELL_PRESENT_START, XELL_PRESENT_END]);
+    assert!(!cycle.take_present_end());
+    cycle.present_marked = present_start(false, |_| false, || {});
+    assert!(!cycle.take_present_end());
+    cycle.present_marked = true;
+    cycle.advance();
+    assert!(!cycle.take_present_end());
+}
+
 static SIM_START_SKIPS: AtomicU64 = AtomicU64::new(0);
 static SIM_END_SKIPS: AtomicU64 = AtomicU64::new(0);
 static SUBMIT_SKIPS: AtomicU64 = AtomicU64::new(0);
@@ -1158,6 +1243,9 @@ impl Running {
         tracing::trace!(id, marker, generation = self.cycle.generation, "XeLL marker");
         // SAFETY: RUNNING pins XeLL and serializes each transition with its SDK call.
         if unsafe { (api.xell_marker)(self.xell, id, marker) } != SUCCESS {
+            if marker == XELL_PRESENT_START || marker == XELL_PRESENT_END {
+                self.cycle.present_marked = false;
+            }
             if close_submit {
                 self.cycle.submit = SubmitPhase::Closed;
             }
@@ -1279,21 +1367,23 @@ pub(crate) fn tag(
         return None;
     }
     let interpolated = (want - 1).clamp(1, r.most);
-    if interpolated != r.interpolated {
+    let changed = interpolated != r.interpolated;
+    if changed {
         set_enabled(api, r, false);
-        if let Some(set_interpolated) = api.set_interpolated {
-            // SAFETY: live context, generation paused.
-            let code = unsafe { set_interpolated(r.fg, interpolated) };
-            tracing::info!(
-                from = r.interpolated + 1,
-                to = interpolated + 1,
-                code,
-                "XeSS frame generation: multiplier changed"
-            );
-            if code == SUCCESS {
-                r.interpolated = interpolated;
+        let set = api.set_interpolated?;
+        // SAFETY: live context, generation paused.
+        let code = unsafe { set(r.fg, interpolated) };
+        if code != SUCCESS {
+            tracing::warn!(code, from = r.interpolated + 1, to = interpolated + 1,
+                "XeSS frame generation: live multiplier refused");
+            if interpolated > r.interpolated {
+                r.most = r.interpolated;
             }
+            return None;
         }
+        tracing::info!(from = r.interpolated + 1, to = interpolated + 1,
+            "XeSS frame generation: multiplier changed");
+        r.interpolated = interpolated;
     }
     let Some(input) = input else {
         r.meter.untagged += 1;
@@ -1333,7 +1423,7 @@ pub(crate) fn tag(
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
     let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
     let motion_scale = input.vectors_scale.map(|v| if v == 0.0 || !v.is_finite() { 1.0 } else { v });
-    let reset_history = input.reset || !r.enabled;
+    let reset_history = changed || input.reset || !r.enabled;
     let (next_ema, smoothed_frame_ms) = smooth_render_time_ms(r.smoothed_ms, frame_ms, reset_history);
     r.smoothed_ms = next_ema;
     let constants = FrameConstants {
@@ -1451,14 +1541,13 @@ pub(crate) fn before_present() {
     let Some(api) = api() else { return };
     let id = r.cycle.id;
     let submitted = r.cycle.before_present(Instant::now());
-    let marked = submitted
-        && r.cycle.submit_marked
-        && r.mark_id(api, id, XELL_RENDERSUBMIT_END, true);
-    // SAFETY: the live FG context needs its id even when XeLL markers were skipped.
-    unsafe { (api.set_present_id)(r.fg, id) };
-    if marked {
-        r.mark_id(api, id, XELL_PRESENT_START, true);
-    }
+    let fg = r.fg;
+    r.cycle.present_marked = present_start(
+        submitted && r.cycle.submit_marked,
+        |marker| r.mark_id(api, id, marker, true),
+        // SAFETY: the presenter pins the live FG context.
+        || unsafe { (api.set_present_id)(fg, id); },
+    );
 }
 
 /// Right after `Present`: record honest `framesPresented`, advance frame id, and run XeLL sleep
@@ -1469,7 +1558,7 @@ pub(crate) fn after_present() {
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
-    if r.cycle.submit == SubmitPhase::Presenting && r.cycle.submit_marked {
+    if r.cycle.take_present_end() {
         let id = r.cycle.id;
         r.mark_id(api, id, XELL_PRESENT_END, true);
     }
