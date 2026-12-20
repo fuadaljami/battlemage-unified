@@ -399,7 +399,7 @@ export default function DoctorPage() {
               onClick={() =>
                 void diag("PresentMon", async () => {
                   const r = await ipc.startPresentmonCapture();
-                  return uiT("doctor.diagPresentmonCapture", { pid: r.pid, csv: r.outputCsv });
+                  return uiT("doctor.diagPresentmonCapture", { csv: r.outputCsv });
                 })
               }
             >

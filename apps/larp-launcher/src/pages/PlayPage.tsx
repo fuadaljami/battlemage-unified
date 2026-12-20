@@ -508,7 +508,7 @@ export default function PlayPage() {
             {ctx.running ? (
               <button
                 type="button"
-                title={ctx.gameStatus.pid ? `PID ${ctx.gameStatus.pid}` : undefined}
+                title="Stop the running game"
                 className="h-12 px-6 rounded-lg font-semibold text-[14px] inline-flex items-center gap-2.5 cursor-pointer"
                 style={{
                   background: "var(--danger-soft)",

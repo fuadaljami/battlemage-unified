@@ -1578,7 +1578,6 @@ export default function App() {
                   color: "var(--warn)",
                 }}
                 role="alert"
-                title={running && gameStatus.pid != null ? `PID ${gameStatus.pid}` : undefined}
               >
                 <Lock size={14} />
                 <span>
@@ -1696,10 +1695,7 @@ export default function App() {
                 running ? "l-dot-ok" : warming || benching ? "l-dot-accent" : runtimeReady ? "l-dot-ok" : "l-dot-warn"
               }`}
             />
-            <span
-              className="truncate"
-              title={running && gameStatus.pid != null ? `PID ${gameStatus.pid}` : undefined}
-            >
+            <span className="truncate">
               v{appVersion} ·{" "}
               {running
                 ? "Running"
@@ -1750,9 +1746,7 @@ export default function App() {
           <p className="text-sm leading-relaxed">
             {warming && !running
               ? uiT("modal.quitWarmBody")
-              : gameStatus.pid
-                ? uiT("modal.quitGameBodyPid", { pid: gameStatus.pid })
-                : uiT("modal.quitGameBody")}
+              : uiT("modal.quitGameBody")}
           </p>
           <div className="flex gap-2 justify-end mt-5 flex-wrap">
             <button type="button" className="l-btn" onClick={() => setCloseModalOpen(false)}>

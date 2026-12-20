@@ -219,10 +219,37 @@ function sanitizeSettingAbout(key: string, about: string): string {
   return cleaned || "Engine-controlled graphics option.";
 }
 
+const BUDGET_KEYS = new Set(["stream_budget", "card_budget"]);
+const BUDGET_MIN_MIB = 512;
+const BUDGET_MAX_MIB = 65536;
+
+function isBudgetKey(key: string): boolean {
+  return BUDGET_KEYS.has(key);
+}
+
+function parseBudgetMib(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function formatBudgetMibLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "0" || trimmed.toLowerCase() === "auto" || trimmed.toLowerCase() === "default") {
+    return "Auto";
+  }
+  const n = parseBudgetMib(trimmed);
+  return n !== null ? `${n} MB` : trimmed;
+}
+
 function formatMenuChoiceLabel(key: string, value: string): string {
   const raw = value.trim();
   const lower = raw.toLowerCase();
   if (!raw) return "Auto";
+  if (isBudgetKey(key)) {
+    return formatBudgetMibLabel(raw);
+  }
   if (key === "fg_backend") {
     if (lower === "ngx") return "Vendor (NGX)";
     if (lower === "streamline") return "Streamline";
@@ -1027,21 +1054,23 @@ function StepperRow({
   const impact = getSettingImpact(row.key);
   const vramMb = estimateSettingVramMb(row.key, value);
   const isDirty = value !== savedValue;
-  const idx = Math.max(
-    0,
-    row.choices.findIndex((c) => c.value.toLowerCase() === value.toLowerCase()),
-  );
-  const currentChoice = row.choices[idx] ?? {
-    value,
-    label:
-      row.key === "stream_budget" || row.key === "card_budget"
-        ? value.trim() || "Auto"
-        : row.kind === "start"
-          ? formatMenuChoiceLabel(row.key, value)
-          : value || "Default",
-  };
-  const displayLabel =
-    !currentChoice.label.trim() && (row.key === "stream_budget" || row.key === "card_budget")
+  const matchIdx = row.choices.findIndex((c) => c.value.toLowerCase() === value.toLowerCase());
+  const isCustomBudget = isBudgetKey(row.key) && matchIdx === -1 && value.trim() !== "";
+  const idx = Math.max(0, matchIdx);
+  const currentChoice =
+    matchIdx >= 0
+      ? row.choices[matchIdx]
+      : {
+          value,
+          label: isBudgetKey(row.key)
+            ? formatBudgetMibLabel(value)
+            : row.kind === "start"
+              ? formatMenuChoiceLabel(row.key, value)
+              : value || "Default",
+        };
+  const displayLabel = isBudgetKey(row.key)
+    ? formatBudgetMibLabel(currentChoice.value)
+    : !currentChoice.label.trim()
       ? "Auto"
       : row.key === "fg_backend"
         ? formatMenuChoiceLabel(row.key, currentChoice.value)
@@ -1051,6 +1080,24 @@ function StepperRow({
 
   const step = (dir: -1 | 1) => {
     if (disabled || row.choices.length < 2) return;
+    if (isCustomBudget) {
+      const currentMib = parseBudgetMib(value);
+      const numericStops = row.choices
+        .map((c) => ({ value: c.value, mib: parseBudgetMib(c.value) }))
+        .filter((s): s is { value: string; mib: number } => s.mib !== null)
+        .sort((a, b) => a.mib - b.mib);
+      const autoStop = row.choices.find((c) => parseBudgetMib(c.value) === null);
+      if (currentMib !== null && numericStops.length > 0) {
+        if (dir === 1) {
+          const higher = numericStops.find((s) => s.mib > currentMib);
+          onChange(higher ? higher.value : autoStop ? autoStop.value : numericStops[0].value);
+          return;
+        }
+        const lower = [...numericStops].reverse().find((s) => s.mib < currentMib);
+        onChange(lower ? lower.value : autoStop ? autoStop.value : numericStops[numericStops.length - 1].value);
+        return;
+      }
+    }
     const nextIdx = (idx + dir + row.choices.length) % row.choices.length;
     onChange(row.choices[nextIdx].value);
   };
@@ -1174,6 +1221,49 @@ function InspectorPanel({
   const resolvedDefault = formatDefaultLabel(row.defaultValue);
   const choiceList = row.choices.slice(0, 8);
   const hasNonZeroVramDelta = choiceList.some((c) => estimateSettingVramMb(row.key, c.value) !== 0);
+  const isBudget = isBudgetKey(row.key);
+  const [customBudgetText, setCustomBudgetText] = useState(isBudget ? value.trim() : "");
+  const [budgetError, setBudgetError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isBudget) {
+      setCustomBudgetText(value.trim());
+      setBudgetError(null);
+    }
+  }, [isBudget, row.key, value]);
+
+  const handleBudgetInputChange = (raw: string) => {
+    const digits = raw.replace(/\D/g, "");
+    setCustomBudgetText(digits);
+    if (digits === "") {
+      setBudgetError(null);
+      onPickValue("");
+      return;
+    }
+    const parsed = Number(digits);
+    if (!Number.isSafeInteger(parsed) || parsed < BUDGET_MIN_MIB || parsed > BUDGET_MAX_MIB) {
+      setBudgetError(`Enter ${BUDGET_MIN_MIB}–${BUDGET_MAX_MIB} MiB (or leave blank for Auto)`);
+      return;
+    }
+    setBudgetError(null);
+    onPickValue(String(parsed));
+  };
+
+  const commitBudgetInput = () => {
+    if (customBudgetText === "") {
+      setBudgetError(null);
+      onPickValue("");
+      return;
+    }
+    const parsed = Number(customBudgetText);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(BUDGET_MAX_MIB, Math.max(BUDGET_MIN_MIB, Math.round(parsed)))
+      : BUDGET_MIN_MIB;
+    const next = String(clamped);
+    setCustomBudgetText(next);
+    setBudgetError(null);
+    onPickValue(next);
+  };
 
   return (
     <div className="flex flex-col h-full min-h-0 overflow-y-auto p-4 gap-3.5">
@@ -1239,6 +1329,71 @@ function InspectorPanel({
           text={formatDeltaMb(vramMb)}
         />
       </div>
+
+      {/* Custom manual MiB input for stream_budget / card_budget */}
+      {isBudget && (
+        <div
+          className="rounded-lg p-3 flex flex-col gap-2"
+          style={{ background: "var(--bg-card-2)", border: "var(--border-width) solid var(--border-subtle)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor={`budget-input-${row.key}`}
+              className="text-[10.5px] font-semibold uppercase tracking-[0.06em]"
+              style={{ color: "var(--text-faint)" }}
+            >
+              Custom Budget (MiB)
+            </label>
+            <button
+              type="button"
+              disabled={disabled || row.noReader || !value.trim()}
+              onClick={() => {
+                setCustomBudgetText("");
+                setBudgetError(null);
+                onPickValue("");
+              }}
+              className="l-btn !min-h-[22px] !px-2 !text-[10.5px]"
+            >
+              Auto
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              id={`budget-input-${row.key}`}
+              type="text"
+              inputMode="numeric"
+              disabled={disabled || row.noReader}
+              value={customBudgetText}
+              placeholder="Auto (blank)"
+              aria-label={`Custom ${row.label} in MiB`}
+              aria-invalid={budgetError !== null}
+              onChange={(e) => handleBudgetInputChange(e.target.value)}
+              onBlur={commitBudgetInput}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitBudgetInput();
+                }
+              }}
+              className="flex-1 min-w-0 h-[30px] px-2.5 rounded-md mono-sm text-[12px] outline-none"
+              style={{
+                background: "var(--bg-input)",
+                border: `1px solid ${budgetError ? "var(--danger)" : "var(--border-default)"}`,
+                color: "var(--text-primary)",
+              }}
+            />
+            <span className="mono-sm text-[11px] flex-none" style={{ color: "var(--text-faint)" }}>
+              MiB
+            </span>
+          </div>
+          <div
+            className="text-[11px] leading-snug"
+            style={{ color: budgetError ? "var(--danger)" : "var(--text-faint)" }}
+          >
+            {budgetError ?? `Digits only (${BUDGET_MIN_MIB}–${BUDGET_MAX_MIB} MiB). Blank = Auto.`}
+          </div>
+        </div>
+      )}
 
       {/* Value Impact Matrix (hidden when every option has 0 MB VRAM delta) */}
       {hasNonZeroVramDelta ? (

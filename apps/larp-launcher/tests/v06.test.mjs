@@ -399,3 +399,34 @@ test("v0.6.1-test presets, crash diagnosis, startup alert, PID cleanup, console 
   assert.ok(gfx.includes('if (lower === "1") return "On";'));
   assert.ok(gfx.includes("{displayLabel}"));
 });
+
+test("manual MiB budget input and zero remaining visible PID text", () => {
+  const srcRoot = path.join(repoRoot, "apps/larp-launcher/src");
+  const readSrc = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
+
+  // GraphicsPage: manual MiB input for stream_budget & card_budget with 512..=65536 validation and custom stepper display
+  const gfx = readSrc("pages/GraphicsPage.tsx");
+  assert.ok(gfx.includes('const BUDGET_KEYS = new Set(["stream_budget", "card_budget"]);'));
+  assert.ok(gfx.includes("const BUDGET_MIN_MIB = 512;"));
+  assert.ok(gfx.includes("const BUDGET_MAX_MIB = 65536;"));
+  assert.ok(gfx.includes('placeholder="Auto (blank)"'));
+  assert.ok(gfx.includes("formatBudgetMibLabel"));
+  assert.ok(gfx.includes("isCustomBudget"));
+
+  // Zero quitGameBodyPid usage in App.tsx and no visible PID text/titles in App/Play/Doctor
+  const app = readSrc("App.tsx");
+  assert.ok(!app.includes("quitGameBodyPid"));
+  assert.ok(app.includes('uiT("modal.quitGameBody")'));
+  assert.ok(!app.includes("PID ${gameStatus.pid}"));
+
+  const play = readSrc("pages/PlayPage.tsx");
+  assert.ok(!play.includes("PID ${ctx.gameStatus.pid}"));
+  assert.ok(play.includes('title="Stop the running game"'));
+
+  const doctor = readSrc("pages/DoctorPage.tsx");
+  assert.ok(doctor.includes('uiT("doctor.diagPresentmonCapture", { csv: r.outputCsv })'));
+  assert.ok(!doctor.includes("pid: r.pid"));
+
+  const i18n = readSrc("lib/i18n.ts");
+  assert.ok(!/"doctor\.diagPresentmonCapture":.*PID/m.test(i18n));
+});
