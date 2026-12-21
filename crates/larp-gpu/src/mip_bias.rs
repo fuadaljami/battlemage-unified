@@ -123,17 +123,9 @@ pub(crate) fn xess_upscaling() -> bool {
     XESS_UPSCALING.load(Relaxed)
 }
 
-/// Updates whether XeSS is actively upscaling (`scale < 1.0`) from live dispatch.
+/// Updated by settings before sampler creation and by live dispatch.
 pub(crate) fn set_xess_upscaling(active: bool) {
     XESS_UPSCALING.store(active, Relaxed);
-}
-
-/// Seeds whether XeSS will be actively upscaling before boot-time `CreateSamplerX`.
-/// Ignored once any live upscaler dispatch has run.
-pub(crate) fn seed_xess_upscaling(active: bool) {
-    if !DISPATCH_SEEN.load(Relaxed) {
-        XESS_UPSCALING.store(active, Relaxed);
-    }
 }
 
 /// Clears the active render-to-display ratio when the upscaler turns off.
@@ -501,6 +493,25 @@ mod tests {
                 assert_eq!(apply(input, -1.0), (input, expected));
             }
         }
+    }
+
+    #[test]
+    fn live_switches_update_xess_without_overwriting_dispatch_ratio() {
+        use crate::dlss::{FSR, XESS, seed_for_adapter};
+        let _guard = SCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_scale(960, 540, 1920, 1080);
+        seed_for_adapter(XESS, 0.75, true, || false);
+        assert!(xess_upscaling());
+        seed_for_adapter(FSR, 0.75, true, || true);
+        assert!(!xess_upscaling());
+        seed_for_adapter(XESS, 0.75, true, || true);
+        seed_for_adapter(XESS, 1.0, true, || true);
+        assert!(!xess_upscaling());
+        seed_for_adapter(XESS, 0.75, false, || true);
+        assert!(!xess_upscaling());
+        assert_eq!(render_ratio(), Some(0.5));
+        clear_scale();
+        DISPATCH_SEEN.store(false, Relaxed);
     }
 
     #[test]

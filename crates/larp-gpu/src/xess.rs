@@ -355,7 +355,7 @@ fn api() -> Option<&'static Api> {
 /// Loads `libxess.dll` from `LARP_XESS_PATH` or beside `larp.exe` and resolves
 /// its D3D12 entry points.
 pub fn prepare() -> Result<String, String> {
-    PREPARED
+    let result = PREPARED
         .get_or_init(|| {
             let mut line = String::new();
             let res = API.get_or_init(|| match load() {
@@ -373,7 +373,9 @@ pub fn prepare() -> Result<String, String> {
                 Err(why) => Err(why.clone()),
             }
         })
-        .clone()
+        .clone();
+    crate::dlss::refresh_mip_bias();
+    result
 }
 
 /// XeSS can answer: [`prepare`] loaded `libxess.dll` cleanly.

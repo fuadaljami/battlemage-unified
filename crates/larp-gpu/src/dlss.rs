@@ -208,12 +208,23 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
-/// Seeds mip bias scale and whether XeSS is actively upscaling before boot `CreateSamplerX`.
+// Settings can be loaded before the XeSS library is prepared.
+pub(crate) fn refresh_mip_bias() {
+    let asked = ASKED_UPSCALER.load(Relaxed);
+    if asked != OWN {
+        seed_mip_bias(asked, f32::from_bits(ASKED_SCALE.load(Relaxed)));
+    }
+}
+
 fn seed_mip_bias(asked: u32, scale: f32) {
+    seed_for_adapter(asked, scale, ready(XESS), crate::host::is_intel);
+}
+
+pub(super) fn seed_for_adapter(asked: u32, scale: f32, ready: bool, intel: impl FnOnce() -> bool) {
     let scaling = scale.is_finite() && scale > 0.0 && scale < 1.0;
     crate::mip_bias::seed_initial_scale(scale);
-    let is_xess = asked == XESS || (asked == DEFAULT && crate::host::is_intel() && ready(XESS));
-    crate::mip_bias::seed_xess_upscaling(is_xess && scaling);
+    let is_xess = ready && (asked == XESS || (asked == DEFAULT && intel()));
+    crate::mip_bias::set_xess_upscaling(is_xess && scaling);
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`], [`DITTO`] or [`XESS`];

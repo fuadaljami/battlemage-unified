@@ -93,8 +93,7 @@ struct State {
     leases: u32,
     /// One of those lists is recording.
     recording: bool,
-    /// Reserved by a recording thread ([`Taken`]) or a pending reset
-    /// ([`Idle::NeedsReset`]). The last lease must not reset it here.
+    /// Reserved by a recording thread ([`Taken`]) or a handoff in progress. The last lease must not reset it here.
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
@@ -114,28 +113,53 @@ pub(crate) struct Lease {
     recording: AtomicBool,
 }
 
+// Reserve across Lease::drop so the last lease does not reset inline.
+fn handoff_state(state: &Mutex<State>, release: impl FnOnce()) -> bool {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.taken || guard.recording || guard.leases != 1 {
+        return false;
+    }
+    guard.taken = true;
+    drop(guard);
+    release();
+    state.lock().unwrap_or_else(|e| e.into_inner()).taken = false;
+    true
+}
+
+#[test]
+fn handoff_releases_exclusive_lease_before_pooling() {
+    let state = Mutex::new(State { leases: 1, ..State::default() });
+    assert!(handoff_state(&state, || {
+        let mut s = state.try_lock().unwrap();
+        assert!(s.taken);
+        s.leases -= 1;
+    }));
+    let s = state.lock().unwrap();
+    assert_eq!((s.leases, s.recording, s.taken), (0, false, false));
+}
+
 impl Lease {
     /// Transfer a closed list's exclusive allocator to the next borrower.
     /// Shared, still-recording and over-cap leases stay for normal retirement.
     pub(crate) fn handoff(slot: &mut Option<Self>) {
         let Some(lease) = slot.as_ref() else { return };
         let cap = idle_cap();
-        let mut state = lock(&lease.pooled);
-        if state.taken || state.recording || state.leases != 1 {
+        if cap == 0 {
             return;
         }
-        // No other list or frame can claim this allocator. Reserve it for
-        // the queue so Lease::drop only decrements the last lease.
-        state.taken = true;
-        drop(state);
+        let kind = lease.pooled.kind;
+        if cap != usize::MAX && FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].len() >= cap {
+            return;
+        }
+        let pooled = lease.pooled.clone();
+        if !handoff_state(&pooled.state, || drop(slot.take())) {
+            return;
+        }
         let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-        let bucket = &mut free[lease.pooled.kind];
-        if bucket.len() >= cap {
-            lock(&lease.pooled).taken = false;
-            return;
+        if free[kind].len() < cap {
+            free[kind].push(Idle::NeedsReset(pooled));
         }
-        bucket.push(Idle::NeedsReset(lease.pooled.clone()));
-        drop(slot.take());
+        // If another handoff filled the bucket, FREE drops before pooled.
     }
 
     /// The list was closed: the allocator may take another list.

@@ -1544,13 +1544,12 @@ unsafe fn hand_over(manager: usize) {
     }
     #[cfg(feature = "diagnostics")]
     count::waiting();
-    // Lock-free QUEUED fast-path above stays before this lock; drop RESET_PICKED
-    // before acquiring STATE to keep lock ordering minimal.
+    // Match menu::change so a new reset cannot sneak past the debounce check.
+    let mut guard = state();
     let last_reset = *RESET_PICKED.lock().unwrap_or_else(|e| e.into_inner());
     if resting(last_reset, std::time::Instant::now()) {
         return;
     }
-    let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
     // SAFETY: the manager's flag bytes (the caller; offsets of the table).
