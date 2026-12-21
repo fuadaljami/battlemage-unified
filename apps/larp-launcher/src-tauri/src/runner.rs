@@ -458,7 +458,10 @@ impl GameRunner {
         fs::create_dir_all(&logs_dir)
             .map_err(|e| format!("Failed creating logs dir {}: {e}", logs_dir.display()))?;
         let play_log_path = logs_dir.join("play.log");
-        crate::incidents::finish(&launcher_data_dir, &logs_dir, &resolved, None)?;
+        if let Err(e) = crate::incidents::finish(&launcher_data_dir, &logs_dir, &resolved, None) {
+            eprintln!("Previous incident recovery failed: {e}");
+            let _ = fs::remove_dir_all(logs_dir.join("incidents/active"));
+        }
         let log_file = open_shared_log(&play_log_path)?;
         let shared_log = Arc::new(Mutex::new(log_file));
 
@@ -1457,12 +1460,9 @@ fn wait_for_session_end(
     };
 
     for pump in pumps { let _ = pump.join(); }
-    let io = settings_io_lock.lock().unwrap();
     if let Err(e) = crate::incidents::finish(&launcher_data_dir, play_log_path.parent().unwrap(), &resolved, exit_code) {
         eprintln!("Incident finalization failed: {e}");
     }
-
-    drop(io);
 
     // Clear active session BEFORE emitting/reloading so D4 lock unlocks cleanly.
     {

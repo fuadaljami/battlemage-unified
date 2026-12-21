@@ -627,7 +627,7 @@ const en = {
   "doctor.diagTitle": "Diagnostic tools",
   "doctor.diagSub": "Timed captures and log bundles for bug reports.",
   "doctor.copyTesterReport": "Copy System Info",
-  "doctor.exportTesterBundle": "Export Full Support ZIP",
+  "doctor.exportTesterBundle": "Fix or Report a Problem",
   "doctor.profileRunBtn": "Launch GPU Profiler (CARD_TIMES)",
   "doctor.debugDredBtn": "Launch Crash Debugger (Debug + DRED)",
   "doctor.presentmonBtn": "PresentMon Capture (30s)",

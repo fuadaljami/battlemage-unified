@@ -166,8 +166,8 @@ export default function PlayPage() {
 
   const handleCopySupportSummary = async () => {
     try {
-      const report = await ipc.previewReport("Crashed or froze");
-      await navigator.clipboard.writeText(report.summary);
+      const summary = await ipc.copySupportSummary("Crashed or froze");
+      await navigator.clipboard.writeText(summary);
       setCopiedSummary(true);
       ctx.notify("Support summary copied to clipboard.");
       window.setTimeout(() => setCopiedSummary(false), 2000);
@@ -1179,7 +1179,7 @@ export default function PlayPage() {
                 openIncident(Boolean(ctx.crashDiagnosis));
               }}
             >
-              <MonitorDown size={12} /> Save Log ZIP
+              <MonitorDown size={12} /> Fix or Report
             </button>
             <button
               type="button"

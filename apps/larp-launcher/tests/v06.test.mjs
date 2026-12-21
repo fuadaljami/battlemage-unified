@@ -343,14 +343,14 @@ test("v0.6.1 Part C diagnostics, crashes.log bundle path, and Skip Intro toggle 
   const i18n = readSrc("lib/i18n.ts");
   assert.ok(i18n.includes('"doctor.bundleLogsBtn": "Save Crash & Log ZIP"'));
   assert.ok(i18n.includes('"doctor.copyTesterReport": "Copy System Info"'));
-  assert.ok(i18n.includes('"doctor.exportTesterBundle": "Export Full Support ZIP"'));
+  assert.ok(i18n.includes('"doctor.exportTesterBundle": "Fix or Report a Problem"'));
   assert.ok(i18n.includes('"doctor.profileRunBtn": "Launch GPU Profiler (CARD_TIMES)"'));
   assert.ok(i18n.includes('"doctor.debugDredBtn": "Launch Crash Debugger (Debug + DRED)"'));
   assert.ok(i18n.includes('"doctor.presentmonBtn": "PresentMon Capture (30s)"'));
 
   // 3. PlayPage Live Log quick buttons + Skip Intro Videos toggle in Play dropdown
   const play = readSrc("pages/PlayPage.tsx");
-  assert.ok(play.includes('Save Log ZIP'));
+  assert.ok(play.includes('Fix or Report'));
   assert.ok(play.includes('Open Logs'));
   assert.ok(play.includes('role="menuitemcheckbox"'));
   assert.ok(play.includes('ipc.saveLaunchPrefs'));

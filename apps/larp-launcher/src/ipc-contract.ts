@@ -603,12 +603,15 @@ export interface RecommendResult {
 export const ipc = {
   // Bootstrap & State
   applyRepair: (proposalId: string) => invoke<void>("apply_repair", { proposalId }),
+  copySupportSummary: (symptom: string) =>
+    invoke<string>("copy_support_summary", { symptom }),
+  clearReportReview: () => invoke<void>("clear_report_review"),
   previewReport: (symptom: string) => invoke<{
     repairs: Array<{
       proposal_id: string; rule_id: string; incident_id: string; target: string;
       expected_file_sha256: string; key: string; old: string; new: string; evidence: string; undo: boolean;
     }>;
-    repairNotice?: string;
+    repairNotice: string | null;
     token: number; summary: string; files: string[]; bytes: number;
     snapshot: string | null; shotBytes: number; csvBytes: number;
     check: { status?: string; checks?: DoctorCheck[] };

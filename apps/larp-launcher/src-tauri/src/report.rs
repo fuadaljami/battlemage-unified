@@ -65,16 +65,21 @@ pub fn source(logs: &Path, crash: bool) -> PathBuf {
         .unwrap_or_else(|| logs.to_owned())
 }
 
-fn matching(dir: &Path, prefix: &str, ext: &str, start: u64, end: u64) -> Option<PathBuf> {
+fn matching_all(dir: &Path, prefix: &str, ext: &str, start: u64, end: u64) -> Vec<PathBuf> {
     if start == 0
         || fs::symlink_metadata(dir)
             .ok()
             .is_none_or(|m| is_reparse_point(&m))
     {
-        return None;
+        return Vec::new();
     }
-    fs::read_dir(dir)
-        .ok()?
+    let win_start = start.saturating_sub(2);
+    let win_end = end.saturating_add(5);
+    let prefix_low = prefix.to_ascii_lowercase();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u64, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
             let p = e.path();
@@ -85,15 +90,17 @@ fn matching(dir: &Path, prefix: &str, ext: &str, start: u64, end: u64) -> Option
                 .duration_since(UNIX_EPOCH)
                 .ok()?
                 .as_secs();
+            let fname = p.file_name()?.to_str()?;
+            let ext_str = p.extension()?.to_str()?;
             if !m.is_file()
                 || is_reparse_point(&m)
-                || !(start..=end).contains(&t)
-                || !p.file_name()?.to_str()?.starts_with(prefix)
-                || p.extension()? != ext
+                || !(win_start..=win_end).contains(&t)
+                || !fname.to_ascii_lowercase().starts_with(&prefix_low)
+                || !ext_str.eq_ignore_ascii_case(ext)
             {
                 return None;
             }
-            if ext == "bmp" {
+            if ext.eq_ignore_ascii_case("bmp") {
                 let side = fs::symlink_metadata(p.with_extension("txt")).ok()?;
                 let time = side
                     .modified()
@@ -103,7 +110,7 @@ fn matching(dir: &Path, prefix: &str, ext: &str, start: u64, end: u64) -> Option
                     .as_secs();
                 if is_reparse_point(&side)
                     || !side.is_file()
-                    || !(start..=end).contains(&time)
+                    || !(win_start..=win_end).contains(&time)
                     || m.len() > 64 * 1024 * 1024
                 {
                     return None;
@@ -111,8 +118,13 @@ fn matching(dir: &Path, prefix: &str, ext: &str, start: u64, end: u64) -> Option
             }
             Some((t, p))
         })
-        .max()
-        .map(|(_, p)| p)
+        .collect();
+    found.sort_by(|a, b| b.cmp(a));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn matching(dir: &Path, prefix: &str, ext: &str, start: u64, end: u64) -> Option<PathBuf> {
+    matching_all(dir, prefix, ext, start, end).into_iter().next()
 }
 
 // F12 produces bottom-up, 24-bit BI_RGB. Keep the full image on the backend.
@@ -165,13 +177,7 @@ fn csv(path: &Path) -> Option<Vec<u8>> {
     Some(text(&bytes))
 }
 
-fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> IncidentReport {
-    let logs = r
-        .logs_dir
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data.join("logs"));
-    let dir = source(&logs, symptom == "Crashed or froze");
+fn load_incident_meta(dir: &Path) -> (Value, String) {
     let mut meta: Value = fs::read(dir.join("incident.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -188,37 +194,15 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
     }
     let id = meta["incident_id"]
         .as_str()
-        .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .unwrap_or("manual")
         .to_string();
-    let start = meta["started"].as_u64().unwrap_or(0);
-    let end = meta["ended"].as_u64().unwrap_or_else(incidents::now);
-    meta["symptom"] = json!(symptom);
-    for (key, field) in [
-        ("gpu", "gpuName"),
-        ("driver", "driverVersion"),
-        ("uma", "isUma"),
-    ] {
-        if meta[key].is_null() {
-            meta[key] = check["hardware"][field].clone();
-        }
-    }
-    let mut history: Value = fs::read(data.join("repair-history.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(json!([]));
-    if history.as_array().is_some_and(|records| {
-        records
-            .iter()
-            .any(|rec| rec["incident_id"] == id && rec["applied_sha256"].is_string())
-    }) {
-        meta["repair_attempted"] = json!(true);
-    }
-    for v in [&mut meta, &mut check, &mut history] {
-        scrub(v)
-    }
+    (meta, id)
+}
+
+fn format_summary(id: &str, symptom: &str, meta: &Value) -> String {
     let d = &meta["diagnosis"];
-    let summary = sanitize_privacy(&format!(
+    sanitize_privacy(&format!(
         "Battlemage {} · {} · {}\n{} · {} · {} · {}\n{}\n{}",
         env!("CARGO_PKG_VERSION"),
         id,
@@ -236,7 +220,62 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
             .chars()
             .take(400)
             .collect::<String>()
-    ));
+    ))
+}
+
+fn build_readonly_summary(r: &ResolvedPaths, data: &Path, symptom: &str) -> String {
+    let logs = r
+        .logs_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data.join("logs"));
+    let dir = source(&logs, symptom == "Crashed or froze");
+    let (mut meta, id) = load_incident_meta(&dir);
+    if meta["gpu"].is_null() || meta["driver"].is_null() {
+        let hw = doctor::detect_hardware();
+        if meta["gpu"].is_null() {
+            meta["gpu"] = json!(hw.gpu_name);
+        }
+        if meta["driver"].is_null() {
+            meta["driver"] = json!(hw.driver_version);
+        }
+    }
+    scrub(&mut meta);
+    format_summary(&id, symptom, &meta)
+}
+
+fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> IncidentReport {
+    let logs = r
+        .logs_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data.join("logs"));
+    let dir = source(&logs, symptom == "Crashed or froze");
+    let (mut meta, id) = load_incident_meta(&dir);
+    let start = meta["started"].as_u64().unwrap_or(0);
+    let end = meta["ended"].as_u64().unwrap_or_else(incidents::now);
+    meta["symptom"] = json!(symptom);
+    for (key, field) in [
+        ("gpu", "gpuName"),
+        ("driver", "driverVersion"),
+        ("uma", "isUma"),
+    ] {
+        if meta[key].is_null() {
+            meta[key] = check["hardware"][field].clone();
+        }
+    }
+    let mut history = crate::repair::history_value(data);
+    if history.as_array().is_some_and(|records| {
+        records
+            .iter()
+            .any(|rec| rec["incident_id"] == id && rec["applied_sha256"].is_string())
+    }) {
+        meta["repair_attempted"] = json!(true);
+    }
+    for v in [&mut meta, &mut check, &mut history] {
+        scrub(v)
+    }
+    let summary = format_summary(&id, symptom, &meta);
     let mut files = Files::new();
     let live = dir == logs || dir.ends_with("active");
     let play = incidents::play(if live { &logs } else { &dir }).unwrap_or_default();
@@ -279,21 +318,24 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
         format!("# Incident report\n\n{summary}\n\nRecent repairs: {history}\n").into_bytes(),
     );
     let mut snapshot = Files::new();
-    if let Some(title) = &r.title_data_dir
-        && let Some(p) = matching(
+    if let Some(title) = &r.title_data_dir {
+        for p in matching_all(
             &Path::new(title).join("snapshots"),
             "snap-",
             "bmp",
             start,
             end,
-        )
-        && let Ok(b) = fs::read(&p)
-        && b.starts_with(b"BM")
-        && thumbnail(&b).is_some()
-        && let Ok(t) = doctor::read_file_or_tail(&p.with_extension("txt"), 65536)
-    {
-        snapshot.insert("optional/snapshot.bmp", b);
-        snapshot.insert("optional/snapshot.txt", text(&t));
+        ) {
+            if let Ok(b) = fs::read(&p)
+                && b.starts_with(b"BM")
+                && thumbnail(&b).is_some()
+                && let Ok(t) = doctor::read_file_or_tail(&p.with_extension("txt"), 65536)
+            {
+                snapshot.insert("optional/snapshot.bmp", b);
+                snapshot.insert("optional/snapshot.txt", text(&t));
+                break;
+            }
+        }
     }
     let csv = matching(&logs, "presentmon-", "csv", start, end).and_then(|p| csv(&p));
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -309,25 +351,28 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
 }
 
 impl IncidentReport {
-    fn save(mut self, note: String, shot: bool, metrics: bool) -> Reply<String> {
+    fn save(&self, note: String, shot: bool, metrics: bool) -> Reply<String> {
+        let mut files = self.files.clone();
         if shot {
-            self.files.append(&mut self.snapshot)
+            for (k, v) in &self.snapshot {
+                files.insert(*k, v.clone());
+            }
         }
-        if metrics && let Some(bytes) = self.csv {
-            self.files.insert("optional/presentmon.csv", bytes);
+        if metrics && let Some(bytes) = &self.csv {
+            files.insert("optional/presentmon.csv", bytes.clone());
         }
-        self.files.get_mut("REPORT.md").unwrap().extend_from_slice(
+        files.get_mut("REPORT.md").unwrap().extend_from_slice(
             sanitize_privacy(&note.chars().take(300).collect::<String>()).as_bytes(),
         );
-        let mut names: Vec<_> = self.files.keys().copied().collect();
+        let mut names: Vec<_> = files.keys().copied().collect();
         names.push("contents.json");
-        self.files.insert(
+        files.insert(
             "contents.json",
             json!({"files":names}).to_string().into_bytes(),
         );
         let path = self.logs.join(format!("Battlemage-Report-{}.zip", self.id));
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        for (name, b) in self.files {
+        for (name, b) in files {
             zip.start_file(
                 name,
                 zip::write::SimpleFileOptions::default()
@@ -345,6 +390,22 @@ impl IncidentReport {
 }
 
 #[tauri::command]
+pub async fn copy_support_summary(app: State<'_, AppState>, symptom: String) -> Reply<String> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let r = st.resolved_paths();
+        Ok(build_readonly_summary(&r, &st.data_dir, &symptom))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clear_report_review() -> Reply<()> {
+    *REVIEW.lock().unwrap() = None;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn preview_report(app: State<'_, AppState>, symptom: String) -> Reply<Value> {
     let st = app.inner().clone();
     blocking(move || {
@@ -357,12 +418,13 @@ pub async fn preview_report(app: State<'_, AppState>, symptom: String) -> Reply<
         let mut check = rx.recv_timeout(Duration::from_millis(2400))
             .unwrap_or(json!({"status": "timed_out"}));
         check["cache"] = json!("deferred");
+        scrub(&mut check);
         let logs = r.logs_dir.as_ref().map(PathBuf::from)
             .unwrap_or_else(|| st.data_dir.join("logs"));
         let repairs = match st.settings_io.try_lock() {
             Ok(_guard) => {
                 let dir = source(&logs, symptom == "Crashed or froze");
-                crate::repair::proposals(&st.data_dir, &r, &dir, symptom == "Graphics look wrong")
+                crate::repair::proposals(&st.data_dir, &logs, &r, &dir, symptom == "Graphics look wrong")
             }
             Err(_) => Err("Settings are busy. Try again after the current operation.".to_owned()),
         };
@@ -388,12 +450,13 @@ pub async fn preview_report(app: State<'_, AppState>, symptom: String) -> Reply<
 #[tauri::command]
 pub async fn save_report(token: u64, note: String, shot: bool, metrics: bool) -> Reply<String> {
     blocking(move || {
-        let report = REVIEW
-            .lock()
-            .unwrap()
-            .take_if(|p| p.token == token)
-            .ok_or("Review the report again before saving.")?;
-        report.save(note, shot, metrics)
+        let mut guard = REVIEW.lock().unwrap();
+        let Some(report) = guard.as_ref().filter(|p| p.token == token) else {
+            return Err("Review the report again before saving.".into());
+        };
+        let path = report.save(note, shot, metrics)?;
+        *guard = None;
+        Ok(path)
     })
     .await
 }
@@ -404,7 +467,7 @@ fn archive_and_clipboard_share_redaction_without_runtime() {
     let logs = data.join("logs");
     fs::create_dir_all(&logs).unwrap();
     let secret = format!(
-        "C:\\Users\\PrivateName\\game {} OTHER_ENV=notpublic",
+        "C:\\Users\\PrivateName\\game {} env: OTHER_ENV=notpublic",
         std::env::var("USERNAME").unwrap_or_default()
     );
     let ini = data.join("settings.ini");
@@ -475,4 +538,71 @@ fn optional_files_match_window_and_csv_retains_header() {
     let data = csv(&metrics).unwrap();
     assert!(data.starts_with(b"Frame,Time\n1,16.6\n") && data.len() < 1050000);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn report_bmp_fallback_case_insensitive_and_empty_incident_id() {
+    let base = std::env::temp_dir().join(format!("report-edge-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let logs = base.join("logs");
+    let last = logs.join("incidents/last");
+    let snaps = base.join("title/snapshots");
+    fs::create_dir_all(&last).unwrap();
+    fs::create_dir_all(&snaps).unwrap();
+
+    // Valid 1x1 24-bit BI_RGB BMP (54-byte header + 4-byte padded row = 58 bytes).
+    let mut valid_bmp = vec![0u8; 58];
+    valid_bmp[0..2].copy_from_slice(b"BM");
+    valid_bmp[2..6].copy_from_slice(&(58u32).to_le_bytes());
+    valid_bmp[10..14].copy_from_slice(&(54u32).to_le_bytes());
+    valid_bmp[14..18].copy_from_slice(&(40u32).to_le_bytes());
+    valid_bmp[18..22].copy_from_slice(&(1u32).to_le_bytes());
+    valid_bmp[22..26].copy_from_slice(&(1u32).to_le_bytes());
+    valid_bmp[26..28].copy_from_slice(&(1u16).to_le_bytes());
+    valid_bmp[28..30].copy_from_slice(&(24u16).to_le_bytes());
+    valid_bmp[34..38].copy_from_slice(&(4u32).to_le_bytes());
+
+    let older_valid = snaps.join("SNAP-01.BMP");
+    fs::write(&older_valid, &valid_bmp).unwrap();
+    fs::write(older_valid.with_extension("txt"), "ok").unwrap();
+
+    // Newer BMP with same mtime (or lexicographically newer) is corrupt so thumbnail() fails.
+    let newer_bad = snaps.join("SNAP-99.BMP");
+    fs::write(&newer_bad, b"BMbad").unwrap();
+    fs::write(newer_bad.with_extension("txt"), "bad").unwrap();
+
+    let now_s = incidents::now();
+    // Window starts 1s AFTER file mtime (-2s tolerance allows it) and ends 1s BEFORE (+5s tolerance).
+    fs::write(
+        last.join("incident.json"),
+        json!({
+            "incident_id": "",
+            "started": now_s.saturating_add(1),
+            "ended": now_s.saturating_sub(1),
+            "gpu": "Arc B580",
+            "driver": "32.0.101.9175"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let r = ResolvedPaths {
+        logs_dir: Some(logs.display().to_string()),
+        title_data_dir: Some(base.join("title").display().to_string()),
+        ..Default::default()
+    };
+    let report = prepare(&r, &base, "Graphics look wrong", json!({}));
+    assert_eq!(report.id, "manual");
+    assert_eq!(
+        report.snapshot.get("optional/snapshot.bmp").map(Vec::as_slice),
+        Some(valid_bmp.as_slice())
+    );
+
+    // Read-only summary does not touch repair-history.json or REVIEW.
+    let summary = build_readonly_summary(&r, &base, "Graphics look wrong");
+    assert!(summary.contains("manual"));
+    assert!(summary.contains("Arc B580"));
+    assert!(!base.join("repair-history.json").exists());
+
+    fs::remove_dir_all(base).unwrap();
 }

@@ -832,7 +832,7 @@ async fn doctor_run(app: State<'_, AppState>) -> Reply<DoctorReport> {
             let _ = tx.send(doctor::run_doctor(&st.resolved_paths()));
         });
         rx.recv_timeout(std::time::Duration::from_secs(3))
-            .map_err(|_| "System check timed_out. Cache scan deferred.".to_owned())
+            .map_err(|_| "System check timed out. Cache scan deferred.".to_owned())
     })
     .await
 }
@@ -1295,6 +1295,18 @@ fn main() {
                     let _ = save_state(&data_dir, &loaded_state);
                 }
             }
+            if !settings_io::detect_external_larp_process() {
+                let resolved = resolve_paths(&loaded_state.paths);
+                let logs_dir = resolved
+                    .logs_dir
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| data_dir.join("logs"));
+                if let Err(e) = incidents::finish(&data_dir, &logs_dir, &resolved, None) {
+                    eprintln!("Startup incident recovery failed: {e}");
+                    let _ = fs::remove_dir_all(logs_dir.join("incidents/active"));
+                }
+            }
             let startup_theme = loaded_state.ui.theme.clone();
             app.manage(AppState {
                 data_dir,
@@ -1397,6 +1409,8 @@ fn main() {
             run_larp_recommend,
             diagnose_last_crash,
             build_tester_report,
+            report::copy_support_summary,
+            report::clear_report_review,
             report::preview_report,
             report::save_report,
             repair::apply_repair,

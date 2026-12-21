@@ -13,6 +13,7 @@ export function openIncident(crashed = false) {
 export function IncidentDialog() {
   const ctx = useLauncher();
   const dialog = useRef<HTMLDialogElement>(null);
+  const genRef = useRef(0);
   const [symptom, select] = useState("");
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof ipc.previewReport>>>();
   const [note, setNote] = useState("");
@@ -24,16 +25,21 @@ export function IncidentDialog() {
 
   useEffect(() => {
     const open = (e: Event) => {
+      genRef.current += 1;
       setNote("");
       setMessage("");
+      setSaved("");
       select((e as CustomEvent<boolean>).detail ? symptoms[0] : "");
-      dialog.current?.showModal();
+      if (dialog.current && !dialog.current.open) {
+        dialog.current.showModal();
+      }
     };
     window.addEventListener(event, open);
     return () => window.removeEventListener(event, open);
   }, []);
 
   useEffect(() => {
+    genRef.current += 1;
     setPreview(undefined);
     setSaved("");
     setShot(false);
@@ -55,36 +61,67 @@ export function IncidentDialog() {
   }, [symptom]);
 
   const apply = async (id: string) => {
+    const gen = genRef.current;
+    const currentSymptom = symptom;
     setBusy(true);
     try {
       await ipc.applyRepair(id);
-      setPreview(undefined);
-      setShot(false);
-      setMetrics(false);
-      setSaved("");
-      setMessage("Settings updated. Refreshing the report…");
+    } catch (e) {
+      if (genRef.current === gen) {
+        setMessage(errText(e));
+        setBusy(false);
+      }
+      return;
+    }
+    if (genRef.current !== gen) return;
+    setPreview(undefined);
+    setShot(false);
+    setMetrics(false);
+    setSaved("");
+    setMessage("Settings updated. Refreshing the report…");
+    try {
       await ctx.refreshBootstrap();
-      setPreview(await ipc.previewReport(symptom));
+      if (genRef.current !== gen) return;
+      const refreshed = await ipc.previewReport(currentSymptom);
+      if (genRef.current !== gen) return;
+      setPreview(refreshed);
       setMessage("Settings updated. You can review the result before playing.");
     } catch (e) {
-      setMessage(errText(e));
-    } finally { setBusy(false); }
+      if (genRef.current === gen) {
+        setMessage(`Settings updated, but refreshing the report failed: ${errText(e)}`);
+      }
+    } finally {
+      if (genRef.current === gen) setBusy(false);
+    }
   };
 
   const save = async () => {
     if (!preview) return;
+    const gen = genRef.current;
     setBusy(true);
     try {
       const path = await ipc.saveReport(preview.token, note, shot, metrics);
+      if (genRef.current !== gen) return;
       setSaved(path);
       setMessage("");
     } catch (e) {
-      setMessage(errText(e));
-    } finally { setBusy(false); }
+      if (genRef.current === gen) setMessage(errText(e));
+    } finally {
+      if (genRef.current === gen) setBusy(false);
+    }
   };
 
   return (
-    <dialog ref={dialog} aria-labelledby="incident-heading" onClose={() => { select(""); setBusy(false); }}
+    <dialog
+      ref={dialog}
+      aria-labelledby="incident-heading"
+      onClose={() => {
+        genRef.current += 1;
+        select("");
+        setPreview(undefined);
+        setBusy(false);
+        void ipc.clearReportReview().catch(() => {});
+      }}
       className="m-auto rounded-xl p-5 backdrop:bg-black/60"
       style={{ width: 610, maxWidth: "94vw", maxHeight: "90vh", background: "var(--bg-high)", color: "var(--text-primary)" }}>
       <div className="flex flex-col gap-3 text-[13px]">

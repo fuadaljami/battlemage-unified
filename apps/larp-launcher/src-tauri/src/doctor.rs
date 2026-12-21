@@ -1376,29 +1376,111 @@ pub struct TesterReportInput<'a> {
     pub xess_fg_installed: bool,
 }
 
-/// Scrubs Windows user profile paths and `<Drive>:\Users\<username>` segments so
-/// no personal paths or Windows usernames leak into shared Markdown reports.
+/// Scrubs Windows user profile paths, Windows SIDs, usernames, and sensitive
+/// key/value pairs so personal info does not leak into shared reports or logs.
 pub fn sanitize_privacy(input: &str) -> String {
+    let username = std::env::var("USERNAME").ok();
+    let userprofile = std::env::var("USERPROFILE").ok();
+    sanitize_privacy_with_env(input, username.as_deref(), userprofile.as_deref())
+}
+
+fn sanitize_privacy_with_env(
+    input: &str,
+    username: Option<&str>,
+    userprofile: Option<&str>,
+) -> String {
     let mut out = redact_users_paths(input);
-    for key in ["USERNAME", "USERPROFILE"] {
-        if let Ok(value) = std::env::var(key) && !value.is_empty() {
-            out = replace_ascii_case_insensitive(&out, &value, "<REDACTED>");
+    out = redact_windows_sids(&out);
+
+    if let Some(profile) = userprofile.filter(|v| !v.is_empty()) {
+        out = replace_ascii_case_insensitive(&out, profile, "<REDACTED>");
+        let forward = profile.replace('\\', "/");
+        if forward != profile {
+            out = replace_ascii_case_insensitive(&out, &forward, "<REDACTED>");
+        }
+        let json_escaped = profile.replace('\\', "\\\\");
+        if json_escaped != profile {
+            out = replace_ascii_case_insensitive(&out, &json_escaped, "<REDACTED>");
         }
     }
-    // Drop the entire value, including quoted or whitespace-separated continuations.
-    out.split_inclusive('\n').map(|line| {
-        for (i, _) in line.match_indices('=') {
-            let prefix = &line[..i];
-            let name = prefix.trim_end().rsplit(|c:char| !c.is_ascii_alphanumeric() && c!='_').next().unwrap_or("");
-            if !name.is_empty() && (name.bytes().any(|b| b.is_ascii_uppercase()) && name == name.to_ascii_uppercase()
-                || std::env::var_os(name).is_some() || prefix.to_ascii_lowercase().contains("env:")
-                || prefix.to_ascii_lowercase().contains("env ")
-                || ["token","password","secret","api_key"].contains(&name.to_ascii_lowercase().as_str())) {
-                return format!("{prefix}=<REDACTED>{}",if line.ends_with('\n') {"\n"} else {""});
+
+    if let Some(user) = username.filter(|v| v.len() >= 3) {
+        out = replace_ascii_case_insensitive_bounded(&out, user, "<REDACTED>");
+    }
+
+    // Redact `key=value` only for explicit env dumps or sensitive/PII keys.
+    out.split_inclusive('\n')
+        .map(|line| {
+            let nl = if line.ends_with("\r\n") {
+                "\r\n"
+            } else if line.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            for (i, _) in line.match_indices('=') {
+                let prefix = &line[..i];
+                let name = prefix
+                    .trim_end()
+                    .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() && (is_env_dump_prefix(prefix) || is_sensitive_eq_key(name)) {
+                    return format!("{prefix}=<REDACTED>{nl}");
+                }
             }
-        }
-        line.to_owned()
-    }).collect()
+            line.to_owned()
+        })
+        .collect()
+}
+
+fn is_env_dump_prefix(prefix: &str) -> bool {
+    let low = prefix.to_ascii_lowercase();
+    let trimmed = low.trim_start();
+    trimmed.starts_with("env:")
+        || trimmed.starts_with("env ")
+        || low.contains(" env:")
+        || low.contains(" env ")
+        || low.contains("\tenv:")
+        || low.contains("\tenv ")
+}
+
+fn is_sensitive_eq_key(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "token"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "api_key"
+            | "apikey"
+            | "authorization"
+            | "cookie"
+            | "bearer"
+            | "session"
+            | "credential"
+            | "username"
+            | "userprofile"
+            | "homepath"
+            | "appdata"
+            | "localappdata"
+            | "computername"
+            | "userdomain"
+            | "onedrive"
+            | "temp"
+            | "tmp"
+    ) || [
+        "_token",
+        "_password",
+        "_passwd",
+        "_secret",
+        "_api_key",
+        "_apikey",
+        "_credential",
+    ]
+    .iter()
+    .any(|suffix| low.ends_with(suffix))
 }
 
 fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
@@ -1419,6 +1501,84 @@ fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &st
     result
 }
 
+fn replace_ascii_case_insensitive_bounded(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+) -> String {
+    if needle.len() < 3 {
+        return haystack.to_owned();
+    }
+    let h_lower = haystack.to_ascii_lowercase();
+    let n_lower = needle.to_ascii_lowercase();
+    let bytes = haystack.as_bytes();
+    let mut result = String::with_capacity(haystack.len());
+    let mut emitted = 0usize;
+    let mut search = 0usize;
+    while let Some(rel) = h_lower[search..].find(&n_lower) {
+        let start = search + rel;
+        let end = start + n_lower.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        let inside_tag =
+            start > 0 && bytes[start - 1] == b'<' && end < bytes.len() && bytes[end] == b'>';
+        if left_ok && right_ok && !inside_tag {
+            result.push_str(&haystack[emitted..start]);
+            result.push_str(replacement);
+            emitted = end;
+            search = end;
+        } else {
+            let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+            search = start + step;
+        }
+    }
+    result.push_str(&haystack[emitted..]);
+    result
+}
+
+fn redact_windows_sids(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if left_ok
+            && i + 6 <= bytes.len()
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"S-1-5-")
+        {
+            let mut p = i + 6;
+            let d0 = p;
+            while p < bytes.len() && bytes[p].is_ascii_digit() {
+                p += 1;
+            }
+            if p > d0 {
+                let mut groups = 0usize;
+                while p + 1 < bytes.len()
+                    && bytes[p] == b'-'
+                    && bytes[p + 1].is_ascii_digit()
+                {
+                    p += 1;
+                    while p < bytes.len() && bytes[p].is_ascii_digit() {
+                        p += 1;
+                    }
+                    groups += 1;
+                }
+                let right_ok = p == bytes.len() || !bytes[p].is_ascii_alphabetic();
+                if groups >= 1 && right_ok {
+                    out.push_str("<SID>");
+                    i = p;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn redact_users_paths(input: &str) -> String {
     let bytes = input.as_bytes();
     let lower = input.to_ascii_lowercase();
@@ -1427,27 +1587,98 @@ fn redact_users_paths(input: &str) -> String {
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let matched = if i + 9 <= bytes.len()
+        let matched = if i + 3 <= bytes.len()
             && bytes[i].is_ascii_alphabetic()
             && bytes[i + 1] == b':'
-            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
-            && &lbytes[i + 3..i + 8] == b"users"
-            && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
         {
-            Some(i + 9)
+            let sep1 = if i + 4 <= bytes.len() && bytes[i + 2] == b'\\' && bytes[i + 3] == b'\\' {
+                2
+            } else if bytes[i + 2] == b'\\' || bytes[i + 2] == b'/' {
+                1
+            } else {
+                0
+            };
+            let users_pos = i + 2 + sep1;
+            if sep1 > 0
+                && users_pos + 6 <= bytes.len()
+                && &lbytes[users_pos..users_pos + 5] == b"users"
+            {
+                let after_users = users_pos + 5;
+                let sep2 = if after_users + 2 <= bytes.len()
+                    && bytes[after_users] == b'\\'
+                    && bytes[after_users + 1] == b'\\'
+                {
+                    2
+                } else if bytes[after_users] == b'\\' || bytes[after_users] == b'/' {
+                    1
+                } else {
+                    0
+                };
+                if sep2 > 0 {
+                    Some(after_users + sep2)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
 
         if let Some(user_start) = matched {
-            let mut end = user_start;
-            while end < bytes.len()
+            let mut end_no_space = user_start;
+            while end_no_space < bytes.len()
                 && !matches!(
-                    bytes[end],
-                    b'\\' | b'/' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'`' | b')' | b']' | b',' | b';'
+                    bytes[end_no_space],
+                    b'\\'
+                        | b'/'
+                        | b' '
+                        | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | b'"'
+                        | b'\''
+                        | b'`'
+                        | b')'
+                        | b']'
+                        | b','
+                        | b';'
                 )
             {
-                end += 1;
+                end_no_space += 1;
+            }
+            let mut end = end_no_space;
+            if end_no_space < bytes.len() && bytes[end_no_space] == b' ' {
+                let mut scan = end_no_space;
+                while scan < bytes.len()
+                    && !matches!(
+                        bytes[scan],
+                        b'\\'
+                            | b'/'
+                            | b'\t'
+                            | b'\r'
+                            | b'\n'
+                            | b'"'
+                            | b'\''
+                            | b'`'
+                            | b')'
+                            | b']'
+                            | b','
+                            | b';'
+                            | b':'
+                            | b'<'
+                            | b'>'
+                            | b'|'
+                            | b'?'
+                            | b'*'
+                    )
+                {
+                    scan += 1;
+                }
+                if scan < bytes.len() && (bytes[scan] == b'\\' || bytes[scan] == b'/') {
+                    end = scan;
+                }
             }
             if end > user_start {
                 out.push_str(&input[i..user_start]);
@@ -1871,10 +2102,10 @@ fn parse_stream_refusals(line: &str) -> Option<u64> {
     None
 }
 
-fn is_fatal_log_line(line: &str) -> bool {
+fn is_fatal_log_line(line: &str, exit_code: Option<i32>) -> bool {
     let lower = line.to_ascii_lowercase();
-    lower.contains("panicked at")
-        || lower.contains("fatal error")
+    let allow_soft_fatal = exit_code != Some(0);
+    (allow_soft_fatal && (lower.contains("panicked at") || lower.contains("fatal error")))
         || lower.contains("known cause:")
         || lower.contains("unhandled exception")
         || lower.contains("host gpu failure")
@@ -2229,7 +2460,7 @@ pub fn diagnose_crash_logs(
     let non_zero_exit = exit_code.is_some_and(|c| c != 0);
     let play_lines: Vec<&str> = play_log_tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let crash_lines: Vec<&str> = crashes_log_tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let has_fatal_play_line = play_lines.iter().any(|l| is_fatal_log_line(l));
+    let has_fatal_play_line = play_lines.iter().any(|l| is_fatal_log_line(l, exit_code));
     if !non_zero_exit && !has_fatal_play_line {
         return None;
     }
@@ -2249,9 +2480,12 @@ pub fn diagnose_crash_logs(
     }
 
     // 5. Generic non-zero crash fallback (`play.log` first, then final `crashes.log` block).
+    let allow_soft_fatal = exit_code != Some(0);
     let is_generic_fatal = |l: &&&str| {
         let low = l.to_ascii_lowercase();
-        low.contains("unhandled exception") || low.contains("host gpu failure")
+        low.contains("unhandled exception")
+            || low.contains("host gpu failure")
+            || (allow_soft_fatal && (low.contains("panicked at") || low.contains("fatal error")))
     };
     let fatal_line = play_lines
         .iter()
@@ -2989,5 +3223,63 @@ mod tests {
         )
         .expect("access violation diagnosed despite benign upscaler lines");
         assert_eq!(d_benign.kind, "access_violation_or_pso");
+    }
+
+    #[test]
+    fn sanitize_privacy_preserves_diagnostics_and_redacts_sids_paths_and_bounded_usernames() {
+        let sample = "\
+            ERROR device hung HR=0x887A0006 FPS=72.4 W=1920 os=Windows path=D:\\Games\n\
+            SID=S-1-5-21-3623811015-3361044348-30300820-1013\n\
+            json=\"C:\\\\Users\\\\Jane Doe\\\\AppData\\\\Local\"\n\
+            slash=D:/Profiles/Jane/cache\n\
+            escaped=D:\\\\Profiles\\\\Jane\\\\cache\n\
+            bare=C:\\Users\\Jane trailing words\n\
+            Intel(R) Arc(TM) B580 failed <REDACTED>\n\
+            token=secret_abc123\n\
+            env: CUSTOM_KEY=private_val\n";
+
+        let scrubbed = sanitize_privacy_with_env(sample, Some("ail"), Some(r"D:\Profiles\Jane"));
+        assert!(scrubbed.contains("HR=0x887A0006"));
+        assert!(scrubbed.contains("FPS=72.4"));
+        assert!(scrubbed.contains("W=1920"));
+        assert!(scrubbed.contains("os=Windows"));
+        assert!(scrubbed.contains(r"path=D:\Games"));
+        assert!(scrubbed.contains("SID=<SID>"));
+        assert!(!scrubbed.contains("3623811015"));
+        assert!(scrubbed.contains(r#"json="C:\\Users\\<REDACTED>\\AppData\\Local""#));
+        assert!(scrubbed.contains("slash=<REDACTED>/cache"));
+        assert!(scrubbed.contains(r"escaped=<REDACTED>\\cache"));
+        assert!(scrubbed.contains(r"bare=C:\Users\<REDACTED> trailing words"));
+        assert!(scrubbed.contains("Intel(R) Arc(TM) B580 failed <REDACTED>"));
+        assert!(scrubbed.contains("token=<REDACTED>"));
+        assert!(!scrubbed.contains("secret_abc123"));
+        assert!(scrubbed.contains("env: CUSTOM_KEY=<REDACTED>"));
+        assert!(!scrubbed.contains("private_val"));
+
+        // Short (<3) USERNAME and `<REDACTED>` tag words never corrupt words or tags.
+        let short_user = sanitize_privacy_with_env("Intel Arc failed <REDACTED>", Some("ar"), None);
+        assert_eq!(short_user, "Intel Arc failed <REDACTED>");
+        let redacted_user =
+            sanitize_privacy_with_env("status <REDACTED> and redacted user", Some("redacted"), None);
+        assert_eq!(redacted_user, "status <REDACTED> and <REDACTED> user");
+    }
+
+    #[test]
+    fn exit_zero_with_panicked_or_fatal_line_is_non_fatal_while_nonzero_diagnoses() {
+        let panic_log = "INFO startup\nthread 'worker' panicked at 'caught panic'\nINFO clean exit\n";
+        assert_eq!(diagnose_crash_logs(panic_log, "", Some(0)), None);
+
+        let fatal_log = "INFO startup\nWARN fatal error recovered cleanly\n";
+        assert_eq!(diagnose_crash_logs(fatal_log, "", Some(0)), None);
+
+        let nonzero = diagnose_crash_logs(panic_log, "", Some(101))
+            .expect("non-zero exit with panic line should diagnose");
+        assert_eq!(nonzero.kind, "generic_crash");
+        assert_eq!(nonzero.exit_code, Some(101));
+        assert!(nonzero.cause.contains("panicked at"));
+
+        let unknown_exit = diagnose_crash_logs(panic_log, "", None)
+            .expect("unknown exit code with panic line should diagnose");
+        assert_eq!(unknown_exit.kind, "generic_crash");
     }
 }

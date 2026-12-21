@@ -15,6 +15,19 @@ use tauri::State;
 fn sha(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
 }
+fn target_hash(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    #[cfg(windows)]
+    let normalized = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let normalized = raw.trim_end_matches('/').to_owned();
+    sha(normalized.as_bytes())
+}
 fn read(p: &Path) -> Reply<Vec<u8>> {
     fs::read(p).map_err(|e| e.to_string())
 }
@@ -118,7 +131,11 @@ fn confirmed_fg(log: &str, old: &str) -> bool {
             failure = true
         }
     }
-    failure && matches!((active, old), (Some(3), "3x") | (Some(4), "4x"))
+    failure
+        && matches!(
+            (active, old.to_ascii_lowercase().as_str()),
+            (Some(3), "3x") | (Some(4), "4x")
+        )
 }
 
 fn rule(
@@ -149,12 +166,18 @@ fn rule(
         ));
     }
     for l in ini(bytes).ok()?.lines() {
+        let l = l.trim_start();
+        if l.starts_with([';', '#', '[']) {
+            continue;
+        }
         let Some((k, _)) = l.split_once('=') else {
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
-        if matches!(key.as_str(), "stream_budget" | "unlock_broken_settings")
-            || schema::find_setting(&key).is_none()
+        if matches!(
+            key.as_str(),
+            "stream_budget" | "unlock_broken_settings" | "frame_rate"
+        ) || schema::find_setting(&key).is_none()
         {
             continue;
         }
@@ -228,21 +251,45 @@ impl Record {
         self.status() == "repeated" && &self.fingerprint == f
     }
 }
-fn history(data: &Path) -> Reply<Vec<Record>> {
+static HISTORY_LOCK: Mutex<()> = Mutex::new(());
+
+fn history_unlocked(data: &Path) -> Reply<Vec<Record>> {
     let p = data.join("repair-history.json");
     if !p.exists() {
         return Ok(vec![]);
     }
-    serde_json::from_slice(&read(&p)?).map_err(|e| e.to_string())
+    let bytes = read(&p)?;
+    match serde_json::from_slice::<Vec<Record>>(&bytes) {
+        Ok(records) => Ok(records),
+        Err(e) => {
+            eprintln!("Corrupt repair-history.json ({e}); quarantining to repair-history.json.corrupt");
+            let corrupt = data.join("repair-history.json.corrupt");
+            let _ = fs::remove_file(&corrupt);
+            if fs::rename(&p, &corrupt).is_err() {
+                let _ = fs::remove_file(&p);
+            }
+            Ok(vec![])
+        }
+    }
 }
+
+pub fn history_value(data: &Path) -> Value {
+    let _hist = HISTORY_LOCK.lock().unwrap();
+    fs::read(data.join("repair-history.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(json!([]))
+}
+
 fn persist(data: &Path, records: &[Record]) -> Reply<()> {
     atomic_write(
         &data.join("repair-history.json"),
         &serde_json::to_vec_pretty(records).map_err(|e| e.to_string())?,
     )
 }
-pub fn prune(data: &Path) -> Reply<()> {
-    let mut records = history(data)?;
+
+fn prune_unlocked(data: &Path) -> Reply<()> {
+    let mut records = history_unlocked(data)?;
     let mut count = 0;
     let mut keep = Vec::new();
     for rec in records.drain(..).rev() {
@@ -268,6 +315,11 @@ pub fn prune(data: &Path) -> Reply<()> {
     Ok(())
 }
 
+pub fn prune(data: &Path) -> Reply<()> {
+    let _hist = HISTORY_LOCK.lock().unwrap();
+    prune_unlocked(data)
+}
+
 pub fn retry(
     data: &Path,
     active: &Path,
@@ -275,14 +327,16 @@ pub fn retry(
     starting: bool,
     r: &ResolvedPaths,
 ) -> Reply<()> {
-    let mut records = history(data)?;
+    let _hist = HISTORY_LOCK.lock().unwrap();
+    let mut records = history_unlocked(data)?;
     let id = m["incident_id"].as_str().unwrap_or_default().to_owned();
     let mut changed = false;
     for rec in &mut records {
         if starting
             && r.settings_ini
-                .as_ref()
-                .is_none_or(|p| sha(p.as_bytes()) != rec.target_hash)
+                .as_deref()
+                .map(Path::new)
+                .is_none_or(|p| target_hash(p) != rec.target_hash)
         {
             continue;
         }
@@ -350,7 +404,9 @@ fn proposal_id() -> String {
     )
 }
 fn undo(rec: &Record, data: &Path, p: &Path, bytes: &[u8]) -> Reply<RepairProposal> {
-    if rec.key == "stream_budget" || schema::find_setting(&rec.key).is_none() {
+    if matches!(rec.key.as_str(), "stream_budget" | "frame_rate")
+        || schema::find_setting(&rec.key).is_none()
+    {
         return Err("Unsupported backup key".into());
     }
     let original = read(&rec.backup(data))?;
@@ -381,29 +437,33 @@ fn undo(rec: &Record, data: &Path, p: &Path, bytes: &[u8]) -> Reply<RepairPropos
 
 pub fn proposals(
     data: &Path,
+    logs: &Path,
     r: &ResolvedPaths,
     dir: &Path,
     visual: bool,
 ) -> Reply<Vec<RepairProposal>> {
     let mut pending = PENDING.lock().unwrap();
     pending.clear();
-    prune(data)?;
     let p = trusted(r)?;
     let bytes = read(&p)?;
     ini(&bytes)?;
     let hash = sha(&bytes);
     let target = p.display().to_string();
-    let target_hash = sha(target.as_bytes());
-    let mut records = history(data)?;
+    let target_hash_val = target_hash(&p);
+    let records = {
+        let _hist = HISTORY_LOCK.lock().unwrap();
+        history_unlocked(data)?
+    };
     let meta: Value = read(&dir.join("incident.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Value::Null);
     let incident_id = meta["incident_id"].as_str().unwrap_or("manual").to_owned();
+    let live = dir == logs || dir.ends_with("active");
     let log = if meta.is_null() {
         String::new()
     } else {
-        crate::incidents::play(dir)
+        crate::incidents::play(if live { logs } else { dir })
             .map(|b| crate::doctor::decode_log_bytes(&b))
             .unwrap_or_default()
     };
@@ -415,7 +475,7 @@ pub fn proposals(
             let rec = Record {
                 id: id.clone(),
                 incident_id: incident_id.clone(),
-                target_hash: target_hash.clone(),
+                target_hash: target_hash_val.clone(),
                 at: now(),
                 fingerprint,
                 key: key.clone(),
@@ -426,9 +486,6 @@ pub fn proposals(
                 states: vec!["proposed".into()],
                 undone: false,
             };
-            records.retain(|v| v.status() != "proposed");
-            records.push(rec.clone());
-            persist(data, &records)?;
             pending.push(RepairProposal {
                 proposal_id: id,
                 rule_id: rule_id.into(),
@@ -444,12 +501,12 @@ pub fn proposals(
             });
         }
     }
-    if let Some(rec) = records
+    if let Some((rec, mut reverse)) = records
         .iter()
         .rev()
-        .find(|v| v.target_hash == target_hash && v.applied_sha256.is_some() && !v.undone)
+        .filter(|v| v.target_hash == target_hash_val && v.applied_sha256.is_some() && !v.undone)
+        .find_map(|rec| undo(rec, data, &p, &bytes).ok().map(|rev| (rec, rev)))
     {
-        let mut reverse = undo(rec, data, &p, &bytes)?;
         if rec.status() == "repeated" {
             reverse.evidence = format!(
                 "The same failure returned after this fix. {} You can also save a report.",
@@ -462,20 +519,21 @@ pub fn proposals(
 }
 
 fn apply(data: &Path, p: &Path, q: &RepairProposal) -> Reply<()> {
-    let mut records = history(data)?;
-    let rec = records
-        .iter_mut()
-        .find(|v| v.id == q.record.id && !v.undone)
-        .ok_or("Expired proposal")?;
+    let _hist = HISTORY_LOCK.lock().unwrap();
+    let mut records = history_unlocked(data)?;
+    let p_target_hash = target_hash(p);
     let original = read(p)?;
     let edited = patch(&original, &q.expected_file_sha256, &q.key, &q.old, &q.new)?;
-    let backup = rec.backup(data);
-    if rec.target_hash != sha(p.display().to_string().as_bytes())
-        || now().saturating_sub(rec.at) > 30 * 86400
-    {
-        return Err("Expired or mismatched repair".into());
-    }
+
     if q.undo {
+        let rec = records
+            .iter_mut()
+            .find(|v| v.id == q.record.id && !v.undone)
+            .ok_or("Expired proposal")?;
+        if rec.target_hash != p_target_hash || now().saturating_sub(rec.at) > 30 * 86400 {
+            return Err("Expired or mismatched repair".into());
+        }
+        let backup = rec.backup(data);
         let saved = read(&backup)?;
         if sha(&saved) != rec.expected_file_sha256 || value(&saved, &q.key)? != q.new {
             return Err("Backup verification failed".into());
@@ -483,34 +541,51 @@ fn apply(data: &Path, p: &Path, q: &RepairProposal) -> Reply<()> {
         if Some(&q.expected_file_sha256) == rec.applied_sha256.as_ref() && saved != edited {
             return Err("Restore would affect other keys".into());
         }
+        if read(p)? != original {
+            return Err("Settings changed during repair".into());
+        }
+        atomic_write(p, &edited)?;
+        let actual = read(p)?;
+        if actual != edited {
+            return Err("Post-write verification failed".into());
+        }
+        rec.undone = true;
     } else {
+        if q.record.target_hash != p_target_hash
+            || now().saturating_sub(q.record.at) > 30 * 86400
+            || records.iter().any(|v| v.id == q.record.id)
+            || records.iter().any(|v| v.suppressed(&q.record.fingerprint))
+        {
+            return Err("Expired or mismatched repair".into());
+        }
+        let backup = q.record.backup(data);
         atomic_write(&backup, &original)?;
         if read(&backup)? != original {
             return Err("Backup verification failed".into());
         }
-    }
-    if read(p)? != original {
-        return Err("Settings changed during repair".into());
-    }
-    atomic_write(p, &edited)?;
-    let actual = read(p)?;
-    if actual != edited {
-        return Err("Post-write verification failed".into());
-    }
-    if q.undo {
-        rec.undone = true
-    } else {
+        if read(p)? != original {
+            return Err("Settings changed during repair".into());
+        }
+        atomic_write(p, &edited)?;
+        let actual = read(p)?;
+        if actual != edited {
+            return Err("Post-write verification failed".into());
+        }
+        let mut rec = q.record.clone();
         rec.applied_sha256 = Some(sha(&actual));
         rec.states.push("applied".into());
-        rec.at = now()
+        rec.at = now();
+        records.retain(|v| v.status() != "proposed");
+        records.push(rec);
     }
+
     if let Err(e) = persist(data, &records) {
         if read(p)? == edited {
             atomic_write(p, &original)?;
         }
         return Err(e);
     }
-    prune(data)
+    prune_unlocked(data)
 }
 
 #[tauri::command]
@@ -521,9 +596,10 @@ pub async fn apply_repair(app: State<'_, AppState>, proposal_id: String) -> Repl
         let p = trusted(&st.resolved_paths())?;
         crate::settings_io::ensure_write_unlocked(st.runner.is_busy())?;
         let mut pending = PENDING.lock().unwrap();
+        let p_hash = target_hash(&p);
         let q = pending
             .iter()
-            .find(|q| q.proposal_id == proposal_id && Path::new(&q.target) == p)
+            .find(|q| q.proposal_id == proposal_id && target_hash(Path::new(&q.target)) == p_hash)
             .ok_or("Please preview again")?;
         apply(&st.data_dir, &p, q)?;
         pending.clear();
@@ -555,12 +631,12 @@ mod tests {
         let unlock = b"unlock_broken_settings = true";
         assert!(rule(unlock, false, "").is_none());
         assert_eq!(rule(unlock, true, "").unwrap().2, "false");
-        assert!(rule(b"stream_budget=0\nother=unknown", true, "").is_none());
+        assert!(rule(b"stream_budget=0\nframe_rate=30\nother=unknown", true, "").is_none());
         assert_eq!(
             rule(b"frame_generation=invalid", false, "").unwrap().2,
             "default"
         );
-        let fg = b"frame_generation=4x";
+        let fg = b"frame_generation=4X";
         let log = "XeSS frame generation: its swap chain presents multiplier=4";
         assert!(rule(fg, false, "0x887A0006").is_none());
         assert!(rule(fg, false, log).is_none());
@@ -599,7 +675,9 @@ mod tests {
         fs::write(data.join("incident.json"), m.to_string()).unwrap();
         let before = "frame_generation = broken\r\nother=1";
         fs::write(&p, before).unwrap();
-        let q = proposals(&data, &r, &data, false).unwrap().remove(0);
+        let q = proposals(&data, &data, &r, &data, false).unwrap().remove(0);
+        // Preview must not persist proposed records to disk.
+        assert!(!data.join("repair-history.json").exists());
         fs::write(&p, "custom=1").unwrap();
         assert!(apply(&data, &p, &q).is_err());
         assert_eq!(read(&p).unwrap(), b"custom=1");
@@ -610,7 +688,7 @@ mod tests {
         m["incident_id"] = json!("second");
         retry(&data, &data, &mut m, true, &r).unwrap();
         retry(&data, &data, &mut m, false, &r).unwrap();
-        let rec = history(&data).unwrap().remove(0);
+        let rec = history_unlocked(&data).unwrap().remove(0);
         assert_eq!(
             rec.states,
             ["proposed", "applied", "retry_started", "repeated"]
@@ -624,12 +702,12 @@ mod tests {
         let reverse = undo(&rec, &data, &p, custom).unwrap();
         apply(&data, &p, &reverse).unwrap();
         assert_eq!(read(&p).unwrap(), b"frame_generation = broken\r\nother=2");
-        assert!(proposals(&data, &r, &data, false).unwrap().is_empty());
+        assert!(proposals(&data, &data, &r, &data, false).unwrap().is_empty());
         m["driver"] = json!("2");
         fs::write(data.join("incident.json"), m.to_string()).unwrap();
-        let next = proposals(&data, &r, &data, false).unwrap().remove(0);
+        let next = proposals(&data, &data, &r, &data, false).unwrap().remove(0);
         apply(&data, &p, &next).unwrap();
-        let restore = proposals(&data, &r, &data, false).unwrap().remove(0);
+        let restore = proposals(&data, &data, &r, &data, false).unwrap().remove(0);
         apply(&data, &p, &restore).unwrap();
         assert_eq!(read(&p).unwrap(), b"frame_generation = broken\r\nother=2");
         let mut records = Vec::new();
@@ -644,10 +722,55 @@ mod tests {
         }
         persist(&data, &records).unwrap();
         prune(&data).unwrap();
-        assert_eq!(history(&data).unwrap().len(), 5);
+        assert_eq!(history_unlocked(&data).unwrap().len(), 5);
         for (i, record) in records.iter().enumerate() {
             assert_eq!(record.backup(&data).exists(), i >= 2);
         }
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn manual_edit_of_repaired_key_does_not_block_new_proposals_and_corrupt_history_quarantines() {
+        let data = std::env::temp_dir().join(format!("repair-edit-{}", proposal_id()));
+        let logs = data.join("logs");
+        let active = logs.join("incidents/active");
+        fs::create_dir_all(&active).unwrap();
+        let p = data.join("settings.ini");
+        let r = ResolvedPaths {
+            title_data_dir: Some(data.display().to_string()),
+            settings_ini: Some(p.display().to_string()),
+            ..Default::default()
+        };
+        let meta = json!({"incident_id":"live-1","runtime_commit":"abc","gpu":"Arc","driver":"1","diagnosis":{"kind":"hang","exitCode":1}});
+        fs::write(active.join("incident.json"), meta.to_string()).unwrap();
+        fs::write(
+            logs.join("play.log"),
+            "XeSS frame generation: its swap chain presents multiplier=4\nERROR 0x887A0006\n",
+        )
+        .unwrap();
+
+        // 1. Apply an initial repair via active incident reading live logs/play.log.
+        fs::write(&p, "frame_generation = 4X\nunlock_broken_settings = true\n").unwrap();
+        let first_list = proposals(&data, &logs, &r, &active, false).unwrap();
+        assert_eq!(first_list.len(), 1);
+        assert_eq!(first_list[0].rule_id, "xefg-high-multiplier");
+        assert_eq!(first_list[0].new, "2x");
+        apply(&data, &p, &first_list[0]).unwrap();
+
+        // 2. Manually edit the previously repaired key; proposals() must NOT fail on stale undo
+        //    and must still offer the new visual repair proposal cleanly.
+        fs::write(&p, "frame_generation = 3x\nunlock_broken_settings = true\n").unwrap();
+        let after_manual = proposals(&data, &logs, &r, &active, true).unwrap();
+        assert_eq!(after_manual.len(), 1);
+        assert!(!after_manual[0].undo);
+        assert_eq!(after_manual[0].rule_id, "unlock-broken-settings");
+
+        // 3. Corrupt repair-history.json is quarantined instead of bricking repairs.
+        fs::write(data.join("repair-history.json"), b"{corrupt").unwrap();
+        let after_corrupt = proposals(&data, &logs, &r, &active, true).unwrap();
+        assert_eq!(after_corrupt.len(), 1);
+        assert!(data.join("repair-history.json.corrupt").is_file());
+
         fs::remove_dir_all(data).unwrap();
     }
 }
