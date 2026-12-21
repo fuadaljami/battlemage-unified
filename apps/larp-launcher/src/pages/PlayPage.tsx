@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Flame,
   FolderOpen,
   History,
@@ -84,6 +85,7 @@ export default function PlayPage() {
   const [savingConsole, setSavingConsole] = useState(false);
   const [doctorAlertDismissed, setDoctorAlertDismissed] = useState(false);
   const [savingCrashZip, setSavingCrashZip] = useState(false);
+  const [copiedSummary, setCopiedSummary] = useState(false);
   const playMenuRef = useRef<HTMLDivElement>(null);
   const [warmMenuOpen, setWarmMenuOpen] = useState(false);
   const warmMenuRef = useRef<HTMLDivElement>(null);
@@ -172,6 +174,31 @@ export default function PlayPage() {
       ctx.notify(errText(e));
     } finally {
       setSavingCrashZip(false);
+    }
+  };
+
+  const handleCopySupportSummary = async () => {
+    const diag = ctx.crashDiagnosis;
+    if (!diag) return;
+    const gpu = ctx.hardware?.gpuName ?? "Unknown GPU";
+    const driver = ctx.hardware?.driverVersion || "Unknown";
+    const launcherVer = ctx.bootstrap?.appVersion ?? "unknown";
+    const evidence = (diag.evidenceLine ?? diag.cause).replace(/\r?\n/g, " ").trim();
+    const lines = [
+      "### Crash Support Summary",
+      `- **Diagnosis:** ${diag.title}${diag.exitCode != null ? ` (exit ${diag.exitCode})` : ""}`,
+      `- **GPU / Driver:** ${gpu} (${driver})`,
+      `- **Launcher:** Battlemage Unified \`v${launcherVer}\``,
+      `- **Console Profile:** ${consoleProfile}`,
+      `- **Top Evidence:** \`${evidence}\``,
+    ];
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      setCopiedSummary(true);
+      ctx.notify("Support summary copied to clipboard.");
+      window.setTimeout(() => setCopiedSummary(false), 2000);
+    } catch (e) {
+      ctx.notify(`Failed to copy summary: ${errText(e)}`);
     }
   };
 
@@ -581,7 +608,7 @@ export default function PlayPage() {
                         void ctx.startGame("cardTimes");
                       }}
                     >
-                      Launch with Timing Overlay
+                      Launch GPU Profiler (CARD_TIMES)
                     </button>
                     <button
                       type="button"
@@ -917,6 +944,14 @@ export default function PlayPage() {
                 {savingCrashZip ? "Saving…" : "Save Crash & Log ZIP"}
               </button>
             )}
+            <button
+              type="button"
+              className="l-btn !min-h-[28px] !py-0 text-[12px]"
+              onClick={() => void handleCopySupportSummary()}
+            >
+              <Copy size={12} />
+              {copiedSummary ? "Copied!" : "Copy Support Summary"}
+            </button>
           </div>
         </div>
       )}

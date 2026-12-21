@@ -488,13 +488,21 @@ async fn apply_preset(app: State<'_, AppState>, preset_id: PresetId) -> Reply<Al
             scan.xess_sr_ready,
             scan.xess_fg_ready,
         );
-        settings_io::save_settings_patch(
+        let patch_sets_console = patch.menu.contains_key("console");
+        let snapshot = settings_io::save_settings_patch(
             resolved.settings_ini.as_deref().map(Path::new),
             resolved.menu_style_ini.as_deref().map(Path::new),
             resolved.controls_ini.as_deref().map(Path::new),
             &patch,
             running,
-        )
+        )?;
+        if patch_sets_console {
+            let mut guard = st.state.lock().unwrap();
+            if guard.launch.clear_console_override_for_preset(true) {
+                save_state(&st.data_dir, &guard)?;
+            }
+        }
+        Ok(snapshot)
     })
     .await
 }

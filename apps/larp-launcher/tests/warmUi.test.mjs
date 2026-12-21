@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { computeWarmPercent, isShadersReady } from "../src/lib/warm.ts";
+import {
+  computeWarmPercent,
+  createWarmEtaState,
+  formatCoarseEtaSeconds,
+  formatWarmElapsed,
+  isShadersReady,
+  updateWarmEta,
+} from "../src/lib/warm.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const srcRoot = path.resolve(__dirname, "../src");
@@ -34,4 +41,66 @@ test("PlayPage and WarmProgressCard wire warm UI helpers directly", () => {
   const card = fs.readFileSync(path.join(srcRoot, "components/WarmProgressCard.tsx"), "utf8");
   assert.ok(card.includes("computeWarmPercent(wp.stage, wp.done, wp.total, isNoCatalog)"));
   assert.ok(!card.includes("Math.round((wp.done / wp.total) * 100)"));
+  assert.ok(card.includes("formatWarmElapsed(liveElapsedMs)"));
+  assert.ok(card.includes("updateWarmEta("));
+});
+
+test("formatWarmElapsed formats seconds, minutes, and hours concisely", () => {
+  assert.equal(formatWarmElapsed(0), "0s");
+  assert.equal(formatWarmElapsed(42_500), "42s");
+  assert.equal(formatWarmElapsed(84_000), "1m 24s");
+  assert.equal(formatWarmElapsed(3_720_000), "1h 02m");
+});
+
+test("updateWarmEta guards warmup (<15s or <50 items), resets on stage change, rounds coarsely, and handles >=98% tail", () => {
+  // Warmup: < 15s -> Estimating...
+  let s = createWarmEtaState();
+  let r = updateWarmEta(s, "shaders", 0, 1000, 1000, 0);
+  s = r.state;
+  assert.equal(r.label, "Estimating...");
+
+  r = updateWarmEta(s, "shaders", 100, 1000, 10_000, 10);
+  s = r.state;
+  assert.equal(r.label, "Estimating...");
+
+  // Past 15s but < 50 items -> Estimating...
+  r = updateWarmEta(s, "shaders", 40, 1000, 20_000, 4);
+  s = r.state;
+  assert.equal(r.label, "Estimating...");
+
+  // Past 15s and >= 50 items -> coarse ETA
+  // 200 items in 20s = 10 items/s; 800 remaining = 80s -> ~1 min left
+  r = updateWarmEta(s, "shaders", 200, 1000, 21_000, 20);
+  s = r.state;
+  assert.equal(r.label, "~1 min left");
+
+  // Stage transition resets cleanly so Stage 1 speed never pollutes Stage 2
+  r = updateWarmEta(s, "pipelines", 0, 5000, 22_000, 0);
+  s = r.state;
+  assert.equal(r.label, "Estimating...");
+
+  // Still inside warmup of Stage 2 even with 100 items done
+  r = updateWarmEta(s, "pipelines", 100, 5000, 30_000, 2);
+  s = r.state;
+  assert.equal(r.label, "Estimating...");
+
+  // After Stage 2 warmup, compute coarse ETA from Stage 2 rolling window
+  // From t=22_000 (0) to t=42_000 (200) -> 10 items/s, 4800 remaining -> 480s -> ~8 min left
+  r = updateWarmEta(s, "pipelines", 200, 5000, 42_000, 4);
+  s = r.state;
+  assert.equal(r.label, "~8 min left");
+
+  // Rolling throughput stall -> Finishing heavy pipelines...
+  r = updateWarmEta(s, "pipelines", 200, 5000, 80_000, 4);
+  s = r.state;
+  assert.equal(r.label, "Finishing heavy pipelines...");
+
+  // >= 98% tail message regardless of throughput
+  r = updateWarmEta(s, "pipelines", 4950, 5000, 85_000, 99);
+  assert.equal(r.label, "Finishing heavy pipelines...");
+
+  // Coarse seconds rounding
+  assert.equal(formatCoarseEtaSeconds(42), "~40s left");
+  assert.equal(formatCoarseEtaSeconds(355), "~6 min left");
+  assert.equal(formatCoarseEtaSeconds(59), "~1 min left");
 });

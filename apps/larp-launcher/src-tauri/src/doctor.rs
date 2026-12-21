@@ -2049,6 +2049,14 @@ fn is_fatal_log_line(line: &str) -> bool {
         || lower.contains("dxgi_error_device_hung")
         || lower.contains("dxgi_error_device_reset")
         || lower.contains("dxgi_error_device_removed")
+        || lower.contains("no upload buffer")
+        || lower.contains("moved memory of the layer's off the card")
+        || lower.contains("out of video memory")
+        || lower.contains("xessd3d12execute failed")
+        || lower.contains("refused pso")
+        || lower.contains("0xc0000005")
+        || lower.contains("-1073741819")
+        || lower.contains("0x80070057")
 }
 
 fn final_crash_block<'a, 'b>(crash_lines: &'b [&'a str]) -> &'b [&'a str] {
@@ -2126,12 +2134,15 @@ fn extract_dred_hanging_shader(lines: &[&str]) -> Option<String> {
 fn has_dred_markers(lines: &[&str]) -> bool {
     lines.iter().any(|l| {
         let low = l.to_ascii_lowercase();
-        low.contains("larp_d3d12_dred=1")
-            || low.contains("dred: on")
+        if low.contains("device-removed data is off") || low.contains("no breadcrumbs") {
+            return false;
+        }
+        low.contains("dred: on")
             || low.contains("dred breadcrumbs")
             || low.contains("dred page fault")
             || low.contains("the first not finished")
             || low.contains("a list stopped at command")
+            || (low.contains("larp_d3d12_dred=1") && !low.contains("off"))
     })
 }
 
@@ -2238,6 +2249,107 @@ fn classify_crash_lines(
             evidence_line: Some(line.to_owned()),
             dred_enabled,
             actions: vec!["open_graphics_stream".to_owned(), "save_zip".to_owned()],
+        });
+    }
+
+    // 5. VRAM Exhaustion (video memory / upload buffer allocation failure).
+    if let Some(line) = lines.iter().rev().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("no upload buffer")
+            || low.contains("moved memory of the layer's off the card")
+            || low.contains("out of video memory")
+    }) {
+        return Some(CrashDiagnosis {
+            kind: "vram_exhausted".to_owned(),
+            title: "GPU Ran Out of Video Memory (VRAM)".to_owned(),
+            cause: "The game ran out of GPU video memory (VRAM) and could not allocate or keep buffers on the card.".to_owned(),
+            fix: "Switch to Series S profile, lower Texture Detail, or reduce Frame Generation to 2x / Off.".to_owned(),
+            exit_code,
+            evidence_line: Some((*line).to_owned()),
+            dred_enabled,
+            actions: vec!["open_graphics_stream".to_owned(), "save_zip".to_owned()],
+        });
+    }
+
+    // 6. Upscaler / Frame Generation Error (XeSS / XeFG / Streamline).
+    if let Some(line) = lines.iter().rev().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("xessd3d12execute failed")
+            || low.contains("xefg")
+            || low.contains("libxess")
+            || low.contains("sl.interposer")
+    }) {
+        return Some(CrashDiagnosis {
+            kind: "upscaler_error".to_owned(),
+            title: "Upscaler / Frame Generation Error".to_owned(),
+            cause: "The upscaler or frame generation runtime (XeSS / XeFG / Streamline) hit an error.".to_owned(),
+            fix: "Update your GPU driver, verify bin\\xess\\ DLLs are intact, or test with Frame Generation Off.".to_owned(),
+            exit_code,
+            evidence_line: Some((*line).to_owned()),
+            dred_enabled,
+            actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
+        });
+    }
+
+    // 7. Missing Runtime Files (shader-replace or missing DLL / failed load at startup).
+    if let Some(line) = lines.iter().rev().find(|l| {
+        let low = l.to_ascii_lowercase();
+        let missing_word = low.contains("missing")
+            || low.contains("not found")
+            || low.contains("cannot find")
+            || low.contains("could not find")
+            || low.contains("does not exist")
+            || low.contains("failed to load")
+            || low.contains("could not load");
+        (low.contains("shader-replace") && (missing_word || low.contains("failed")))
+            || (low.contains(".dll") && missing_word)
+            || low.contains("failed to load")
+            || (low.contains("not found")
+                && (low.contains("fatal")
+                    || low.contains("error")
+                    || low.contains("missing")
+                    || low.contains("cannot find")
+                    || low.contains("could not find")))
+    }) {
+        return Some(CrashDiagnosis {
+            kind: "missing_runtime_files".to_owned(),
+            title: "Missing Runtime Files".to_owned(),
+            cause: "A required runtime file, shader replacement, or DLL could not be loaded during startup.".to_owned(),
+            fix: "Re-extract the full release ZIP (including bin\\shader-replace\\ and bin\\D3D12\\), not just larp.exe.".to_owned(),
+            exit_code,
+            evidence_line: Some((*line).to_owned()),
+            dred_enabled,
+            actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
+        });
+    }
+
+    // 8. Access Violation / Invalid Argument / Refused PSO.
+    let av_line = lines.iter().rev().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("0xc0000005")
+            || low.contains("-1073741819")
+            || low.contains("0x80070057")
+            || low.contains("refused pso")
+    });
+    if av_line.is_some() || exit_code == Some(-1073741819) {
+        let evidence = av_line.copied();
+        let low = evidence.unwrap_or("").to_ascii_lowercase();
+        let cause = if low.contains("refused pso") {
+            "The GPU driver rejected a compiled graphics pipeline (Refused PSO), often caused by a stale shader cache or unsupported setting."
+        } else if low.contains("0x80070057") {
+            "Windows or the GPU driver rejected an invalid parameter (0x80070057 / E_INVALIDARG)."
+        } else {
+            "The process hit a memory access violation (0xC0000005 / -1073741819) — it tried to read or write invalid memory."
+        };
+        return Some(CrashDiagnosis {
+            kind: "access_violation_or_pso".to_owned(),
+            title: "Access Violation / Refused PSO".to_owned(),
+            cause: cause.to_owned(),
+            fix: "Test with the Stock Series S profile, or clear stale shader/pipeline cache files and relaunch.".to_owned(),
+            exit_code,
+            evidence_line: evidence.map(str::to_owned),
+            dred_enabled,
+            actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
         });
     }
 
@@ -3017,10 +3129,10 @@ mod tests {
                        ERROR unhandled exception 0xC0000005\n";
 
         let diag = diagnose_crash_logs(clean_play, crashes, Some(1)).expect("fallback diagnosis");
-        assert_eq!(diag.kind, "generic_crash");
+        assert_eq!(diag.kind, "access_violation_or_pso");
         assert!(
             diag.cause.contains("0xC0000005"),
-            "expected final block error, got: {}",
+            "expected access violation plain-English explanation, got: {}",
             diag.cause
         );
         assert!(
@@ -3037,5 +3149,100 @@ mod tests {
         assert_eq!(d2.kind, "device_removed");
         assert!(d2.dred_enabled);
         assert!(d2.cause.contains("indirect [compute 6f225b641c5b0708]"));
+    }
+
+    #[test]
+    fn has_dred_markers_ignores_off_hint_and_detects_real_breadcrumbs() {
+        let hint_only = [
+            "no breadcrumbs: device-removed data is off (LARP_D3D12_DRED=1 turns it on for hangs)",
+        ];
+        assert!(!has_dred_markers(&hint_only));
+
+        let d_off = diagnose_crash_logs(
+            "INFO no breadcrumbs: device-removed data is off (LARP_D3D12_DRED=1 turns it on for hangs)\n\
+             ERROR host GPU failure: 0x887A0006 DXGI_ERROR_DEVICE_HUNG\n",
+            "",
+            Some(1),
+        )
+        .expect("hang diagnosed");
+        assert_eq!(d_off.kind, "device_removed");
+        assert!(!d_off.dred_enabled, "hint line must not set dred_enabled");
+
+        let real_breadcrumbs = [
+            "ERROR DRED breadcrumbs: op 12 DrawInstanced; the first not finished",
+        ];
+        assert!(has_dred_markers(&real_breadcrumbs));
+
+        let d_on = diagnose_crash_logs(
+            "ERROR 0x887A0006; DRED breadcrumbs captured 4 commands\n",
+            "",
+            Some(1),
+        )
+        .expect("dred hang diagnosed");
+        assert!(d_on.dred_enabled);
+    }
+
+    #[test]
+    fn diagnose_crash_logs_classifies_vram_upscaler_missing_files_and_av_pso() {
+        let d_vram = diagnose_crash_logs(
+            "ERROR host GPU failure: no upload buffer left for frame\n",
+            "",
+            Some(1),
+        )
+        .expect("vram diagnosed");
+        assert_eq!(d_vram.kind, "vram_exhausted");
+        assert_eq!(d_vram.title, "GPU Ran Out of Video Memory (VRAM)");
+        assert!(d_vram.fix.contains("Series S"));
+
+        let d_vram2 = diagnose_crash_logs(
+            "WARN moved memory of the layer's off the card\n",
+            "",
+            None,
+        )
+        .expect("vram moved off card diagnosed");
+        assert_eq!(d_vram2.kind, "vram_exhausted");
+
+        let d_xess = diagnose_crash_logs(
+            "ERROR xessD3D12Execute failed with status -4\n",
+            "",
+            Some(1),
+        )
+        .expect("xess diagnosed");
+        assert_eq!(d_xess.kind, "upscaler_error");
+        assert_eq!(d_xess.title, "Upscaler / Frame Generation Error");
+        assert!(d_xess.fix.contains("bin\\xess\\"));
+
+        let d_missing = diagnose_crash_logs(
+            "ERROR failed to load bin\\D3D12\\D3D12Core.dll\n",
+            "",
+            Some(1),
+        )
+        .expect("missing dll diagnosed");
+        assert_eq!(d_missing.kind, "missing_runtime_files");
+        assert_eq!(d_missing.title, "Missing Runtime Files");
+        assert!(d_missing.fix.contains("bin\\shader-replace\\"));
+
+        let d_sr = diagnose_crash_logs(
+            "ERROR shader-replace directory not found\n",
+            "",
+            Some(1),
+        )
+        .expect("missing shader-replace diagnosed");
+        assert_eq!(d_sr.kind, "missing_runtime_files");
+
+        let d_av = diagnose_crash_logs("INFO running\n", "", Some(-1073741819))
+            .expect("access violation exit code diagnosed");
+        assert_eq!(d_av.kind, "access_violation_or_pso");
+        assert!(d_av.cause.contains("access violation"));
+
+        let d_arg = diagnose_crash_logs("ERROR CreateGraphicsPipelineState: 0x80070057\n", "", Some(1))
+            .expect("invalid arg diagnosed");
+        assert_eq!(d_arg.kind, "access_violation_or_pso");
+        assert!(d_arg.cause.contains("E_INVALIDARG"));
+
+        let d_pso = diagnose_crash_logs("WARN refused PSO 1234abcd during warm\n", "", Some(1))
+            .expect("refused pso diagnosed");
+        assert_eq!(d_pso.kind, "access_violation_or_pso");
+        assert!(d_pso.cause.contains("Refused PSO"));
     }
 }

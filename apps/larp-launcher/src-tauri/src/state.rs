@@ -105,6 +105,17 @@ pub struct LaunchPrefs {
     pub card_budget_override: Option<u64>,
 }
 
+impl LaunchPrefs {
+    /// Clears any stale console override when a preset explicitly writes a console profile.
+    pub fn clear_console_override_for_preset(&mut self, preset_sets_console: bool) -> bool {
+        if preset_sets_console && self.console_override.is_some() {
+            self.console_override = None;
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SessionTelemetry {
@@ -308,6 +319,20 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn clear_console_override_for_preset_clears_only_when_preset_sets_console() {
+        let mut prefs = LaunchPrefs {
+            console_override: Some("series-x".to_owned()),
+            ..LaunchPrefs::default()
+        };
+        assert!(!prefs.clear_console_override_for_preset(false));
+        assert_eq!(prefs.console_override.as_deref(), Some("series-x"));
+
+        assert!(prefs.clear_console_override_for_preset(true));
+        assert!(prefs.console_override.is_none());
+        assert!(!prefs.clear_console_override_for_preset(true));
     }
 
     #[test]

@@ -1,6 +1,13 @@
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, Flame, Info, Loader2, Square, X, XCircle } from "lucide-react";
 import { useLauncher } from "../context";
-import { computeWarmPercent } from "../lib/warm";
+import {
+  computeWarmPercent,
+  createWarmEtaState,
+  formatWarmElapsed,
+  updateWarmEta,
+  type WarmEtaState,
+} from "../lib/warm";
 
 const ANSI_CSI_RE = new RegExp("\\u001b\\[[0-9;?]*[ -/]*[@-~]", "g");
 
@@ -15,6 +22,26 @@ interface WarmProgressCardProps {
 export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
   const ctx = useLauncher();
   const wp = ctx.warmProgress;
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const warmStartRef = useRef<number | null>(null);
+  const etaStateRef = useRef<WarmEtaState>(createWarmEtaState());
+
+  const isRunning = Boolean(wp?.running);
+  useEffect(() => {
+    if (!isRunning) {
+      warmStartRef.current = null;
+      etaStateRef.current = createWarmEtaState();
+      return;
+    }
+    if (warmStartRef.current == null) {
+      warmStartRef.current = Date.now();
+    }
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isRunning]);
 
   if (!wp || wp.stage === "idle") {
     return null;
@@ -42,6 +69,19 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
   })();
 
   const pct = computeWarmPercent(wp.stage, wp.done, wp.total, isNoCatalog);
+
+  let etaLabel: string | null = null;
+  if (wp.running && wp.total > 0) {
+    const updated = updateWarmEta(etaStateRef.current, wp.stage, wp.done, wp.total, nowMs, pct);
+    etaStateRef.current = updated.state;
+    etaLabel = updated.label;
+  }
+
+  const liveElapsedMs = wp.running
+    ? (wp.elapsedMs != null && wp.elapsedMs > 0
+        ? wp.elapsedMs
+        : Math.max(0, nowMs - (warmStartRef.current ?? nowMs)))
+    : wp.elapsedMs ?? null;
 
   const accentBorder =
     wp.stage === "error"
@@ -96,6 +136,16 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
           {showBar && wp.total > 0 && (
             <span className="tnum text-sm font-bold" style={{ color: "var(--text)" }}>
               {pct}%
+            </span>
+          )}
+          {wp.running && liveElapsedMs != null && (
+            <span className="tnum text-xs" style={{ color: "var(--text-muted)" }}>
+              Elapsed {formatWarmElapsed(liveElapsedMs)}
+            </span>
+          )}
+          {wp.running && etaLabel && (
+            <span className="tnum text-xs" style={{ color: "var(--text-muted)" }}>
+              {etaLabel}
             </span>
           )}
           {wp.elapsedMs != null && !wp.running && !isNoCatalog && (

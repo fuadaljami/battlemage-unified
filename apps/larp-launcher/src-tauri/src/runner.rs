@@ -1580,7 +1580,8 @@ fn emit_snapshot_or_warn(
 
 /// Parses the last FPS readout from `play.log` (matches `larp_gpu::host: <N.N> fps, ...`).
 pub fn parse_last_fps_from_log(path: &Path) -> Option<f64> {
-    let text = fs::read_to_string(path).ok()?;
+    let bytes = fs::read(path).ok()?;
+    let text = crate::doctor::decode_log_bytes(&bytes);
     parse_last_fps_from_text(&text)
 }
 
@@ -2050,5 +2051,25 @@ mod tests {
         assert!(env.contains(&("LARP_SHADER_REPLACE", bin_sr)));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_last_fps_from_log_decodes_utf16_le_bom() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "larp-launcher-utf16-fps-{}-{nanos}.log",
+            std::process::id()
+        ));
+        let text = "INFO larp_gpu::host: 42.5 fps, 23.5 ms/frame\r\nINFO larp_gpu::host: 61.2 fps, 16.3 ms/frame\r\n";
+        let mut bytes = vec![0xFFu8, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(parse_last_fps_from_log(&path), Some(61.2));
+        let _ = fs::remove_file(&path);
     }
 }
