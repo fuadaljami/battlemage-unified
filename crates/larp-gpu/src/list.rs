@@ -3919,20 +3919,15 @@ mod state {
         super::maybe_cut(this, 4);
         state_only(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
+    /// `DispatchMesh(x, y, z)` (List6).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if y * z != 1 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
-        }
         super::maybe_cut_before_mesh(this);
         let mut drawn: Option<bool> = None;
         state_only(this, |list, s| {
-            if s.dispatch_mesh(list, x) {
+            if s.dispatch_mesh(list, [x, y, z]) {
                 drawn = Some(s.take_mesh_draw_kept());
             }
         });
@@ -3961,7 +3956,7 @@ mod state {
         super::maybe_cut_before_mesh(this);
         let mut drawn: Option<bool> = None;
         state_only(this, |list, s| {
-            if s.dispatch_mesh(list, x) {
+            if s.dispatch_mesh(list, [x, 1, 1]) {
                 drawn = Some(s.take_mesh_draw_kept());
             }
         });

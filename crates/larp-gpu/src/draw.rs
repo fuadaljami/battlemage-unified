@@ -5073,8 +5073,18 @@ impl State {
     }
 
     #[inline]
-    const fn is_empty_mesh(x: u32) -> bool {
-        x == 0
+    const fn is_empty_mesh([x, y, z]: [u32; 3]) -> bool {
+        x == 0 || y == 0 || z == 0
+    }
+
+    #[inline]
+    const fn clamp_mesh_groups([x, y, z]: [u32; 3]) -> [u32; 3] {
+        const MAX_GROUPS: u32 = 65_535;
+        [
+            if x > MAX_GROUPS { MAX_GROUPS } else { x },
+            if y > MAX_GROUPS { MAX_GROUPS } else { y },
+            if z > MAX_GROUPS { MAX_GROUPS } else { z },
+        ]
     }
 
     #[inline]
@@ -5962,10 +5972,9 @@ impl State {
         out
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) -> bool {
-        if Self::is_empty_mesh(x) {
+    /// Runs a 3D mesh dispatch of `[x, y, z]` groups on the host.
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, groups: [u32; 3]) -> bool {
+        if Self::is_empty_mesh(groups) {
             return false;
         }
         if self.masked_out() {
@@ -5973,19 +5982,24 @@ impl State {
         }
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
-        let x = if x > 65_535 {
+        let [x, y, z] = Self::clamp_mesh_groups(groups);
+        if [x, y, z] != groups {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
-            65_535
-        } else {
-            x
-        };
+            SAID.call_once(|| {
+                tracing::warn!(
+                    x = groups[0],
+                    y = groups[1],
+                    z = groups[2],
+                    "a mesh dispatch over 65,535 groups in a dimension is cut to 65,535"
+                );
+            });
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let _keeping = self.mesh_run_start(list);
         let ran = if self.prepare_for(list, false, true) {
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            list.note_op(|| self.op_text(format!("mesh {x} {y} {z}"), false));
             #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("mesh"));
             #[cfg(feature = "diagnostics")]
@@ -5993,10 +6007,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
-            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            let recorded = self.record_before(list, false, || format!("mesh {x} {y} {z}"));
             if self.mesh_repin(list) {
                 // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
-                unsafe { list.list7_state().DispatchMesh(x, 1, 1) };
+                unsafe { list.list7_state().DispatchMesh(x, y, z) };
                 list.mesh_drew();
                 if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
                     list.leave_mesh();
@@ -9793,10 +9807,15 @@ mod picks_tests {
         assert!(!State::is_empty_dispatch(1, 1, 1));
         assert!(!State::is_empty_dispatch(64, 32, 2));
 
-        // Mesh dispatch skips iff x == 0.
-        assert!(State::is_empty_mesh(0));
-        assert!(!State::is_empty_mesh(1));
-        assert!(!State::is_empty_mesh(65_535));
+        // Mesh dispatch skips iff any dimension is 0, and clamps each > 65,535.
+        assert!(State::is_empty_mesh([0, 1, 1]));
+        assert!(State::is_empty_mesh([1, 0, 1]));
+        assert!(State::is_empty_mesh([1, 1, 0]));
+        assert!(!State::is_empty_mesh([1, 1, 1]));
+        assert!(!State::is_empty_mesh([4, 3, 2]));
+        assert!(!State::is_empty_mesh([65_535, 65_535, 65_535]));
+        assert_eq!(State::clamp_mesh_groups([4, 3, 2]), [4, 3, 2]);
+        assert_eq!(State::clamp_mesh_groups([70_000, 3, 90_000]), [65_535, 3, 65_535]);
 
         // Direct/indexed draw skips iff vertex/index count == 0 or instance count == 0.
         assert!(State::is_empty_draw(0, 1));
@@ -9828,7 +9847,9 @@ mod picks_tests {
         state.dispatch(&host_list, 0, 1, 1, false);
         state.dispatch(&host_list, 1, 0, 1, true);
         state.dispatch(&host_list, 1, 1, 0, false);
-        assert!(!state.dispatch_mesh(&host_list, 0));
+        assert!(!state.dispatch_mesh(&host_list, [0, 1, 1]));
+        assert!(!state.dispatch_mesh(&host_list, [1, 0, 1]));
+        assert!(!state.dispatch_mesh(&host_list, [1, 1, 0]));
         assert!(state.execute_indirect(&host_list, (0, 16, 0), 0x1000, None));
         assert!(state.execute_indirect(&host_list, (2, 12, 0), 0x2000, Some(0x3000)));
 
