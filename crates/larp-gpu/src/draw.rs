@@ -62,9 +62,8 @@ const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 
 thread_local! {
-    /// While a stage's tables are walked (`State::bind`): whether that
-    /// stage's shader can store to buffers (`Translated::stores`).
-    static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Only a storing table walk may evict on descriptor creation.
+    static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The grid of pixels last read after a draw on this thread
     /// (`State::cells_after`): the host list, the target and the grid's
     /// first slot. The next draw there takes it as its "before".
@@ -83,6 +82,11 @@ thread_local! {
             both: false,
         })
     };
+}
+
+/// Whether the current table walk must resolve UAVs for buffer stores.
+pub(crate) fn shader_stores() -> bool {
+    STORES.get()
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
@@ -1010,6 +1014,31 @@ impl Drop for State {
     }
 }
 
+fn resolve_root_uav_slot<S: Clone, K: Eq + std::hash::Hash>(
+    cache: &mut crate::host::FastMap<K, (u32, Option<S>, bool)>,
+    key: K,
+    address: Option<u64>,
+    writes: bool,
+    is_uploaded: impl Fn(&S) -> bool,
+    build: impl FnOnce() -> Option<(u32, Option<S>)>,
+) -> Option<(u32, Option<(u64, S)>)> {
+    // A read-only bind may have cached an uploaded copy or a null slot for a
+    // copy without UAV support. Rebuild on the first store.
+    if let Some((index, shadow, writable)) = cache.get(&key)
+        && (!writes || *writable)
+    {
+        return Some((*index, address.zip(shadow.clone())));
+    }
+    if writes && let Some(a) = address {
+        // A sizeless root view uses the object containing its first byte.
+        crate::bufobj::shader_writes(a, 1);
+    }
+    let (index, shadow) = build()?;
+    let writable = writes || address.is_none() || shadow.as_ref().is_some_and(|s| !is_uploaded(s));
+    cache.insert(key, (index, shadow.clone(), writable));
+    Some((index, address.zip(shadow)))
+}
+
 impl State {
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
@@ -1130,6 +1159,8 @@ struct Built {
     live: u64,
     heap: usize,
     writes: u64,
+    /// Whether this build was made by a stage that declares buffer stores.
+    shader_stores: bool,
     /// The counts its entries' words and work stand under.
     counts: Counts,
     /// The table's size in slots.
@@ -1231,11 +1262,22 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
 }
 
 impl Built {
+    /// A list built by a read-only stage cannot serve a later storing stage.
+    fn store_compatible(&self, stores: bool) -> bool {
+        !stores || self.shader_stores
+    }
+
+    fn refresh_counts(&mut self, now: Counts, stores: bool) {
+        self.counts = now;
+        self.shader_stores = stores;
+    }
+
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
         self.made = false;
         self.prior = false;
+        self.shader_stores = false;
         self.owed = 0;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
@@ -1813,8 +1855,9 @@ pub(crate) fn take_dropped() -> u64 {
 pub(crate) fn dropped_now() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
-/// A root SRV's dynamic slot in a list, and the host copy it shows.
-type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+/// A root UAV's dynamic slot, the copy it shows and whether a shader
+/// that stores can reuse it (including a null made for such a shader).
+type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>, bool);
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -4188,7 +4231,13 @@ impl State {
             if plan.memory && !plan.structures {
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
-            STORES.set(t.stores);
+            struct RestoreStores(bool);
+            impl Drop for RestoreStores {
+                fn drop(&mut self) {
+                    STORES.set(self.0);
+                }
+            }
+            let restore_stores = RestoreStores(STORES.replace(t.stores));
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
@@ -4214,7 +4263,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
-            STORES.set(true);
+            drop(restore_stores);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!(
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
@@ -4451,7 +4500,7 @@ impl State {
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
-            let s = crate::descriptor::host::find_in_list(a, 1)?;
+            let s = if writes { crate::shadow::find(a, 1) } else { crate::descriptor::host::find_in_list(a, 1) }?;
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
                 once!("root UAV: of a buffer whose host copy shaders cannot write");
@@ -4477,13 +4526,15 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
+        let Some((index, shadow)) = resolve_root_uav_slot(
+            &mut self.root_uav_slots,
+            key,
+            address,
+            writes,
+            |s| s.uploaded(),
+            || {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
-                    return false;
-                };
+                let index = host.dynamic(1)?;
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
@@ -4507,10 +4558,10 @@ impl State {
                         crate::nullviews::made_null(if crate::shadow::find(a, 1).is_some() { w::NOT_WRITABLE } else { w::NO_COPY });
                     }
                 }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
-            }
+                Some((index, shadow.map(|(_, s)| s)))
+            },
+        ) else {
+            return false;
         };
         if let Some((a, s)) = &shadow {
             ready(*a, s);
@@ -6599,7 +6650,9 @@ impl State {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
         };
+        let stores = shader_stores();
         let stands = built.made
+            && built.store_compatible(stores)
             && built.part == self.part
             && built.list == list.id()
             && built.live == self.live.serial()
@@ -6621,6 +6674,7 @@ impl State {
                 _ => 0,
             };
             let from_before = std::mem::take(&mut built.prior)
+                && built.store_compatible(stores)
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
@@ -6738,6 +6792,7 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            built.shader_stores = stores;
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -6786,7 +6841,7 @@ impl State {
                 };
                 (built.chunk, built.offset) = place;
             }
-            built.counts = now;
+            built.refresh_counts(now, stores);
             return Some(());
         }
         if built.counts != now {
@@ -6808,7 +6863,7 @@ impl State {
                 }
             }
             built.owe();
-            built.counts = now;
+            built.refresh_counts(now, stores);
         }
         // Nothing owed by any entry: nothing to read.
         if built.owed == 0 {
@@ -7103,6 +7158,9 @@ impl State {
         if staged_here
             && let Some(r) = &record
             && let Some(q) = stage::quick(r)
+            // A storing table publishes even unread words for later stages.
+            // Only take checks store_ready for both carried and kept buffers.
+            && (q.texture || kind != ResourceType::Uav || !shader_stores())
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
@@ -8518,9 +8576,7 @@ fn readable(
             ResourceType::Cbv => Who::TableCbv,
             _ => Who::TableOther,
         };
-        // Shaders' writes through it stay in the buffer, with nothing to
-        // declare: the fed heap. Through any other copy they are declared at
-        // every use.
+        // UAV work stays owed even for a read-only stage.
         let declared = kind == ResourceType::Uav && !shadow.writes_stay();
         if shadow.only_held() {
             let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
@@ -8551,7 +8607,7 @@ fn readable(
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
-            if STORES.get() {
+            if shader_stores() {
                 shadow.gpu_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -9857,5 +9913,70 @@ mod picks_tests {
         assert!(log.ops.lock().unwrap().is_empty());
         assert!(host_list.untouched());
         assert_eq!(state.pipeline, fake_pipeline as usize);
+    }
+}
+
+#[cfg(test)]
+mod writable_table_tests {
+    #[test]
+    fn counts_refresh_by_reader_requires_next_writer_to_rebuild() {
+        let mut built = super::Built::default();
+        built.shader_stores = true;
+        let now = super::Counts { objects: 1, ..Default::default() };
+        assert!(built.counts != now);
+        built.refresh_counts(now, false);
+        assert!(built.store_compatible(false));
+        assert!(!built.store_compatible(true));
+    }
+    #[test]
+    fn root_uav_store_evicts_uploaded_copy_and_rebuilds_cached_read_only_slot() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum CopyKind {
+            Uploaded,
+            Mirror,
+        }
+        let backing = Box::new([0u8; 64]);
+        let start = std::ptr::from_ref(&*backing) as usize;
+        let addr = start as u64;
+        let guard = crate::bufobj::TestUploaded::register(start, backing.len());
+        assert!(crate::bufobj::in_one(start, backing.len()));
+
+        let mut cache = crate::host::FastMap::default();
+        let mut next_slot = 0u32;
+        let mut bind = |writes: bool| {
+            super::resolve_root_uav_slot(
+                &mut cache,
+                (1usize, addr, 0u64),
+                Some(addr),
+                writes,
+                |s| *s == CopyKind::Uploaded,
+                || {
+                    let kind = if crate::bufobj::in_one(start, 1) {
+                        CopyKind::Uploaded
+                    } else {
+                        CopyKind::Mirror
+                    };
+                    let slot = next_slot;
+                    next_slot += 1;
+                    Some((slot, Some(kind)))
+                },
+            )
+            .expect("slot built")
+        };
+
+        // First read-only bind caches slot 0 pointing at the uploaded copy.
+        assert_eq!(bind(false), (0, Some((addr, CopyKind::Uploaded))));
+        assert!(crate::bufobj::in_one(start, 1));
+        assert_eq!(bind(false), (0, Some((addr, CopyKind::Uploaded))));
+
+        // First store evicts the uploaded object and rebuilds into slot 1 referencing the mirror.
+        assert_eq!(bind(true), (1, Some((addr, CopyKind::Mirror))));
+        assert!(!crate::bufobj::in_one(start, 1));
+
+        // Subsequent stores reuse the writable mirror slot 1.
+        assert_eq!(bind(true), (1, Some((addr, CopyKind::Mirror))));
+        assert_eq!(next_slot, 2);
+        drop(guard);
+        assert!(crate::bufobj::at(start).is_none());
     }
 }

@@ -1934,6 +1934,7 @@ impl HostHeap {
                 if key != 0
                     && self.made_ready[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
                     && let Some(view) = view_at(i, generation)
+                    && !writable_buffer(&view)
                 {
                     return Some(view);
                 }
@@ -1977,7 +1978,15 @@ impl HostHeap {
         // stands behind it, so what it says names no object of the title's.)
         #[cfg(feature = "diagnostics")]
         let pass = matches!(again, Again::Placed(_));
-        let again = !matches!(again, Again::No);
+        let mut again = !matches!(again, Again::No);
+        // An unchanged title record can still show an earlier read-only upload.
+        if for_draw && !again && prev_made == key
+            && let Some(view) = view.as_ref().filter(|v| writable_buffer(v))
+            && let Some((base, width)) = buffer_extent(view)
+        {
+            let wanted = writable_copy(base, width, crate::shadow::find);
+            again = !wanted.is_some_and(|copy| self.shows(index, &copy.buffer) == Some(true));
+        }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -2279,7 +2288,6 @@ impl HostHeap {
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
     /// resource (diagnostics: a buffer view's slot must show the host copy
     /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
         let shown = kept.as_ref()?;
@@ -3606,13 +3614,30 @@ fn buffer_srv_on(
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
+fn writable_buffer(view: &View) -> bool {
+    matches!(view, View::Unordered(..) | View::Placed(true, ..))
+        && view.is_buffer()
+        && (crate::draw::shader_stores() || in_heap_pass())
+}
+
+fn writable_copy<T>(base: u64, len: u64, find: impl FnOnce(u64, u64) -> Option<T>) -> Option<T> {
+    crate::bufobj::shader_writes(base, len);
+    find(base, len)
+}
+
 fn buffer_uav(
     address: u64,
     len: u64,
     desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
-    buffer_uav_with(address, len, desc, at, find_buffer)
+    buffer_uav_with(address, len, desc, at, |base, width| {
+        if crate::draw::shader_stores() || in_heap_pass() {
+            writable_copy(base, width, crate::shadow::found)
+        } else {
+            find_buffer(base, width)
+        }
+    })
 }
 
 fn buffer_uav_with(
@@ -4020,6 +4045,7 @@ pub(super) fn make_staged(
     *made = None;
     if let View::Placed(unordered, resource, desc) = view
         && resource[0] == 1
+        && !writable_buffer(view)
         && !copy_memo()
         && let Some((watch, ready)) = buffer_candidate(view)
         && let Some((address, len)) = watch.extent
@@ -6396,4 +6422,14 @@ impl Drop for HeapPassWalk {
     fn drop(&mut self) {
         IN_HEAP_PASS.with(|c| c.set(self.0));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn writable_uav_leaves_upload_before_selecting_the_copy() {
+    let bytes = Box::new([0u8; 64]);
+    let at = bytes.as_ptr() as usize;
+    let _guard = crate::bufobj::TestUploaded::register(at, 64);
+    assert!(crate::bufobj::in_one(at, 64));
+    assert_eq!(writable_copy(at as u64, 64, |_, _| Some(crate::bufobj::in_one(at, 64))), Some(false));
 }
