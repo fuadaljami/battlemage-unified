@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod audit;
 mod bench;
 mod census;
 mod copyback;
@@ -195,6 +196,42 @@ enum Command {
         #[arg(long)]
         shaders_only: bool,
     },
+    /// Offline read-only shader scanner (Wave32 risk, Xe2 perf cliffs, Alchemist spill)
+    /// and deterministic Changed-Hash Manifest Gate.
+    Audit {
+        /// Path to `created-shaders.bin` (required unless `--diff-manifest` is used).
+        shaders_bin: Option<PathBuf>,
+        /// Target host profile for translation (`xe2`, `alchemist`, `nv`, `amd`, `wine`).
+        #[arg(long, value_enum, default_value_t = audit::Profile::Xe2)]
+        profile: audit::Profile,
+        /// Parallel worker threads.
+        #[arg(long, default_value_t = std::num::NonZeroUsize::new(8).unwrap())]
+        jobs: std::num::NonZeroUsize,
+        /// Top N rows printed per bucket (and changed hashes on stdout).
+        #[arg(long, default_value_t = 40)]
+        top: usize,
+        /// Optional comma-separated container-hash or code-key hex prefixes to filter shaders.
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Optional `LARP_CARD_TIMES=1` play.log file(s) (UTF-16 LE BOM or UTF-8) for coverage ledger.
+        #[arg(long = "card-times", value_name = "LOG")]
+        card_times: Vec<PathBuf>,
+        /// Optional path to write full structured report (`.json` for JSON, otherwise TSV).
+        #[arg(long, value_name = "PATH")]
+        report: Option<PathBuf>,
+        /// Optional path to write deterministic Changed-Hash Manifest TSV.
+        #[arg(long, value_name = "PATH")]
+        manifest: Option<PathBuf>,
+        /// Standalone mode: compare two manifest TSV files (`<before.tsv> <after.tsv>`).
+        #[arg(long = "diff-manifest", num_args = 2, value_names = ["BEFORE", "AFTER"])]
+        diff_manifest: Option<Vec<PathBuf>>,
+        /// With `--diff-manifest`: exit non-zero if `changed + added + removed > 0`.
+        #[arg(long = "expect-zero-diff")]
+        expect_zero_diff: bool,
+        /// Optional repository root to read `by_hash/{whole,stripped_gone}.rs` (read-only).
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Report startup timings from the latest play.log without starting the game.
@@ -339,6 +376,38 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::Warm { jobs, shaders_only } => {
             warm::run(jobs.map(std::num::NonZeroUsize::get), shaders_only)
+        }
+        Command::Audit {
+            shaders_bin,
+            profile,
+            jobs,
+            top,
+            only,
+            card_times,
+            report,
+            manifest,
+            diff_manifest,
+            expect_zero_diff,
+            repo,
+        } => {
+            let diff_pair = diff_manifest.map(|mut v| {
+                let after = v.pop().expect("clap num_args=2");
+                let before = v.pop().expect("clap num_args=2");
+                (before, after)
+            });
+            audit::run(audit::AuditArgs {
+                shaders_bin,
+                profile,
+                jobs: jobs.get(),
+                top,
+                only,
+                card_times,
+                report,
+                manifest,
+                diff_manifest: diff_pair,
+                expect_zero_diff,
+                repo,
+            })
         }
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
@@ -584,6 +653,74 @@ fn warm_cli_parses_options_and_rejects_zero_jobs() {
     let zero = Cli::try_parse_from(["larp", "warm", "--jobs", "0"]);
     assert_eq!(
         zero.err().unwrap().kind(),
+        clap::error::ErrorKind::ValueValidation
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn audit_cli_parses_scan_and_diff_manifest_options() {
+    let scan = Cli::try_parse_from([
+        "larp",
+        "audit",
+        "created-shaders.bin",
+        "--profile",
+        "alchemist",
+        "--jobs",
+        "4",
+        "--top",
+        "25",
+        "--only",
+        "512416d9,888af37a",
+        "--card-times",
+        "play1.log",
+        "--card-times",
+        "play2.log",
+        "--report",
+        "out.json",
+        "--manifest",
+        "m.tsv",
+    ])
+    .expect("audit scan args should parse");
+    assert!(matches!(
+        scan.command,
+        Command::Audit {
+            shaders_bin: Some(_),
+            profile: audit::Profile::Alchemist,
+            jobs,
+            top: 25,
+            ref only,
+            ref card_times,
+            report: Some(_),
+            manifest: Some(_),
+            diff_manifest: None,
+            expect_zero_diff: false,
+            repo: None,
+        } if jobs.get() == 4 && only == &["512416d9", "888af37a"] && card_times.len() == 2
+    ));
+
+    let diff = Cli::try_parse_from([
+        "larp",
+        "audit",
+        "--diff-manifest",
+        "before.tsv",
+        "after.tsv",
+        "--expect-zero-diff",
+    ])
+    .expect("audit diff-manifest args should parse");
+    assert!(matches!(
+        diff.command,
+        Command::Audit {
+            shaders_bin: None,
+            diff_manifest: Some(ref pair),
+            expect_zero_diff: true,
+            ..
+        } if pair.len() == 2
+    ));
+
+    let zero_jobs = Cli::try_parse_from(["larp", "audit", "created-shaders.bin", "--jobs", "0"]);
+    assert_eq!(
+        zero_jobs.err().unwrap().kind(),
         clap::error::ErrorKind::ValueValidation
     );
 }
