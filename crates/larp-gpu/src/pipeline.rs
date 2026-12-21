@@ -566,6 +566,11 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    shadow_role: Option<crate::shadow_atlas::Role>,
+}
+
+pub(crate) fn shadow_role(this: This) -> Option<crate::shadow_atlas::Role> {
+    pipeline(this).shadow_role
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -776,6 +781,8 @@ fn hand_out(
         host,
         quad,
         builder,
+        shadow_role: shaders.first().filter(|s| s.stage == "compute")
+            .and_then(|s| crate::shadow_atlas::Role::of(&s.hash)),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

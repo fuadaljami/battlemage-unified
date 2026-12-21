@@ -3126,6 +3126,13 @@ impl State {
         }
     }
 
+    pub(crate) fn compute_table(&self, slot: usize) -> Option<u64> {
+        match self.roots_ref(true).get(slot)? {
+            Root::Table(handle) => Some(*handle),
+            _ => None,
+        }
+    }
+
     /// The title binds the view table at `handle` at root parameter `slot`:
     /// the slot takes what describes it (`crate::tablefill`). A table the
     /// thread has just filled is a new table with that fill's layout,
@@ -5143,6 +5150,10 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let shadow_role = crate::pipeline::shadow_role(self.pipeline as This);
+        if let Some(role) = shadow_role {
+            crate::shadow_atlas::restore_before_trace(list, self, role);
+        }
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -5162,6 +5173,9 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list().Dispatch(x, y, z) },
+        }
+        if let Some(role) = shadow_role {
+            crate::shadow_atlas::unpack_after_denoise(list, self, role);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -8054,6 +8068,14 @@ impl State {
                 crate::barriers::exposure_wait(list, &stage.shader.hash);
             }
         }
+        let shadow_role = if kind == DISPATCH {
+            crate::pipeline::shadow_role(self.pipeline as This)
+        } else {
+            None
+        };
+        if let Some(role) = shadow_role {
+            crate::shadow_atlas::restore_before_trace(list, self, role);
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -8078,6 +8100,9 @@ impl State {
                 )
             }
         };
+        if let Some(role) = shadow_role {
+            crate::shadow_atlas::unpack_after_denoise(list, self, role);
+        }
         if kind == MESH {
             list.mesh_drew();
             if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
