@@ -2436,8 +2436,23 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
+            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
             let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                .then(|| {
+                    map_read()
+                        .as_ref()
+                        .and_then(|m| m.get(&dest))
+                        .filter(|s| {
+                            s.gpu == dest
+                                && update_compatible(
+                                    (s.top, s.updatable, s.build_flags, s.geom_sig),
+                                    job.top,
+                                    job.flags,
+                                    geom_sig,
+                                )
+                        })
+                        .map(|s| s.size)
+                })
                 .flatten();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
@@ -2917,6 +2932,22 @@ struct Header {
     descs: u64,
 }
 
+/// Normalizes D3D12 acceleration-structure build flags from the title:
+/// - Drops title-private bits above bit 5 (`flags & 0x3F`).
+/// - On Intel (`is_intel`), replaces `PREFER_FAST_TRACE` (`0x04`) with `PREFER_FAST_BUILD`
+///   (`0x08`) for updatable bottom-level structures (`ALLOW_UPDATE` or `PERFORM_UPDATE`),
+///   preventing Arc B580 `0x27` (`ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_TRACE |
+///   PERFORM_UPDATE`) GPU hangs while leaving static BLASes, TLASes, and non-Intel GPUs
+///   unchanged.
+#[inline]
+fn normalize_build_flags(top: bool, flags: u32, is_intel: bool) -> u32 {
+    let mut flags = flags & 0x3F;
+    if is_intel && !top && (flags & (ALLOW_UPDATE | 0x20) != 0) && (flags & 0x04 != 0) {
+        flags = (flags & !0x04) | 0x08;
+    }
+    flags
+}
+
 fn header(at: u64) -> Result<Header, Refusal> {
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
         (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
@@ -2926,7 +2957,8 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let top = kind == 0;
+    Ok(Header { top, flags: normalize_build_flags(top, flags, crate::host::is_intel()), count, descs })
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -3408,7 +3440,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     {
         let m = map_read();
         for i in 0..jobs.len() {
-            let s = standing(m.as_ref(), &jobs, i);
+            let s = standing(m.as_ref(), &jobs, i, l.id());
             let kept = s.and_then(|s| s.indices.clone()).filter(|k| {
                 !jobs[i].decodes.is_empty() && k.takes(&jobs[i].decodes)
             });
@@ -3639,7 +3671,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         for i in 0..jobs.len() {
             if takes_size(
                 jobs[i].flags,
-                standing(m.as_ref(), &jobs, i).map(|s| s.compactable),
+                standing(m.as_ref(), &jobs, i, l.id()).map(|s| s.compactable),
                 !jobs[i].posts.is_empty(),
             ) {
                 sized += 1;
@@ -3668,28 +3700,61 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab, and the flags + geometry signature it was
-            // built with): the map is not locked over the host's calls below.
-            let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
-                (
-                    s.top,
-                    s.updatable,
-                    s.size,
-                    s.resource.clone(),
-                    s.gpu,
-                    s.lease.clone(),
-                    s.build_flags,
-                    s.geom_sig,
-                    s.compactable,
-                )
+            // buffer and address, its range of a slab, the flags + geometry signature it was
+            // built with, and which host list recorded it): the map is not locked over the
+            // host's calls below.
+            struct Mapped {
+                top: bool,
+                updatable: bool,
+                size: u64,
+                resource: ID3D12Resource,
+                gpu: u64,
+                lease: Option<Arc<Lease>>,
+                build_flags: u32,
+                geom_sig: u64,
+                compactable: bool,
+                recorded: Recorded,
+            }
+            let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| Mapped {
+                top: s.top,
+                updatable: s.updatable,
+                size: s.size,
+                resource: s.resource.clone(),
+                gpu: s.gpu,
+                lease: s.lease.clone(),
+                build_flags: s.build_flags,
+                geom_sig: s.geom_sig,
+                compactable: s.compactable,
+                recorded: s.recorded.clone(),
             });
             let mut flags = job.flags;
             let geom_sig = geom_signature(job.top, job.count, &job.geometries);
             let update = flags & 0x20 != 0;
             if update
-                && !mapped
-                    .as_ref()
-                    .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
+                && !mapped.as_ref().is_some_and(|s| {
+                    expected_update_dest(
+                        job.block.is_some(),
+                        job.dest,
+                        job.top,
+                        job.info.ResultDataMaxSizeInBytes,
+                        s.top,
+                        s.size,
+                        s.gpu,
+                        s.lease.is_some(),
+                    )
+                    .is_some_and(|dest_gpu| {
+                        can_perform_update(
+                            (s.top, s.updatable, s.build_flags, s.geom_sig),
+                            s.gpu,
+                            &s.recorded,
+                            l.id(),
+                            dest_gpu,
+                            job.top,
+                            flags,
+                            geom_sig,
+                        )
+                    })
+                })
             {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
@@ -3701,7 +3766,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let updating = flags & 0x20 != 0;
             // An update leaves its structure as compactable as it was: a compacted one is not
             // compacted again ([`copied`]).
-            let standing = mapped.as_ref().filter(|_| updating).map(|s| s.8);
+            let standing = mapped.as_ref().filter(|_| updating).map(|s| s.compactable);
             let compactable = flags & ALLOW_COMPACTION != 0 && standing.unwrap_or(true);
             let sizes = takes_size(flags, standing, !job.posts.is_empty()) && slots < sized;
             if updating && !sizes && flags & ALLOW_COMPACTION != 0 {
@@ -3715,10 +3780,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.filter(|s| s.top == job.top && s.size >= info.ResultDataMaxSizeInBytes && s.lease.is_some()) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
-                        Some((s.3, s.4, s.5))
+                        Some((s.resource, s.gpu, s.lease))
                     }
                     None => Lease::take(info.ResultDataMaxSizeInBytes)
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
@@ -4337,22 +4402,96 @@ fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, ge
     existing.0 == top && existing.1 && existing.2 == (flags & !0x20) && existing.3 == geom_sig
 }
 
+/// The GPU address where a build will write its destination when checking whether an in-place
+/// `PERFORM_UPDATE` can reuse the standing structure at `s_gpu`:
+/// - For placed title builds (`has_block`), the build writes at `job_dest` (so a slab-relocated
+///   `Lease` with `s_gpu != job_dest` cannot be updated in place).
+/// - For slab builds (`!has_block`), the build reuses `s_gpu` only when the standing `Lease`
+///   matches `job_top` and is large enough; otherwise a fresh `Lease` is taken (`None`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn expected_update_dest(
+    has_block: bool,
+    job_dest: u64,
+    job_top: bool,
+    full_size: u64,
+    s_top: bool,
+    s_size: u64,
+    s_gpu: u64,
+    s_has_lease: bool,
+) -> Option<u64> {
+    if has_block {
+        Some(job_dest)
+    } else if s_top == job_top && s_size >= full_size && s_has_lease {
+        Some(s_gpu)
+    } else {
+        None
+    }
+}
+
+/// Checks whether an existing structure can legally be updated in place with `PERFORM_UPDATE` on
+/// `list` writing to `dest_gpu`:
+/// - `recorded.visible_to(list)` guarantees the existing structure was recorded on the same host
+///   list or an already-submitted list (never updating from an unsubmitted or dropped list).
+/// - `existing_gpu == dest_gpu` guarantees `SourceAccelerationStructureData` matches the actual
+///   standing structure address rather than an uninitialized placed destination.
+/// - [`update_compatible`] guarantees matching level, `ALLOW_UPDATE`, non-update build flags, and
+///   geometry/instance layout.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn can_perform_update(
+    existing: (bool, bool, u32, u64),
+    existing_gpu: u64,
+    recorded: &Recorded,
+    list: u64,
+    dest_gpu: u64,
+    top: bool,
+    flags: u32,
+    geom_sig: u64,
+) -> bool {
+    flags & 0x20 != 0
+        && recorded.visible_to(list)
+        && existing_gpu == dest_gpu
+        && update_compatible(existing, top, flags, geom_sig)
+}
+
 /// The structure each of `jobs` updates in place, from map `m` before the call records them:
-/// the one at an update's destination that takes it ([`update_compatible`]). `None` for a full
+/// the one at an update's destination that takes it ([`can_perform_update`]). `None` for a full
 /// build, and for a job whose destination an earlier job of the call builds again (that one's
 /// structure is not made yet).
 fn standing<'a>(
     m: Option<&'a BTreeMap<u64, Structure>>,
     jobs: &[Job],
     index: usize,
+    list: u64,
 ) -> Option<&'a Structure> {
     let j = jobs.get(index)?;
     if j.flags & 0x20 == 0 || jobs[..index].iter().any(|earlier| earlier.dest == j.dest) {
         return None;
     }
     let s = m?.get(&j.dest)?;
+    let dest_gpu = expected_update_dest(
+        j.block.is_some(),
+        j.dest,
+        j.top,
+        j.info.ResultDataMaxSizeInBytes,
+        s.top,
+        s.size,
+        s.gpu,
+        s.lease.is_some(),
+    )?;
     let sig = geom_signature(j.top, j.count, &j.geometries);
-    update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), j.top, j.flags, sig).then_some(s)
+    can_perform_update(
+        (s.top, s.updatable, s.build_flags, s.geom_sig),
+        s.gpu,
+        &s.recorded,
+        list,
+        dest_gpu,
+        j.top,
+        j.flags,
+        sig,
+    )
+    .then_some(s)
 }
 
 /// Whether a build with `flags` writes its compacted size (D3D12 post-build information) into
@@ -6389,6 +6528,41 @@ mod live_parts_tests {
         assert!(should_log_blas_flag_histogram(8192));
         assert!(should_log_blas_flag_histogram(16384));
     }
+
+    #[test]
+    fn normalize_build_flags_rewrites_intel_updatable_blas_fast_trace_only() {
+        use super::normalize_build_flags;
+
+        // Intel updatable BLASes replace PREFER_FAST_TRACE (0x04) with PREFER_FAST_BUILD (0x08).
+        assert_eq!(normalize_build_flags(false, 0x07, true), 0x0b);
+        assert_eq!(normalize_build_flags(false, 0x27, true), 0x2b);
+        assert_eq!(normalize_build_flags(false, 0x05, true), 0x09);
+        assert_eq!(normalize_build_flags(false, 0x25, true), 0x29);
+        // Title-private bits above bit 5 are masked before normalization.
+        assert_eq!(normalize_build_flags(false, 0x1007, true), 0x0b);
+        assert_eq!(normalize_build_flags(false, 0x1027, true), 0x2b);
+        // Already PREFER_FAST_BUILD stays unchanged.
+        assert_eq!(normalize_build_flags(false, 0x0b, true), 0x0b);
+        assert_eq!(normalize_build_flags(false, 0x2b, true), 0x2b);
+
+        // Static BLASes (!updatable) on Intel stay untouched.
+        for static_flags in [0x00, 0x02, 0x04, 0x06, 0x14] {
+            assert_eq!(normalize_build_flags(false, static_flags, true), static_flags);
+        }
+
+        // TLASes on Intel stay untouched.
+        for tlas_flags in [0x04, 0x05, 0x07, 0x25, 0x27] {
+            assert_eq!(normalize_build_flags(true, tlas_flags, true), tlas_flags);
+        }
+        assert_eq!(normalize_build_flags(true, 0x1007, true), 0x07);
+
+        // Non-Intel GPUs stay untouched (only masked to 0x3F).
+        for flags in [0x04, 0x05, 0x06, 0x07, 0x14, 0x25, 0x27] {
+            assert_eq!(normalize_build_flags(false, flags, false), flags);
+            assert_eq!(normalize_build_flags(true, flags, false), flags);
+        }
+        assert_eq!(normalize_build_flags(false, 0x1007, false), 0x07);
+    }
 }
 
 #[cfg(test)]
@@ -6445,6 +6619,37 @@ mod visibility_tests {
         from_newest_submitted(&mut none_submitted, Recorded::submitted);
         assert_eq!(none_submitted.len(), 2, "nothing is dropped before a submitted version");
         assert_eq!(see(3, &dropped, &none_submitted), None);
+    }
+
+    #[test]
+    fn perform_update_requires_visible_recorded_version_and_matching_address() {
+        use super::{can_perform_update, expected_update_dest};
+
+        let sig = 0x1234_5678u64;
+        let existing = (false, true, 0x0b, sig);
+        let dest = 0x2000_0000u64;
+        let slab_gpu = 0x9000_0000u64;
+
+        let foreign = recorded(10, false);
+        // Unsubmitted foreign-list build cannot be updated in place from another list.
+        assert!(!can_perform_update(existing, dest, &foreign, 20, dest, false, 0x2b, sig));
+        // Same-list build with matching destination address is eligible.
+        assert!(can_perform_update(existing, dest, &foreign, 10, dest, false, 0x2b, sig));
+        // Once submitted, another list with matching destination address becomes eligible.
+        foreign.submitted.store(true, Ordering::Release);
+        assert!(can_perform_update(existing, dest, &foreign, 20, dest, false, 0x2b, sig));
+
+        // Slab-relocated Lease (s.gpu != dest) is rejected even on the same list or after submit.
+        assert!(!can_perform_update(existing, slab_gpu, &foreign, 10, dest, false, 0x2b, sig));
+        assert!(!can_perform_update(existing, slab_gpu, &foreign, 20, dest, false, 0x2b, sig));
+        assert_eq!(expected_update_dest(true, dest, false, 4096, false, 4096, slab_gpu, true), Some(dest));
+        assert_eq!(expected_update_dest(false, dest, false, 4096, false, 4096, slab_gpu, true), Some(slab_gpu));
+        assert_eq!(expected_update_dest(false, dest, false, 4096, false, 2048, slab_gpu, true), None);
+        assert_eq!(expected_update_dest(false, dest, false, 4096, false, 4096, slab_gpu, false), None);
+
+        // Non-update build or incompatible flags are still rejected.
+        assert!(!can_perform_update(existing, dest, &foreign, 20, dest, false, 0x0b, sig));
+        assert!(!can_perform_update(existing, dest, &foreign, 20, dest, false, 0x27, sig));
     }
 }
 
