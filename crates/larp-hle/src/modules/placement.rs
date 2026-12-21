@@ -458,6 +458,21 @@ fn frame_thread() {
     bind(current_thread(), Side::Layer);
 }
 
+/// A thread of the layer's that computes for the title's mixer
+/// (`super::audiowork`): the configured floating-point denormal mode,
+/// the host's better cores (`Side::Layer` spans all better cores, never
+/// pinning all helpers onto a single render core), and `THREAD_PRIORITY_HIGHEST`.
+pub(crate) fn audio_helper() {
+    /// `THREAD_PRIORITY_HIGHEST`.
+    const HIGHEST: i32 = 2;
+    apply_thread_denormal_mode();
+    bind(current_thread(), Side::Layer);
+    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(
+        current_thread(),
+        HIGHEST,
+    );
+}
+
 /// Opts the process out of Windows 11 EcoQoS / Efficiency Mode power
 /// throttling (`ProcessPowerThrottling`) so background scheduling heuristics
 /// do not park title or streaming threads onto low-power states.

@@ -10,6 +10,7 @@
 
 pub mod apu;
 pub mod audio;
+mod audiowork;
 pub mod bink;
 pub mod d3d12x;
 pub mod display;
