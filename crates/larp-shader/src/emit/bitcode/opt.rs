@@ -80,6 +80,10 @@ pub const BOUNDED_BIAS: u32 = 4096;
 /// Requested only by Shader::table_passes, outside MODULE and ALL.
 pub const HOST_TABLE_HOIST: u32 = 1 << 13;
 pub const HOST_TABLE_LCA: u32 = 1 << 14;
+/// Intel-gated (`INTEL_LEGACY_MUL_CONST`, `S1a`) exact `Saturate(legacy_mul)` folding
+/// and Tier-1 `SignZeroObs` elimination of nonzero normal constant `-0.0` scrubbers.
+/// Intentionally excluded from [`MODULE`] and [`ALL`] so non-Intel hosts have 0-byte DXIL delta.
+pub const LEGACY_MUL_CLEAN: u32 = 1 << 15;
 
 /// A scalar load's guarded byte address, with the proof specific to its raw SRV.
 struct BiasProof {
@@ -551,6 +555,9 @@ impl Module {
             if self.fuse_raw_loads(effects, limits) {
                 dead_clean = false;
             }
+        }
+        if passes & LEGACY_MUL_CLEAN != 0 && self.clean_legacy_mul() {
+            dead_clean = false;
         }
         if passes & DEAD != 0 {
             if !dead_clean {
@@ -4331,6 +4338,334 @@ impl Module {
         }
         true
     }
+
+    /// Sound Intel/Xe2 `legacy_mul` redundancy elimination (`LEGACY_MUL_CLEAN`):
+    ///
+    /// - **Rewrite A:** `Saturate(legacy_mul(a, b)) -> Saturate(fmul(a, b))` (bit-exact across
+    ///   all 2^64 f32 pairs: `0 * Inf/NaN = NaN -> Saturate(NaN) = +0.0`, `±0.0 -> +0.0`).
+    /// - **Rewrite B:** Tier-1 `SignZeroObs` elimination of nonzero normal constant `-0.0`
+    ///   scrubbers `Select(OEQ(x, 0.0), +0.0, k * x) -> k * x` when `k.is_normal()` and
+    ///   either the sign of zero is unobservable (`!sign_zero_obs[sel]`) or
+    ///   `k > 0.0 && known_nonneg_pos_zero(x)`.
+    fn clean_legacy_mul(&mut self) -> bool {
+        const DX_FABS: u64 = 6;
+        const DX_SATURATE: u64 = 7;
+        const DX_SQRT: u64 = 24;
+        const DX_FMAX: u64 = 35;
+        const DX_FMIN: u64 = 36;
+        const DX_FMAD: u64 = 46;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ZeroSignFlow {
+            Stop,
+            Propagate,
+            Seed,
+        }
+
+        let Some(f32_ty) = self
+            .types
+            .iter()
+            .position(|t| *t == TypeDef::Float)
+            .map(|i| Ty(i as u32))
+        else {
+            return false;
+        };
+
+        let reached = self.reached();
+
+        let is_pos_zero = |m: &Self, v: V| m.float_k(v).is_some_and(|x| x.to_bits() == 0);
+        let is_any_zero = |m: &Self, v: V| m.float_k(v).is_some_and(|x| x == 0.0);
+        let is_bool_true = |m: &Self, v: V| m.int_k(v) == Some((1, 1));
+        let is_cmp_zero = |m: &Self, v: V, p: u8, target: V| -> bool {
+            let Some(Op::Cmp(op, lhs, rhs)) = m.defining_op(v) else {
+                return false;
+            };
+            *op == p
+                && ((*lhs == target && is_any_zero(m, *rhs))
+                    || (*rhs == target && is_any_zero(m, *lhs)))
+        };
+        let is_oeq_zero = |m: &Self, v: V, target: V| is_cmp_zero(m, v, pred::OEQ, target);
+        let is_une_zero = |m: &Self, v: V, target: V| -> bool {
+            if is_cmp_zero(m, v, pred::UNE, target) {
+                return true;
+            }
+            if let Some(Op::Bin(Bin::Xor, x, y)) = m.defining_op(v) {
+                return (is_bool_true(m, *y) && is_oeq_zero(m, *x, target))
+                    || (is_bool_true(m, *x) && is_oeq_zero(m, *y, target));
+            }
+            false
+        };
+        let strip_not = |m: &Self, v: V| -> Option<V> {
+            let Some(Op::Bin(Bin::Xor, x, y)) = m.defining_op(v) else {
+                return None;
+            };
+            if is_bool_true(m, *y) {
+                Some(*x)
+            } else if is_bool_true(m, *x) {
+                Some(*y)
+            } else {
+                None
+            }
+        };
+
+        // Matches `Select(cond, +0.0, mul)` (or swapped polarity `Select(!cond, mul, +0.0)`)
+        // where `mul = FMul(a, b)` and `cond` tests `a == 0.0`, `b == 0.0`, or
+        // `a == 0.0 || b == 0.0`.
+        let legacy_mul_for_saturate = |m: &Self, sel: V| -> Option<V> {
+            let V::Inst(sel_id) = sel else { return None };
+            let sel_inst = &m.insts[sel_id as usize];
+            if sel_inst.ty != f32_ty {
+                return None;
+            }
+            let Op::Select(cond, t, f) = sel_inst.op else {
+                return None;
+            };
+            let (swapped, mul) = if is_pos_zero(m, t) {
+                (false, f)
+            } else if is_pos_zero(m, f) {
+                (true, t)
+            } else {
+                return None;
+            };
+            let V::Inst(mul_id) = mul else { return None };
+            let mul_inst = &m.insts[mul_id as usize];
+            if mul_inst.ty != f32_ty {
+                return None;
+            }
+            let Op::Bin(Bin::Mul, a, b) = mul_inst.op else {
+                return None;
+            };
+            let matches_normal = |c: V| -> bool {
+                if is_oeq_zero(m, c, a) || is_oeq_zero(m, c, b) {
+                    return true;
+                }
+                if let Some(Op::Bin(Bin::Or, x, y)) = m.defining_op(c) {
+                    return (is_oeq_zero(m, *x, a) && is_oeq_zero(m, *y, b))
+                        || (is_oeq_zero(m, *x, b) && is_oeq_zero(m, *y, a));
+                }
+                false
+            };
+            let ok = if !swapped {
+                matches_normal(cond)
+            } else if let Some(inner) = strip_not(m, cond) {
+                matches_normal(inner)
+            } else if is_une_zero(m, cond, a) || is_une_zero(m, cond, b) {
+                true
+            } else if let Some(Op::Bin(Bin::And, x, y)) = m.defining_op(cond) {
+                (is_une_zero(m, *x, a) && is_une_zero(m, *y, b))
+                    || (is_une_zero(m, *x, b) && is_une_zero(m, *y, a))
+            } else {
+                false
+            };
+            ok.then_some(mul)
+        };
+
+        // ---- Rewrite A: Saturate(legacy_mul(a, b)) -> Saturate(fmul(a, b)) ----
+        let mut sat_updates: Vec<(u32, V)> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if let Some(&[arg]) = self.dx_args(V::Inst(id), "dx.op.unary.f32", DX_SATURATE)
+                    && let Some(mul) = legacy_mul_for_saturate(self, arg)
+                {
+                    sat_updates.push((id, mul));
+                }
+            }
+        }
+        let mut changed = !sat_updates.is_empty();
+        for (id, mul) in sat_updates {
+            if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                args[1] = mul;
+            }
+        }
+
+        // ---- Rewrite B: Tier-1 SignZeroObs elimination of normal-const -0.0 scrubbers ----
+        let classify = |m: &Self, id: u32| -> ZeroSignFlow {
+            let inst = &m.insts[id as usize];
+            match &inst.op {
+                Op::Cmp(..) => ZeroSignFlow::Stop,
+                Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => ZeroSignFlow::Stop,
+                Op::Cast(..) => ZeroSignFlow::Seed,
+                Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, _, _) if inst.ty == f32_ty => {
+                    ZeroSignFlow::Propagate
+                }
+                Op::Bin(..) => ZeroSignFlow::Seed,
+                Op::Select(..) if inst.ty == f32_ty => ZeroSignFlow::Propagate,
+                Op::Select(..) => ZeroSignFlow::Seed,
+                Op::Phi(..) if inst.ty == f32_ty => ZeroSignFlow::Propagate,
+                Op::Phi(..) => ZeroSignFlow::Stop,
+                Op::Call(f, args) => {
+                    let fname = m.funcs.get(*f as usize).map(|fn_| fn_.name.as_str());
+                    let op = args.first().and_then(|&o| m.int_k(o));
+                    match (fname, op) {
+                        (Some("dx.op.unary.f32"), Some((32, DX_FABS | DX_SATURATE))) => {
+                            ZeroSignFlow::Stop
+                        }
+                        (Some("dx.op.binary.f32"), Some((32, DX_FMAX | DX_FMIN))) => {
+                            ZeroSignFlow::Propagate
+                        }
+                        (Some("dx.op.tertiary.f32"), Some((32, DX_FMAD))) => {
+                            ZeroSignFlow::Propagate
+                        }
+                        _ => ZeroSignFlow::Seed,
+                    }
+                }
+                Op::Store(..)
+                | Op::AtomicRmw(..)
+                | Op::CmpXchg(..)
+                | Op::Load(..)
+                | Op::Gep(..)
+                | Op::Extract(..) => ZeroSignFlow::Seed,
+            }
+        };
+
+        let mut sign_zero_obs = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark_f32 = |insts: &[Inst], obs: &mut [bool], work: &mut Vec<u32>, v: V| {
+            if let V::Inst(uid) = v
+                && insts[uid as usize].ty == f32_ty
+                && !obs[uid as usize]
+            {
+                obs[uid as usize] = true;
+                work.push(uid);
+            }
+        };
+
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                if classify(self, id) == ZeroSignFlow::Seed {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        mark_f32(&self.insts, &mut sign_zero_obs, &mut work, v);
+                    });
+                }
+            }
+        }
+        while let Some(id) = work.pop() {
+            if classify(self, id) == ZeroSignFlow::Propagate {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    mark_f32(&self.insts, &mut sign_zero_obs, &mut work, v);
+                });
+            }
+        }
+
+        let known_nonneg_pos_zero = |m: &Self, v: V| -> bool {
+            if let Some(c) = m.float_k(v) {
+                return c.is_finite() && c > 0.0;
+            }
+            let V::Inst(id) = v else { return false };
+            match &m.insts[id as usize].op {
+                Op::Cast(Cast::UiToFp, _) => true,
+                Op::Call(f, args) => {
+                    m.funcs.get(*f as usize).is_some_and(|fn_| fn_.name == "dx.op.unary.f32")
+                        && args
+                            .first()
+                            .and_then(|&o| m.int_k(o))
+                            .is_some_and(|(bits, op)| {
+                                bits == 32 && matches!(op, DX_FABS | DX_SATURATE | DX_SQRT)
+                            })
+                }
+                _ => false,
+            }
+        };
+
+        // Matches `Select(FCmp(OEQ, x, 0.0), +0.0, mul)` (or swapped polarity / normal-const Or)
+        // where `mul = FMul(k, x)` or `FMul(x, k)` and `k.is_normal()`. Returns `(mul, k, x)`.
+        let normal_const_scrubber = |m: &Self, sel_id: u32| -> Option<(V, f32, V)> {
+            let sel_inst = &m.insts[sel_id as usize];
+            if sel_inst.ty != f32_ty {
+                return None;
+            }
+            let Op::Select(cond, t, f) = sel_inst.op else {
+                return None;
+            };
+            let (swapped, mul) = if is_pos_zero(m, t) {
+                (false, f)
+            } else if is_pos_zero(m, f) {
+                (true, t)
+            } else {
+                return None;
+            };
+            let V::Inst(mul_id) = mul else { return None };
+            let mul_inst = &m.insts[mul_id as usize];
+            if mul_inst.ty != f32_ty {
+                return None;
+            }
+            let Op::Bin(Bin::Mul, a, b) = mul_inst.op else {
+                return None;
+            };
+            let checks_only_x = |c: V, k_val: V, x_val: V| -> bool {
+                let matches_normal = |cc: V| -> bool {
+                    if is_oeq_zero(m, cc, x_val) {
+                        return true;
+                    }
+                    if let Some(Op::Bin(Bin::Or, u, v)) = m.defining_op(cc) {
+                        return (is_oeq_zero(m, *u, x_val) && is_oeq_zero(m, *v, k_val))
+                            || (is_oeq_zero(m, *u, k_val) && is_oeq_zero(m, *v, x_val));
+                    }
+                    false
+                };
+                if !swapped {
+                    matches_normal(c)
+                } else if let Some(inner) = strip_not(m, c) {
+                    matches_normal(inner)
+                } else if is_une_zero(m, c, x_val) {
+                    true
+                } else if let Some(Op::Bin(Bin::And, u, v)) = m.defining_op(c) {
+                    (is_une_zero(m, *u, x_val) && is_une_zero(m, *v, k_val))
+                        || (is_une_zero(m, *u, k_val) && is_une_zero(m, *v, x_val))
+                } else {
+                    false
+                }
+            };
+            for (k_val, x_val) in [(a, b), (b, a)] {
+                if let Some(k) = m.float_k(k_val)
+                    && k.is_normal()
+                    && checks_only_x(cond, k_val, x_val)
+                {
+                    return Some((mul, k, x_val));
+                }
+            }
+            None
+        };
+
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut any_repl = false;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if let Some((mul, k, x)) = normal_const_scrubber(self, id)
+                    && (!sign_zero_obs[id as usize] || (k > 0.0 && known_nonneg_pos_zero(self, x)))
+                {
+                    repl[id as usize] = Some(mul);
+                    any_repl = true;
+                }
+            }
+        }
+        if any_repl {
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &id in blk.phis.iter().chain(&blk.body) {
+                    map_operands(&mut self.insts[id as usize].op, |v| {
+                        let next = resolve(&repl, v);
+                        if next != v {
+                            changed = true;
+                        }
+                        next
+                    });
+                }
+            }
+        }
+        changed
+    }
 }
 
 /// Bitwise/range uniformity abstract value for [`Module::reduce_uniform_atomic_adds`].
@@ -7166,5 +7501,335 @@ mod tests {
 
         // Silence unused field warnings on test kit.
         let _ = (make_kit().i1t, make_kit().i8t, make_kit().f32t, make_kit().handle_ty, make_kit().f_bind, make_kit().f_heap, make_kit().f_ann);
+    }
+
+    #[test]
+    fn legacy_mul_clean_bit_and_gating() {
+        use crate::emit::INTEL_LEGACY_MUL_CONST;
+        assert_eq!((MODULE | ALL) & LEGACY_MUL_CLEAN, 0);
+
+        let build = || {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let zero_i = s.m.i32(0);
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero_i]);
+            let a = s.m.cast(b, Cast::SiToFp, tid, s.t.f32);
+            let b_val = s.m.cast(b, Cast::UiToFp, tid, s.t.f32);
+            let z = s.m.f32(0);
+            let mul = s.m.bin(b, Bin::Mul, a, b_val);
+            let az = s.m.cmp(b, pred::OEQ, a, z);
+            let bz = s.m.cmp(b, pred::OEQ, b_val, z);
+            let any_z = s.m.bin(b, Bin::Or, az, bz);
+            let sel = s.m.select(b, any_z, z, mul);
+            let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[sel]);
+            let bits = s.m.cast(b, Cast::Bitcast, sat, s.t.i32);
+            let uav = s.root_uav_handle(0);
+            let undef = s.m.undef(s.t.i32);
+            let one = s.m.i8(1);
+            let four = s.m.i32(4);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero_i, undef, bits, undef, undef, undef, one, four]);
+            s.m.terminate(b, Term::Ret);
+            s
+        };
+
+        // MODULE and ALL must NOT run LEGACY_MUL_CLEAN.
+        let mut s_mod = build();
+        s_mod.m.optimise(MODULE);
+        let selects_mod = s_mod.m.blocks[s_mod.entry]
+            .body
+            .iter()
+            .filter(|&&i| matches!(s_mod.m.insts[i as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects_mod, 1);
+
+        let mut s_all = build();
+        s_all.m.optimise(ALL);
+        let selects_all = s_all.m.blocks[s_all.entry]
+            .body
+            .iter()
+            .filter(|&&i| matches!(s_all.m.insts[i as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects_all, 1);
+
+        // Shader::finish enables LEGACY_MUL_CLEAN iff INTEL_LEGACY_MUL_CONST is set.
+        let dxil = |forms| {
+            let prev = crate::emit::lower::TEST_INTEL_FORMS.replace(Some(forms));
+            let bytes = build().finish();
+            crate::emit::lower::TEST_INTEL_FORMS.set(prev);
+            bytes
+        };
+        let off = dxil(0);
+        let on = dxil(INTEL_LEGACY_MUL_CONST);
+        assert_ne!(off, on);
+    }
+
+    #[test]
+    fn legacy_mul_clean_rewrite_a_saturate_and_non_sat_preservation() {
+        let count_selects = |m: &Module, b: usize| {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+                .count()
+        };
+        let count_fcmps = |m: &Module, b: usize| {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cmp(pred::OEQ | pred::UNE, ..)))
+                .count()
+        };
+
+        // 1. Dynamic x dynamic under Saturate folds -> Select + FCmps swept by DEAD.
+        for swapped_or in [false, true] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let tid0 = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k0]);
+            let tid1 = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k1]);
+            let a = s.m.cast(b, Cast::SiToFp, tid0, s.t.f32);
+            let bv = s.m.cast(b, Cast::SiToFp, tid1, s.t.f32);
+            let z = s.m.f32(0);
+            let mul = s.m.bin(b, Bin::Mul, a, bv);
+            let az = s.m.cmp(b, pred::OEQ, a, z);
+            let bz = s.m.cmp(b, pred::OEQ, bv, z);
+            let cond = if swapped_or {
+                s.m.bin(b, Bin::Or, bz, az)
+            } else {
+                s.m.bin(b, Bin::Or, az, bz)
+            };
+            let sel = s.m.select(b, cond, z, mul);
+            let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[sel]);
+            let bits = s.m.cast(b, Cast::Bitcast, sat, s.t.i32);
+            let uav = s.root_uav_handle(0);
+            let undef = s.m.undef(s.t.i32);
+            let one = s.m.i8(1);
+            let four = s.m.i32(4);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, k0, undef, bits, undef, undef, undef, one, four]);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(MODULE | LEGACY_MUL_CLEAN);
+            assert_eq!(count_selects(&s.m, b), 0);
+            assert_eq!(count_fcmps(&s.m, b), 0);
+            assert_eq!(s.m.dx_args(sat, "dx.op.unary.f32", 7), Some(&[mul][..]));
+            s.m.write();
+        }
+
+        // 2. Const x dynamic under Saturate folds -> Select + FCmp swept.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let k0 = s.m.i32(0);
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k0]);
+            let x = s.m.cast(b, Cast::SiToFp, tid, s.t.f32);
+            let k = s.m.f32((-3.5f32).to_bits());
+            let z = s.m.f32(0);
+            let mul = s.m.bin(b, Bin::Mul, k, x);
+            let xz = s.m.cmp(b, pred::OEQ, x, z);
+            let sel = s.m.select(b, xz, z, mul);
+            let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[sel]);
+            let bits = s.m.cast(b, Cast::Bitcast, sat, s.t.i32);
+            let uav = s.root_uav_handle(0);
+            let undef = s.m.undef(s.t.i32);
+            let one = s.m.i8(1);
+            let four = s.m.i32(4);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, k0, undef, bits, undef, undef, undef, one, four]);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(MODULE | LEGACY_MUL_CLEAN);
+            assert_eq!(count_selects(&s.m, b), 0);
+            assert_eq!(count_fcmps(&s.m, b), 0);
+            s.m.write();
+        }
+
+        // 3. Non-saturated dynamic x dynamic legacy_mul MUST NEVER be dropped, even feeding FAbs/FCmp.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let tid0 = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k0]);
+            let tid1 = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k1]);
+            let a = s.m.cast(b, Cast::SiToFp, tid0, s.t.f32);
+            let bv = s.m.cast(b, Cast::SiToFp, tid1, s.t.f32);
+            let z = s.m.f32(0);
+            let mul = s.m.bin(b, Bin::Mul, a, bv);
+            let az = s.m.cmp(b, pred::OEQ, a, z);
+            let bz = s.m.cmp(b, pred::OEQ, bv, z);
+            let cond = s.m.bin(b, Bin::Or, az, bz);
+            let sel = s.m.select(b, cond, z, mul);
+            let abs = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[sel]);
+            let bits = s.m.cast(b, Cast::Bitcast, abs, s.t.i32);
+            let uav = s.root_uav_handle(0);
+            let undef = s.m.undef(s.t.i32);
+            let one = s.m.i8(1);
+            let four = s.m.i32(4);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, k0, undef, bits, undef, undef, undef, one, four]);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(MODULE | LEGACY_MUL_CLEAN);
+            assert_eq!(count_selects(&s.m, b), 1);
+            assert_eq!(count_fcmps(&s.m, b), 2);
+            s.m.write();
+        }
+    }
+
+    #[test]
+    fn legacy_mul_clean_rewrite_b_sign_zero_obs_tier1() {
+        let count_selects = |m: &Module, b: usize| {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+                .count()
+        };
+
+        enum Sink {
+            FCmp,
+            FAbs,
+            Saturate,
+            FpToSi,
+            Bitcast,
+            FDivDenom,
+            FpTrunc,
+            Rcp,
+            Rsqrt,
+            Log,
+            MemStore,
+            IndirectBitcast,
+        }
+
+        let run_case = |k_bits: u32, nonneg_src: bool, sink: Sink| -> usize {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let k0 = s.m.i32(0);
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k0]);
+            let raw_x = s.m.cast(b, Cast::SiToFp, tid, s.t.f32);
+            let x = if nonneg_src {
+                s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[raw_x])
+            } else {
+                raw_x
+            };
+            let k = s.m.f32(k_bits);
+            let z = s.m.f32(0);
+            let mul = s.m.bin(b, Bin::Mul, k, x);
+            let xz = s.m.cmp(b, pred::OEQ, x, z);
+            let sel = s.m.select(b, xz, z, mul);
+
+            let uav = s.root_uav_handle(0);
+            let undef = s.m.undef(s.t.i32);
+            let one = s.m.i8(1);
+            let four = s.m.i32(4);
+            let store_i32 = |s: &mut Shader, val: V| {
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, k0, undef, val, undef, undef, undef, one, four]);
+            };
+
+            match sink {
+                Sink::FCmp => {
+                    let one_f = s.m.f32(1.0f32.to_bits());
+                    let sum = s.m.bin(b, Bin::Add, sel, one_f);
+                    let mad = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[sum, one_f, z]);
+                    let mx = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[mad, z]);
+                    let gt = s.m.cmp(b, pred::OGT, mx, z);
+                    let zext = s.m.cast(b, Cast::ZExt, gt, s.t.i32);
+                    store_i32(&mut s, zext);
+                }
+                Sink::FAbs => {
+                    let abs = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[sel]);
+                    let bits = s.m.cast(b, Cast::Bitcast, abs, s.t.i32);
+                    store_i32(&mut s, bits);
+                }
+                Sink::Saturate => {
+                    let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[sel]);
+                    let bits = s.m.cast(b, Cast::Bitcast, sat, s.t.i32);
+                    store_i32(&mut s, bits);
+                }
+                Sink::FpToSi => {
+                    let iv = s.m.cast(b, Cast::FpToSi, sel, s.t.i32);
+                    store_i32(&mut s, iv);
+                }
+                Sink::Bitcast => {
+                    let bits = s.m.cast(b, Cast::Bitcast, sel, s.t.i32);
+                    store_i32(&mut s, bits);
+                }
+                Sink::FDivDenom => {
+                    let one_f = s.m.f32(1.0f32.to_bits());
+                    let q = s.m.bin(b, Bin::SDiv, one_f, sel);
+                    let gt = s.m.cmp(b, pred::OGT, q, z);
+                    let zext = s.m.cast(b, Cast::ZExt, gt, s.t.i32);
+                    store_i32(&mut s, zext);
+                }
+                Sink::FpTrunc => {
+                    let f16_ty = s.m.half();
+                    let h = s.m.cast(b, Cast::FpTrunc, sel, f16_ty);
+                    let i16_ty = s.m.int(16);
+                    let hb = s.m.cast(b, Cast::Bitcast, h, i16_ty);
+                    let zext = s.m.cast(b, Cast::ZExt, hb, s.t.i32);
+                    store_i32(&mut s, zext);
+                }
+                Sink::Rcp => {
+                    let r = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 22, &[sel]);
+                    let gt = s.m.cmp(b, pred::OGT, r, z);
+                    let zext = s.m.cast(b, Cast::ZExt, gt, s.t.i32);
+                    store_i32(&mut s, zext);
+                }
+                Sink::Rsqrt => {
+                    let r = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 25, &[sel]);
+                    let gt = s.m.cmp(b, pred::OGT, r, z);
+                    let zext = s.m.cast(b, Cast::ZExt, gt, s.t.i32);
+                    store_i32(&mut s, zext);
+                }
+                Sink::Log => {
+                    let r = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 23, &[sel]);
+                    let gt = s.m.cmp(b, pred::OGT, r, z);
+                    let zext = s.m.cast(b, Cast::ZExt, gt, s.t.i32);
+                    store_i32(&mut s, zext);
+                }
+                Sink::MemStore => {
+                    let arr = s.m.array(4, s.t.f32);
+                    let g = s.m.global("g_f32", arr, 3);
+                    let ptr = s.m.element(b, g, k0);
+                    s.m.store(b, ptr, sel);
+                }
+                Sink::IndirectBitcast => {
+                    let one_f = s.m.f32(1.0f32.to_bits());
+                    let sum = s.m.bin(b, Bin::Add, sel, one_f);
+                    let mn = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[sum, one_f]);
+                    let bits = s.m.cast(b, Cast::Bitcast, mn, s.t.i32);
+                    store_i32(&mut s, bits);
+                }
+            }
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(MODULE | LEGACY_MUL_CLEAN);
+            let n = count_selects(&s.m, b);
+            s.m.write();
+            n
+        };
+
+        let neg_k = (-2.5f32).to_bits();
+        let pos_k = (2.5f32).to_bits();
+        let subnorm_k = 1u32; // smallest positive subnormal
+
+        // Unobservable zero-sign sinks fold for any normal constant.
+        assert_eq!(run_case(neg_k, false, Sink::FCmp), 0);
+        assert_eq!(run_case(neg_k, false, Sink::FAbs), 0);
+        assert_eq!(run_case(neg_k, false, Sink::Saturate), 0);
+        assert_eq!(run_case(neg_k, false, Sink::FpToSi), 0);
+
+        // Positive normal constant + known_nonneg_pos_zero (FAbs) folds even into Bitcast/MemStore.
+        assert_eq!(run_case(pos_k, true, Sink::Bitcast), 0);
+        assert_eq!(run_case(pos_k, true, Sink::MemStore), 0);
+        // Negative normal constant + FAbs feeding Bitcast MUST stay preserved (-0.0 vs +0.0).
+        assert_eq!(run_case(neg_k, true, Sink::Bitcast), 1);
+        // Subnormal constant MUST stay preserved even into FCmp.
+        assert_eq!(run_case(subnorm_k, false, Sink::FCmp), 1);
+
+        // Tier-1 strict preservation on all zero-sign-observing sinks.
+        assert_eq!(run_case(pos_k, false, Sink::Bitcast), 1);
+        assert_eq!(run_case(pos_k, false, Sink::FDivDenom), 1);
+        assert_eq!(run_case(pos_k, false, Sink::FpTrunc), 1);
+        assert_eq!(run_case(pos_k, false, Sink::Rcp), 1);
+        assert_eq!(run_case(pos_k, false, Sink::Rsqrt), 1);
+        assert_eq!(run_case(pos_k, false, Sink::Log), 1);
+        assert_eq!(run_case(pos_k, false, Sink::MemStore), 1);
+        assert_eq!(run_case(pos_k, false, Sink::IndirectBitcast), 1);
     }
 }

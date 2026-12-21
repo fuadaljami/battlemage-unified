@@ -866,6 +866,9 @@ impl Shader {
                     passes |= super::bitcode::opt::BOUNDED_BIAS;
                 }
             }
+            if super::intel_forms() & super::INTEL_LEGACY_MUL_CONST != 0 {
+                passes |= super::bitcode::opt::LEGACY_MUL_CLEAN;
+            }
             passes |= self.table_passes(super::intel_forms());
             self.m.optimise(passes);
         }
