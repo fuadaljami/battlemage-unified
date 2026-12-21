@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, UI/input/overlay/present
 /// menu settings, and this switch itself.
-const RUNTIME_ONLY: [&str; 66] = [
+const RUNTIME_ONLY: [&str; 68] = [
     "LARP_SHADOW_RADIX",
     "LARP_ASIDE",
     "LARP_MIP_BIAS",
@@ -68,6 +68,8 @@ const RUNTIME_ONLY: [&str; 66] = [
     "LARP_MESH_REST",
     "LARP_MESH_RUN",
     "LARP_MESH_GUARD",
+    "LARP_LIST_CUT",
+    "LARP_LIST_CUT_MESH",
     "LARP_LIST_CUT_MESH_KEPT",
     "LARP_ALIAS_SHARE",
     "LARP_ALLOCATOR_PER_LIST",
@@ -1406,6 +1408,8 @@ mod tests {
             "LARP_MESH_REST",
             "LARP_MESH_RUN",
             "LARP_MESH_GUARD",
+            "LARP_LIST_CUT",
+            "LARP_LIST_CUT_MESH",
             "LARP_LIST_CUT_MESH_KEPT",
             "LARP_ALIAS_SHARE",
             "LARP_ALLOCATOR_PER_LIST",
@@ -1429,6 +1433,17 @@ mod tests {
         let entries = decode(&bytes, &tuned.identity())
             .expect("v0.7-frontier runtime-only switch invalidated the manifest");
         assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        for cut in ["192", "256"] {
+            let mut cut_env = base.clone();
+            cut_env.env.extend(blob_env(
+                [("LARP_LIST_CUT", cut), ("LARP_LIST_CUT_MESH", cut)]
+                    .into_iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            ));
+            let entries = decode(&bytes, &cut_env.identity())
+                .expect("LARP_LIST_CUT invalidated the manifest");
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
     }
 
     #[test]
