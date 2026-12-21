@@ -4473,18 +4473,23 @@ fn ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
         && b[2] < a[2].saturating_add(a[3].max(1))
 }
 
+fn compute_zeroed_indices(on_compute: bool, zeroed: &[usize]) -> &[usize] {
+    if on_compute { &[] } else { zeroed }
+}
+
 fn zero_textures(list: &HostList, read: &mut Read) {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     static SAID: AtomicBool = AtomicBool::new(false);
     static SKIPPED: AtomicBool = AtomicBool::new(false);
-    for &i in read.zeroed.iter().chain(&read.copied) {
+    let zeroed = compute_zeroed_indices(list.is_compute(), &read.zeroed);
+    for &i in zeroed.iter().chain(&read.copied) {
         wait_for_the_memory(&mut read.textures[i]);
     }
-    let needed = cleared_slots(&read.textures, &read.zeroed);
+    let needed = cleared_slots(&read.textures, zeroed);
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let scratch = scratch.get_or_insert_with(BatchScratch::new);
-        let planned = zero_plan(&read.textures, &read.zeroed, needed, reserve_views, scratch);
+        let planned = zero_plan(&read.textures, zeroed, needed, reserve_views, scratch);
         if planned.is_none() && !SKIPPED.load(Relaxed) {
             SKIPPED.store(true, Relaxed);
             tracing::warn!("alias pool: render target clears skipped, the view heap could not be grown (said once)");
@@ -4758,5 +4763,74 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
             sub[0]..sub[0].saturating_add(sub[1]).min(mips),
             sub[2]..sub[2].saturating_add(sub[3].max(1)).min(slices),
         )
+    }
+}
+
+#[cfg(test)]
+mod compute_sanitize_tests {
+    use super::{
+        ACCESS_COMMON, ACCESS_NO_ACCESS, LAYOUT_COMMON, LAYOUT_COPY_DEST,
+        LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, SYNC_ALL, SYNC_ALL_SHADING,
+        SYNC_COMPUTE_SHADING, SYNC_NONE, compute_zeroed_indices, sanitize_compute_access,
+        sanitize_compute_layout, sanitize_compute_sync,
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+        D3D12_BARRIER_SYNC_RENDER_TARGET,
+    };
+
+    #[test]
+    fn compute_barrier_sanitization_strips_graphics_bits_and_clears() {
+        assert_eq!(sanitize_compute_sync(SYNC_NONE), SYNC_NONE);
+        assert_eq!(sanitize_compute_sync(SYNC_ALL_SHADING), SYNC_COMPUTE_SHADING);
+        assert_eq!(
+            sanitize_compute_sync(D3D12_BARRIER_SYNC_DRAW.0 as u32),
+            SYNC_NONE
+        );
+        assert_eq!(
+            sanitize_compute_sync(D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32),
+            SYNC_NONE
+        );
+        assert_eq!(
+            sanitize_compute_sync(D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32),
+            SYNC_NONE
+        );
+        assert_eq!(
+            sanitize_compute_sync(SYNC_ALL | D3D12_BARRIER_SYNC_DRAW.0 as u32),
+            SYNC_ALL
+        );
+        assert_eq!(
+            sanitize_compute_access(SYNC_NONE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32),
+            ACCESS_NO_ACCESS
+        );
+        assert_eq!(
+            sanitize_compute_access(SYNC_COMPUTE_SHADING, ACCESS_COMMON),
+            ACCESS_COMMON
+        );
+        assert_eq!(
+            sanitize_compute_access(
+                SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32,
+            ),
+            ACCESS_NO_ACCESS
+        );
+        assert_eq!(
+            sanitize_compute_access(
+                SYNC_COMPUTE_SHADING,
+                (D3D12_BARRIER_ACCESS_RENDER_TARGET.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0)
+                    as u32,
+            ),
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32
+        );
+        assert_eq!(sanitize_compute_layout(LAYOUT_RENDER_TARGET), None);
+        assert_eq!(sanitize_compute_layout(LAYOUT_COMMON), Some(LAYOUT_COMMON));
+        assert_eq!(
+            sanitize_compute_layout(LAYOUT_SHADER_RESOURCE),
+            Some(LAYOUT_SHADER_RESOURCE)
+        );
+        assert_eq!(sanitize_compute_layout(LAYOUT_COPY_DEST), Some(LAYOUT_COPY_DEST));
+        assert_eq!(compute_zeroed_indices(true, &[0, 2]), &[]);
+        assert_eq!(compute_zeroed_indices(false, &[0, 2]), &[0, 2]);
     }
 }

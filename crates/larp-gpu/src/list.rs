@@ -3225,6 +3225,10 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+fn allows_graphics_clear(on_compute: bool) -> bool {
+    !on_compute
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -3239,6 +3243,9 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
+    if !allows_graphics_clear(list.is_compute()) {
+        return;
+    }
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -3293,6 +3300,9 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
+    if !allows_graphics_clear(list.is_compute()) {
+        return;
+    }
     list.leave_mesh();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
@@ -6214,5 +6224,11 @@ mod list_cut_tests {
             decide_cut_before_mesh(164, kept_probe, 192, true),
             Some(INTEL_REPLAY_OVERHEAD)
         );
+    }
+
+    #[test]
+    fn graphics_clears_are_skipped_on_compute_lists() {
+        assert!(super::allows_graphics_clear(false));
+        assert!(!super::allows_graphics_clear(true));
     }
 }

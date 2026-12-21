@@ -16374,7 +16374,7 @@ impl HostList {
         let Some(rest) = copy.rest() else { return };
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
-        let from = {
+        let (from, to) = {
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
             let from = at.map_or(rest, |at| away[at].1);
@@ -16387,7 +16387,10 @@ impl HostList {
                     self.has_away.store(true, Ordering::Relaxed);
                 }
             }
-            from
+            (from, to)
+        };
+        let Some((from, to)) = mask_compute_states(self.is_compute(), from, to) else {
+            return;
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
@@ -16400,12 +16403,14 @@ impl HostList {
         if crate::perf_flags::opt_list_reuse() && !self.has_away.swap(false, Ordering::Relaxed) {
             return;
         }
+        let on_compute = self.is_compute();
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
             .iter()
             .filter_map(|(copy, state)| {
                 let rest = copy.rest()?;
-                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)))
+                let (from, to) = mask_compute_states(on_compute, *state, rest)?;
+                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32)))
             })
             .collect();
         if !barriers.is_empty() {
@@ -16490,6 +16495,9 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        if self.is_compute() {
+            return;
+        }
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         if !self.twin_copy(depth, twin, sub, false) {
@@ -16685,9 +16693,10 @@ impl HostList {
                         chunks.push(chunk);
                     }
                 }
+                let read_state = prelude_read_state(self.is_compute());
                 let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
                     .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
+                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
                     .collect();
                 list.ResourceBarrier(&read);
                 crate::cardzones::layer_close(list);
@@ -16893,6 +16902,11 @@ impl HostList {
         self.alloc_kind
     }
 
+    /// Whether this host list is backed by a hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue.
+    pub(crate) fn is_compute(&self) -> bool {
+        self.alloc_kind == crate::allocators::COMPUTE
+    }
+
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
@@ -17062,10 +17076,8 @@ impl HostList {
             (buffer.clone(), at, was_readable)
         };
         // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        // table's constants): every read state valid for the list's queue type.
+        let constants = card_constants_state(self.is_compute());
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -25864,6 +25876,119 @@ mod rt_meet_and_sent_objects_tests {
         assert!(panicked.is_err());
         let mut after = SentObjects::new();
         assert!(after.insert(0x3000));
+    }
+}
+
+/// Resource state bits valid on `D3D12_COMMAND_LIST_TYPE_COMPUTE` command lists (9B-8 / #206).
+const COMPUTE_RESOURCE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+
+/// Returns the post-copy read state for [`HostList::prelude`]: `GENERIC_READ` includes
+/// `INDEX_BUFFER` and `PIXEL_SHADER_RESOURCE`, which fail `Close()` on `COMPUTE` lists.
+fn prelude_read_state(on_compute: bool) -> D3D12_RESOURCE_STATES {
+    if on_compute {
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+            | D3D12_RESOURCE_STATE_COPY_SOURCE
+    } else {
+        D3D12_RESOURCE_STATE_GENERIC_READ
+    }
+}
+
+/// Returns the constant-buffer read state for [`HostList::card_constants_at`], omitting
+/// `PIXEL_SHADER_RESOURCE` on `COMPUTE` lists.
+fn card_constants_state(on_compute: bool) -> D3D12_RESOURCE_STATES {
+    if on_compute {
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    } else {
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+    }
+}
+
+/// Strips graphics-only resource state bits when `on_compute` is true, returning `None` if no
+/// transition remains.
+fn mask_compute_states(on_compute: bool, from: u32, to: u32) -> Option<(u32, u32)> {
+    let (from, to) = if on_compute {
+        (from & COMPUTE_RESOURCE_STATES, to & COMPUTE_RESOURCE_STATES)
+    } else {
+        (from, to)
+    };
+    (from != to).then_some((from, to))
+}
+
+#[cfg(test)]
+mod compute_list_state_tests {
+    use super::{card_constants_state, mask_compute_states, prelude_read_state};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+    };
+
+    #[test]
+    fn compute_list_resource_states_strip_graphics_only_bits() {
+        assert_eq!(prelude_read_state(false), D3D12_RESOURCE_STATE_GENERIC_READ);
+        let compute_read = prelude_read_state(true);
+        assert_eq!(compute_read.0 & D3D12_RESOURCE_STATE_INDEX_BUFFER.0, 0);
+        assert_eq!(compute_read.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0, 0);
+        assert_ne!(compute_read.0 & D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0, 0);
+        assert_ne!(compute_read.0 & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0, 0);
+        assert_ne!(compute_read.0 & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0, 0);
+        assert_ne!(compute_read.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
+
+        let direct_const = card_constants_state(false);
+        assert_ne!(direct_const.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0, 0);
+        let compute_const = card_constants_state(true);
+        assert_eq!(compute_const.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0, 0);
+        assert_eq!(
+            compute_const,
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        );
+
+        assert_eq!(
+            mask_compute_states(
+                true,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32,
+            ),
+            None
+        );
+        for gfx in [
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_STATE_DEPTH_READ,
+            D3D12_RESOURCE_STATE_INDEX_BUFFER,
+            D3D12_RESOURCE_STATE_STREAM_OUT,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ] {
+            assert_eq!(
+                mask_compute_states(
+                    true,
+                    gfx.0 as u32,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                ),
+                Some((0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32))
+            );
+        }
+        assert_eq!(
+            mask_compute_states(
+                false,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32,
+            ),
+            Some((
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32,
+            ))
+        );
     }
 }
 
