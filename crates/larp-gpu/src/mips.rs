@@ -2823,14 +2823,15 @@ pub(crate) enum AtHandle {
     /// A loaded handle: an object whose texture is this one, in this
     /// resting state (a host resource state).
     Loaded(ID3D12Resource, u32),
-    /// Refused (said).
-    Refused,
+    /// A loaded handle whose texture the layer cannot show (said): an object
+    /// with no host copy. A failure stops the title at a breakpoint (0x14193E00F).
+    Bare,
 }
 
 /// An object of description `words` in initial layout `layout` (the title's
 /// barrier layout) asked for at `handle`. At a loaded handle the object
-/// names the handle from here until [`object_gone`] (also when its texture
-/// cannot be made: then it is gone here).
+/// names the handle from here until [`object_gone`], with a texture or
+/// without ([`AtHandle::Bare`]).
 pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHandle {
     let hosted = with_mips(|m| {
         let r = match record(m, handle) {
@@ -2862,11 +2863,14 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             premise(OTHER_DESC, || {
                 format!(
                     "a resource object asked for at loaded handle {handle:#x} (texture {texinfo:#x}) with description \
-                     {words:x?}, not the handle's {:x?}: refused",
+                     {words:x?}, not the handle's {:x?}: given one with no host copy",
                     r.key
                 )
             });
-            return Err(AtHandle::Refused);
+            if let Some(l) = r.loaded.as_mut() {
+                l.objects += 1;
+            }
+            return Err(AtHandle::Bare);
         }
         // The layouts that write: render target, unordered access, depth
         // write, copy and resolve destination, and the queue-specific
@@ -2880,13 +2884,17 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                 )
             });
         }
-        let Some((_, _, hosted)) = r.shown.clone() else {
-            premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, which has no texture: refused"));
-            return Err(AtHandle::Refused);
-        };
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
         }
+        let Some((_, _, hosted)) = r.shown.clone() else {
+            premise(PLACE, || {
+                format!(
+                    "a resource object asked for at loaded handle {handle:#x}, which has no texture: given one with no host copy"
+                )
+            });
+            return Err(AtHandle::Bare);
+        };
         Ok(hosted)
     });
     let hosted = match hosted {
@@ -2910,9 +2918,13 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
         None => {
-            premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));
-            object_gone(handle);
-            AtHandle::Refused
+            premise(PLACE, || {
+                format!(
+                    "a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: given one \
+                     with no host copy"
+                )
+            });
+            AtHandle::Bare
         }
     }
 }
@@ -3907,5 +3919,54 @@ mod cpu_mip_tests {
         assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload).is_none());
         // SAFETY: the entire upload was initialized above.
         assert!(upload.iter().all(|b| unsafe { b.assume_init() } == 0xcd));
+    }
+}
+
+#[cfg(test)]
+mod bare_object_tests {
+    use super::*;
+
+    /// A loaded handle with no texture (its description has no console
+    /// layout here, so nothing is uploaded, as when the host makes none).
+    fn textureless_handle() -> u64 {
+        let handle = hand_out_loaded(&Loaded {
+            texture: 0,
+            desc: [0; 14],
+            memory: 0,
+            size: 0,
+            row_prefix_len: 0,
+        });
+        assert_ne!(handle, HANDLE);
+        field_names(handle, true);
+        handle
+    }
+
+    #[test]
+    fn an_object_at_a_loaded_handle_with_no_texture_is_bare_and_names_the_handle_until_it_goes() {
+        let handle = textureless_handle();
+        assert!(matches!(object_asked(handle, &[0; 14], 0), AtHandle::Bare));
+        field_names(handle, false);
+        assert!(is_loaded(handle), "the bare object still names the handle");
+        object_gone(handle);
+        assert!(!is_loaded(handle), "released with its last object");
+    }
+
+    #[test]
+    fn an_object_of_another_description_is_bare_and_counted() {
+        let handle = textureless_handle();
+        let mut other = [0u32; 14];
+        other[4] = 64;
+        assert!(matches!(object_asked(handle, &other, 0), AtHandle::Bare));
+        assert!(matches!(object_asked(handle, &[0; 14], 0), AtHandle::Bare));
+        field_names(handle, false);
+        object_gone(handle);
+        assert!(is_loaded(handle), "one of the two objects still names it");
+        object_gone(handle);
+        assert!(!is_loaded(handle));
+    }
+
+    #[test]
+    fn a_mip_handle_still_has_no_object() {
+        assert!(matches!(object_asked(HANDLE, &[0; 14], 0), AtHandle::Mip));
     }
 }

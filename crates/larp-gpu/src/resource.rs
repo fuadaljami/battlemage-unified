@@ -3451,7 +3451,7 @@ fn at_handle(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    let (texture, rest) = match crate::mips::object_asked(handle, words, layout) {
+    let hosted = match crate::mips::object_asked(handle, words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -3459,8 +3459,8 @@ fn at_handle(
             }
             return S_OK;
         }
-        crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
-        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+        crate::mips::AtHandle::Bare => None,
+        crate::mips::AtHandle::Loaded(texture, rest) => Some((texture, rest)),
     };
     const COMMON: u32 = 0;
     const DEFAULT: HeapProperties = HeapProperties {
@@ -3471,10 +3471,15 @@ fn at_handle(
         visible_nodes: 1,
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
-    *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
+    match hosted {
+        Some((texture, rest)) => {
+            let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
+            *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
+        }
+        None => resource.host.refused.store(true, std::sync::atomic::Ordering::Relaxed),
+    }
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
-    // (Refused, the object is dropped here, and names the handle no more.)
+    // (If handing out fails, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
@@ -5330,5 +5335,48 @@ mod texture_layout_tests {
             assert!(published.iter().all(|t| Arc::ptr_eq(t, &published[0])));
         });
         assert_eq!(shard.read().unwrap().entries.iter().flatten().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod bare_handle_tests {
+    use super::*;
+
+    #[test]
+    fn an_object_at_a_loaded_handle_without_a_texture_is_handed_out() {
+        let desc = ResourceDesc {
+            dimension: 0,
+            alignment: 0,
+            width: 0,
+            height: 0,
+            depth_or_array_size: 0,
+            mip_levels: 0,
+            format: 0,
+            sample_count: 0,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let words = [0u32; 14];
+        let handle = crate::mips::hand_out_loaded(&crate::mips::Loaded {
+            texture: 0,
+            desc: words,
+            memory: 0,
+            size: 0,
+            row_prefix_len: 0,
+        });
+        crate::mips::field_names(handle, true);
+        let mut out: This = std::ptr::null();
+        assert_eq!(
+            at_handle(handle, desc, &words, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out),
+            S_OK
+        );
+        assert!(!out.is_null(), "S_OK with an object, never without");
+        assert!(resource(out).host.refused.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!host_waits(out), "no view waits for a host copy that is never made");
+        crate::mips::field_names(handle, false);
+        assert!(crate::mips::is_loaded(handle));
+        assert_eq!(object::release_boxed::<Resource>(out), 0);
+        assert!(!crate::mips::is_loaded(handle), "the object's Release lets the handle go");
     }
 }

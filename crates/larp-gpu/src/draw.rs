@@ -1723,7 +1723,10 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            // Counted only for the debug line that reads it: a shared line the offload threads all write.
+            if tracing::level_enabled!(tracing::Level::DEBUG) {
+                crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -2561,7 +2564,40 @@ impl Sent {
 
 // D3D12 preserves untouched root constants. Keep one call even when
 // unchanged words separate the first and last changed word.
+// Unconditionally skips equal groups of four words at both ends; scalar
+// scans trim to the exact word.
 fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
+    constant_span_groups(old, new)
+}
+
+fn constant_span_groups(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
+    let Some(old) = old.filter(|v| v.len() == new.len()) else {
+        return 0..new.len();
+    };
+    let mut first = 0;
+    let mut end = new.len();
+    if end > 8 {
+        while end - first >= 4 && old[first..first + 4] == new[first..first + 4] {
+            first += 4;
+        }
+        while end - first >= 4 && old[end - 4..end] == new[end - 4..end] {
+            end -= 4;
+        }
+    }
+    while first < end && old[first] == new[first] {
+        first += 1;
+    }
+    if first == end {
+        return 0..0;
+    }
+    while end > first + 1 && old[end - 1] == new[end - 1] {
+        end -= 1;
+    }
+    first..end
+}
+
+#[cfg(test)]
+fn constant_span_words(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
     let Some(old) = old.filter(|v| v.len() == new.len()) else {
         return 0..new.len();
     };
@@ -2576,6 +2612,64 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
         .take_while(|(a, b)| a == b)
         .count();
     first..new.len() - tail
+}
+
+#[cfg(test)]
+mod constant_span_group_tests {
+    use super::{constant_span_groups, constant_span_words};
+
+    #[test]
+    fn groups_match_words_on_every_first_and_last_change() {
+        let old = [0; 64];
+        for len in 0..=old.len() {
+            let before = Some(&old[..len]);
+            assert_eq!(constant_span_groups(before, &old[..len]), 0..0);
+            for first in 0..len {
+                for last in first..len {
+                    let mut new = old;
+                    new[first] = 1;
+                    new[last] = 2;
+                    assert_eq!(constant_span_groups(before, &new[..len]), first..last + 1);
+                    assert_eq!(constant_span_words(before, &new[..len]), first..last + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn groups_match_words_on_random_inputs() {
+        let mut seed = 0x5eed_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for _ in 0..50_000 {
+            let len = next() as usize % 70;
+            let old: Vec<u32> = (0..len).map(|_| next() % 3).collect();
+            let mut new = old.clone();
+            for _ in 0..next() % 6 {
+                if len > 0 {
+                    let i = next() as usize % len;
+                    new[i] = next() % 3;
+                }
+            }
+            let shorter = next() % 17 == 0;
+            let previous = if next() % 23 == 0 {
+                None
+            } else if shorter {
+                Some(&old[..len / 2])
+            } else {
+                Some(old.as_slice())
+            };
+            assert_eq!(
+                constant_span_groups(previous, &new),
+                constant_span_words(previous, &new),
+                "{old:?} {new:?}"
+            );
+        }
+    }
 }
 #[cfg(test)]
 mod names_the_same_tests {
@@ -6466,16 +6560,20 @@ impl State {
             }
             let mut viewed = VIEWED.with(|c| std::mem::take(&mut *c.borrow_mut()));
             viewed.clear();
-            viewed.extend(
-                built
-                    .bytes
-                    .iter()
-                    .filter(|&&k| {
-                        let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                        (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                    })
-                    .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))),
-            );
+            // No entry taken as a slot alone: none viewed, so the bytes are not walked.
+            let any_slot = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
+            if any_slot {
+                viewed.extend(
+                    built
+                        .bytes
+                        .iter()
+                        .filter(|&&k| {
+                            let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                            (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                        })
+                        .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))),
+                );
+            }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {

@@ -810,6 +810,29 @@ fn try_layout(
             }
         }
     }
+    // A buffer the title keeps wholly inside the pages of an RGBA8 RT|UAV
+    // target does not share that target's host memory regardless of target
+    // size (avoids colored spots at resolutions like 2560x1080 where padded
+    // G-buffer targets differ from the modal render target size).
+    let written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    for i in 0..ones.len() {
+        if ones[i].desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            continue;
+        }
+        for j in 0..ones.len() {
+            let target = &ones[j].desc;
+            if !shares[i][j]
+                || target.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                || !(27..=29).contains(&target.Format.0)
+                || target.Flags & written != written
+                || common_span_bytes(&ones[i].spans, &ones[j].spans) < ones[i].bytes
+            {
+                continue;
+            }
+            shares[i][j] = false;
+            shares[j][i] = false;
+        }
+    }
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
     // with it.
