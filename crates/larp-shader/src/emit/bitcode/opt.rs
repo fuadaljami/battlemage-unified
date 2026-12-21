@@ -4350,7 +4350,6 @@ impl Module {
     fn clean_legacy_mul(&mut self) -> bool {
         const DX_FABS: u64 = 6;
         const DX_SATURATE: u64 = 7;
-        const DX_SQRT: u64 = 24;
         const DX_FMAX: u64 = 35;
         const DX_FMIN: u64 = 36;
         const DX_FMAD: u64 = 46;
@@ -4566,7 +4565,7 @@ impl Module {
                             .first()
                             .and_then(|&o| m.int_k(o))
                             .is_some_and(|(bits, op)| {
-                                bits == 32 && matches!(op, DX_FABS | DX_SATURATE | DX_SQRT)
+                                bits == 32 && matches!(op, DX_FABS | DX_SATURATE)
                             })
                 }
                 _ => false,
@@ -7697,16 +7696,22 @@ mod tests {
             IndirectBitcast,
         }
 
-        let run_case = |k_bits: u32, nonneg_src: bool, sink: Sink| -> usize {
+        enum Src {
+            Raw,
+            FAbs,
+            Sqrt,
+        }
+
+        let run_case = |k_bits: u32, src: Src, sink: Sink| -> usize {
             let mut s = Shader::new(false);
             let b = s.entry;
             let k0 = s.m.i32(0);
             let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[k0]);
             let raw_x = s.m.cast(b, Cast::SiToFp, tid, s.t.f32);
-            let x = if nonneg_src {
-                s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[raw_x])
-            } else {
-                raw_x
+            let x = match src {
+                Src::Raw => raw_x,
+                Src::FAbs => s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[raw_x]),
+                Src::Sqrt => s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 24, &[raw_x]),
             };
             let k = s.m.f32(k_bits);
             let z = s.m.f32(0);
@@ -7809,27 +7814,30 @@ mod tests {
         let subnorm_k = 1u32; // smallest positive subnormal
 
         // Unobservable zero-sign sinks fold for any normal constant.
-        assert_eq!(run_case(neg_k, false, Sink::FCmp), 0);
-        assert_eq!(run_case(neg_k, false, Sink::FAbs), 0);
-        assert_eq!(run_case(neg_k, false, Sink::Saturate), 0);
-        assert_eq!(run_case(neg_k, false, Sink::FpToSi), 0);
+        assert_eq!(run_case(neg_k, Src::Raw, Sink::FCmp), 0);
+        assert_eq!(run_case(neg_k, Src::Raw, Sink::FAbs), 0);
+        assert_eq!(run_case(neg_k, Src::Raw, Sink::Saturate), 0);
+        assert_eq!(run_case(neg_k, Src::Raw, Sink::FpToSi), 0);
 
         // Positive normal constant + known_nonneg_pos_zero (FAbs) folds even into Bitcast/MemStore.
-        assert_eq!(run_case(pos_k, true, Sink::Bitcast), 0);
-        assert_eq!(run_case(pos_k, true, Sink::MemStore), 0);
+        assert_eq!(run_case(pos_k, Src::FAbs, Sink::Bitcast), 0);
+        assert_eq!(run_case(pos_k, Src::FAbs, Sink::MemStore), 0);
+        // IEEE 754 sqrt(-0.0) == -0.0: k * sqrt(x) under SignZeroObs MUST keep its scrubber.
+        assert_eq!(run_case(pos_k, Src::Sqrt, Sink::Bitcast), 1);
+        assert_eq!(run_case(pos_k, Src::Sqrt, Sink::MemStore), 1);
         // Negative normal constant + FAbs feeding Bitcast MUST stay preserved (-0.0 vs +0.0).
-        assert_eq!(run_case(neg_k, true, Sink::Bitcast), 1);
+        assert_eq!(run_case(neg_k, Src::FAbs, Sink::Bitcast), 1);
         // Subnormal constant MUST stay preserved even into FCmp.
-        assert_eq!(run_case(subnorm_k, false, Sink::FCmp), 1);
+        assert_eq!(run_case(subnorm_k, Src::Raw, Sink::FCmp), 1);
 
         // Tier-1 strict preservation on all zero-sign-observing sinks.
-        assert_eq!(run_case(pos_k, false, Sink::Bitcast), 1);
-        assert_eq!(run_case(pos_k, false, Sink::FDivDenom), 1);
-        assert_eq!(run_case(pos_k, false, Sink::FpTrunc), 1);
-        assert_eq!(run_case(pos_k, false, Sink::Rcp), 1);
-        assert_eq!(run_case(pos_k, false, Sink::Rsqrt), 1);
-        assert_eq!(run_case(pos_k, false, Sink::Log), 1);
-        assert_eq!(run_case(pos_k, false, Sink::MemStore), 1);
-        assert_eq!(run_case(pos_k, false, Sink::IndirectBitcast), 1);
+        assert_eq!(run_case(pos_k, Src::Raw, Sink::Bitcast), 1);
+        assert_eq!(run_case(pos_k, Src::Raw, Sink::FDivDenom), 1);
+        assert_eq!(run_case(pos_k, Src::Raw, Sink::FpTrunc), 1);
+        assert_eq!(run_case(pos_k, Src::Raw, Sink::Rcp), 1);
+        assert_eq!(run_case(pos_k, Src::Raw, Sink::Rsqrt), 1);
+        assert_eq!(run_case(pos_k, Src::Raw, Sink::Log), 1);
+        assert_eq!(run_case(pos_k, Src::Raw, Sink::MemStore), 1);
+        assert_eq!(run_case(pos_k, Src::Raw, Sink::IndirectBitcast), 1);
     }
 }
