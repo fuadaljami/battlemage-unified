@@ -3339,3 +3339,26 @@ mod tests {
         }
     }
 }
+
+/// Check all record allocator sites before installing either hook.
+/// # Safety
+/// `base..base + image_size` must be readable mapped image memory.
+pub(crate) unsafe fn verify_image_bytes(base: usize, image_size: usize, checks: &[(usize, &[u8], &str)]) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    for &(rva, want, label) in checks {
+        if rva.checked_add(want.len()).is_none_or(|end| end > image_size) {
+            mismatches.push(format!("{rva:#x} ({label}): outside image ({image_size:#x} bytes)"));
+            continue;
+        }
+        let Some(addr) = base.checked_add(rva) else {
+            mismatches.push(format!("{rva:#x} ({label}): address overflow"));
+            continue;
+        };
+        // SAFETY: bounds checked above against `image_size`; caller guarantees mapped image.
+        let got = unsafe { std::slice::from_raw_parts(addr as *const u8, want.len()) };
+        if got != want {
+            mismatches.push(format!("{rva:#x} ({label}): got {got:02x?}, expected {want:02x?}"));
+        }
+    }
+    mismatches
+}

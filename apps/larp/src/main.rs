@@ -22,6 +22,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod recommend;
+mod record_room;
 mod run;
 mod shader;
 mod startup_report;
