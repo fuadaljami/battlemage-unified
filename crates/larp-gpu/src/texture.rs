@@ -25,6 +25,50 @@ macro_rules! once {
     }};
 }
 
+/// Shader sync scope for [`alias_writes`]: never emit graphics/pixel sync bits
+/// (`SYNC_ALL_SHADING`) on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+fn alias_shader_sync(on_compute: bool) -> D3D12_BARRIER_SYNC {
+    if on_compute {
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+    } else {
+        D3D12_BARRIER_SYNC_ALL_SHADING
+    }
+}
+
+/// Brackets an alias copy's `write` of the placed view's texture. Even the
+/// first copy can follow a shader read of it in another list of the same
+/// ExecuteCommandLists batch: order those reads before the write (WAR) and
+/// make the result visible to later shader reads (RAW), flushing the copy
+/// out of the writer's caches (AMD's TCC/L2), without changing the layout
+/// the texture rests in (common).
+fn alias_writes(
+    on_compute: bool,
+    mut record: impl FnMut(D3D12_TEXTURE_BARRIER),
+    write: impl FnOnce(),
+) {
+    let barrier = |before, after, src, dst| D3D12_TEXTURE_BARRIER {
+        SyncBefore: before,
+        SyncAfter: after,
+        AccessBefore: src,
+        AccessAfter: dst,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: u32::MAX,
+            ..Default::default()
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        ..Default::default()
+    };
+    let shader = alias_shader_sync(on_compute);
+    let read = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    let copy = D3D12_BARRIER_SYNC_COPY;
+    let dest = D3D12_BARRIER_ACCESS_COPY_DEST;
+    record(barrier(shader, copy, read, dest));
+    write();
+    record(barrier(copy, shader, dest, read));
+}
+
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
@@ -250,6 +294,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     } else {
         (Vec::new(), Vec::new())
     };
+    let record = |mut barrier: D3D12_TEXTURE_BARRIER| {
+        // SAFETY: the barrier borrows the live destination through the
+        // Barrier call; its ManuallyDrop field does not release the pointer.
+        barrier.pResource = unsafe { std::mem::transmute_copy(to) };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier },
+        };
+        // SAFETY: an open list, with both group and barrier live for the call.
+        unsafe { list.list7().Barrier(&[group]) };
+        list.noted_barrier();
+    };
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
@@ -262,9 +319,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         crate::barriers::record_textures(l7, &back_from_copy);
         l.ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            l.CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
-        }
+        alias_writes(list.is_compute(), record, || {
+            for (index, (_, of_read)) in through.parts.iter().enumerate() {
+                l.CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            }
+        });
         l.ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
@@ -571,4 +630,63 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn alias_writes_emit_war_and_raw_with_compute_safe_sync() {
+        use std::cell::Cell;
+        for (on_compute, shader) in [
+            (false, D3D12_BARRIER_SYNC_ALL_SHADING),
+            (true, D3D12_BARRIER_SYNC_COMPUTE_SHADING),
+        ] {
+            for parts in [1, 6] {
+                let writes = Cell::new(0);
+                let mut events = Vec::new();
+                alias_writes(
+                    on_compute,
+                    |b| {
+                        assert_eq!(
+                            [b.LayoutBefore, b.LayoutAfter],
+                            [D3D12_BARRIER_LAYOUT_COMMON; 2]
+                        );
+                        assert_eq!(b.Subresources.IndexOrFirstMipLevel, u32::MAX);
+                        assert_eq!(b.Flags, D3D12_TEXTURE_BARRIER_FLAG_NONE);
+                        if on_compute {
+                            for sync in [b.SyncBefore, b.SyncAfter] {
+                                assert_eq!(sync.0 & D3D12_BARRIER_SYNC_ALL_SHADING.0, 0);
+                                assert_eq!(sync.0 & D3D12_BARRIER_SYNC_PIXEL_SHADING.0, 0);
+                                assert_eq!(sync.0 & D3D12_BARRIER_SYNC_DRAW.0, 0);
+                            }
+                        }
+                        events.push((
+                            writes.get(),
+                            b.SyncBefore,
+                            b.SyncAfter,
+                            b.AccessBefore,
+                            b.AccessAfter,
+                        ));
+                    },
+                    || {
+                        for _ in 0..parts {
+                            writes.set(writes.get() + 1);
+                        }
+                    },
+                );
+                let copy = D3D12_BARRIER_SYNC_COPY;
+                let read = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+                let dest = D3D12_BARRIER_ACCESS_COPY_DEST;
+                assert_eq!(
+                    events,
+                    [
+                        (0, shader, copy, read, dest),
+                        (parts, copy, shader, dest, read),
+                    ]
+                );
+            }
+        }
+    }
 }

@@ -990,6 +990,100 @@ struct Structure {
     /// A bottom level built with `ALLOW_UPDATE`: its packed index buffers as its full build
     /// decoded them, which its updates take ([`Kept`]). A copy keeps its source's.
     indices: Option<Arc<Kept>>,
+    /// The host list that recorded this version, and whether it has been submitted since:
+    /// until then a trace on another list does not see it ([`structure`]).
+    recorded: Recorded,
+    /// A top level: the earlier versions a trace on another list may still bind, oldest
+    /// first, from the newest one submitted when this one was recorded ([`earlier_of`]).
+    earlier: Vec<Earlier>,
+}
+
+/// Which host list recorded a version of a structure, and whether that list has been
+/// submitted since. A version recorded on another list that is not submitted yet may run
+/// after a trace recorded now, or never: its memory is not built yet, or never will be (a slab
+/// range of a copy, the first build of a top level), and a trace over it reads garbage
+/// (upstream vodka #3295). Only earlier commands of the same list, and lists submitted
+/// before, are ordered before the trace.
+#[derive(Clone)]
+struct Recorded {
+    list: u64,
+    submitted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Recorded {
+    /// A version recorded on `l` now: submitted when `l` is (its submission-time steps).
+    fn on(l: &HostList) -> Recorded {
+        let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = submitted.clone();
+        l.defer_host(move || mark.store(true, Ordering::Release));
+        Recorded { list: l.id(), submitted }
+    }
+
+    fn submitted(&self) -> bool {
+        self.submitted.load(Ordering::Acquire)
+    }
+
+    /// Whether a command recorded on `list` now may see the version.
+    fn visible_to(&self, list: u64) -> bool {
+        self.list == list || self.submitted()
+    }
+}
+
+/// What a trace binds of an earlier version of a top level, held as the version held it.
+#[derive(Clone)]
+struct Earlier {
+    recorded: Recorded,
+    resource: ID3D12Resource,
+    gpu: u64,
+    lease: Option<Arc<Lease>>,
+    span: Option<Arc<Span>>,
+    holds: Option<Arc<Holds>>,
+    range: Option<Arc<Range>>,
+    ranges: Option<Arc<Vec<Arc<Range>>>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Earlier {}
+
+/// The earlier versions a new version of the top level `old` was put over keeps: `old`'s,
+/// and `old` itself, from the newest one submitted (no list needs an older one: a submitted
+/// version is visible to every list); none over a bottom level.
+fn earlier_of(old: Option<&Structure>) -> Vec<Earlier> {
+    let Some(old) = old.filter(|s| s.top) else { return Vec::new() };
+    let mut earlier = old.earlier.clone();
+    earlier.push(Earlier {
+        recorded: old.recorded.clone(),
+        resource: old.resource.clone(),
+        gpu: old.gpu,
+        lease: old.lease.clone(),
+        span: old.span.clone(),
+        holds: old.holds.clone(),
+        range: old.range.clone(),
+        ranges: old.ranges.clone(),
+    });
+    from_newest_submitted(&mut earlier, |e| e.recorded.submitted());
+    earlier
+}
+
+/// Drops what lies before the newest entry of `versions` (oldest first) that is submitted.
+fn from_newest_submitted<T>(versions: &mut Vec<T>, submitted: impl Fn(&T) -> bool) {
+    if let Some(newest) = versions.iter().rposition(submitted) {
+        versions.drain(..newest);
+    }
+}
+
+/// The version a command recorded on `list` now may see: `Some(None)` the current one,
+/// `Some(Some(i))` `earlier[i]` (oldest first: the newest that it may), `None` none yet.
+fn visible_version<T>(
+    list: u64,
+    current: &Recorded,
+    earlier: &[T],
+    recorded: impl Fn(&T) -> &Recorded,
+) -> Option<Option<usize>> {
+    if current.visible_to(list) {
+        return Some(None);
+    }
+    earlier.iter().rposition(|e| recorded(e).visible_to(list)).map(Some)
 }
 
 /// A bottom level's packed index buffers decoded at its full build, kept for its updates: an
@@ -1219,6 +1313,11 @@ unsafe impl Sync for Live {}
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
+/// Traces bound to an earlier version of their top level, the current one being on a list not
+/// submitted yet, and traces that found no version they may see ([`structure`]), for the report.
+static EARLIER_BOUND: AtomicU64 = AtomicU64::new(0);
+static UNSEEN: AtomicU64 = AtomicU64::new(0);
+
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 
@@ -1400,9 +1499,13 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     let pool = ready.copies.gpu;
-    if let Some(title) = title
-        && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
-    {
+    let map = map_read();
+    let mapped = title.and_then(|title| map.as_ref()?.get(&title)).filter(|s| s.top);
+    // The version of it this list may see: its own, or one submitted (#3295).
+    let version = mapped.and_then(|s| visible_version(list.id(), &s.recorded, &s.earlier, |e| &e.recorded));
+    // What the current version holds stays held either way: an in-place rebuild shares its
+    // address, and its list, submitted after this one was recorded, may still run first.
+    let keep_current = |s: &Structure| {
         list.keep(&s.resource);
         keep_span(list, &s.span);
         if let Some(holds) = &s.holds {
@@ -1411,6 +1514,35 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         if let Some(r) = &s.ranges {
             list.hold(Box::new(r.clone()));
         }
+    };
+    if let (Some(s), Some(Some(i))) = (mapped, version) {
+        keep_current(s);
+        let e = &s.earlier[i];
+        list.keep(&e.resource);
+        if let Some(lease) = &e.lease {
+            list.hold(Box::new(lease.clone()));
+        }
+        keep_span(list, &e.span);
+        if let Some(holds) = &e.holds {
+            keep_holds(list, holds);
+        }
+        if let Some(r) = &e.ranges {
+            list.hold(Box::new(r.clone()));
+        }
+        let array = match &e.range {
+            Some(r) => {
+                list.hold(Box::new(r.clone()));
+                pool + r.at
+            }
+            None => pool,
+        };
+        list.note_rt_read();
+        EARLIER_BOUND.fetch_add(1, Ordering::Relaxed);
+        count(hash, P_BOUND_HOST);
+        return Some((e.gpu, array));
+    }
+    if let (Some(s), Some(None)) = (mapped, version) {
+        keep_current(s);
         let array = match &s.range {
             Some(r) => {
                 list.hold(Box::new(r.clone()));
@@ -1421,6 +1553,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         list.note_rt_read();
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
+    }
+    // Every version mapped is on lists not submitted yet: fall back to the empty top level.
+    let unseen = mapped.is_some();
+    drop(map);
+    if unseen {
+        UNSEEN.fetch_add(1, Ordering::Relaxed);
     }
     list.keep(&ready.empty);
     list.note_rt_read();
@@ -2549,6 +2687,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        let earlier = if top { earlier_of(m.get(&dest)) } else { Vec::new() };
         put(
             m,
             dest,
@@ -2569,6 +2708,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 updated,
                 indices: from_indices,
+                recorded: Recorded::on(l),
+                earlier,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -3648,6 +3789,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let earlier = if job.top { earlier_of(m.get(&job.dest)) } else { Vec::new() };
             put(
                 m,
                 job.dest,
@@ -3668,6 +3810,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compacted,
                     updated,
                     indices: job.kept.clone(),
+                    recorded: Recorded::on(l),
+                    earlier,
                 },
             );
             descs.push((
@@ -5476,6 +5620,15 @@ pub(crate) fn report(frames: f64) {
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
+    let (earlier, unseen) = (EARLIER_BOUND.swap(0, Ordering::Relaxed), UNSEEN.swap(0, Ordering::Relaxed));
+    if earlier + unseen != 0 {
+        tracing::debug!(
+            "  host ray tracing, per frame: traces bound to a top level's earlier version (its newest on a list \
+             not submitted yet) {:.2}, traces that found no version submitted or of their own list {:.2}",
+            earlier as f64 / frames,
+            unseen as f64 / frames,
+        );
+    }
     tracing::debug!(
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2} (taken from their full build by updates {:.2}), quantised \
@@ -6195,5 +6348,62 @@ mod live_parts_tests {
         assert!(!should_log_blas_flag_histogram(4096));
         assert!(should_log_blas_flag_histogram(8192));
         assert!(should_log_blas_flag_histogram(16384));
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::{Recorded, from_newest_submitted, visible_version};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn recorded(list: u64, submitted: bool) -> Recorded {
+        Recorded { list, submitted: Arc::new(AtomicBool::new(submitted)) }
+    }
+
+    fn see(list: u64, current: &Recorded, earlier: &[Recorded]) -> Option<Option<usize>> {
+        visible_version(list, current, earlier, |r| r)
+    }
+
+    #[test]
+    fn direct_trace_ignores_a_foreign_first_build_until_submission() {
+        let first = recorded(10, false);
+        assert_eq!(see(20, &first, &[]), None);
+        assert_eq!(see(10, &first, &[]), Some(None));
+        first.submitted.store(true, Ordering::Release);
+        assert_eq!(see(20, &first, &[]), Some(None));
+    }
+
+    #[test]
+    fn direct_trace_binds_its_own_or_the_newest_submitted_version() {
+        let mut earlier = vec![recorded(10, true)];
+        let own = recorded(20, false);
+        assert_eq!(see(20, &own, &earlier), Some(None));
+        assert_eq!(see(40, &own, &earlier), Some(Some(0)));
+        earlier.push(own.clone());
+        from_newest_submitted(&mut earlier, Recorded::submitted);
+        assert_eq!(earlier.len(), 2);
+        let foreign = recorded(30, false);
+        assert_eq!(see(30, &foreign, &earlier), Some(None));
+        assert_eq!(see(20, &foreign, &earlier), Some(Some(1)));
+        assert_eq!(see(40, &foreign, &earlier), Some(Some(0)));
+        own.submitted.store(true, Ordering::Release);
+        assert_eq!(see(40, &foreign, &earlier), Some(Some(1)));
+        from_newest_submitted(&mut earlier, Recorded::submitted);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].list, 20);
+    }
+
+    #[test]
+    fn a_list_never_submitted_is_never_seen_by_another() {
+        let dropped = recorded(10, false);
+        let earlier = vec![recorded(5, true)];
+        for list in [11, 12, 13] {
+            assert_eq!(see(list, &dropped, &earlier), Some(Some(0)));
+        }
+        let mut none_submitted = vec![recorded(1, false), recorded(2, false)];
+        from_newest_submitted(&mut none_submitted, Recorded::submitted);
+        assert_eq!(none_submitted.len(), 2, "nothing is dropped before a submitted version");
+        assert_eq!(see(3, &dropped, &none_submitted), None);
     }
 }
