@@ -8270,7 +8270,7 @@ impl State {
                 )
             }
         };
-        if let Some(role) = shadow_role {
+        if counter.is_none() && let Some(role) = shadow_role {
             crate::shadow_atlas::unpack_after_denoise(list, self, role);
         }
         if kind == MESH {

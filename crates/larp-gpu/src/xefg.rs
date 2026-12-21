@@ -684,6 +684,17 @@ fn held() -> MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn after_refusal(interpolated: u32, current: u32) -> u32 {
+    interpolated.saturating_sub(1).max(current)
+}
+
+#[cfg(test)]
+#[test]
+fn refusing_four_keeps_three_available() {
+    assert_eq!(after_refusal(3, 1), 2);
+    assert_eq!(after_refusal(2, 1), 1);
+}
+
 fn initial_interpolations(request: u32, most: u32, mut set: impl FnMut(u32) -> i32) -> (u32, u32) {
     let mut active = request.clamp(1, most);
     let mut limit = most;
@@ -1377,7 +1388,7 @@ pub(crate) fn tag(
             tracing::warn!(code, from = r.interpolated + 1, to = interpolated + 1,
                 "XeSS frame generation: live multiplier refused");
             if interpolated > r.interpolated {
-                r.most = r.interpolated;
+                r.most = after_refusal(interpolated, r.interpolated);
             }
             return None;
         }

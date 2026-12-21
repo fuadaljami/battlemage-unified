@@ -5,7 +5,7 @@ use crate::{
 };
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,
-    atomic::{AtomicU32, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU32, Ordering::{Acquire, Relaxed, Release}},
 };
 use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
 
@@ -67,7 +67,7 @@ struct History {
 impl History {
     fn visit(&mut self, role: Role) -> bool {
         let denoise = role == Role::Denoise;
-        std::mem::replace(&mut self.owed, denoise) || denoise
+        std::mem::replace(&mut self.owed, denoise) != denoise
     }
 }
 
@@ -75,6 +75,21 @@ struct BackupEntry {
     atlas: Weak<HostTexture>,
     backup: ID3D12Resource,
     history: History,
+}
+
+// HostList::hold releases the pair on abandonment or after GPU retirement.
+struct PairLease(&'static AtomicBool);
+
+impl PairLease {
+    fn claim(busy: &'static AtomicBool) -> Option<Self> {
+        busy.compare_exchange(false, true, Acquire, Relaxed).ok().map(|_| Self(busy))
+    }
+}
+
+impl Drop for PairLease {
+    fn drop(&mut self) {
+        self.0.store(false, Release);
+    }
 }
 
 struct Unpacker {
@@ -324,9 +339,18 @@ pub(crate) fn unpack_after_denoise(list: &HostList, state: &mut State, role: Rol
     let Some(pass) = UNPACKER.get_or_init(|| Unpacker::new(device).map_err(disable).ok()) else {
         return;
     };
+    static BUSY: [AtomicBool; RING_PAIRS as usize] = [const { AtomicBool::new(false) }; RING_PAIRS as usize];
+    let pair = pass.next.fetch_add(1, Relaxed) % RING_PAIRS;
+    let Some(lease) = PairLease::claim(&BUSY[pair as usize]) else {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| tracing::warn!("shadow atlas descriptor pair still in use, skipping unpack"));
+        return;
+    };
+    let slot = pair * 2;
     let Some(backup) = pass.backup(device, &atlas, &desc, role) else {
         return;
     };
+    list.hold(Box::new(lease));
     let sync_shader =
         if list.alloc_kind() == crate::allocators::COMPUTE && crate::queues::real_compute_queue() {
             D3D12_BARRIER_SYNC_COMPUTE_SHADING
@@ -363,7 +387,6 @@ pub(crate) fn unpack_after_denoise(list: &HostList, state: &mut State, role: Rol
     unsafe { l.CopyResource(&backup, &atlas.texture) };
     record_textures(l, &[srv, uav]);
     let dims = [desc.Width as u32, desc.Height];
-    let slot = pass.next.fetch_add(1, Relaxed) % RING_PAIRS * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
         ptr: pass.cpu + ((slot + at) * pass.step) as usize,
     };
@@ -404,11 +427,21 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_pair_waits_for_retirement() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let held = PairLease::claim(&BUSY).unwrap();
+        assert!(PairLease::claim(&BUSY).is_none());
+        drop(held);
+        assert!(PairLease::claim(&BUSY).is_some());
+    }
+
+    #[test]
     fn backup_restore_owed_clears_after_first_tracer_and_resets_on_denoise() {
         let mut h = History::default();
         assert!(!h.visit(Role::Tracer));
         for _ in 0..2 {
             assert!(h.visit(Role::Denoise));
+            assert!(!h.visit(Role::Denoise));
             assert!(h.visit(Role::Tracer));
             assert!(!h.visit(Role::Tracer));
         }

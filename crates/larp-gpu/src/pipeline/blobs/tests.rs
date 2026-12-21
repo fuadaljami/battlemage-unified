@@ -633,7 +633,7 @@ fn queue_gate_blocks_background_past_count_or_bytes_and_never_deadlocks_with_pen
                 for j in 0..6 {
                     let name = format!("t{tid}-{j}");
                     let blob: Arc<[u8]> = Arc::from(vec![tid as u8; BLOB_SIZE]);
-                    reserve_queue_budget(gate, queued, BLOB_SIZE, false, MAX_COUNT, MAX_BYTES);
+                    reserve_queue_budget(gate, queued, BLOB_SIZE, false, MAX_COUNT, MAX_BYTES, || false);
                     {
                         let b = gate.0.lock().unwrap_or_else(|e| e.into_inner());
                         peak_count.fetch_max(b.count, Relaxed);
@@ -657,10 +657,10 @@ fn queue_gate_blocks_background_past_count_or_bytes_and_never_deadlocks_with_pen
     assert_eq!(queued.load(Relaxed), 0);
 
     // Phase 2: foreground `in_play` bypasses both count and byte caps immediately.
-    reserve_queue_budget(&gate, &queued, 1, false, 2, 10);
-    reserve_queue_budget(&gate, &queued, 1, false, 2, 10);
+    reserve_queue_budget(&gate, &queued, 1, false, 2, 10, || false);
+    reserve_queue_budget(&gate, &queued, 1, false, 2, 10, || false);
     in_play(|| {
-        reserve_queue_budget(&gate, &queued, 50, true, 2, 10);
+        reserve_queue_budget(&gate, &queued, 50, true, 2, 10, || false);
     });
     {
         let b = gate.0.lock().unwrap();
@@ -671,4 +671,29 @@ fn queue_gate_blocks_background_past_count_or_bytes_and_never_deadlocks_with_pen
     release_queue_budget(&gate, &queued, 1);
     release_queue_budget(&gate, &queued, 1);
     assert_eq!(queued.load(Relaxed), 0);
+}
+
+#[test]
+fn writer_exit_wakes_full_queue() {
+    let gate = (Mutex::new(QueueBudget { count: 1, bytes: 1 }), Condvar::new());
+    let alive = AtomicBool::new(true);
+    let queued = AtomicU64::new(1);
+    let (tx, rx) = channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            reserve_queue_budget(&gate, &queued, 1, false, 1, 1, || {
+                let dead = !alive.load(Acquire);
+                if !dead {
+                    tx.send(false).unwrap();
+                }
+                dead
+            });
+            release_queue_budget(&gate, &queued, 1);
+            tx.send(true).unwrap();
+        });
+        assert!(!rx.recv().unwrap());
+        writer_stopped(&gate, &alive);
+        while !rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {}
+    });
+    assert_eq!(queued.load(Relaxed), 1);
 }

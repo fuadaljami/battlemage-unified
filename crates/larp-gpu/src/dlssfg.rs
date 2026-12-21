@@ -938,13 +938,13 @@ struct CopyPair<T = InputCopies, F = ID3D12Fence> {
 }
 
 impl<T, F> CopyPair<T, F> {
-    fn free(&mut self, present: u64, completed: impl Fn(&F) -> u64) -> bool {
+    fn free(&mut self, present: u64, sl_active: bool, completed: impl Fn(&F) -> u64) -> bool {
         for point in [&mut self.write_fence, &mut self.read_fence] {
             if point.as_ref().is_some_and(|(f, value)| completed(f) >= *value) {
                 *point = None;
             }
         }
-        if self.streamline.is_some_and(|used| used < present) {
+        if self.streamline.is_some_and(|used| !sl_active || used < present) {
             self.streamline = None;
         }
         self.claims == 0 && self.write_fence.is_none() && self.read_fence.is_none() && self.streamline.is_none()
@@ -1049,10 +1049,9 @@ thread_local! {
     static SL_INPUT: std::cell::RefCell<Option<CopyLease>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn finish_streamline(copy: &HostList, fence: &ID3D12Fence, value: u64) -> Option<Box<dyn std::any::Any + Send>> {
+pub(crate) fn finish_streamline(fence: &ID3D12Fence, value: u64) -> Option<Box<dyn std::any::Any + Send>> {
     let seq = SL_PRESENT.fetch_add(1, Release) + 1;
     let lease = SL_INPUT.take()?;
-    copy.hold(Box::new(lease.0.clone()));
     let keep = lease.0.clone();
     lease.retire(fence, value, Some(seq));
     Some(Box::new(keep))
@@ -1086,6 +1085,17 @@ fn copy_pool_resets_safely_on_format_change_with_live_leases() {
 
 #[cfg(test)]
 #[test]
+fn streamline_off_unpins_only_after_read_completion() {
+    let mut pair = CopyPair {
+        copies: Arc::new(()), claims: 0, write_fence: None,
+        read_fence: Some(((), 6)), streamline: Some(9),
+    };
+    assert!(!pair.free(9, false, |_| 5));
+    assert!(pair.free(9, false, |_| 6));
+}
+
+#[cfg(test)]
+#[test]
 fn copy_pool_never_frees_until_both_write_and_read_fences_and_streamline_complete() {
     let mut pair = CopyPair {
         copies: Arc::new(()),
@@ -1094,16 +1104,16 @@ fn copy_pool_never_frees_until_both_write_and_read_fences_and_streamline_complet
         read_fence: Some((1, 6)),
         streamline: Some(9),
     };
-    assert!(!pair.free(9, |_| 0));
+    assert!(!pair.free(9, true, |_| 0));
     pair.claims = 0;
-    assert!(!pair.free(9, |_| 0));
-    assert!(!pair.free(9, |_| 4));
+    assert!(!pair.free(9, true, |_| 0));
+    assert!(!pair.free(9, true, |_| 4));
     assert!(pair.write_fence.is_none() && pair.read_fence.is_some());
-    assert!(!pair.free(9, |_| 6));
-    assert!(pair.free(10, |_| 6));
+    assert!(!pair.free(9, true, |_| 6));
+    assert!(pair.free(10, true, |_| 6));
     pair.write_fence = Some((0, 7));
-    assert!(!pair.free(10, |_| 6));
-    assert!(pair.free(10, |_| 7));
+    assert!(!pair.free(10, true, |_| 6));
+    assert!(pair.free(10, true, |_| 7));
 }
 
 /// Inputs by the title list their dispatch was recorded into, until that
@@ -1178,7 +1188,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Copy
         let present = SL_PRESENT.load(Acquire);
         for pair in &mut pool.pairs {
             // SAFETY: query only, both fences are owned references.
-            if pair.copies.made_for == key && pair.free(present, |f| unsafe { f.GetCompletedValue() }) {
+            if pair.copies.made_for == key && pair.free(present, crate::slfg::live(), |f| unsafe { f.GetCompletedValue() }) {
                 pair.claims = 1;
                 return Some(CopyLease(pair.copies.clone()));
             }

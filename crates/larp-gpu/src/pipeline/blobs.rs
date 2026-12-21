@@ -1056,6 +1056,7 @@ fn reserve_queue_budget(
     foreground: bool,
     max_count: usize,
     max_bytes: usize,
+    writer_dead: impl Fn() -> bool,
 ) {
     let (lock, cvar) = gate;
     let mut budget = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1063,12 +1064,22 @@ fn reserve_queue_budget(
         while budget.count >= max_count
             || (budget.count > 0 && budget.bytes.saturating_add(blob_bytes) > max_bytes)
         {
+            if writer_dead() {
+                break;
+            }
             budget = cvar.wait(budget).unwrap_or_else(|e| e.into_inner());
         }
     }
     budget.count = budget.count.saturating_add(1);
     budget.bytes = budget.bytes.saturating_add(blob_bytes);
     queued_bytes.store(budget.bytes as u64, Relaxed);
+}
+
+fn writer_stopped(gate: &(Mutex<QueueBudget>, Condvar), alive: &AtomicBool) {
+    let guard = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+    alive.store(false, Release);
+    drop(guard);
+    gate.1.notify_all();
 }
 
 fn release_queue_budget(
@@ -1104,6 +1115,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         in_play_now(),
         MAX_QUEUED_BLOBS,
         MAX_QUEUED_BYTES,
+        || WRITER.get().is_some() && !WRITER_ALIVE.load(Acquire),
     );
     {
         let mut pending = store.lock_pending();
@@ -1186,7 +1198,7 @@ fn send(job: Job) -> bool {
             struct AliveGuard;
             impl Drop for AliveGuard {
                 fn drop(&mut self) {
-                    WRITER_ALIVE.store(false, Release);
+                    writer_stopped(&QUEUE_GATE, &WRITER_ALIVE);
                 }
             }
             let _alive = AliveGuard;

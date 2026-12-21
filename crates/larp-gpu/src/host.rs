@@ -22457,7 +22457,7 @@ impl Host {
                         t.lease.retire(fence, value);
                         xefg_retire.push(Box::new((t.depth, t.vectors)));
                     }
-                    if streamline && let Some(keep) = crate::dlssfg::finish_streamline(copy, fence, value) {
+                    if streamline && let Some(keep) = crate::dlssfg::finish_streamline(fence, value) {
                         xefg_retire.push(keep);
                     }
                     if used_scratch.is_some() || !xefg_retire.is_empty() {
@@ -22619,11 +22619,13 @@ impl Host {
                             crate::slfg::swap_chain_made(true, None);
                             (swap_chain, None)
                         }
-                        Some(Err(e)) => {
-                            crate::slfg::swap_chain_made(false, Some(&e));
+                        failed => {
+                            if let Some(Err(e)) = failed {
+                                crate::slfg::swap_chain_made(false, Some(&e));
+                            }
+                            desc.BufferCount = BUFFERS;
                             (standard(&desc)?, None)
                         }
-                        None => (standard(&desc)?, None),
                     }
                 }
                 SwapChainOwner::FsrProxy => {
