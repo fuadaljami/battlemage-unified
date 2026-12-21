@@ -270,7 +270,7 @@ pub fn detect_hardware() -> HardwareInfo {
     }
 }
 
-/// Probes Resizable BAR (`D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported`) and UMA
+/// Probes GPU Upload Heap support (`D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported`) and UMA
 /// (`D3D12_FEATURE_ARCHITECTURE1::UMA`) on the given DXGI adapter using raw `D3D12CreateDevice`
 /// + COM vtable calls so no extra `windows` crate features are required.
 #[cfg(windows)]
@@ -896,24 +896,24 @@ pub fn rebar_check(rebar_status: &str, vendor: GpuVendor) -> DoctorCheck {
     let (severity, detail) = match (rebar_status, vendor) {
         ("Enabled", _) => (
             DoctorSeverity::Ok,
-            "Resizable BAR / GPU Upload Heap is enabled.".to_owned(),
+            "D3D12 reports GPU Upload Heap support.".to_owned(),
         ),
         ("Disabled", GpuVendor::Intel) => (
             DoctorSeverity::Warn,
-            "Resizable BAR appears disabled; Intel Arc GPUs require ReBAR enabled in BIOS for full performance.".to_owned(),
+            "Intel Arc: D3D12 did not report GPU Upload Heap support. Check driver and BIOS settings.".to_owned(),
         ),
         ("Disabled", _) => (
             DoctorSeverity::Ok,
-            "Resizable BAR / GPU Upload Heap is not reported as enabled (optional outside Intel Arc; enabling ReBAR in BIOS may improve upload performance).".to_owned(),
+            "D3D12 did not report GPU Upload Heap support. This does not establish BIOS ReBAR status.".to_owned(),
         ),
         _ => (
             DoctorSeverity::Warn,
-            "Could not determine Resizable BAR / GPU Upload Heap support via D3D12.".to_owned(),
+            "Could not determine GPU Upload Heap support via D3D12.".to_owned(),
         ),
     };
     DoctorCheck {
         id: "rebar".to_owned(),
-        title: "Resizable BAR".to_owned(),
+        title: "D3D12 GPU Upload Heap".to_owned(),
         severity,
         detail,
         action: None,
@@ -1464,7 +1464,7 @@ fn redact_users_paths(input: &str) -> String {
     out
 }
 
-fn format_utc_timestamp(epoch_secs: u64) -> String {
+pub fn format_utc_timestamp(epoch_secs: u64) -> String {
     let secs_of_day = epoch_secs % 86_400;
     let days = (epoch_secs / 86_400) as i64;
     let hour = secs_of_day / 3600;
@@ -1669,7 +1669,7 @@ pub fn build_tester_report(input: &TesterReportInput<'_>) -> String {
             &hw.driver_version
         }
     );
-    let _ = writeln!(md, "- **Resizable BAR:** {}", hw.rebar_status);
+    let _ = writeln!(md, "- **D3D12 GPU Upload Heap:** {}", hw.rebar_status);
     let _ = writeln!(md, "- **CPU Logical Cores:** {}", hw.logical_cores);
     let _ = writeln!(md, "- **System RAM:** {}", fmt_mib_to_gib(hw.total_ram_mb));
     let _ = writeln!(
@@ -1759,7 +1759,7 @@ pub fn build_tester_report(input: &TesterReportInput<'_>) -> String {
     sanitize_privacy(&md)
 }
 
-fn read_file_or_tail(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+pub fn read_file_or_tail(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut f = fs::File::open(path)
@@ -2186,9 +2186,9 @@ fn classify_crash_lines(
     }) {
         return Some(CrashDiagnosis {
             kind: "out_of_memory".to_owned(),
-            title: "Out of Windows Virtual Memory (Pagefile)".to_owned(),
-            cause: "Windows ran out of virtual commit memory (0x8007000E / E_OUTOFMEMORY).".to_owned(),
-            fix: "Increase your Windows pagefile so System Commit Limit is at least 48 GB, then relaunch.".to_owned(),
+            title: "Memory allocation failed".to_owned(),
+            cause: "A memory allocation failed (0x8007000E)".to_owned(),
+            fix: "Check GPU memory and system commit usage. If near the commit limit, check pagefile settings.".to_owned(),
             exit_code,
             evidence_line: Some((*line).to_owned()),
             dred_enabled,
@@ -2244,7 +2244,7 @@ fn classify_crash_lines(
             kind: "stream_budget".to_owned(),
             title: "Streaming Budget Too Low".to_owned(),
             cause: format!("Texture streaming hit {refusals} refusals because the configured budget starved the pool."),
-            fix: "Reset Stream Budget to Auto in Graphics → Memory & Advanced.".to_owned(),
+            fix: "Reduce texture detail. Keep the 2560 MiB stability budget on UMA systems with 18 GB RAM or less.".to_owned(),
             exit_code,
             evidence_line: Some(line.to_owned()),
             dred_enabled,
@@ -2613,7 +2613,7 @@ mod tests {
             let ok = rebar_check("Enabled", vendor);
             assert_eq!(ok.id, "rebar");
             assert_eq!(ok.severity, DoctorSeverity::Ok);
-            assert_eq!(ok.detail, "Resizable BAR / GPU Upload Heap is enabled.");
+            assert_eq!(ok.detail, "D3D12 reports GPU Upload Heap support.");
         }
 
         let intel_disabled = rebar_check("Disabled", GpuVendor::Intel);
@@ -3073,7 +3073,7 @@ mod tests {
         let d_oom = diagnose_crash_logs("ERROR CreateCommittedResource failed: 0x8007000E\n", "", Some(1))
             .expect("OOM diagnosed");
         assert_eq!(d_oom.kind, "out_of_memory");
-        assert!(d_oom.title.contains("Pagefile"));
+        assert_eq!(d_oom.cause, "A memory allocation failed (0x8007000E)");
         assert!(d_oom.actions.contains(&"open_doctor".to_owned()));
 
         // 3. DXGI device hung (0x887A0006) with DRED off and DRED on
@@ -3102,6 +3102,7 @@ mod tests {
         )
         .expect("stream budget diagnosed");
         assert_eq!(d_stream.kind, "stream_budget");
+        assert!(d_stream.fix.contains("2560") && !d_stream.fix.contains("Auto"));
         assert!(d_stream.actions.contains(&"open_graphics_stream".to_owned()));
 
         // Low streaming refusals (< 100,000) fall back to generic non-zero crash

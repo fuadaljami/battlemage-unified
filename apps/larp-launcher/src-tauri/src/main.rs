@@ -2,6 +2,7 @@
 
 mod bench;
 mod doctor;
+mod incidents;
 mod paths;
 mod runner;
 mod saves;
@@ -824,8 +825,12 @@ async fn hardware_info() -> Reply<HardwareInfo> {
 async fn doctor_run(app: State<'_, AppState>) -> Reply<DoctorReport> {
     let st = app.inner().clone();
     blocking(move || {
-        let resolved = st.resolved_paths();
-        Ok(doctor::run_doctor(&resolved))
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(doctor::run_doctor(&st.resolved_paths()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|_| "System check timed_out. Cache scan deferred.".to_owned())
     })
     .await
 }

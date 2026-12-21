@@ -466,6 +466,7 @@ impl GameRunner {
         fs::create_dir_all(&logs_dir)
             .map_err(|e| format!("Failed creating logs dir {}: {e}", logs_dir.display()))?;
         let play_log_path = logs_dir.join("play.log");
+        crate::incidents::finish(&logs_dir, &resolved, None)?;
         let log_file = open_shared_log(&play_log_path)?;
         let shared_log = Arc::new(Mutex::new(log_file));
 
@@ -473,6 +474,9 @@ impl GameRunner {
             .spawn()
             .map_err(|e| format!("Failed to spawn {}: {e}", larp_exe.display()))?;
         let pid = child.id();
+        if let Err(e) = crate::incidents::begin(&logs_dir, &resolved, pid, launch_prefs.console_override.as_deref()) {
+            eprintln!("Incident recording unavailable: {e}");
+        }
 
         #[cfg(windows)]
         let job = match JobHandle::create_kill_on_close() {
@@ -540,11 +544,12 @@ impl GameRunner {
         // 5. Stream stdout & stderr to play.log + frontend `larp://log` (and live bench progress)
         let bench_hook = (mode == LaunchMode::Benchmark)
             .then(|| (self.bench_progress.clone(), started_instant));
+        let mut pumps = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            spawn_log_pump(stdout, "stdout", shared_log.clone(), app.clone(), bench_hook);
+            pumps.push(spawn_log_pump(stdout, "stdout", shared_log.clone(), app.clone(), bench_hook));
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_log_pump(stderr, "stderr", shared_log.clone(), app.clone(), None);
+            pumps.push(spawn_log_pump(stderr, "stderr", shared_log.clone(), app.clone(), None));
         }
 
         // 6. Live 2 s XGameSave watcher (debounced 3 s after last commit)
@@ -581,6 +586,7 @@ impl GameRunner {
                 mode,
                 resolved,
                 launcher_data_dir,
+                pumps,
                 play_log_path,
                 started_epoch,
                 started_instant,
@@ -1314,7 +1320,7 @@ fn spawn_log_pump<R: std::io::Read + Send + 'static>(
     log_file: Arc<Mutex<fs::File>>,
     app: AppHandle,
     bench_hook: Option<(Arc<Mutex<BenchProgressPayload>>, Instant)>,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut buf = BufReader::new(reader);
         let mut line = String::new();
@@ -1387,7 +1393,7 @@ fn spawn_log_pump<R: std::io::Read + Send + 'static>(
             );
             line.clear();
         }
-    });
+    })
 }
 
 fn spawn_live_save_watcher(
@@ -1438,6 +1444,7 @@ fn wait_for_session_end(
     mode: LaunchMode,
     resolved: ResolvedPaths,
     launcher_data_dir: PathBuf,
+    pumps: Vec<thread::JoinHandle<()>>,
     play_log_path: PathBuf,
     started_epoch: u64,
     started_instant: Instant,
@@ -1452,6 +1459,11 @@ fn wait_for_session_end(
         Ok(status) => (status.code(), None),
         Err(e) => (None, Some(format!("Failed waiting on larp.exe: {e}"))),
     };
+
+    for pump in pumps { let _ = pump.join(); }
+    if let Err(e) = crate::incidents::finish(play_log_path.parent().unwrap(), &resolved, exit_code) {
+        eprintln!("Incident finalization failed: {e}");
+    }
 
     // Clear active session BEFORE emitting/reloading so D4 lock unlocks cleanly.
     {
