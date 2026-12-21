@@ -70,9 +70,14 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
 
   const pct = computeWarmPercent(wp.stage, wp.done, wp.total, isNoCatalog);
 
+  const currentNowMs = wp.running ? Math.max(nowMs, Date.now()) : nowMs;
+  if (wp.running && warmStartRef.current == null) {
+    warmStartRef.current = currentNowMs;
+  }
+
   let etaLabel: string | null = null;
   if (wp.running && wp.total > 0) {
-    const updated = updateWarmEta(etaStateRef.current, wp.stage, wp.done, wp.total, nowMs, pct);
+    const updated = updateWarmEta(etaStateRef.current, wp.stage, wp.done, wp.total, currentNowMs, pct);
     etaStateRef.current = updated.state;
     etaLabel = updated.label;
   }
@@ -80,7 +85,7 @@ export function WarmProgressCard({ compact = false }: WarmProgressCardProps) {
   const liveElapsedMs = wp.running
     ? (wp.elapsedMs != null && wp.elapsedMs > 0
         ? wp.elapsedMs
-        : Math.max(0, nowMs - (warmStartRef.current ?? nowMs)))
+        : Math.max(0, currentNowMs - (warmStartRef.current ?? currentNowMs)))
     : wp.elapsedMs ?? null;
 
   const accentBorder =

@@ -2274,10 +2274,25 @@ fn classify_crash_lines(
     // 6. Upscaler / Frame Generation Error (XeSS / XeFG / Streamline).
     if let Some(line) = lines.iter().rev().find(|l| {
         let low = l.to_ascii_lowercase();
-        low.contains("xessd3d12execute failed")
-            || low.contains("xefg")
-            || low.contains("libxess")
-            || low.contains("sl.interposer")
+        if low.contains("live multiplier refused") {
+            return false;
+        }
+        if low.contains("xessd3d12execute failed") {
+            return true;
+        }
+        let names_upscaler =
+            low.contains("xefg") || low.contains("libxess") || low.contains("sl.interposer");
+        let has_err = low.contains("error")
+            || low.contains("fail")
+            || low.contains("fatal")
+            || low.contains("panic")
+            || low.contains("crash")
+            || low.contains("exception")
+            || low.contains("fault")
+            || low.contains("abort")
+            || low.contains("status -")
+            || low.contains("0x8");
+        names_upscaler && has_err
     }) {
         return Some(CrashDiagnosis {
             kind: "upscaler_error".to_owned(),
@@ -2301,12 +2316,23 @@ fn classify_crash_lines(
             || low.contains("does not exist")
             || low.contains("failed to load")
             || low.contains("could not load");
-        (low.contains("shader-replace") && (missing_word || low.contains("failed")))
-            || (low.contains(".dll") && missing_word)
-            || low.contains("failed to load")
+        if low.contains("shader-replace") && (missing_word || low.contains("failed")) {
+            return true;
+        }
+        let optional_probe = low.contains("nvngx_")
+            || low.contains("sl.interposer")
+            || low.contains("libxess")
+            || low.contains("amd_fidelityfx")
+            || low.contains("sdl3.dll");
+        if optional_probe {
+            return false;
+        }
+        let err_context =
+            low.contains("error") || low.contains("fatal") || low.contains("panic");
+        (low.contains(".dll") && missing_word && err_context)
+            || (low.contains("failed to load") && err_context)
             || (low.contains("not found")
-                && (low.contains("fatal")
-                    || low.contains("error")
+                && (err_context
                     || low.contains("missing")
                     || low.contains("cannot find")
                     || low.contains("could not find")))
@@ -3244,5 +3270,16 @@ mod tests {
             .expect("refused pso diagnosed");
         assert_eq!(d_pso.kind, "access_violation_or_pso");
         assert!(d_pso.cause.contains("Refused PSO"));
+
+        let d_benign = diagnose_crash_logs(
+            "INFO loaded libxess.dll 2.0\n\
+             WARN XeSS frame generation: live multiplier refused\n\
+             WARN nvngx_dlss.dll not found\n\
+             ERROR unhandled exception 0xC0000005\n",
+            "",
+            Some(-1073741819),
+        )
+        .expect("access violation diagnosed despite benign upscaler lines");
+        assert_eq!(d_benign.kind, "access_violation_or_pso");
     }
 }

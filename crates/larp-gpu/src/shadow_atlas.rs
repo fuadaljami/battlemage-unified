@@ -84,6 +84,21 @@ impl PairLease {
     fn claim(busy: &'static AtomicBool) -> Option<Self> {
         busy.compare_exchange(false, true, Acquire, Relaxed).ok().map(|_| Self(busy))
     }
+
+    fn claim_any(next: &AtomicU32, busy: &'static [AtomicBool]) -> Option<(u32, Self)> {
+        let len = busy.len() as u32;
+        if len == 0 {
+            return None;
+        }
+        let start = next.fetch_add(1, Relaxed);
+        for offset in 0..len {
+            let pair = start.wrapping_add(offset) % len;
+            if let Some(lease) = Self::claim(&busy[pair as usize]) {
+                return Some((pair, lease));
+            }
+        }
+        None
+    }
 }
 
 impl Drop for PairLease {
@@ -340,16 +355,15 @@ pub(crate) fn unpack_after_denoise(list: &HostList, state: &mut State, role: Rol
         return;
     };
     static BUSY: [AtomicBool; RING_PAIRS as usize] = [const { AtomicBool::new(false) }; RING_PAIRS as usize];
-    let pair = pass.next.fetch_add(1, Relaxed) % RING_PAIRS;
-    let Some(lease) = PairLease::claim(&BUSY[pair as usize]) else {
+    let Some(backup) = pass.backup(device, &atlas, &desc, role) else {
+        return;
+    };
+    let Some((pair, lease)) = PairLease::claim_any(&pass.next, &BUSY) else {
         static WARN: std::sync::Once = std::sync::Once::new();
         WARN.call_once(|| tracing::warn!("shadow atlas descriptor pair still in use, skipping unpack"));
         return;
     };
     let slot = pair * 2;
-    let Some(backup) = pass.backup(device, &atlas, &desc, role) else {
-        return;
-    };
     list.hold(Box::new(lease));
     let sync_shader =
         if list.is_compute() {
@@ -433,6 +447,20 @@ mod tests {
         assert!(PairLease::claim(&BUSY).is_none());
         drop(held);
         assert!(PairLease::claim(&BUSY).is_some());
+    }
+
+    #[test]
+    fn claim_any_skips_busy_slot_and_claims_free_one() {
+        static BUSY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+        let next = AtomicU32::new(0);
+        let first = PairLease::claim(&BUSY[0]).unwrap();
+        let (idx, second) = PairLease::claim_any(&next, &BUSY).unwrap();
+        assert_eq!(idx, 1);
+        assert!(PairLease::claim_any(&next, &BUSY).is_none());
+        drop(first);
+        let (reclaimed, third) = PairLease::claim_any(&next, &BUSY).unwrap();
+        assert_eq!(reclaimed, 0);
+        drop((second, third));
     }
 
     #[test]
