@@ -2072,7 +2072,7 @@ pub struct CrashDiagnosis {
 }
 
 const MAX_DIAG_PLAY_LOG_HEAD_BYTES: u64 = 4 * 1024;
-const MAX_DIAG_PLAY_LOG_BYTES: u64 = 64 * 1024;
+const MAX_DIAG_PLAY_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DIAG_CRASHES_LOG_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Default, Clone)]
@@ -2840,15 +2840,40 @@ fn diagnose_crash_logs_with_head(
     }
 
     // Always diagnose the current run's `play.log` before append-only `crashes.log`, so stale
-    // entries from earlier sessions cannot shadow a newer crash.
+    // entries from earlier sessions cannot shadow a newer crash. The one exception is when
+    // `play.log` only reports post-TDR `"no upload buffer"` spam and `crashes.log`'s final block
+    // carries a higher-priority root cause (`device_removed` / `known_cause` / `out_of_memory`).
     let play_dred = has_dred_markers(&play_lines);
+    let last_crash_block = final_crash_block(&crash_lines);
+    let fallback_dred = play_dred || has_dred_markers(last_crash_block);
     if let Some(diag) = classify_crash_lines(&play_lines, &head_lines, exit_code, play_dred) {
+        let only_no_upload_buffer = diag.kind == "vram_exhausted"
+            && diag
+                .evidence_line
+                .as_deref()
+                .is_some_and(|l| l.to_ascii_lowercase().contains("no upload buffer"))
+            && !play_lines.iter().any(|l| {
+                let low = l.to_ascii_lowercase();
+                low.contains("moved memory of the layer's off the card")
+                    || low.contains("out of video memory")
+            });
+        if only_no_upload_buffer {
+            if let Some(crash_diag) =
+                classify_crash_lines(last_crash_block, &head_lines, exit_code, fallback_dred)
+            {
+                if matches!(
+                    crash_diag.kind.as_str(),
+                    "device_removed" | "known_cause" | "out_of_memory"
+                ) {
+                    let play_facts = extract_crash_facts(&play_lines, &head_lines);
+                    return Some(attach_facts(crash_diag, &play_facts));
+                }
+            }
+        }
         return Some(diag);
     }
 
     // Fall back only to the final `unix time` block of `crashes.log`.
-    let last_crash_block = final_crash_block(&crash_lines);
-    let fallback_dred = play_dred || has_dred_markers(last_crash_block);
     if let Some(diag) = classify_crash_lines(last_crash_block, &head_lines, exit_code, fallback_dred) {
         return Some(diag);
     }
@@ -2894,7 +2919,7 @@ fn diagnose_crash_logs_with_head(
     ))
 }
 
-/// Reads the last ~64 KiB of `play.log` and ~16 KiB of `crashes.log` (`data\<title_id>\` first)
+/// Reads the last ~2 MiB of `play.log` and ~16 KiB of `crashes.log` (`data\<title_id>\` first)
 /// and returns a structured diagnosis when the last run crashed or exited non-zero.
 pub fn diagnose_last_crash(
     resolved: &ResolvedPaths,
@@ -3713,5 +3738,39 @@ mod tests {
         let unknown_exit = diagnose_crash_logs(panic_log, "", None)
             .expect("unknown exit code with panic line should diagnose");
         assert_eq!(unknown_exit.kind, "generic_crash");
+    }
+
+    #[test]
+    fn post_tdr_no_upload_buffer_spam_prefers_crashes_log_dxgi_root_cause() {
+        assert_eq!(MAX_DIAG_PLAY_LOG_BYTES, 2 * 1024 * 1024);
+
+        let play_head = "larp build dev (test), commit 578c243\n";
+        let mut play_tail = String::from(
+            "DEBUG video memory as the system counts it, before crash: the card's own: budget 10956 MB, in use 9318 MB, 1638 MB could still be reserved, 0 MB reserved\n",
+        );
+        for _ in 0..5000 {
+            play_tail.push_str("ERROR host GPU failure: no upload buffer left for frame\n");
+        }
+        let crashes_tail = "\
+unix time 1700000000
+ERROR host GPU device removed after 4 submissions sent ahead of 12 lists; 0x887A0005 DXGI_ERROR_DEVICE_REMOVED; 0x887A0006 DXGI_ERROR_DEVICE_HUNG
+ERROR device removal: the submitting thread was waiting for the card to run a submission, of 12 lists, for 2010.0 ms; pipelines: no creation running
+";
+
+        let d = diagnose_crash_logs_with_head(play_head, &play_tail, crashes_tail, Some(1))
+            .expect("post-TDR spam should still diagnose DXGI root cause");
+        assert_eq!(d.kind, "device_removed");
+        assert_eq!(d.title, "GPU Hang (0x887A0006)");
+        assert_eq!(d.reason_code.as_deref(), Some("0x887A0006"));
+        assert_eq!(d.build_commit.as_deref(), Some("578c243"));
+        assert_eq!(d.vram_summary.as_deref(), Some("9.1 / 10.7 GB"));
+        assert_eq!(d.in_flight_summary.as_deref(), Some("4 submits, 0 PSOs"));
+
+        // Real VRAM exhaustion in play.log keeps vram_exhausted even if crashes.log has an older hang.
+        let mut real_vram = play_tail.clone();
+        real_vram.push_str("ERROR out of video memory while allocating buffer\n");
+        let d_real = diagnose_crash_logs_with_head(play_head, &real_vram, crashes_tail, Some(1))
+            .expect("real vram exhaustion should diagnose");
+        assert_eq!(d_real.kind, "vram_exhausted");
     }
 }
