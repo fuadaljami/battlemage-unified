@@ -178,7 +178,7 @@ pub(crate) fn live() -> bool {
 
 /// The device was handed to Streamline for frame generation (its swap chain
 /// is made through it when the presenter is made).
-pub(crate) fn ready() -> bool {
+pub fn ready() -> bool {
     FG_READY.load(Acquire)
 }
 

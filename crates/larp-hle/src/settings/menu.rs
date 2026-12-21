@@ -999,6 +999,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         }
         w @ (When::Now | When::Reset) => {
             opt.queued = Some(to);
+            if w == When::Reset {
+                super::picked_reset();
+            }
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
             if w == When::Now {
                 "at once"

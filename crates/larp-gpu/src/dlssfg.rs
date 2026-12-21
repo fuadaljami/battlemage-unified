@@ -300,7 +300,7 @@ pub(crate) fn xess_wanted_at_create() -> bool {
 
 /// Whether Intel XeSS-FG is the active generator choice right now (native Windows Intel
 /// with DLLs installed, and `frame_generator` is `auto` or `xess`).
-pub(crate) fn xess_chosen() -> bool {
+pub fn xess_chosen() -> bool {
     xess_wanted_for(ASKED_GENERATOR.load(Relaxed), crate::xefg::installed())
 }
 

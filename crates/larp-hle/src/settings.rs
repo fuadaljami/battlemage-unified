@@ -72,6 +72,8 @@ struct DynamicWhenCtx {
     hud_native_available: bool,
     xefg_presents: bool,
     xefg_installed: bool,
+    xess_chosen: bool,
+    slfg_ready: bool,
 }
 
 impl Opt {
@@ -107,7 +109,23 @@ impl Opt {
             {
                 When::Start("only active on native ultrawide output")
             }
+            _ if self.def.target == Target::FrameGeneration => {
+                if ctx.xefg_presents {
+                    // Running XeFG 4-buffer swapchain follows 2x/3x/4x/off live.
+                    When::Now
+                } else if ctx.xefg_installed
+                    && !ctx.slfg_ready
+                    && ctx.xess_chosen
+                    && self.wanted.is_some_and(|i| self.def.choices[i].value as u32 > 0)
+                {
+                    // When XeFG started off, the swapchain has 2 buffers; starting XeFG needs a restart.
+                    When::Start("starting Intel XeSS frame generation takes effect at the next start")
+                } else {
+                    self.def.when
+                }
+            }
             _ if self.def.target == Target::FrameGenerator
+                && !ctx.slfg_ready
                 && (ctx.xefg_presents
                     || (ctx.xefg_installed
                         && matches!(
@@ -138,6 +156,8 @@ impl Opt {
             hud_native_available: larp_gpu::hud_layout::available(),
             xefg_presents: larp_gpu::xefg::presents(),
             xefg_installed: larp_gpu::xefg::installed(),
+            xess_chosen: larp_gpu::dlssfg::xess_chosen(),
+            slfg_ready: larp_gpu::slfg::ready(),
         })
     }
 
@@ -219,6 +239,24 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A menu change waits for the manager's update.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// How long the menu must rest before a change that costs a frame reset is
+/// given to the title. Stepping through a list asked for one reset per press,
+/// risking a sun-shadow crash during back-to-back resets; waiting yields one
+/// reset for the value stopped at.
+const RESET_REST: std::time::Duration = std::time::Duration::from_millis(900);
+/// When the menu last picked a change that goes through a frame reset.
+static RESET_PICKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Records that the menu picked a change that goes by the title's frame reset.
+pub(super) fn picked_reset() {
+    *RESET_PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+/// Whether such a change was picked less than [`RESET_REST`] before `now`.
+fn resting(picked: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    picked.is_some_and(|at| now.saturating_duration_since(at) < RESET_REST)
+}
 
 // The local shadow pool cannot grow after startup. 0 = unknown, 1 = one
 // slot (Low), 2 = 33 slots. No visual preference can override this.
@@ -1506,6 +1544,12 @@ unsafe fn hand_over(manager: usize) {
     }
     #[cfg(feature = "diagnostics")]
     count::waiting();
+    // Lock-free QUEUED fast-path above stays before this lock; drop RESET_PICKED
+    // before acquiring STATE to keep lock ordering minimal.
+    let last_reset = *RESET_PICKED.lock().unwrap_or_else(|e| e.into_inner());
+    if resting(last_reset, std::time::Instant::now()) {
+        return;
+    }
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
@@ -2314,10 +2358,17 @@ mod tests {
             hud_native_available: true,
             xefg_presents: false,
             xefg_installed: false,
+            xess_chosen: false,
+            slfg_ready: false,
         };
 
         // frame_generator: when XeFG owns the swap chain, switching requires next start.
-        let xefg_active_ctx = super::DynamicWhenCtx { xefg_presents: true, xefg_installed: true, ..base_ctx };
+        let xefg_active_ctx = super::DynamicWhenCtx {
+            xefg_presents: true,
+            xefg_installed: true,
+            xess_chosen: true,
+            ..base_ctx
+        };
         for pick in [None, Some("xess"), Some("fsr"), Some("mvfg"), Some("dlss"), Some("ditto")] {
             let opt = make_opt("frame_generator", pick);
             assert!(
@@ -2326,9 +2377,24 @@ mod tests {
             );
         }
 
+        // frame_generation: running XeFG 4-buffer swap chain changes 2x/3x/4x/off live.
+        for pick in [None, Some("off"), Some("2x"), Some("3x"), Some("4x")] {
+            let opt = make_opt("frame_generation", pick);
+            assert_eq!(
+                opt.when_with(xefg_active_ctx),
+                When::Now,
+                "xefg_presents=true must keep frame_generation live for {pick:?}"
+            );
+        }
+
         // frame_generator: XeFG installed but does not own swap chain yet ->
         // crossing into XeFG (auto or xess) is Start; switching among non-XeFG stays Now.
-        let xefg_installed_only = super::DynamicWhenCtx { xefg_presents: false, xefg_installed: true, ..base_ctx };
+        let xefg_installed_only = super::DynamicWhenCtx {
+            xefg_presents: false,
+            xefg_installed: true,
+            xess_chosen: true,
+            ..base_ctx
+        };
         for pick in [None, Some("xess")] {
             let opt = make_opt("frame_generator", pick);
             assert!(
@@ -2344,6 +2410,36 @@ mod tests {
                 "non-XeFG switch without XeFG chain must stay When::Now for {pick:?}"
             );
         }
+
+        // frame_generation: starting XeFG from a 2-buffer swap chain requires restart;
+        // staying off or choosing another generator stays live; RTX 5060 slfg::ready()
+        // always takes precedence as live.
+        for pick in [Some("2x"), Some("3x"), Some("4x")] {
+            let opt = make_opt("frame_generation", pick);
+            assert!(
+                matches!(opt.when_with(xefg_installed_only), When::Start(_)),
+                "enabling XeFG from off must yield When::Start for {pick:?}"
+            );
+        }
+        for pick in [None, Some("off")] {
+            let opt = make_opt("frame_generation", pick);
+            assert_eq!(
+                opt.when_with(xefg_installed_only),
+                When::Now,
+                "keeping XeFG off stays When::Now for {pick:?}"
+            );
+        }
+        let non_xess_installed = super::DynamicWhenCtx {
+            xess_chosen: false,
+            ..xefg_installed_only
+        };
+        assert_eq!(make_opt("frame_generation", Some("2x")).when_with(non_xess_installed), When::Now);
+        let slfg_ctx = super::DynamicWhenCtx {
+            slfg_ready: true,
+            ..xefg_installed_only
+        };
+        assert_eq!(make_opt("frame_generation", Some("2x")).when_with(slfg_ctx), When::Now);
+        assert_eq!(make_opt("frame_generator", Some("xess")).when_with(slfg_ctx), When::Now);
 
         // frame_generator: XeFG not installed -> all choices stay When::Now.
         for pick in [None, Some("dlss"), Some("fsr"), Some("mvfg"), Some("ditto"), Some("xess")] {
@@ -2366,5 +2462,14 @@ mod tests {
             assert_eq!(opt.when_with(vhud_live), When::Reset);
             assert!(matches!(opt.when_with(vhud_dead), When::Start(_)));
         }
+    }
+
+    #[test]
+    fn a_reset_waits_for_the_menu_to_rest() {
+        let t = std::time::Instant::now();
+        assert!(!super::resting(None, t));
+        assert!(super::resting(Some(t), t));
+        assert!(super::resting(Some(t), t + super::RESET_REST / 2));
+        assert!(!super::resting(Some(t), t + super::RESET_REST));
     }
 }
