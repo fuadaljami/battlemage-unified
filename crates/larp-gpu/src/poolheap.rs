@@ -570,22 +570,130 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// Format kept apart in the alias pool by default when streaming headroom permits
+/// (`DXGI_FORMAT_R11G11B10_FLOAT`, upstream vodka `56eaa08`).
+const R11G11B10_FLOAT_FORMAT: i32 = 26;
+
+/// Upper bound (exclusive) on partial overlap bytes isolated by
+/// [`incompatible_float_alias`] (9B-11 / #322 shoreline fringe fix).
+const SHORELINE_ALIAS_LIMIT: u64 = 1 << 20;
+
+/// Returns whether two descriptions form the shoreline RGBA32F UAV / R11G11B10F RT+UAV pair.
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// Isolates shoreline RGBA32F/R11G11B10F partial aliases with `0 < common < 1 MiB` (#322).
+fn incompatible_float_alias(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    if common == 0 || common >= SHORELINE_ALIAS_LIMIT || (common >= bytes_a && common >= bytes_b) {
+        return false;
+    }
+    is_shoreline_float_pair(a, b)
+}
+
+/// Computes overlapping console bytes between two members' page spans.
+fn common_span_bytes(a: &[([usize; 2], usize, usize)], b: &[([usize; 2], usize, usize)]) -> u64 {
+    let mut total = 0u64;
+    for &(pa, a0, a1) in a {
+        for &(pb, b0, b1) in b {
+            if pa == pb && a1.min(b1) > a0.max(b0) {
+                total += (a1.min(b1) - a0.max(b0)) as u64;
+            }
+        }
+    }
+    total
+}
+
+/// Bytes charged for automatic `R11G11B10_FLOAT` alias-pool isolation (only those members' bytes,
+/// never the entire pool).
+fn r11_protected_bytes(members: impl Iterator<Item = (i32, u64)>) -> u64 {
+    members
+        .filter_map(|(format, size)| (format == R11G11B10_FLOAT_FORMAT).then_some(size))
+        .sum()
+}
+
+/// Whether the card has headroom for `bytes` of automatic `R11G11B10_FLOAT` isolation while
+/// keeping the streamed textures' reserve.
+fn r11_isolation_fits(memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+    memory.is_some_and(|f| bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve()))
+}
+
+/// Updates the sharing matrix to keep `R11G11B10_FLOAT` members apart when `isolate_r11` is true.
+fn apply_r11_isolation(formats: &[i32], shares: &mut [Vec<bool>], isolate_r11: bool) {
+    if !isolate_r11 {
+        return;
+    }
+    let n = formats.len();
+    for i in 0..n {
+        if formats[i] == R11G11B10_FLOAT_FORMAT {
+            for j in 0..n {
+                shares[i][j] = false;
+                shares[j][i] = false;
+            }
+        }
+    }
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
-/// `members` (module comment).
+/// `members` (module comment): unconditionally isolating `R11G11B10_FLOAT`
+/// when streaming headroom permits (retrying without on tight budgets / no heap)
+/// and always isolating small shoreline float partial aliases (`0 < common < 1 MiB`).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+    let has_r11 = members
+        .range(range.0..range.1)
+        .any(|(_, m)| m.desc.Format.0 == R11G11B10_FLOAT_FORMAT);
+    match try_layout(members, range, placement, true) {
+        Err(Why::NoHeap) if has_r11 => {
+            tracing::warn!("alias pool: retrying without automatic R11G11B10_FLOAT isolation");
+            try_layout(members, range, placement, false)
+        }
+        result => result,
+    }
+}
+
+fn try_layout(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    isolate_r11: bool,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
     let under = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
+        pages[first..].iter().take_while(move |p| p.0 < to).map(move |p| {
+            let lo = from.max(p.0) - p.0;
+            let hi = to.min(p.0 + PAGE) - p.0;
+            (p.1, lo, hi)
+        })
     };
     struct One {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
+        bytes: u64,
         size: u64,
         alignment: u64,
         heap: usize,
+        spans: Vec<([usize; 2], usize, usize)>,
     }
     let intel = crate::host::is_intel();
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
@@ -611,12 +719,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
-        let mut any = false;
-        for page in under(address, m.end) {
+        let mut spans = Vec::new();
+        for (page, lo, hi) in under(address, m.end) {
             by_page.entry(page).or_default().push(ones.len());
-            any = true;
+            spans.push((page, lo, hi));
         }
-        if !any {
+        if spans.is_empty() {
             continue;
         }
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -644,7 +752,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         } else {
             kind(&m.desc)
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap });
+        let bytes = m.end.saturating_sub(address) as u64;
+        ones.push(One { address, desc: m.desc, bytes, size, alignment, heap, spans });
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     let budget = crate::cardmem::figures().map(|f| f.budget);
@@ -659,11 +768,45 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         tracing::info!("{said}: not shared, the card has room for it");
         return Err(Why::Room);
     };
+    let protected_bytes = if isolate_r11 {
+        r11_protected_bytes(ones.iter().map(|o| (o.desc.Format.0, o.size)))
+    } else {
+        0
+    };
+    if protected_bytes != 0 {
+        let memory = crate::cardmem::figures();
+        if !r11_isolation_fits(memory, protected_bytes) {
+            tracing::info!(
+                protected_bytes,
+                ?memory,
+                "alias pool: R11G11B10_FLOAT isolation cannot confirm streaming headroom"
+            );
+            return Err(Why::NoHeap);
+        }
+    }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
             for &j in there {
                 shares[i][j] = i != j;
+            }
+        }
+    }
+    let formats: Vec<i32> = ones.iter().map(|o| o.desc.Format.0).collect();
+    apply_r11_isolation(&formats, &mut shares, isolate_r11);
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if !shares[i][j] || !is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
+                continue;
+            }
+            let common = common_span_bytes(&ones[i].spans, &ones[j].spans);
+            if incompatible_float_alias(
+                (&ones[i].desc, ones[i].bytes),
+                (&ones[j].desc, ones[j].bytes),
+                common,
+            ) {
+                shares[i][j] = false;
+                shares[j][i] = false;
             }
         }
     }
@@ -859,5 +1002,71 @@ mod tests {
         assert!(!intel_can_alias_texture(&desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, uav, 2)));
         assert!(texture_eligible_for(&desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, rt, 1), true, true, false, false));
         assert!(!texture_eligible_for(&desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, ds, 1), true, true, false, false));
+    }
+
+    #[test]
+    fn r11_isolation_charges_only_its_bytes_and_preserves_reserve() {
+        use crate::cardmem::Figures;
+        let memory = Figures { system: 8 << 30, budget: 7 << 30, used: 5 << 30 };
+        let room = memory.target() - memory.used - memory.reserve();
+        let members = [(28, 2 << 30), (26, 32 << 20), (10, 1 << 30), (26, 16 << 20)];
+        let protected = r11_protected_bytes(members.into_iter());
+        assert_eq!(protected, 48 << 20);
+        assert!(r11_isolation_fits(Some(memory), protected));
+        assert!(!r11_isolation_fits(Some(memory), members.iter().map(|m| m.1).sum()));
+        assert!(!r11_isolation_fits(
+            Some(Figures { used: memory.used + room - protected + 1, ..memory }),
+            protected,
+        ));
+        assert!(r11_isolation_fits(Some(memory), room));
+        assert!(!r11_isolation_fits(Some(memory), room + 1));
+        assert!(!r11_isolation_fits(Some(Figures { used: 8 << 30, ..memory }), 1));
+        assert!(!r11_isolation_fits(None, 1));
+
+        let mut shares = vec![
+            vec![false, true, true, false],
+            vec![true, false, true, false],
+            vec![true, true, false, false],
+            vec![false, false, false, false],
+        ];
+        apply_r11_isolation(&[26, 10, 28, 28], &mut shares, false);
+        assert!(shares[0][1] && shares[1][0] && shares[0][2]);
+        apply_r11_isolation(&[26, 10, 28, 28], &mut shares, true);
+        assert!(shares[0].iter().all(|&v| !v));
+        assert!(shares.iter().all(|row| !row[0]));
+        assert!(shares[1][2] && shares[2][1]);
+    }
+
+    #[test]
+    fn shoreline_float_views_isolate_partial_overlaps_under_one_mib() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        let full = 4 << 20;
+        let part = 960 << 10;
+        assert!(incompatible_float_alias((&storage, full), (&target, part), part));
+        assert!(incompatible_float_alias((&target, part), (&storage, full), part));
+        assert!(!incompatible_float_alias((&storage, full), (&target, part), 0));
+        assert!(!incompatible_float_alias((&storage, full), (&target, full), 1 << 20));
+        assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
+        let mask = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
+        let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(0), ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+        assert_eq!(
+            common_span_bytes(&[([0, 1], 0, 4096), ([0, 2], 0, 2048)], &[([0, 1], 1024, 5120)]),
+            3072
+        );
     }
 }

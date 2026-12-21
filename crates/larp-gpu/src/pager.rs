@@ -408,16 +408,18 @@ fn lower_budget() {
         );
         return;
     }
+    let at = |i: usize| (t.categories + i * 8) as *mut u64;
+    // SAFETY: the title's ten budgets, eight bytes each, in its mapped
+    // image; its init thread is in the pager's init and nothing reads
+    // them before a hand-out.
+    let titles: [u64; CATEGORIES] = std::array::from_fn(|i| unsafe { at(i).read_volatile() });
+    let lowered = category_budgets(titles, asked, own);
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = scaled(c[0], asked, own);
-            at.write_volatile(c[1]);
+        *c = [titles[i], lowered[i]];
+        if c[1] != c[0] {
+            // SAFETY: as above.
+            unsafe { at(i).write_volatile(c[1]) };
         }
     }
     // SAFETY: the title's pool budget, as above.
@@ -444,11 +446,41 @@ fn lower_budget() {
 const SMALL_CATEGORY: u64 = 64 << 20;
 
 /// Category budget `c` in the pool's ratio `to / own`; a small one ([`SMALL_CATEGORY`]) as it is.
+#[cfg(test)]
 fn scaled(c: u64, to: u64, own: u64) -> u64 {
     if c <= SMALL_CATEGORY || own == 0 {
         return c;
     }
     ((u128::from(c) * u128::from(to) / u128::from(own)) as u64) & !0xFFFF
+}
+
+/// Computes all ten stream category budgets when the pool goes from `own` to
+/// `asked` (#417 + #461): small categories (`<= SMALL_CATEGORY`) keep the
+/// title's budget whenever `kept <= asked` (including exact fit), and large
+/// categories absorb them so the total never exceeds `asked`. If `kept > asked`,
+/// all ten categories scale by `asked / own` as before.
+fn category_budgets(title: [u64; CATEGORIES], asked: u64, own: u64) -> [u64; CATEGORIES] {
+    let ratio =
+        |c: u64, to: u64, from: u64| (u128::from(c) * u128::from(to) / u128::from(from)) as u64;
+    let sum = |small: bool| {
+        title
+            .iter()
+            .filter(|&&c| (c <= SMALL_CATEGORY) == small)
+            .fold(0u64, |s, &c| s.saturating_add(c))
+    };
+    let (kept, large) = (sum(true), sum(false));
+    if own == 0 {
+        return title;
+    }
+    if kept > asked {
+        return title.map(|c| ratio(c, asked, own) & !0xFFFF);
+    }
+    let (to, from) = if ratio(large, asked, own) <= asked - kept {
+        (asked, own)
+    } else {
+        (asked - kept, large)
+    };
+    title.map(|c| if c <= SMALL_CATEGORY { c } else { ratio(c, to, from) & !0xFFFF })
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -2141,6 +2173,54 @@ mod tests {
         assert_eq!(scaled(1855 << 20, to, 0), 1855 << 20);
         assert_eq!(scaled(SMALL_CATEGORY, to, 0), SMALL_CATEGORY);
         assert_eq!(scaled(0, to, 0), 0);
+    }
+
+    #[test]
+    fn category_budgets_preserve_small_and_fit_within_lowered_pool() {
+        const MB: u64 = 1 << 20;
+        let title_s = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|c| c * MB);
+        let (own, asked) = (3977 * MB, 2000 * MB);
+        let got_s = category_budgets(title_s, asked, own);
+        assert_eq!(got_s[5..], title_s[5..]);
+        for (&orig, &got) in title_s[..5].iter().zip(&got_s[..5]) {
+            let exact = orig * (asked / MB) / (own / MB);
+            assert!(got <= exact && exact - got < 64 * 1024);
+            assert_eq!(got & 0xFFFF, 0);
+        }
+
+        let title_x = [1029, 96, 100, 80, 100, 64, 8, 64, 1, 0].map(|c| c * MB);
+        let got_x = category_budgets(title_x, asked, own);
+        assert_eq!(got_x[5..], title_x[5..]);
+        assert_eq!(got_x[..5], got_s[..5]);
+
+        let sum = |b: [u64; CATEGORIES]| b.iter().sum::<u64>();
+        for pool in [3977 * MB, sum(title_x)] {
+            for target in (138 * MB..pool).step_by(37 * MB as usize) {
+                let got = category_budgets(title_x, target, pool);
+                assert!(sum(got) <= target);
+                assert_eq!(got[5..], title_x[5..]);
+                for (&orig, &g) in title_x[..5].iter().zip(&got[..5]) {
+                    let ratio = ((u128::from(orig) * u128::from(target) / u128::from(pool)) as u64) & !0xFFFF;
+                    assert!(g <= ratio);
+                }
+            }
+        }
+
+        // Exact fit (#461): small categories stay intact; large categories take 0.
+        let small_total = title_x[5..].iter().sum::<u64>();
+        let exact = category_budgets(title_x, small_total, 3977 * MB);
+        assert_eq!(exact[5..], title_x[5..]);
+        assert!(exact[..5].iter().all(|&c| c == 0));
+        assert_eq!(sum(exact), small_total);
+
+        // Smaller than small categories alone: scale all ten by ratio.
+        let tiny = category_budgets(title_x, 100 * MB, 3977 * MB);
+        assert!(sum(tiny) <= 100 * MB);
+        assert_eq!(tiny[5], ((64 * MB as u128 * 100 / 3977) as u64) & !0xFFFF);
+
+        // own == 0 leaves title untouched; equal pool leaves small untouched.
+        assert_eq!(category_budgets(title_x, 2000 * MB, 0), title_x);
+        assert_eq!(category_budgets(title_s, own, own), title_s.map(|c| c & !0xFFFF));
     }
 
     const MIB: u64 = 1 << 20;
