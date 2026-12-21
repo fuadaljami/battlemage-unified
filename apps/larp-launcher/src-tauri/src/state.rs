@@ -114,6 +114,30 @@ impl LaunchPrefs {
         }
         false
     }
+
+    /// Clears both hidden budget CLI overrides (`stream_budget_override` and `card_budget_override`).
+    /// Returns `true` if either override was previously set.
+    pub fn clear_budget_overrides(&mut self) -> bool {
+        let cleared_stream = self.stream_budget_override.take().is_some();
+        let cleared_card = self.card_budget_override.take().is_some();
+        cleared_stream || cleared_card
+    }
+
+    /// Clears any CLI override whose corresponding INI key appears in `keys`
+    /// (`"console"`, `"stream_budget"`, `"card_budget"`).
+    /// Returns `true` if at least one override was cleared.
+    pub fn clear_overrides_for_keys(&mut self, keys: &[&str]) -> bool {
+        let mut changed = false;
+        for &raw in keys {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "console" if self.console_override.take().is_some() => changed = true,
+                "stream_budget" if self.stream_budget_override.take().is_some() => changed = true,
+                "card_budget" if self.card_budget_override.take().is_some() => changed = true,
+                _ => {}
+            }
+        }
+        changed
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -127,7 +151,7 @@ pub struct SessionTelemetry {
     pub last_session_fps: Option<f64>,
 }
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 fn default_legacy_schema_version() -> u32 {
     0
@@ -164,15 +188,15 @@ impl Default for LauncherState {
     }
 }
 
-/// One-time migration for legacy v0.3 `stream_budget_override: Some(3400)` on discrete >=10 GiB GPUs.
-/// Intentional non-3400 overrides (e.g. `4096` or `3000`) and UMA / <10 GiB GPUs are never cleared.
-pub fn migrate_legacy_state(state: &mut LauncherState, is_uma: bool, vram_mb: u64) -> bool {
+/// One-time migration for schema_version < 3: unconditionally clears hidden legacy
+/// `stream_budget_override` and `card_budget_override` CLI overrides regardless of GPU VRAM or UMA,
+/// since `settings.ini` / `menu_style.ini` is the single source of truth and there is no UI for
+/// those CLI overrides. Keeps `console_override` and `skip_to_iis` intact.
+pub fn migrate_legacy_state(state: &mut LauncherState, _is_uma: bool, _vram_mb: u64) -> bool {
     if state.schema_version >= CURRENT_SCHEMA_VERSION {
         return false;
     }
-    if !is_uma && vram_mb >= 10 * 1024 && state.launch.stream_budget_override == Some(3400) {
-        state.launch.stream_budget_override = None;
-    }
+    state.launch.clear_budget_overrides();
     state.schema_version = CURRENT_SCHEMA_VERSION;
     true
 }
@@ -394,53 +418,110 @@ mod tests {
     }
 
     #[test]
-    fn legacy_3400_stream_budget_migrates_only_once_on_discrete_10gb_plus_gpus() {
-        let dir = temp_dir("migrate-3400");
-        let legacy_json = r#"{
+    fn clear_overrides_for_keys_and_clear_budget_overrides() {
+        let mut prefs = LaunchPrefs {
+            skip_to_iis: true,
+            console_override: Some("series-x".to_owned()),
+            stream_budget_override: Some(2048),
+            card_budget_override: Some(4096),
+        };
+
+        assert!(!prefs.clear_overrides_for_keys(&["resolution", "upscaler"]));
+        assert_eq!(prefs.console_override.as_deref(), Some("series-x"));
+        assert_eq!(prefs.stream_budget_override, Some(2048));
+        assert_eq!(prefs.card_budget_override, Some(4096));
+        assert!(prefs.skip_to_iis);
+
+        assert!(prefs.clear_overrides_for_keys(&["stream_budget"]));
+        assert_eq!(prefs.stream_budget_override, None);
+        assert_eq!(prefs.console_override.as_deref(), Some("series-x"));
+        assert_eq!(prefs.card_budget_override, Some(4096));
+        assert!(!prefs.clear_overrides_for_keys(&["stream_budget"]));
+
+        assert!(prefs.clear_overrides_for_keys(&["console", "card_budget"]));
+        assert_eq!(prefs.console_override, None);
+        assert_eq!(prefs.card_budget_override, None);
+        assert!(prefs.skip_to_iis);
+        assert!(!prefs.clear_overrides_for_keys(&["console", "card_budget"]));
+
+        let mut budgets = LaunchPrefs {
+            skip_to_iis: true,
+            console_override: Some("series-s".to_owned()),
+            stream_budget_override: Some(3400),
+            card_budget_override: Some(8192),
+        };
+        assert!(budgets.clear_budget_overrides());
+        assert_eq!(budgets.stream_budget_override, None);
+        assert_eq!(budgets.card_budget_override, None);
+        assert_eq!(budgets.console_override.as_deref(), Some("series-s"));
+        assert!(budgets.skip_to_iis);
+        assert!(!budgets.clear_budget_overrides());
+    }
+
+    #[test]
+    fn schema_v0_v1_v2_migration_clears_all_budget_overrides_unconditionally_and_preserves_v3_manual() {
+        let dir = temp_dir("migrate-v3");
+        let legacy_v0_json = r#"{
             "launch": {
-                "streamBudgetOverride": 3400
+                "skipToIis": true,
+                "consoleOverride": "series-x",
+                "streamBudgetOverride": 3400,
+                "cardBudgetOverride": 6144
             }
         }"#;
-        atomic_write(&state_file_path(&dir), legacy_json.as_bytes()).unwrap();
+        atomic_write(&state_file_path(&dir), legacy_v0_json.as_bytes()).unwrap();
         let (mut loaded, _) = load_state(&dir);
         assert_eq!(loaded.schema_version, 0);
         assert_eq!(loaded.launch.stream_budget_override, Some(3400));
+        assert_eq!(loaded.launch.card_budget_override, Some(6144));
 
-        // Discrete 12 GiB B580 clears legacy Some(3400) and bumps schema_version.
+        // B580 (12 GiB discrete): clears both budget overrides, preserves console_override & skip_to_iis.
         assert!(migrate_legacy_state(&mut loaded, false, 12_288));
         assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(loaded.launch.stream_budget_override, None);
+        assert_eq!(loaded.launch.card_budget_override, None);
+        assert_eq!(loaded.launch.console_override.as_deref(), Some("series-x"));
+        assert!(loaded.launch.skip_to_iis);
 
-        // Subsequent runs do not re-run migration even if user explicitly sets 3400 again.
-        loaded.launch.stream_budget_override = Some(3400);
+        // Schema v3 manual overrides stay until explicitly cleared.
+        loaded.launch.stream_budget_override = Some(3072);
+        loaded.launch.card_budget_override = Some(8192);
         assert!(!migrate_legacy_state(&mut loaded, false, 12_288));
-        assert_eq!(loaded.launch.stream_budget_override, Some(3400));
+        assert_eq!(loaded.launch.stream_budget_override, Some(3072));
+        assert_eq!(loaded.launch.card_budget_override, Some(8192));
 
-        // Intentional non-3400 override is never cleared during migration.
-        let mut custom = LauncherState {
-            schema_version: 0,
-            ..LauncherState::default()
-        };
-        custom.launch.stream_budget_override = Some(4096);
-        assert!(migrate_legacy_state(&mut custom, false, 12_288));
-        assert_eq!(custom.launch.stream_budget_override, Some(4096));
+        // v0, v1, v2 states on B580 (12288 MB), B570 (10074 MB), 8 GB (8192 MB), and UMA (16384 MB)
+        // all clear Some(2048), Some(3400), and card_budget_override unconditionally.
+        let cases: &[(u32, bool, u64, u64, u64)] = &[
+            (0, false, 12_288, 2048, 4096),
+            (1, false, 10_074, 2048, 6144), // B570 10074 MB
+            (2, false, 10_074, 2048, 6144), // B570 10074 MB already on v2
+            (2, false, 12_288, 3400, 8192), // B580 on v2
+            (1, false, 8_192, 3400, 4096),  // 8 GB discrete
+            (2, false, 8_192, 2048, 4096),  // 8 GB discrete on v2
+            (0, true, 16_384, 3400, 4096),  // UMA
+            (2, true, 16_384, 2048, 6144),  // UMA on v2
+        ];
+        for &(ver, is_uma, vram_mb, stream_mb, card_mb) in cases {
+            let mut st = LauncherState {
+                schema_version: ver,
+                ..LauncherState::default()
+            };
+            st.launch.skip_to_iis = true;
+            st.launch.console_override = Some("series-s".to_owned());
+            st.launch.stream_budget_override = Some(stream_mb);
+            st.launch.card_budget_override = Some(card_mb);
 
-        // UMA or <10 GiB GPUs keep Some(3400) during migration.
-        let mut small_gpu = LauncherState {
-            schema_version: 0,
-            ..LauncherState::default()
-        };
-        small_gpu.launch.stream_budget_override = Some(3400);
-        assert!(migrate_legacy_state(&mut small_gpu, false, 8_192));
-        assert_eq!(small_gpu.launch.stream_budget_override, Some(3400));
-
-        let mut uma_gpu = LauncherState {
-            schema_version: 0,
-            ..LauncherState::default()
-        };
-        uma_gpu.launch.stream_budget_override = Some(3400);
-        assert!(migrate_legacy_state(&mut uma_gpu, true, 16_384));
-        assert_eq!(uma_gpu.launch.stream_budget_override, Some(3400));
+            assert!(
+                migrate_legacy_state(&mut st, is_uma, vram_mb),
+                "expected migration for v{ver} is_uma={is_uma} vram={vram_mb}"
+            );
+            assert_eq!(st.schema_version, CURRENT_SCHEMA_VERSION);
+            assert_eq!(st.launch.stream_budget_override, None);
+            assert_eq!(st.launch.card_budget_override, None);
+            assert_eq!(st.launch.console_override.as_deref(), Some("series-s"));
+            assert!(st.launch.skip_to_iis);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

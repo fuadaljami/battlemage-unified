@@ -84,6 +84,7 @@ export default function PlayPage() {
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
   const [savingSkipIntro, setSavingSkipIntro] = useState(false);
   const [savingConsole, setSavingConsole] = useState(false);
+  const [clearingBudgetOverrides, setClearingBudgetOverrides] = useState(false);
   const [doctorAlertDismissed, setDoctorAlertDismissed] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const playMenuRef = useRef<HTMLDivElement>(null);
@@ -161,6 +162,26 @@ export default function PlayPage() {
       ctx.notify(errText(e));
     } finally {
       setSavingConsole(false);
+    }
+  };
+
+  const clearBudgetOverrides = async () => {
+    if (clearingBudgetOverrides) return;
+    const base = ctx.state?.launch ?? {
+      skipToIis: false,
+      consoleOverride: null,
+      streamBudgetOverride: null,
+      cardBudgetOverride: null,
+    };
+    setClearingBudgetOverrides(true);
+    try {
+      await ipc.saveLaunchPrefs({ ...base, streamBudgetOverride: null, cardBudgetOverride: null });
+      await ctx.refreshBootstrap();
+      ctx.notify("Launch budget CLI override cleared.");
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setClearingBudgetOverrides(false);
     }
   };
 
@@ -388,6 +409,15 @@ export default function PlayPage() {
 
   const rebarOff = Boolean(ctx.hardware && ctx.hardware.rebarStatus === "Disabled");
   const vramHigh = ctx.vramEstimate.status === "over";
+  const streamBudgetOverride = ctx.state?.launch.streamBudgetOverride ?? null;
+  const cardBudgetOverride = ctx.state?.launch.cardBudgetOverride ?? null;
+  const activeBudgetOverrides: string[] = [];
+  if (streamBudgetOverride !== null) {
+    activeBudgetOverrides.push(`--stream-budget ${streamBudgetOverride} MiB`);
+  }
+  if (cardBudgetOverride !== null) {
+    activeBudgetOverrides.push(`--card-budget ${cardBudgetOverride} MiB`);
+  }
   const heroBg = ctx.customHeroBanner || ctx.splash || null;
 
   return (
@@ -1039,6 +1069,36 @@ export default function PlayPage() {
               {copiedSummary ? "Copied!" : "Copy Support Summary"}
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Defensive Banner: Active Manual Budget CLI Overrides in state.json */}
+      {activeBudgetOverrides.length > 0 && (
+        <div
+          className="rounded-lg px-4 py-2.5 flex items-center justify-between gap-3 text-[12.5px]"
+          role="alert"
+          style={{
+            background: "var(--warn-soft)",
+            border: "1px solid var(--warn-line)",
+            color: "var(--warn)",
+          }}
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <AlertTriangle size={15} className="flex-none" />
+            <span>
+              Active CLI override in state.json:{" "}
+              <span className="mono-sm font-semibold">{activeBudgetOverrides.join(" · ")}</span>{" "}
+              (overrides Graphics settings).
+            </span>
+          </span>
+          <button
+            type="button"
+            className="l-btn !min-h-[26px] !py-0 text-[12px] flex-none whitespace-nowrap"
+            disabled={clearingBudgetOverrides}
+            onClick={() => void clearBudgetOverrides()}
+          >
+            Clear Override
+          </button>
         </div>
       )}
 

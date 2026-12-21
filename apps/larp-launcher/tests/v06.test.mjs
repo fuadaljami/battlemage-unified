@@ -431,3 +431,27 @@ test("manual MiB budget input and zero remaining visible PID text", () => {
   const i18n = readSrc("lib/i18n.ts");
   assert.ok(!/"doctor\.diagPresentmonCapture":.*PID/m.test(i18n));
 });
+
+test("L6c PlayPage defensive CLI budget override banner and App.tsx override refresh", () => {
+  const srcRoot = path.join(repoRoot, "apps/larp-launcher/src");
+  const readSrc = (rel) => fs.readFileSync(path.join(srcRoot, rel), "utf8");
+
+  const play = readSrc("pages/PlayPage.tsx");
+  assert.ok(play.includes("ctx.state?.launch.streamBudgetOverride ?? null"));
+  assert.ok(play.includes("ctx.state?.launch.cardBudgetOverride ?? null"));
+  assert.ok(play.includes("--stream-budget ${streamBudgetOverride} MiB"));
+  assert.ok(play.includes("--card-budget ${cardBudgetOverride} MiB"));
+  assert.ok(play.includes("Clear Override"));
+  assert.ok(
+    play.includes(
+      "ipc.saveLaunchPrefs({ ...base, streamBudgetOverride: null, cardBudgetOverride: null })"
+    )
+  );
+  assert.ok(play.includes("activeBudgetOverrides.length > 0"));
+
+  const app = readSrc("App.tsx");
+  assert.ok(app.includes("touchesOverrideKey"));
+  assert.ok(app.includes("p.menu?.stream_budget !== undefined"));
+  assert.ok(app.includes("p.menu?.card_budget !== undefined"));
+  assert.ok(app.includes("p.menu?.console !== undefined"));
+});

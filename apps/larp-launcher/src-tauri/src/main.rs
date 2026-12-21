@@ -407,6 +407,60 @@ async fn reload_all_settings(app: State<'_, AppState>) -> Reply<AllSettingsSnaps
     load_all_settings(app).await
 }
 
+fn clear_launch_overrides_for_patch(
+    data_dir: &Path,
+    state: &Mutex<LauncherState>,
+    patch: &SettingsPatch,
+) -> Result<bool, String> {
+    let keys: Vec<&str> = patch
+        .settings
+        .keys()
+        .chain(patch.layer.keys())
+        .chain(patch.menu.keys())
+        .chain(patch.controls.keys())
+        .map(String::as_str)
+        .collect();
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    let mut guard = state.lock().unwrap();
+    if guard.launch.clear_overrides_for_keys(&keys) {
+        save_state(data_dir, &guard)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn clear_launch_overrides_for_preset(
+    data_dir: &Path,
+    state: &Mutex<LauncherState>,
+    patch_sets_console: bool,
+) -> Result<bool, String> {
+    let mut guard = state.lock().unwrap();
+    let cleared_console = guard.launch.clear_console_override_for_preset(patch_sets_console);
+    let cleared_budgets = guard.launch.clear_budget_overrides();
+    if cleared_console || cleared_budgets {
+        save_state(data_dir, &guard)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn clear_launch_overrides_for_import(
+    data_dir: &Path,
+    state: &Mutex<LauncherState>,
+) -> Result<bool, String> {
+    let mut guard = state.lock().unwrap();
+    if guard
+        .launch
+        .clear_overrides_for_keys(&["console", "stream_budget", "card_budget"])
+    {
+        save_state(data_dir, &guard)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[tauri::command]
 async fn save_settings_patch(
     app: State<'_, AppState>,
@@ -419,13 +473,15 @@ async fn save_settings_patch(
         let hard_locked = st.runner.is_hard_locked();
         settings_io::ensure_patch_write_unlocked(hard_locked)?;
         let running = st.runner.is_busy();
-        settings_io::save_settings_patch(
+        let snapshot = settings_io::save_settings_patch(
             resolved.settings_ini.as_deref().map(Path::new),
             resolved.menu_style_ini.as_deref().map(Path::new),
             resolved.controls_ini.as_deref().map(Path::new),
             &patch,
             running,
-        )
+        )?;
+        clear_launch_overrides_for_patch(&st.data_dir, &st.state, &patch)?;
+        Ok(snapshot)
     })
     .await
 }
@@ -502,12 +558,7 @@ async fn apply_preset(app: State<'_, AppState>, preset_id: PresetId) -> Reply<Al
             &patch,
             running,
         )?;
-        if patch_sets_console {
-            let mut guard = st.state.lock().unwrap();
-            if guard.launch.clear_console_override_for_preset(true) {
-                save_state(&st.data_dir, &guard)?;
-            }
-        }
+        clear_launch_overrides_for_preset(&st.data_dir, &st.state, patch_sets_console)?;
         Ok(snapshot)
     })
     .await
@@ -544,6 +595,7 @@ async fn import_settings_ini(
             .ok_or_else(|| "settings.ini path is not resolved.".to_owned())?;
         let warnings =
             settings_io::import_settings_ini(Path::new(source_path.trim()), Path::new(dst), running)?;
+        clear_launch_overrides_for_import(&st.data_dir, &st.state)?;
         let settings = settings_io::load_all_settings(
             resolved.settings_ini.as_deref().map(Path::new),
             resolved.menu_style_ini.as_deref().map(Path::new),
@@ -1420,4 +1472,113 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("Battlemage Unified failed to start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-launcher-main-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn clear_launch_overrides_for_patch_clears_only_matching_keys_and_persists() {
+        let dir = temp_test_dir("patch");
+        let mut initial = LauncherState::default();
+        initial.launch.skip_to_iis = true;
+        initial.launch.console_override = Some("series-x".to_owned());
+        initial.launch.stream_budget_override = Some(2048);
+        initial.launch.card_budget_override = Some(4096);
+        save_state(&dir, &initial).unwrap();
+        let state = Mutex::new(initial);
+
+        let mut unrelated = SettingsPatch::default();
+        unrelated.settings.insert("upscaler".into(), "xess".into());
+        assert!(!clear_launch_overrides_for_patch(&dir, &state, &unrelated).unwrap());
+        let (reloaded, _) = load_state(&dir);
+        assert_eq!(reloaded.launch.stream_budget_override, Some(2048));
+        assert_eq!(reloaded.launch.card_budget_override, Some(4096));
+        assert_eq!(reloaded.launch.console_override.as_deref(), Some("series-x"));
+
+        let mut budget_patch = SettingsPatch::default();
+        budget_patch.menu.insert("stream_budget".into(), String::new());
+        assert!(clear_launch_overrides_for_patch(&dir, &state, &budget_patch).unwrap());
+        let (reloaded, _) = load_state(&dir);
+        assert_eq!(reloaded.launch.stream_budget_override, None);
+        assert_eq!(reloaded.launch.card_budget_override, Some(4096));
+        assert_eq!(reloaded.launch.console_override.as_deref(), Some("series-x"));
+        assert!(reloaded.launch.skip_to_iis);
+
+        let mut console_and_card = SettingsPatch::default();
+        console_and_card.menu.insert("console".into(), "series-s".into());
+        console_and_card.menu.insert("card_budget".into(), "8192".into());
+        assert!(clear_launch_overrides_for_patch(&dir, &state, &console_and_card).unwrap());
+        let (reloaded, _) = load_state(&dir);
+        assert_eq!(reloaded.launch.console_override, None);
+        assert_eq!(reloaded.launch.card_budget_override, None);
+        assert!(reloaded.launch.skip_to_iis);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_launch_overrides_for_preset_clears_budgets_and_console_and_persists() {
+        let dir = temp_test_dir("preset");
+        let mut initial = LauncherState::default();
+        initial.launch.skip_to_iis = true;
+        initial.launch.console_override = Some("series-x".to_owned());
+        initial.launch.stream_budget_override = Some(2048);
+        initial.launch.card_budget_override = Some(6144);
+        save_state(&dir, &initial).unwrap();
+        let state = Mutex::new(initial);
+
+        // Even if preset did not touch console, both budget overrides are cleared.
+        assert!(clear_launch_overrides_for_preset(&dir, &state, false).unwrap());
+        let (reloaded, _) = load_state(&dir);
+        assert_eq!(reloaded.launch.stream_budget_override, None);
+        assert_eq!(reloaded.launch.card_budget_override, None);
+        assert_eq!(reloaded.launch.console_override.as_deref(), Some("series-x"));
+        assert!(reloaded.launch.skip_to_iis);
+
+        // Preset setting console clears console_override too.
+        assert!(clear_launch_overrides_for_preset(&dir, &state, true).unwrap());
+        let (reloaded, _) = load_state(&dir);
+        assert_eq!(reloaded.launch.console_override, None);
+        assert!(reloaded.launch.skip_to_iis);
+        assert!(!clear_launch_overrides_for_preset(&dir, &state, true).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_launch_overrides_for_import_clears_all_override_flags_and_persists() {
+        let dir = temp_test_dir("import");
+        let mut initial = LauncherState::default();
+        initial.launch.skip_to_iis = true;
+        initial.launch.console_override = Some("series-x".to_owned());
+        initial.launch.stream_budget_override = Some(2048);
+        initial.launch.card_budget_override = Some(4096);
+        save_state(&dir, &initial).unwrap();
+        let state = Mutex::new(initial);
+
+        assert!(clear_launch_overrides_for_import(&dir, &state).unwrap());
+        let (reloaded, _) = load_state(&dir);
+        assert_eq!(reloaded.launch.console_override, None);
+        assert_eq!(reloaded.launch.stream_budget_override, None);
+        assert_eq!(reloaded.launch.card_budget_override, None);
+        assert!(reloaded.launch.skip_to_iis);
+        assert!(!clear_launch_overrides_for_import(&dir, &state).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

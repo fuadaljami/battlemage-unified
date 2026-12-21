@@ -795,8 +795,18 @@ export default function App() {
       if (gen !== patchGenRef.current) return;
       setSnap(next);
       void refreshRecommended();
+      const touchesOverrideKey =
+        p.menu?.console !== undefined ||
+        p.menu?.stream_budget !== undefined ||
+        p.menu?.card_budget !== undefined ||
+        p.settings?.console !== undefined ||
+        p.settings?.stream_budget !== undefined ||
+        p.settings?.card_budget !== undefined;
+      if (touchesOverrideKey) {
+        void refreshBootstrap();
+      }
     },
-    [hardLocked, notify, refreshRecommended]
+    [hardLocked, notify, refreshRecommended, refreshBootstrap]
   );
 
   const setLocale = useCallback(
