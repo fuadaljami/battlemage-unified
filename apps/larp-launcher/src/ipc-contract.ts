@@ -503,6 +503,11 @@ export interface CrashDiagnosis {
   evidenceLine: string | null;
   dredEnabled: boolean;
   actions: string[];
+  reasonCode?: string;
+  buildCommit?: string;
+  vramSummary?: string;
+  inFlightSummary?: string;
+  hangingShader?: string;
 }
 
 export interface DevModeResult {
@@ -584,7 +589,7 @@ export interface SdkImportResult {
 // Runner & Diagnostics DTOs (`runner.rs`)
 // ---------------------------------------------------------------------------
 
-export type LaunchMode = "normal" | "cardTimes" | "debugDred30s" | "benchmark";
+export type LaunchMode = "normal" | "cardTimes" | "dredOnly" | "debugDred30s" | "benchmark";
 
 export interface PresentMonResult {
   outputCsv: string;

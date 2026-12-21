@@ -166,7 +166,29 @@ export default function PlayPage() {
 
   const handleCopySupportSummary = async () => {
     try {
-      const summary = await ipc.copySupportSummary("Crashed or froze");
+      let summary = await ipc.copySupportSummary("Crashed or froze");
+      const diag = ctx.crashDiagnosis;
+      if (diag) {
+        const extra: string[] = [];
+        if (diag.reasonCode && !summary.includes(diag.reasonCode)) {
+          extra.push(`Reason ${diag.reasonCode}`);
+        }
+        if (diag.buildCommit && !summary.includes(diag.buildCommit)) {
+          extra.push(`Commit ${diag.buildCommit}`);
+        }
+        if (diag.vramSummary && !summary.includes(diag.vramSummary)) {
+          extra.push(`VRAM ${diag.vramSummary}`);
+        }
+        if (diag.inFlightSummary && !summary.includes(diag.inFlightSummary)) {
+          extra.push(`In-flight ${diag.inFlightSummary}`);
+        }
+        if (diag.hangingShader && !summary.includes(diag.hangingShader)) {
+          extra.push(`DRED ${diag.hangingShader}`);
+        }
+        if (extra.length > 0) {
+          summary = `${summary}\n${extra.join(" · ")}`;
+        }
+      }
       await navigator.clipboard.writeText(summary);
       setCopiedSummary(true);
       ctx.notify("Support summary copied to clipboard.");
@@ -568,6 +590,17 @@ export default function PlayPage() {
                       className="text-left px-3 py-2 rounded-md text-[12.5px] hover:bg-[var(--bg-hover)] cursor-pointer"
                       onClick={() => {
                         setPlayMenuOpen(false);
+                        void ctx.startGame("dredOnly");
+                      }}
+                    >
+                      Launch with DRED (Fast)
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="text-left px-3 py-2 rounded-md text-[12.5px] hover:bg-[var(--bg-hover)] cursor-pointer"
+                      onClick={() => {
+                        setPlayMenuOpen(false);
                         void ctx.startGame("debugDred30s");
                       }}
                     >
@@ -863,7 +896,78 @@ export default function PlayPage() {
                     </span>
                   )}
                 </div>
-                <p className="text-[12.5px] mt-1 break-words" style={{ color: "var(--text-primary)" }}>
+                {(ctx.crashDiagnosis.reasonCode ||
+                  ctx.crashDiagnosis.buildCommit ||
+                  ctx.crashDiagnosis.vramSummary ||
+                  ctx.crashDiagnosis.inFlightSummary ||
+                  ctx.crashDiagnosis.hangingShader ||
+                  ctx.crashDiagnosis.kind === "device_removed") && (
+                  <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                    {ctx.crashDiagnosis.reasonCode && (
+                      <span
+                        className="mono-sm text-[10.5px] px-1.5 py-0.5 rounded"
+                        style={{
+                          background: "rgba(0,0,0,0.18)",
+                          border: "1px solid var(--danger-line)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        {ctx.crashDiagnosis.reasonCode}
+                      </span>
+                    )}
+                    {ctx.crashDiagnosis.buildCommit && (
+                      <span
+                        className="mono-sm text-[10.5px] px-1.5 py-0.5 rounded"
+                        style={{
+                          background: "rgba(0,0,0,0.18)",
+                          border: "1px solid var(--danger-line)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        commit {ctx.crashDiagnosis.buildCommit}
+                      </span>
+                    )}
+                    {ctx.crashDiagnosis.vramSummary && (
+                      <span
+                        className="mono-sm text-[10.5px] px-1.5 py-0.5 rounded"
+                        style={{
+                          background: "rgba(0,0,0,0.18)",
+                          border: "1px solid var(--danger-line)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        VRAM {ctx.crashDiagnosis.vramSummary}
+                      </span>
+                    )}
+                    {ctx.crashDiagnosis.inFlightSummary && (
+                      <span
+                        className="mono-sm text-[10.5px] px-1.5 py-0.5 rounded"
+                        style={{
+                          background: "rgba(0,0,0,0.18)",
+                          border: "1px solid var(--danger-line)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        {ctx.crashDiagnosis.inFlightSummary}
+                      </span>
+                    )}
+                    <span
+                      className="mono-sm text-[10.5px] px-1.5 py-0.5 rounded"
+                      style={{
+                        background: "rgba(0,0,0,0.18)",
+                        border: "1px solid var(--danger-line)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {ctx.crashDiagnosis.hangingShader
+                        ? `DRED: ${ctx.crashDiagnosis.hangingShader}`
+                        : ctx.crashDiagnosis.dredEnabled
+                          ? "DRED: on"
+                          : "DRED: off"}
+                    </span>
+                  </div>
+                )}
+                <p className="text-[12.5px] mt-1.5 break-words" style={{ color: "var(--text-primary)" }}>
                   {ctx.crashDiagnosis.cause}
                 </p>
                 <p className="text-[12px] mt-0.5" style={{ color: "var(--text-muted)" }}>
@@ -881,13 +985,22 @@ export default function PlayPage() {
             </button>
           </div>
           <div className="flex items-center gap-2 flex-wrap pl-6">
+            {ctx.crashDiagnosis.actions.includes("launch_dred_only") && (
+              <button
+                type="button"
+                className="l-btn l-btn-primary !min-h-[28px] !py-0 text-[12px]"
+                onClick={() => void ctx.startGame("dredOnly")}
+              >
+                Relaunch with DRED (Fast)
+              </button>
+            )}
             {ctx.crashDiagnosis.actions.includes("launch_dred") && (
               <button
                 type="button"
                 className="l-btn !min-h-[28px] !py-0 text-[12px]"
                 onClick={() => void ctx.startGame("debugDred30s")}
               >
-                Relaunch Safe Mode (Debug + DRED)
+                Debug + DRED (Slow)
               </button>
             )}
             {ctx.crashDiagnosis.actions.includes("open_doctor") && (

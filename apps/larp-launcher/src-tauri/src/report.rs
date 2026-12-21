@@ -202,8 +202,28 @@ fn load_incident_meta(dir: &Path) -> (Value, String) {
 
 fn format_summary(id: &str, symptom: &str, meta: &Value) -> String {
     let d = &meta["diagnosis"];
+    let mut facts = Vec::new();
+    if let Some(code) = d["reasonCode"].as_str() {
+        facts.push(format!("Reason {code}"));
+    }
+    if let Some(vram) = d["vramSummary"].as_str() {
+        facts.push(format!("VRAM {vram}"));
+    }
+    if let Some(inf) = d["inFlightSummary"].as_str() {
+        facts.push(format!("In-flight {inf}"));
+    }
+    if let Some(shader) = d["hangingShader"].as_str() {
+        facts.push(format!("DRED {shader}"));
+    } else if let Some(dred) = d["dredEnabled"].as_bool() {
+        facts.push(if dred { "DRED on".to_owned() } else { "DRED off".to_owned() });
+    }
+    let facts_line = if facts.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", facts.join(" · "))
+    };
     sanitize_privacy(&format!(
-        "Battlemage {} · {} · {}\n{} · {} · {} · {}\n{}\n{}",
+        "Battlemage {} · {} · {}\n{} · {} · {} · {}\n{}{}\n{}",
         env!("CARGO_PKG_VERSION"),
         id,
         symptom,
@@ -214,6 +234,7 @@ fn format_summary(id: &str, symptom: &str, meta: &Value) -> String {
         d["title"]
             .as_str()
             .unwrap_or("No confirmed crash diagnosis"),
+        facts_line,
         d["evidenceLine"]
             .as_str()
             .unwrap_or_default()

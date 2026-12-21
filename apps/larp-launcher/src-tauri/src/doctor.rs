@@ -2029,6 +2029,25 @@ pub fn read_file_or_tail(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String>
     Ok(out)
 }
 
+pub fn read_file_head(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    if max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let f = fs::File::open(path)
+        .map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024) as usize);
+    f.take(max_bytes)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading head of {}: {e}", path.display()))?;
+    if buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]) {
+        let even = buf.len() & !1;
+        buf.truncate(even);
+    }
+    Ok(buf)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrashDiagnosis {
@@ -2040,10 +2059,241 @@ pub struct CrashDiagnosis {
     pub evidence_line: Option<String>,
     pub dred_enabled: bool,
     pub actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hanging_shader: Option<String>,
 }
 
+const MAX_DIAG_PLAY_LOG_HEAD_BYTES: u64 = 4 * 1024;
 const MAX_DIAG_PLAY_LOG_BYTES: u64 = 64 * 1024;
 const MAX_DIAG_CRASHES_LOG_BYTES: u64 = 16 * 1024;
+
+#[derive(Debug, Default, Clone)]
+struct CrashFacts {
+    build_commit: Option<String>,
+    vram_summary: Option<String>,
+    vram_pct: Option<u32>,
+    in_flight_summary: Option<String>,
+    hanging_shader: Option<String>,
+}
+
+fn parse_first_f64_after(text: &str, needle: &str) -> Option<f64> {
+    let tail = find_after_ascii_ci(text, needle)?;
+    let num: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .filter(|c| *c != ',')
+        .collect();
+    if num.is_empty() {
+        return None;
+    }
+    num.parse::<f64>().ok()
+}
+
+fn parse_first_u64_after(text: &str, needle: &str) -> Option<u64> {
+    let tail = find_after_ascii_ci(text, needle)?;
+    let num: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .filter(|c| *c != ',')
+        .collect();
+    if num.is_empty() {
+        return None;
+    }
+    num.parse::<u64>().ok()
+}
+
+fn parse_build_commit(line: &str) -> Option<String> {
+    let low = line.to_ascii_lowercase();
+    let idx = low.find(", commit ")?;
+    let tail = line[idx + ", commit ".len()..].trim();
+    let tok = tail
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']'))
+        .next()?
+        .trim();
+    if tok.len() >= 4
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(tok.to_owned())
+    } else {
+        None
+    }
+}
+
+fn parse_vram_summary(line: &str) -> Option<(String, Option<u32>)> {
+    let low = line.to_ascii_lowercase();
+    if low.contains("no upload buffer") {
+        return None;
+    }
+    // Real larp log_video_memory format:
+    // "video memory as the system counts it, ...: the card's own: budget 10956 MB, in use 9318 MB, ..."
+    if low.contains("the card's own:") && low.contains("budget ") && low.contains("in use ") {
+        let budget_mb = parse_first_f64_after(line, "budget ")?;
+        let used_mb = parse_first_f64_after(line, "in use ")?;
+        if budget_mb > 0.0 {
+            let pct = ((used_mb * 100.0) / budget_mb).round().clamp(0.0, 999.0) as u32;
+            return Some((
+                format!("{:.1} / {:.1} GB", used_mb / 1024.0, budget_mb / 1024.0),
+                Some(pct),
+            ));
+        }
+    }
+    // Generic "VRAM: 9.1 / 10.7 GB" or "card memory: 9318 / 10956 MB"
+    if (low.contains("vram") || low.contains("video memory") || low.contains("card memory"))
+        && low.contains('/')
+    {
+        let slash = line.find('/')?;
+        let left_tok = line[..slash]
+            .split(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '(' | '['))
+            .rev()
+            .find(|s| !s.is_empty())?;
+        let right_part = line[slash + 1..].trim();
+        let mut right_it = right_part.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']'));
+        let right_tok = right_it.next()?;
+        let unit = right_it.next().unwrap_or("").to_ascii_lowercase();
+        let clean = |s: &str| -> Option<f64> {
+            let stripped: String = s
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+                .filter(|c| *c != ',')
+                .collect();
+            if stripped.is_empty() {
+                None
+            } else {
+                stripped.parse::<f64>().ok()
+            }
+        };
+        let used = clean(left_tok)?;
+        let budget = clean(right_tok)?;
+        let is_mb = unit.starts_with("mb")
+            || unit.starts_with("mib")
+            || right_tok.to_ascii_lowercase().ends_with("mb")
+            || right_tok.to_ascii_lowercase().ends_with("mib");
+        let is_gb = unit.starts_with("gb")
+            || unit.starts_with("gib")
+            || right_tok.to_ascii_lowercase().ends_with("gb")
+            || right_tok.to_ascii_lowercase().ends_with("gib");
+        if budget > 0.0 && (is_mb || is_gb) {
+            let (u_gb, b_gb) = if is_mb {
+                (used / 1024.0, budget / 1024.0)
+            } else {
+                (used, budget)
+            };
+            let pct = ((u_gb * 100.0) / b_gb).round().clamp(0.0, 999.0) as u32;
+            return Some((format!("{u_gb:.1} / {b_gb:.1} GB"), Some(pct)));
+        }
+    }
+    None
+}
+
+fn parse_in_flight_parts(line: &str) -> (Option<u64>, Option<usize>) {
+    let low = line.to_ascii_lowercase();
+    if low.contains("no upload buffer") {
+        return (None, None);
+    }
+    let submits = parse_first_u64_after(line, "host gpu device removed after ")
+        .or_else(|| {
+            let marker = "submissions started ";
+            let start = parse_first_u64_after(line, marker)?;
+            let after_idx = low.find(marker)? + marker.len();
+            let fin = parse_first_u64_after(&line[after_idx..], "finished ")?;
+            Some(start.saturating_sub(fin))
+        })
+        .or_else(|| {
+            let idx = low.find(" submissions started and not finished")?;
+            let tok = line[..idx]
+                .split(|c: char| c.is_whitespace() || matches!(c, '(' | ',' | ';' | ':'))
+                .rev()
+                .find(|s| !s.is_empty())?;
+            tok.replace(',', "").parse::<u64>().ok()
+        });
+
+    let psos = if let Some(after_pipe) = find_after_ascii_ci(line, "pipelines: ") {
+        let seg = after_pipe.split(';').next().unwrap_or(after_pipe).trim();
+        let seg_low = seg.to_ascii_lowercase();
+        if seg_low.starts_with("no creation running") || seg_low == "none" {
+            Some(0)
+        } else if !seg.is_empty() {
+            Some(seg.split(',').filter(|s| !s.trim().is_empty()).count())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    (submits, psos)
+}
+
+fn extract_crash_facts(lines: &[&str], head_lines: &[&str]) -> CrashFacts {
+    let build_commit = head_lines
+        .iter()
+        .chain(lines.iter())
+        .find_map(|l| parse_build_commit(l));
+    let (vram_summary, vram_pct) = lines
+        .iter()
+        .rev()
+        .find_map(|l| parse_vram_summary(l))
+        .map(|(s, p)| (Some(s), p))
+        .unwrap_or((None, None));
+    let mut submits = None;
+    let mut psos = None;
+    for l in lines.iter().rev() {
+        let (s, p) = parse_in_flight_parts(l);
+        if submits.is_none() {
+            submits = s;
+        }
+        if psos.is_none() {
+            psos = p;
+        }
+        if submits.is_some() && psos.is_some() {
+            break;
+        }
+    }
+    let in_flight_summary = match (submits, psos) {
+        (Some(s), Some(p)) => Some(format!(
+            "{s} submit{}, {p} PSO{}",
+            if s == 1 { "" } else { "s" },
+            if p == 1 { "" } else { "s" }
+        )),
+        (Some(s), None) => Some(format!("{s} submit{}", if s == 1 { "" } else { "s" })),
+        (None, Some(p)) => Some(format!("{p} PSO{}", if p == 1 { "" } else { "s" })),
+        (None, None) => None,
+    };
+    let hanging_shader = extract_dred_hanging_shader(lines);
+    CrashFacts {
+        build_commit,
+        vram_summary,
+        vram_pct,
+        in_flight_summary,
+        hanging_shader,
+    }
+}
+
+fn attach_facts(mut diag: CrashDiagnosis, facts: &CrashFacts) -> CrashDiagnosis {
+    if diag.build_commit.is_none() {
+        diag.build_commit = facts.build_commit.clone();
+    }
+    if diag.vram_summary.is_none() {
+        diag.vram_summary = facts.vram_summary.clone();
+    }
+    if diag.in_flight_summary.is_none() {
+        diag.in_flight_summary = facts.in_flight_summary.clone();
+    }
+    if diag.hanging_shader.is_none() {
+        diag.hanging_shader = facts.hanging_shader.clone();
+    }
+    diag
+}
 
 /// Decodes log bytes handling UTF-16 LE / BE BOMs cleanly (e.g. PowerShell-redirected `play.log`).
 pub fn decode_log_bytes(bytes: &[u8]) -> String {
@@ -2216,9 +2466,11 @@ fn has_dred_markers(lines: &[&str]) -> bool {
 
 fn classify_crash_lines(
     lines: &[&str],
+    head_lines: &[&str],
     exit_code: Option<i32>,
     dred_enabled: bool,
 ) -> Option<CrashDiagnosis> {
+    let facts = extract_crash_facts(lines, head_lines);
     // 1. Explicit `known cause:` (+ optional `what helps:`) emitted by larp.exe.
     if let Some((idx, line)) = lines
         .iter()
@@ -2235,16 +2487,24 @@ fn classify_crash_lines(
             .find_map(|l| find_after_ascii_ci(l, "what helps:"))
             .map(str::to_owned)
             .unwrap_or_else(|| "Save the diagnostic ZIP and review the exact line above.".to_owned());
-        return Some(CrashDiagnosis {
-            kind: "known_cause".to_owned(),
-            title: "Known Issue Detected".to_owned(),
-            cause,
-            fix: help,
-            exit_code,
-            evidence_line: Some((*line).to_owned()),
-            dred_enabled,
-            actions: vec!["save_zip".to_owned(), "open_doctor".to_owned()],
-        });
+        return Some(attach_facts(
+            CrashDiagnosis {
+                kind: "known_cause".to_owned(),
+                title: "Known Issue Detected".to_owned(),
+                cause,
+                fix: help,
+                exit_code,
+                evidence_line: Some((*line).to_owned()),
+                dred_enabled,
+                actions: vec!["save_zip".to_owned(), "open_doctor".to_owned()],
+                reason_code: None,
+                build_commit: None,
+                vram_summary: None,
+                in_flight_summary: None,
+                hanging_shader: None,
+            },
+            &facts,
+        ));
     }
 
     // E_OUTOFMEMORY alone cannot distinguish system commit pressure from GPU allocation failure.
@@ -2252,54 +2512,109 @@ fn classify_crash_lines(
         let low = l.to_ascii_lowercase();
         low.contains("0x8007000e") || low.contains("e_outofmemory")
     }) {
-        return Some(CrashDiagnosis {
-            kind: "out_of_memory".to_owned(),
-            title: "Memory allocation failed".to_owned(),
-            cause: "A memory allocation failed (0x8007000E)".to_owned(),
-            fix: "Check GPU memory and system commit usage. If near the commit limit, check pagefile settings.".to_owned(),
-            exit_code,
-            evidence_line: Some((*line).to_owned()),
-            dred_enabled,
-            actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
-        });
+        return Some(attach_facts(
+            CrashDiagnosis {
+                kind: "out_of_memory".to_owned(),
+                title: "Memory allocation failed".to_owned(),
+                cause: "A memory allocation failed (0x8007000E)".to_owned(),
+                fix: "Check GPU memory and system commit usage. If near the commit limit, check pagefile settings.".to_owned(),
+                exit_code,
+                evidence_line: Some((*line).to_owned()),
+                dred_enabled,
+                actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
+                reason_code: Some("0x8007000E".to_owned()),
+                build_commit: None,
+                vram_summary: None,
+                in_flight_summary: None,
+                hanging_shader: None,
+            },
+            &facts,
+        ));
     }
 
-    // 3. DXGI device hang / reset / removed (0x887A0005 / 0x887A0006 / 0x887A0007).
-    if let Some((code, line)) = lines.iter().rev().find_map(|l| {
-        let low = l.to_ascii_lowercase();
-        if low.contains("0x887a0005") || low.contains("dxgi_error_device_removed") {
-            Some(("0x887A0005", *l))
-        } else if low.contains("0x887a0006") || low.contains("dxgi_error_device_hung") {
-            Some(("0x887A0006", *l))
-        } else if low.contains("0x887a0007") || low.contains("dxgi_error_device_reset") {
-            Some(("0x887A0007", *l))
-        } else {
-            None
-        }
-    }) {
-        let hanging_shader = extract_dred_hanging_shader(lines);
-        let dred_enabled = dred_enabled || hanging_shader.is_some();
+    // 3. DXGI device hang / reset / removed — check specific root codes BEFORE generic 0x887A0005
+    // (larp logs both 0x887A0005 and 0x887A0006 on the same line, so 0006 must win).
+    let dxgi_match = lines
+        .iter()
+        .rev()
+        .find(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("0x887a0006") || low.contains("dxgi_error_device_hung")
+        })
+        .map(|l| ("0x887A0006", "GPU Hang (0x887A0006)", *l))
+        .or_else(|| {
+            lines
+                .iter()
+                .rev()
+                .find(|l| {
+                    let low = l.to_ascii_lowercase();
+                    low.contains("0x887a0007") || low.contains("dxgi_error_device_reset")
+                })
+                .map(|l| ("0x887A0007", "GPU Reset (0x887A0007)", *l))
+        })
+        .or_else(|| {
+            lines
+                .iter()
+                .rev()
+                .find(|l| {
+                    let low = l.to_ascii_lowercase();
+                    low.contains("0x887a0005") || low.contains("dxgi_error_device_removed")
+                })
+                .map(|l| ("0x887A0005", "Device Removed (0x887A0005)", *l))
+        });
+
+    if let Some((code, title, line)) = dxgi_match {
+        let dred_enabled = dred_enabled || facts.hanging_shader.is_some();
         let dred_note = if dred_enabled {
             "DRED breadcrumbs were enabled in this run."
         } else {
-            "DRED was off — relaunch in Safe Mode (Debug + DRED) to capture the exact GPU fault."
+            "DRED was off — relaunch with DRED (Fast) to capture the exact GPU op/shader at playable FPS."
         };
-        let cause = match hanging_shader {
+        let cause = match facts.hanging_shader.as_deref() {
             Some(shader) => format!(
                 "The GPU driver reset or stopped responding ({code}) at {shader}. {dred_note}"
             ),
             None => format!("The GPU driver reset or stopped responding ({code}). {dred_note}"),
         };
-        return Some(CrashDiagnosis {
-            kind: "device_removed".to_owned(),
-            title: format!("GPU Driver Hang / Device Removed ({code})"),
-            cause,
-            fix: "Check for a GPU driver update or capture a DRED log.".to_owned(),
-            exit_code,
-            evidence_line: Some(line.to_owned()),
-            dred_enabled,
-            actions: vec!["launch_dred".to_owned(), "save_zip".to_owned()],
-        });
+        let high_vram = facts.vram_pct.is_some_and(|p| p >= 95);
+        let fix = if let Some(shader) = facts.hanging_shader.as_deref() {
+            format!("Share the Crash ZIP with the DRED shader/op ({shader}) so the fault can be targeted.")
+        } else if high_vram && !dred_enabled {
+            "VRAM was near budget (>= 95%) — try lowering Texture Detail, Hair memory budget, or resolution, and relaunch with DRED (Fast) if it recurs.".to_owned()
+        } else if high_vram {
+            "VRAM was near budget (>= 95%) — try lowering Texture Detail, Hair memory budget, or resolution, and share the Crash ZIP.".to_owned()
+        } else if !dred_enabled {
+            "Relaunch with DRED (Fast) to capture the exact hung GPU op/shader at playable FPS, then share the Crash ZIP.".to_owned()
+        } else {
+            "DRED was on but did not name a shader. Check for a GPU driver update and share the Crash ZIP.".to_owned()
+        };
+        let actions = if dred_enabled {
+            vec!["save_zip".to_owned(), "launch_dred".to_owned()]
+        } else {
+            vec![
+                "launch_dred_only".to_owned(),
+                "launch_dred".to_owned(),
+                "save_zip".to_owned(),
+            ]
+        };
+        return Some(attach_facts(
+            CrashDiagnosis {
+                kind: "device_removed".to_owned(),
+                title: title.to_owned(),
+                cause,
+                fix,
+                exit_code,
+                evidence_line: Some(line.to_owned()),
+                dred_enabled,
+                actions,
+                reason_code: Some(code.to_owned()),
+                build_commit: None,
+                vram_summary: None,
+                in_flight_summary: None,
+                hanging_shader: None,
+            },
+            &facts,
+        ));
     }
 
     // 4. High streaming refusals (>= 100,000).
@@ -2308,16 +2623,24 @@ fn classify_crash_lines(
         .rev()
         .find_map(|l| parse_stream_refusals(l).filter(|&n| n >= 100_000).map(|n| (n, *l)))
     {
-        return Some(CrashDiagnosis {
-            kind: "stream_budget".to_owned(),
-            title: "Streaming Budget Too Low".to_owned(),
-            cause: format!("Texture streaming hit {refusals} refusals because the configured budget starved the pool."),
-            fix: "Reduce texture detail. Keep the 2560 MiB stability budget on UMA systems with 18 GB RAM or less.".to_owned(),
-            exit_code,
-            evidence_line: Some(line.to_owned()),
-            dred_enabled,
-            actions: vec!["open_graphics_stream".to_owned(), "save_zip".to_owned()],
-        });
+        return Some(attach_facts(
+            CrashDiagnosis {
+                kind: "stream_budget".to_owned(),
+                title: "Streaming Budget Too Low".to_owned(),
+                cause: format!("Texture streaming hit {refusals} refusals because the configured budget starved the pool."),
+                fix: "Reduce texture detail. Keep the 2560 MiB stability budget on UMA systems with 18 GB RAM or less.".to_owned(),
+                exit_code,
+                evidence_line: Some(line.to_owned()),
+                dred_enabled,
+                actions: vec!["open_graphics_stream".to_owned(), "save_zip".to_owned()],
+                reason_code: None,
+                build_commit: None,
+                vram_summary: None,
+                in_flight_summary: None,
+                hanging_shader: None,
+            },
+            &facts,
+        ));
     }
 
     // 5. VRAM Exhaustion (video memory / upload buffer allocation failure).
@@ -2327,16 +2650,24 @@ fn classify_crash_lines(
             || low.contains("moved memory of the layer's off the card")
             || low.contains("out of video memory")
     }) {
-        return Some(CrashDiagnosis {
-            kind: "vram_exhausted".to_owned(),
-            title: "GPU Ran Out of Video Memory (VRAM)".to_owned(),
-            cause: "The game ran out of GPU video memory (VRAM) and could not allocate or keep buffers on the card.".to_owned(),
-            fix: "Switch to Series S profile, lower Texture Detail, or reduce Frame Generation to 2x / Off.".to_owned(),
-            exit_code,
-            evidence_line: Some((*line).to_owned()),
-            dred_enabled,
-            actions: vec!["open_graphics_stream".to_owned(), "save_zip".to_owned()],
-        });
+        return Some(attach_facts(
+            CrashDiagnosis {
+                kind: "vram_exhausted".to_owned(),
+                title: "GPU Ran Out of Video Memory (VRAM)".to_owned(),
+                cause: "The game ran out of GPU video memory (VRAM) and could not allocate or keep buffers on the card.".to_owned(),
+                fix: "Switch to Series S profile, lower Texture Detail, or reduce Frame Generation to 2x / Off.".to_owned(),
+                exit_code,
+                evidence_line: Some((*line).to_owned()),
+                dred_enabled,
+                actions: vec!["open_graphics_stream".to_owned(), "save_zip".to_owned()],
+                reason_code: None,
+                build_commit: None,
+                vram_summary: None,
+                in_flight_summary: None,
+                hanging_shader: None,
+            },
+            &facts,
+        ));
     }
 
     // 6. Upscaler / Frame Generation Error (XeSS / XeFG / Streamline).
@@ -2362,16 +2693,24 @@ fn classify_crash_lines(
             || low.contains("0x8");
         names_upscaler && has_err
     }) {
-        return Some(CrashDiagnosis {
-            kind: "upscaler_error".to_owned(),
-            title: "Upscaler / Frame Generation Error".to_owned(),
-            cause: "The upscaler or frame generation runtime (XeSS / XeFG / Streamline) hit an error.".to_owned(),
-            fix: "Update your GPU driver, verify bin\\xess\\ DLLs are intact, or test with Frame Generation Off.".to_owned(),
-            exit_code,
-            evidence_line: Some((*line).to_owned()),
-            dred_enabled,
-            actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
-        });
+        return Some(attach_facts(
+            CrashDiagnosis {
+                kind: "upscaler_error".to_owned(),
+                title: "Upscaler / Frame Generation Error".to_owned(),
+                cause: "The upscaler or frame generation runtime (XeSS / XeFG / Streamline) hit an error.".to_owned(),
+                fix: "Update your GPU driver, verify bin\\xess\\ DLLs are intact, or test with Frame Generation Off.".to_owned(),
+                exit_code,
+                evidence_line: Some((*line).to_owned()),
+                dred_enabled,
+                actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
+                reason_code: None,
+                build_commit: None,
+                vram_summary: None,
+                in_flight_summary: None,
+                hanging_shader: None,
+            },
+            &facts,
+        ));
     }
 
     // 7. Missing Runtime Files (shader-replace or missing DLL / failed load at startup).
@@ -2405,16 +2744,24 @@ fn classify_crash_lines(
                     || low.contains("cannot find")
                     || low.contains("could not find")))
     }) {
-        return Some(CrashDiagnosis {
-            kind: "missing_runtime_files".to_owned(),
-            title: "Missing Runtime Files".to_owned(),
-            cause: "A required runtime file, shader replacement, or DLL could not be loaded during startup.".to_owned(),
-            fix: "Re-extract the full release ZIP (including bin\\shader-replace\\ and bin\\D3D12\\), not just larp.exe.".to_owned(),
-            exit_code,
-            evidence_line: Some((*line).to_owned()),
-            dred_enabled,
-            actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
-        });
+        return Some(attach_facts(
+            CrashDiagnosis {
+                kind: "missing_runtime_files".to_owned(),
+                title: "Missing Runtime Files".to_owned(),
+                cause: "A required runtime file, shader replacement, or DLL could not be loaded during startup.".to_owned(),
+                fix: "Re-extract the full release ZIP (including bin\\shader-replace\\ and bin\\D3D12\\), not just larp.exe.".to_owned(),
+                exit_code,
+                evidence_line: Some((*line).to_owned()),
+                dred_enabled,
+                actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
+                reason_code: None,
+                build_commit: None,
+                vram_summary: None,
+                in_flight_summary: None,
+                hanging_shader: None,
+            },
+            &facts,
+        ));
     }
 
     // 8. Access Violation / Invalid Argument / Refused PSO.
@@ -2428,23 +2775,40 @@ fn classify_crash_lines(
     if av_line.is_some() || exit_code == Some(-1073741819) {
         let evidence = av_line.copied();
         let low = evidence.unwrap_or("").to_ascii_lowercase();
-        let cause = if low.contains("refused pso") {
-            "The GPU driver rejected a compiled graphics pipeline (Refused PSO), often caused by a stale shader cache or unsupported setting."
+        let (reason_code, cause) = if low.contains("refused pso") {
+            (
+                None,
+                "The GPU driver rejected a compiled graphics pipeline (Refused PSO), often caused by a stale shader cache or unsupported setting.",
+            )
         } else if low.contains("0x80070057") {
-            "Windows or the GPU driver rejected an invalid parameter (0x80070057 / E_INVALIDARG)."
+            (
+                Some("0x80070057".to_owned()),
+                "Windows or the GPU driver rejected an invalid parameter (0x80070057 / E_INVALIDARG).",
+            )
         } else {
-            "The process hit a memory access violation (0xC0000005 / -1073741819) — it tried to read or write invalid memory."
+            (
+                Some("0xC0000005".to_owned()),
+                "The process hit a memory access violation (0xC0000005 / -1073741819) — it tried to read or write invalid memory.",
+            )
         };
-        return Some(CrashDiagnosis {
-            kind: "access_violation_or_pso".to_owned(),
-            title: "Access Violation / Refused PSO".to_owned(),
-            cause: cause.to_owned(),
-            fix: "Test with the Stock Series S profile, or clear stale shader/pipeline cache files and relaunch.".to_owned(),
-            exit_code,
-            evidence_line: evidence.map(str::to_owned),
-            dred_enabled,
-            actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
-        });
+        return Some(attach_facts(
+            CrashDiagnosis {
+                kind: "access_violation_or_pso".to_owned(),
+                title: "Access Violation / Refused PSO".to_owned(),
+                cause: cause.to_owned(),
+                fix: "Test with the Stock Series S profile, or clear stale shader/pipeline cache files and relaunch.".to_owned(),
+                exit_code,
+                evidence_line: evidence.map(str::to_owned),
+                dred_enabled,
+                actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
+                reason_code,
+                build_commit: None,
+                vram_summary: None,
+                in_flight_summary: None,
+                hanging_shader: None,
+            },
+            &facts,
+        ));
     }
 
     None
@@ -2457,7 +2821,17 @@ pub fn diagnose_crash_logs(
     crashes_log_tail: &str,
     exit_code: Option<i32>,
 ) -> Option<CrashDiagnosis> {
+    diagnose_crash_logs_with_head("", play_log_tail, crashes_log_tail, exit_code)
+}
+
+fn diagnose_crash_logs_with_head(
+    play_log_head: &str,
+    play_log_tail: &str,
+    crashes_log_tail: &str,
+    exit_code: Option<i32>,
+) -> Option<CrashDiagnosis> {
     let non_zero_exit = exit_code.is_some_and(|c| c != 0);
+    let head_lines: Vec<&str> = play_log_head.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let play_lines: Vec<&str> = play_log_tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let crash_lines: Vec<&str> = crashes_log_tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let has_fatal_play_line = play_lines.iter().any(|l| is_fatal_log_line(l, exit_code));
@@ -2468,14 +2842,14 @@ pub fn diagnose_crash_logs(
     // Always diagnose the current run's `play.log` before append-only `crashes.log`, so stale
     // entries from earlier sessions cannot shadow a newer crash.
     let play_dred = has_dred_markers(&play_lines);
-    if let Some(diag) = classify_crash_lines(&play_lines, exit_code, play_dred) {
+    if let Some(diag) = classify_crash_lines(&play_lines, &head_lines, exit_code, play_dred) {
         return Some(diag);
     }
 
     // Fall back only to the final `unix time` block of `crashes.log`.
     let last_crash_block = final_crash_block(&crash_lines);
     let fallback_dred = play_dred || has_dred_markers(last_crash_block);
-    if let Some(diag) = classify_crash_lines(last_crash_block, exit_code, fallback_dred) {
+    if let Some(diag) = classify_crash_lines(last_crash_block, &head_lines, exit_code, fallback_dred) {
         return Some(diag);
     }
 
@@ -2499,16 +2873,25 @@ pub fn diagnose_crash_logs(
     let cause = fatal_line
         .map(str::to_owned)
         .unwrap_or_else(|| format!("The game exited unexpectedly with {code_label}."));
-    Some(CrashDiagnosis {
-        kind: "generic_crash".to_owned(),
-        title: "Last Run Ended Unexpectedly".to_owned(),
-        cause,
-        fix: "Save the Crash & Log ZIP and attach it to your bug report.".to_owned(),
-        exit_code,
-        evidence_line: fatal_line.map(str::to_owned),
-        dred_enabled: fallback_dred,
-        actions: vec!["save_zip".to_owned()],
-    })
+    let facts = extract_crash_facts(&play_lines, &head_lines);
+    Some(attach_facts(
+        CrashDiagnosis {
+            kind: "generic_crash".to_owned(),
+            title: "Last Run Ended Unexpectedly".to_owned(),
+            cause,
+            fix: "Save the Crash & Log ZIP and attach it to your bug report.".to_owned(),
+            exit_code,
+            evidence_line: fatal_line.map(str::to_owned),
+            dred_enabled: fallback_dred,
+            actions: vec!["save_zip".to_owned()],
+            reason_code: None,
+            build_commit: None,
+            vram_summary: None,
+            in_flight_summary: None,
+            hanging_shader: None,
+        },
+        &facts,
+    ))
 }
 
 /// Reads the last ~64 KiB of `play.log` and ~16 KiB of `crashes.log` (`data\<title_id>\` first)
@@ -2541,6 +2924,11 @@ pub fn diagnose_last_crash(
     .flatten()
     .find(|p| p.is_file());
 
+    let play_head = play_path
+        .as_deref()
+        .and_then(|p| read_file_head(p, MAX_DIAG_PLAY_LOG_HEAD_BYTES).ok())
+        .map(|b| decode_log_bytes(&b))
+        .unwrap_or_default();
     let play_tail = play_path
         .and_then(|p| read_file_or_tail(&p, MAX_DIAG_PLAY_LOG_BYTES).ok())
         .map(|b| decode_log_bytes(&b))
@@ -2550,7 +2938,7 @@ pub fn diagnose_last_crash(
         .map(|b| decode_log_bytes(&b))
         .unwrap_or_default();
 
-    diagnose_crash_logs(&play_tail, &crashes_tail, exit_code)
+    diagnose_crash_logs_with_head(&play_head, &play_tail, &crashes_tail, exit_code)
 }
 
 #[cfg(test)]
@@ -3024,7 +3412,10 @@ mod tests {
         assert!(d_hang.title.contains("0x887A0006"));
         assert!(!d_hang.dred_enabled);
         assert!(d_hang.cause.contains("DRED was off"));
-        assert!(d_hang.actions.contains(&"launch_dred".to_owned()));
+        assert_eq!(
+            d_hang.actions,
+            vec!["launch_dred_only", "launch_dred", "save_zip"]
+        );
 
         let d_hang_dred = diagnose_crash_logs(
             "INFO LARP_D3D12_DRED=1\nERROR 0x887A0006\n",
@@ -3148,6 +3539,47 @@ mod tests {
         )
         .expect("dred hang diagnosed");
         assert!(d_on.dred_enabled);
+    }
+
+    #[test]
+    fn dxgi_priority_prefers_hung_over_removed_and_extracts_crash_facts() {
+        let log = "larp build dev (test), commit da5bd2e\n\
+                   DEBUG video memory as the system counts it, before crash: the card's own: budget 10956 MB, in use 9318 MB, 1638 MB could still be reserved, 0 MB reserved\n\
+                   ERROR host GPU failure: no upload buffer left for frame\n\
+                   ERROR host GPU device removed after 4 submissions sent ahead of 12 lists; 0x887A0005 DXGI_ERROR_DEVICE_REMOVED; 0x887A0006 DXGI_ERROR_DEVICE_HUNG\n\
+                   ERROR device removal: the submitting thread was waiting for the card to run a submission, of 12 lists, for 2010.0 ms; pipelines: no creation running\n";
+        let d = diagnose_crash_logs(log, "", Some(1)).expect("diagnosis");
+        assert_eq!(d.reason_code.as_deref(), Some("0x887A0006"));
+        assert_eq!(d.title, "GPU Hang (0x887A0006)");
+        assert_eq!(d.build_commit.as_deref(), Some("da5bd2e"));
+        assert_eq!(d.vram_summary.as_deref(), Some("9.1 / 10.7 GB"));
+        assert_eq!(d.in_flight_summary.as_deref(), Some("4 submits, 0 PSOs"));
+        assert_eq!(d.hanging_shader, None);
+        assert!(!d.dred_enabled);
+        assert_eq!(
+            d.actions,
+            vec!["launch_dred_only", "launch_dred", "save_zip"]
+        );
+
+        // 0x887A0007 beats 0x887A0005 when both appear
+        let reset_log = "ERROR 0x887A0005; 0x887A0007 DXGI_ERROR_DEVICE_RESET\n";
+        let d_reset = diagnose_crash_logs(reset_log, "", Some(1)).expect("reset diagnosis");
+        assert_eq!(d_reset.reason_code.as_deref(), Some("0x887A0007"));
+        assert_eq!(d_reset.title, "GPU Reset (0x887A0007)");
+
+        // High VRAM (>= 95%) produces VRAM-aware fix guidance
+        let high_vram_log = "DEBUG video memory as the system counts it, late: the card's own: budget 10240 MB, in use 9900 MB, 340 MB could still be reserved, 0 MB reserved\n\
+                             ERROR 0x887A0006 DXGI_ERROR_DEVICE_HUNG\n";
+        let d_vram = diagnose_crash_logs(high_vram_log, "", Some(1)).expect("high vram hang");
+        assert!(d_vram.fix.contains("VRAM") && d_vram.fix.contains("Hair"), "fix: {}", d_vram.fix);
+        assert!(d_vram.fix.contains("DRED (Fast)"), "fix: {}", d_vram.fix);
+
+        // DRED shader named -> tells user to share Crash ZIP with that shader
+        let dred_log = "INFO LARP_D3D12_DRED=1\n\
+                        ERROR host GPU device removed after 2 submissions; 0x887A0006; command 4 (op 5 ExecuteIndirect, the first not finished): indirect [compute 6f225b641c5b0708]\n";
+        let d_dred = diagnose_crash_logs(dred_log, "", Some(1)).expect("dred hang");
+        assert_eq!(d_dred.hanging_shader.as_deref(), Some("indirect [compute 6f225b641c5b0708]"));
+        assert!(d_dred.fix.contains("indirect [compute 6f225b641c5b0708]"), "fix: {}", d_dred.fix);
     }
 
     #[test]

@@ -98,6 +98,7 @@ pub enum WarmLineEvent {
 pub enum LaunchMode {
     Normal,
     CardTimes,
+    DredOnly,
     DebugDred30s,
     Benchmark,
 }
@@ -425,6 +426,9 @@ impl GameRunner {
             LaunchMode::CardTimes => {
                 cmd.env("LARP_CARD_TIMES", "1");
             }
+            LaunchMode::DredOnly => {
+                cmd.env("LARP_D3D12_DRED", "1");
+            }
             LaunchMode::DebugDred30s => {
                 cmd.env("LARP_D3D12_DEBUG", "1");
                 cmd.env("LARP_D3D12_DRED", "1");
@@ -566,8 +570,16 @@ impl GameRunner {
             );
         }
 
-        // 7. Diagnostic banner for D3D12 Debug + DRED mode (close manually once captured)
-        if mode == LaunchMode::DebugDred30s {
+        // 7. Diagnostic banners for DRED-only and D3D12 Debug + DRED modes
+        if mode == LaunchMode::DredOnly {
+            let _ = app.emit(
+                EVENT_LOG,
+                LogLinePayload {
+                    stream: "launcher".to_owned(),
+                    text: "DRED-only mode active (LARP_D3D12_DRED=1; Debug layer off for playable FPS) — captures exact hung GPU op/shader/page-fault breadcrumbs.".to_owned(),
+                },
+            );
+        } else if mode == LaunchMode::DebugDred30s {
             let _ = app.emit(
                 EVENT_LOG,
                 LogLinePayload {
@@ -1969,6 +1981,11 @@ mod tests {
         assert_eq!(json, "\"debugDred30s\"");
         let back: LaunchMode = serde_json::from_str(&json).unwrap();
         assert_eq!(back, LaunchMode::DebugDred30s);
+
+        let dred_json = serde_json::to_string(&LaunchMode::DredOnly).unwrap();
+        assert_eq!(dred_json, "\"dredOnly\"");
+        let dred_back: LaunchMode = serde_json::from_str(&dred_json).unwrap();
+        assert_eq!(dred_back, LaunchMode::DredOnly);
     }
 
     #[test]

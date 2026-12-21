@@ -1520,6 +1520,7 @@ pub fn compute_preset_patch(
             patch.settings.insert("volumetrics_quality".into(), "low".into());
             patch.settings.insert("local_shadow_quality".into(), "low".into());
             patch.settings.insert("hair_simulation_quality".into(), "low".into());
+            patch.settings.insert("hair_gpu_memory_budget".into(), "high".into());
             patch.settings.insert("shadow_soft_shadows".into(), "low".into());
             patch.settings.insert("grass_lod".into(), "0.5".into());
             patch.settings.insert("tree_quality".into(), "low".into());
@@ -1530,7 +1531,7 @@ pub fn compute_preset_patch(
             patch.settings.insert("texture_detail".into(), tex_detail.into());
             patch.settings.insert("upscaler".into(), upscaler.into());
             patch.settings.insert("upscaler_mode".into(), "balanced".into());
-            patch.settings.insert("upscaler_sharpening".into(), "0.5".into());
+            patch.settings.insert("upscaler_sharpening".into(), "off".into());
             let fg_ok = hw.vendor == GpuVendor::Intel
                 && xess_fg_installed
                 && !is_uma_adapter(hw)
@@ -1566,12 +1567,14 @@ pub fn compute_preset_patch(
                     // <= 18 GB laptop UMA (e.g. Arc 130V/140V 16 GB): avoid world-load WDDM resets.
                     patch.settings.insert("upscaler_mode".into(), "performance".into());
                     patch.settings.insert("texture_detail".into(), "2 levels down".into());
+                    patch.settings.insert("hair_gpu_memory_budget".into(), "low".into());
                     patch.settings.insert("frame_generation".into(), "off".into());
                     patch.menu.insert("stream_budget".into(), "2560".into());
                 } else {
                     // > 18 GB UMA (e.g. Arc B390 24–32 GB).
                     patch.settings.insert("upscaler_mode".into(), "balanced".into());
                     patch.settings.insert("texture_detail".into(), "1 level down".into());
+                    patch.settings.insert("hair_gpu_memory_budget".into(), "medium".into());
                     patch.settings.insert(
                         "frame_generator".into(),
                         if hw.vendor == GpuVendor::Intel && xess_fg_installed {
@@ -1603,10 +1606,11 @@ pub fn compute_preset_patch(
                 patch.menu.insert("stream_budget".into(), String::new());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
-                patch.settings.insert("upscaler_sharpening".into(), "0.5".into());
+                patch.settings.insert("upscaler_sharpening".into(), "off".into());
                 if hw.vram_mb >= 14_000 {
                     // A770 16 GB
                     patch.settings.insert("texture_detail".into(), tex_detail.into());
+                    patch.settings.insert("hair_gpu_memory_budget".into(), "high".into());
                     patch.settings.insert(
                         "frame_generator".into(),
                         if xess_fg_installed { "xess" } else { "default" }.into(),
@@ -1618,6 +1622,7 @@ pub fn compute_preset_patch(
                 } else {
                     // A580 / A750 8 GB
                     patch.settings.insert("texture_detail".into(), "1 level down".into());
+                    patch.settings.insert("hair_gpu_memory_budget".into(), "medium".into());
                     patch.settings.insert("rt_dynamic_shadows".into(), "off".into());
                     patch.settings.insert("rt_lod_light_shadows".into(), "off".into());
                     patch.settings.insert("frame_generator".into(), "default".into());
@@ -1642,6 +1647,7 @@ pub fn compute_preset_patch(
                 patch.settings.insert("water_lighting_quality".into(), "medium".into());
                 patch.settings.insert("water_reflection_ssr".into(), "on".into());
                 patch.settings.insert("hair_simulation_quality".into(), "medium".into());
+                patch.settings.insert("hair_gpu_memory_budget".into(), "high".into());
                 patch.settings.insert("shadow_soft_shadows".into(), "medium".into());
                 patch.settings.insert("object_detail_distance".into(), "1".into());
                 patch.settings.insert("rt_dynamic_shadows".into(), "on".into());
@@ -1653,7 +1659,7 @@ pub fn compute_preset_patch(
                 patch.settings.insert("texture_detail".into(), tex_detail.into());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
-                patch.settings.insert("upscaler_sharpening".into(), "0.5".into());
+                patch.settings.insert("upscaler_sharpening".into(), "off".into());
                 patch.settings.insert(
                     "frame_generator".into(),
                     if xess_fg_installed { "xess" } else { "default" }.into(),
@@ -1668,6 +1674,7 @@ pub fn compute_preset_patch(
                 patch.menu.insert("console".into(), "series-s".into());
                 patch.menu.insert("stream_budget".into(), String::new());
                 patch.settings.insert("texture_detail".into(), "2 levels down".into());
+                patch.settings.insert("hair_gpu_memory_budget".into(), "low".into());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
                 patch.settings.insert("frame_generation".into(), "off".into());
@@ -1677,6 +1684,7 @@ pub fn compute_preset_patch(
                 patch.menu.insert("console".into(), "series-s".into());
                 patch.menu.insert("stream_budget".into(), String::new());
                 patch.settings.insert("texture_detail".into(), "1 level down".into());
+                patch.settings.insert("hair_gpu_memory_budget".into(), "medium".into());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
                 patch.settings.insert("frame_generation".into(), "off".into());
@@ -1689,6 +1697,10 @@ pub fn compute_preset_patch(
                     apply_shared_quality_tier(&mut patch, "medium");
                     patch.menu.insert("console".into(), "series-s".into());
                 }
+                patch.settings.insert(
+                    "hair_gpu_memory_budget".into(),
+                    if hw.vram_mb >= 9_500 { "high" } else { "medium" }.into(),
+                );
                 patch.menu.insert("stream_budget".into(), String::new());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "quality".into());
@@ -1921,13 +1933,14 @@ mod tests {
         assert_eq!(get(&diff_fg, "water_lighting_quality"), Some("medium"));
         assert_eq!(get(&diff_fg, "water_reflection_ssr"), Some("on"));
         assert_eq!(get(&diff_fg, "hair_simulation_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "hair_gpu_memory_budget"), Some("high"));
         assert_eq!(get(&diff_fg, "shadow_soft_shadows"), Some("medium"));
         assert_eq!(get(&diff_fg, "motion_blur"), Some("off"));
         assert_eq!(get(&diff_fg, "water_reflection_res_x"), Some("1024"));
         assert_eq!(get(&diff_fg, "water_reflection_res_y"), Some("512"));
         assert_eq!(get(&diff_fg, "upscaler"), Some("xess"));
         assert_eq!(get(&diff_fg, "upscaler_mode"), Some("balanced"));
-        assert_eq!(get(&diff_fg, "upscaler_sharpening"), Some("0.5"));
+        assert_eq!(get(&diff_fg, "upscaler_sharpening"), Some("off"));
         assert_eq!(get(&diff_fg, "frame_generator"), Some("xess"));
         assert_eq!(get(&diff_fg, "frame_generation"), Some("2x"));
         assert_eq!(get(&diff_fg, "texture_detail"), Some("full"));
@@ -1944,10 +1957,12 @@ mod tests {
         assert_eq!(get(&diff_b570, "water_lighting_quality"), Some("medium"));
         assert_eq!(get(&diff_b570, "water_reflection_ssr"), Some("on"));
         assert_eq!(get(&diff_b570, "hair_simulation_quality"), Some("medium"));
+        assert_eq!(get(&diff_b570, "hair_gpu_memory_budget"), Some("high"));
         assert_eq!(get(&diff_b570, "shadow_soft_shadows"), Some("medium"));
         assert_eq!(get(&diff_b570, "motion_blur"), Some("off"));
         assert_eq!(get(&diff_b570, "upscaler"), Some("xess"));
         assert_eq!(get(&diff_b570, "upscaler_mode"), Some("balanced"));
+        assert_eq!(get(&diff_b570, "upscaler_sharpening"), Some("off"));
 
         // Intel Arc Alchemist A750 (8 GB, 0x56a1) & A770 (16 GB, 0x56a0)
         let mut a750 = mock_hw(GpuVendor::Intel, 8192);
@@ -1958,12 +1973,13 @@ mod tests {
         assert_eq!(get(&diff_a750, "directional_shadow_quality"), Some("medium"));
         assert_eq!(get(&diff_a750, "object_detail_distance"), Some("1"));
         assert_eq!(get(&diff_a750, "texture_detail"), Some("1 level down"));
+        assert_eq!(get(&diff_a750, "hair_gpu_memory_budget"), Some("medium"));
         assert_eq!(get(&diff_a750, "rt_dynamic_shadows"), Some("off"));
         assert_eq!(get(&diff_a750, "rt_lod_light_shadows"), Some("off"));
         assert_eq!(get(&diff_a750, "frame_generator"), Some("default"));
         assert_eq!(get(&diff_a750, "frame_generation"), Some("off"));
         assert_eq!(get(&diff_a750, "upscaler_mode"), Some("balanced"));
-        assert_eq!(get(&diff_a750, "upscaler_sharpening"), Some("0.5"));
+        assert_eq!(get(&diff_a750, "upscaler_sharpening"), Some("off"));
         assert_eq!(get(&diff_a750, "frame_rate"), Some("60"));
 
         let mut a770 = mock_hw(GpuVendor::Intel, 16384);
@@ -1971,6 +1987,8 @@ mod tests {
         let diff_a770 = preset_preview(PresetId::Recommended, &cur, &a770, true, true);
         assert_eq!(get(&diff_a770, "console"), Some("series-s"));
         assert_eq!(get(&diff_a770, "texture_detail"), Some("full"));
+        assert_eq!(get(&diff_a770, "hair_gpu_memory_budget"), Some("high"));
+        assert_eq!(get(&diff_a770, "upscaler_sharpening"), Some("off"));
         assert_eq!(get(&diff_a770, "frame_generator"), Some("xess"));
         assert_eq!(get(&diff_a770, "frame_generation"), Some("2x"));
         assert_eq!(get(&diff_a770, "object_detail_distance"), Some("1"));
@@ -1992,6 +2010,7 @@ mod tests {
         assert_eq!(get(&diff_nv8, "console"), Some("series-s"));
         assert_eq!(get(&diff_nv8, "stream_budget"), Some(""));
         assert_eq!(get(&diff_nv8, "texture_detail"), Some("1 level down"));
+        assert_eq!(get(&diff_nv8, "hair_gpu_memory_budget"), Some("medium"));
         assert_eq!(get(&diff_nv8, "frame_generation"), Some("off"));
         assert_eq!(get(&diff_nv8, "upscaler"), Some("dlss"));
 
@@ -2003,6 +2022,7 @@ mod tests {
         assert_eq!(get(&diff_amd, "antilag2"), Some("off"));
         assert_eq!(get(&diff_amd, "upscaler"), Some("fsr"));
         assert_eq!(get(&diff_amd, "global_illumination_quality"), Some("high"));
+        assert_eq!(get(&diff_amd, "hair_gpu_memory_budget"), Some("high"));
     }
 
     #[test]
@@ -2023,6 +2043,7 @@ mod tests {
             ("volumetrics_quality", "low"),
             ("local_shadow_quality", "low"),
             ("hair_simulation_quality", "low"),
+            ("hair_gpu_memory_budget", "high"),
             ("shadow_soft_shadows", "low"),
             ("grass_lod", "0.5"),
             ("tree_quality", "low"),
@@ -2030,6 +2051,7 @@ mod tests {
             ("frame_rate", "60"),
             ("upscaler", "xess"),
             ("upscaler_mode", "balanced"),
+            ("upscaler_sharpening", "off"),
             ("frame_generator", "xess"),
             ("frame_generation", "2x"),
         ];
@@ -2075,6 +2097,47 @@ mod tests {
         let diff = preset_preview(PresetId::B580Smooth, &cur, &b580, false, false);
         assert!(diff.iter().any(|r| r.key == "upscaler" && r.target == "fsr"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hair_budget_and_sharpening_defaults_scale_by_gpu_class() {
+        // B580 12 GB: high hair budget, sharpening off (both Recommended and B580Smooth)
+        let b580 = mock_hw(GpuVendor::Intel, 12_288);
+        let rec_b580 = compute_preset_patch(PresetId::Recommended, &b580, true, true);
+        assert_eq!(rec_b580.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("high"));
+        assert_eq!(rec_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
+        assert_eq!(rec_b580.menu.get("stream_budget").map(String::as_str), Some(""));
+        assert_ne!(rec_b580.settings.get("frame_rate").map(String::as_str), Some("30"));
+
+        let smooth_b580 = compute_preset_patch(PresetId::B580Smooth, &b580, true, true);
+        assert_eq!(smooth_b580.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("high"));
+        assert_eq!(smooth_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
+
+        // A750 8 GB: medium hair budget, sharpening off
+        let mut a750 = mock_hw(GpuVendor::Intel, 8_192);
+        a750.device_id = 0x56a1;
+        let rec_a750 = compute_preset_patch(PresetId::Recommended, &a750, true, false);
+        assert_eq!(rec_a750.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("medium"));
+        assert_eq!(rec_a750.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
+
+        // 6 GB discrete: low hair budget
+        let nv6 = mock_hw(GpuVendor::Nvidia, 6_144);
+        let rec_nv6 = compute_preset_patch(PresetId::Recommended, &nv6, false, false);
+        assert_eq!(rec_nv6.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("low"));
+
+        // Low-RAM UMA (<= 18 GB): low hair budget; > 18 GB UMA: medium hair budget
+        let mut uma16 = mock_hw(GpuVendor::Intel, 128);
+        uma16.is_uma = true;
+        uma16.local_budget_mb = 8_192;
+        uma16.total_ram_mb = 16_384;
+        let rec_uma16 = compute_preset_patch(PresetId::Recommended, &uma16, true, false);
+        assert_eq!(rec_uma16.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("low"));
+
+        let mut uma24 = uma16.clone();
+        uma24.total_ram_mb = 24_576;
+        uma24.local_budget_mb = 12_288;
+        let rec_uma24 = compute_preset_patch(PresetId::Recommended, &uma24, true, false);
+        assert_eq!(rec_uma24.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("medium"));
     }
 
     #[test]
