@@ -2111,6 +2111,7 @@ fn bury(finished: u64) {
         }
     };
     drop(done);
+    crate::resource::reap_evicted_held();
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {

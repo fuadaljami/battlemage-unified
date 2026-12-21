@@ -1287,7 +1287,7 @@ impl State {
     /// emptied goes back, and takes 64 KiB from the title's count.
     /// A refused map's slots were never `published` to the title: skip the
     /// storage-read check for them.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str, published: bool) {
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str, published: bool, ranges: Option<&mut Vec<(u64, u64)>>) {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
             return;
@@ -1327,6 +1327,14 @@ impl State {
             return;
         }
         s.used &= !mask;
+        // A valid release can reuse these slots before the whole page goes
+        // back: the placed textures there are evicted (`free_map`). Refused
+        // allocations were never published to the title.
+        if s.gpu
+            && let Some(ranges) = ranges
+        {
+            ranges.push((address as u64, u64::from(n) * SLOT as u64));
+        }
         // The buffers whose memory lies in the slots have their pieces
         // released, and the ray-tracing structures named in them end.
         crate::pieces::released(address, (n as usize) << 12);
@@ -1459,7 +1467,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> bool {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(t, at, slots_for(s), "a refused map's hand-out back", false);
+                st.unslot(t, at, slots_for(s), "a refused map's hand-out back", false, None);
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
@@ -1503,10 +1511,15 @@ fn slots_for(size: u64) -> u32 {
 /// # Safety
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
+    // Placed textures in the freed GPU memory (`crate::resource`): detached
+    // under the locks, told and retired only after both are let go
+    // (declared first, so it drops last even on an early return).
+    let mut placed = crate::resource::PlacedEvicted::new();
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
+    let mut ranges = Vec::with_capacity(physicals);
     // SAFETY: the map's chunks.
     let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
     let mut g = state();
@@ -1534,7 +1547,7 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk", true);
+            st.unslot(&t, at, slots_for(size), "a map's small chunk", true, Some(&mut ranges));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
@@ -1546,8 +1559,10 @@ pub unsafe fn free_map(map: *mut u8) {
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
+            ranges.push((at as u64, bytes));
         }
     }
+    placed.take_batch(&ranges);
     drop(g);
     t.settle();
 }
@@ -1580,7 +1595,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
             return;
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", true);
+            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", true, None);
         }
         return;
     }
@@ -1596,7 +1611,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", true);
+        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", true, None);
     }
 }
 
@@ -3287,7 +3302,7 @@ mod tests {
         st.set_small(0, Small { gpu: true, used: 0b10, resting: 0b01 });
         st.resting_small.push(0);
         // `published = false` simulates a refused map rollback (never queries/rests).
-        st.unslot(&t, base + SLOT, 1, "test empty", false);
+        st.unslot(&t, base + SLOT, 1, "test empty", false, None);
         assert!(st.resting_small.is_empty());
         assert!(!st.small.contains_key(&0));
         // Clean up test state without touching OS VirtualFree (page was never committed).

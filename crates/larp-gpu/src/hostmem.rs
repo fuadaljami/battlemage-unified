@@ -478,7 +478,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept),
         format_args!(
-            "; pools: kept_dropped {} ({} MB, {} B), idle {} (retained {} MB, {} B), placed_textures {} ({} MB, {} B)",
+            "; pools: kept_dropped {} ({} MB, {} B), idle {} (retained {} MB, {} B), placed_textures {} ({} MB, {} B), evicted held {}",
             pools.kept_dropped_len,
             mb(pools.kept_dropped_bytes),
             pools.kept_dropped_bytes,
@@ -488,6 +488,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             placed_len,
             mb(placed_bytes),
             placed_bytes,
+            crate::resource::placed_evicted_held(),
         )
     );
 }
