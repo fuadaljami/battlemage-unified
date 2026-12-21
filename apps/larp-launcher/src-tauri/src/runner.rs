@@ -1,7 +1,7 @@
 //! Game process lifecycle: Win32 Job Object (`KILL_ON_JOB_CLOSE`), env hygiene,
 //! `play.log` (`FILE_SHARE_READ`) streaming, live 2 s XGameSave watcher,
 //! Carbon C3 `WM_SYSCOMMAND` + `SC_CLOSE` clean stop, PresentMon capture,
-//! `larp zip-logs`, and `larp recommend`.
+//! and `larp recommend`.
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -129,14 +129,6 @@ pub struct SessionEndedPayload {
     pub settings: Option<AllSettingsSnapshot>,
     pub after_exit_snapshot: Option<SnapshotInfo>,
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ZipLogsResult {
-    pub archive_path: Option<String>,
-    pub exit_code: Option<i32>,
-    pub output: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1756,73 +1748,6 @@ pub fn start_presentmon_capture(
         output_csv: output_csv.to_string_lossy().into_owned(),
         pid,
     })
-}
-
-/// Runs `larp.exe zip-logs` and returns the created archive path.
-pub fn run_zip_logs(resolved: &ResolvedPaths) -> Result<ZipLogsResult, String> {
-    let larp_exe = resolved
-        .larp_exe
-        .as_deref()
-        .map(PathBuf::from)
-        .ok_or_else(|| "larp.exe path is not configured.".to_owned())?;
-    validate_larp_exe(&larp_exe)?;
-    if !larp_exe.is_file() {
-        return Err(format!("larp.exe not found at {}", larp_exe.display()));
-    }
-
-    let mut cmd = hidden_command(&larp_exe);
-    if let Some(root) = resolved.larp_root.as_deref() {
-        cmd.current_dir(root);
-    }
-    scrub_larp_env(&mut cmd);
-    if let Some(cache) = resolved.cache_dir.as_deref() {
-        cmd.env("LARP_CACHE_DIR", cache);
-    }
-    if let Some(data) = resolved.data_dir.as_deref() {
-        cmd.env("LARP_DATA_DIR", data);
-    }
-    if let Some(game) = resolved.game_dir.as_deref() {
-        cmd.env("LARP_GAME_DIR", game);
-    }
-    cmd.arg("zip-logs");
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed running larp zip-logs: {e}"))?;
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.trim().is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&err);
-    }
-
-    let archive_path = extract_zip_path_from_output(&combined);
-    Ok(ZipLogsResult {
-        archive_path,
-        exit_code: out.status.code(),
-        output: combined,
-    })
-}
-
-fn extract_zip_path_from_output(output: &str) -> Option<String> {
-    for line in output.lines().rev() {
-        let trimmed = line.trim();
-        if let Some(idx) = trimmed.to_ascii_lowercase().rfind(".zip") {
-            let candidate = trimmed[..idx + 4].trim();
-            // Strip any leading prose up to drive letter or path start if present.
-            if let Some(colon) = candidate.find(":\\")
-                && colon >= 1
-            {
-                return Some(candidate[colon - 1..].trim_matches('"').to_owned());
-            }
-            if let Some(tok) = candidate.split_whitespace().last() {
-                return Some(tok.trim_matches('"').to_owned());
-            }
-        }
-    }
-    None
 }
 
 /// Runs `larp.exe recommend` (read-only, without `--apply`) and returns output.

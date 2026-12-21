@@ -1,3 +1,4 @@
+import { IncidentDialog } from "./components/IncidentDialog";
 import {
   useCallback,
   useEffect,
@@ -1720,6 +1721,7 @@ export default function App() {
 
       {/* Modals & Overlays */}
       <CommandPalette />
+      <IncidentDialog />
       <SetupWizard />
 
       {/* Toast */}

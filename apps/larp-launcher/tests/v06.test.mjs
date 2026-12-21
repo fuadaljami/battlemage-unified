@@ -330,11 +330,11 @@ test("v0.6.1 Part C diagnostics, crashes.log bundle path, and Skip Intro toggle 
   // 1. doctor.rs looks in settings_ini parent directory first for crashes.log
   const doctorRs = readRs("doctor.rs");
   assert.ok(doctorRs.includes('settings_parent = resolved'));
-  assert.ok(doctorRs.includes('if log_name == "crashes.log"'));
+  assert.ok(readRs("report.rs").includes("incidents::crashes(&logs, r)"));
 
   // 2. DoctorPage promoted header buttons + simplified Diagnostic tools card
   const doctor = readSrc("pages/DoctorPage.tsx");
-  assert.ok(doctor.includes('uiT("doctor.bundleLogsBtn")'));
+  assert.ok(doctor.includes('Fix or report a problem'));
   assert.ok(doctor.includes('uiT("doctor.copyTesterReport")'));
   assert.ok(doctor.includes('Re-run Check'));
   assert.ok(doctor.includes('{Boolean(ctx.resolved?.presentmonExe) && ('));
@@ -358,8 +358,9 @@ test("v0.6.1 Part C diagnostics, crashes.log bundle path, and Skip Intro toggle 
 
   // 4. CommandPalette Save Crash & Log ZIP beside Open Logs Folder
   const palette = readSrc("components/CommandPalette.tsx");
-  assert.ok(palette.includes('label: "Save Crash & Log ZIP"'));
-  assert.ok(palette.includes('ipc\n            .runZipLogs()') || palette.includes('runZipLogs()'));
+  assert.ok(palette.includes('label: "Fix or report a problem"'));
+  assert.ok(palette.includes("openIncident("));
+  assert.ok(!play.includes("runZipLogs") && !doctor.includes("runZipLogs"));
 });
 
 test("v0.6.1-test presets, crash diagnosis, startup alert, PID cleanup, console switcher, and stepper labels", () => {

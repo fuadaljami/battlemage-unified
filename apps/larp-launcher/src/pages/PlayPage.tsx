@@ -1,3 +1,4 @@
+import { openIncident } from "../components/IncidentDialog";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -84,7 +85,6 @@ export default function PlayPage() {
   const [savingSkipIntro, setSavingSkipIntro] = useState(false);
   const [savingConsole, setSavingConsole] = useState(false);
   const [doctorAlertDismissed, setDoctorAlertDismissed] = useState(false);
-  const [savingCrashZip, setSavingCrashZip] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const playMenuRef = useRef<HTMLDivElement>(null);
   const [warmMenuOpen, setWarmMenuOpen] = useState(false);
@@ -164,36 +164,10 @@ export default function PlayPage() {
     }
   };
 
-  const handleSaveCrashZip = async () => {
-    if (savingCrashZip) return;
-    setSavingCrashZip(true);
-    try {
-      const r = await ipc.runZipLogs();
-      ctx.notify(r.archivePath ? `Saved log ZIP: ${r.archivePath}` : "Log ZIP saved.");
-    } catch (e) {
-      ctx.notify(errText(e));
-    } finally {
-      setSavingCrashZip(false);
-    }
-  };
-
   const handleCopySupportSummary = async () => {
-    const diag = ctx.crashDiagnosis;
-    if (!diag) return;
-    const gpu = ctx.hardware?.gpuName ?? "Unknown GPU";
-    const driver = ctx.hardware?.driverVersion || "Unknown";
-    const launcherVer = ctx.bootstrap?.appVersion ?? "unknown";
-    const evidence = (diag.evidenceLine ?? diag.cause).replace(/\r?\n/g, " ").trim();
-    const lines = [
-      "### Crash Support Summary",
-      `- **Diagnosis:** ${diag.title}${diag.exitCode != null ? ` (exit ${diag.exitCode})` : ""}`,
-      `- **GPU / Driver:** ${gpu} (${driver})`,
-      `- **Launcher:** Battlemage Unified \`v${launcherVer}\``,
-      `- **Console Profile:** ${consoleProfile}`,
-      `- **Top Evidence:** \`${evidence}\``,
-    ];
     try {
-      await navigator.clipboard.writeText(lines.join("\n"));
+      const report = await ipc.previewReport("Crashed or froze");
+      await navigator.clipboard.writeText(report.summary);
       setCopiedSummary(true);
       ctx.notify("Support summary copied to clipboard.");
       window.setTimeout(() => setCopiedSummary(false), 2000);
@@ -937,11 +911,10 @@ export default function PlayPage() {
             {ctx.crashDiagnosis.actions.includes("save_zip") && (
               <button
                 type="button"
-                disabled={savingCrashZip}
                 className="l-btn !min-h-[28px] !py-0 text-[12px]"
-                onClick={() => void handleSaveCrashZip()}
+                onClick={() => openIncident(true)}
               >
-                {savingCrashZip ? "Saving…" : "Save Crash & Log ZIP"}
+                Fix or report a problem
               </button>
             )}
             <button
@@ -1203,16 +1176,7 @@ export default function PlayPage() {
               className="l-btn l-btn-ghost !min-h-[26px] !px-2 text-[11.5px]"
               onClick={(e) => {
                 e.stopPropagation();
-                void ipc
-                  .runZipLogs()
-                  .then((r) =>
-                    ctx.notify(
-                      r.archivePath
-                        ? `Saved log ZIP: ${r.archivePath}`
-                        : `zip-logs exit ${r.exitCode ?? "?"}: ${r.output}`,
-                    ),
-                  )
-                  .catch((err) => ctx.notify(errText(err)));
+                openIncident();
               }}
             >
               <MonitorDown size={12} /> Save Log ZIP

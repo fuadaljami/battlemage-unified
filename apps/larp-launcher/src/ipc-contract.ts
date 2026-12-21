@@ -531,12 +531,6 @@ export interface CacheInfo {
   totalBytes: number;
 }
 
-export interface TesterBundleResult {
-  archivePath: string;
-  includedFiles: string[];
-  sizeBytes: number;
-}
-
 export type OpenFolderKind =
   | "cache"
   | "data"
@@ -597,12 +591,6 @@ export interface PresentMonResult {
   pid: number;
 }
 
-export interface ZipLogsResult {
-  archivePath: string | null;
-  exitCode: number | null;
-  output: string;
-}
-
 export interface RecommendResult {
   exitCode: number | null;
   output: string;
@@ -614,6 +602,13 @@ export interface RecommendResult {
 
 export const ipc = {
   // Bootstrap & State
+  previewReport: (symptom: string) => invoke<{
+    token: number; summary: string; files: string[]; bytes: number;
+    snapshot: string | null; shotBytes: number; csvBytes: number;
+    check: { status?: string; checks?: DoctorCheck[] };
+  }>("preview_report", { symptom }),
+  saveReport: (token: number, note: string, shot: boolean, metrics: boolean) =>
+    invoke<string>("save_report", { token, note, shot, metrics }),
   bootstrap: () => invoke<BootstrapPayload>("bootstrap"),
   getState: () => invoke<LauncherState>("get_state"),
   savePaths: (paths: ConfiguredPaths) =>
@@ -720,12 +715,10 @@ export const ipc = {
     invoke<void>("force_quit_app", { stopRunningGame }),
   startPresentmonCapture: () =>
     invoke<PresentMonResult>("start_presentmon_capture"),
-  runZipLogs: () => invoke<ZipLogsResult>("run_zip_logs"),
   runLarpRecommend: () => invoke<RecommendResult>("run_larp_recommend"),
   diagnoseLastCrash: (exitCode?: number | null) =>
     invoke<CrashDiagnosis | null>("diagnose_last_crash", {
       exitCode: exitCode ?? null,
     }),
   buildTesterReport: () => invoke<string>("build_tester_report"),
-  exportTesterBundle: () => invoke<TesterBundleResult>("export_tester_bundle"),
 } as const;

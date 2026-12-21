@@ -113,14 +113,6 @@ pub struct CacheInfo {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TesterBundleResult {
-    pub archive_path: String,
-    pub included_files: Vec<String>,
-    pub size_bytes: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OpenFolderKind {
@@ -1371,8 +1363,6 @@ pub fn open_folder(
     Ok(target.to_string_lossy().into_owned())
 }
 
-const MAX_BUNDLE_LOG_BYTES: u64 = 10 * 1024 * 1024;
-const PRESENTMON_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 
 pub struct TesterReportInput<'a> {
     pub app_version: &'a str,
@@ -1389,17 +1379,25 @@ pub struct TesterReportInput<'a> {
 /// Scrubs Windows user profile paths and `<Drive>:\Users\<username>` segments so
 /// no personal paths or Windows usernames leak into shared Markdown reports.
 pub fn sanitize_privacy(input: &str) -> String {
-    let mut out = input.to_owned();
-
-    if let Ok(profile) = std::env::var("USERPROFILE")
-        && !profile.trim().is_empty()
-    {
-        out = replace_ascii_case_insensitive(&out, profile.trim(), "<USERPROFILE>");
-        let slash_profile = profile.trim().replace('\\', "/");
-        out = replace_ascii_case_insensitive(&out, &slash_profile, "<USERPROFILE>");
+    let mut out = redact_users_paths(input);
+    for key in ["USERNAME","USERPROFILE"] {
+        if let Ok(value) = std::env::var(key) && !value.is_empty() {
+            out = replace_ascii_case_insensitive(&out,&value,"<REDACTED>");
+        }
     }
-
-    redact_users_paths(&out)
+    // Drop the entire value, including quoted or whitespace-separated continuations.
+    out.split_inclusive('\n').map(|line| {
+        for (i, _) in line.match_indices('=') {
+            let prefix = &line[..i];
+            let name = prefix.trim_end().rsplit(|c:char| !c.is_ascii_alphanumeric() && c!='_').next().unwrap_or("");
+            if !name.is_empty() && (name.bytes().any(|b|b.is_ascii_uppercase()) && name == name.to_ascii_uppercase()
+                || std::env::var_os(name).is_some() || prefix.to_ascii_lowercase().contains("env:")
+                || ["token","password","secret","api_key"].contains(&name.to_ascii_lowercase().as_str())) {
+                return format!("{prefix}=<REDACTED>{}",if line.ends_with('\n') {"\n"} else {""});
+            }
+        }
+        line.to_owned()
+    }).collect()
 }
 
 fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
@@ -1451,7 +1449,8 @@ fn redact_users_paths(input: &str) -> String {
                 end += 1;
             }
             if end > user_start {
-                out.push_str("<USERPROFILE>");
+                out.push_str(&input[i..user_start]);
+                out.push_str("<REDACTED>");
                 i = end;
                 continue;
             }
@@ -1798,171 +1797,6 @@ pub fn read_file_or_tail(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String>
     Ok(out)
 }
 
-fn find_recent_presentmon_csv(logs_dir: &Path) -> Option<PathBuf> {
-    let now = std::time::SystemTime::now();
-    let entries = fs::read_dir(logs_dir).ok()?;
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if !name.starts_with("presentmon-") || !name.ends_with(".csv") {
-            continue;
-        }
-        let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
-            continue;
-        };
-        let within_24h = match now.duration_since(mtime) {
-            Ok(age) => age.as_secs() <= PRESENTMON_MAX_AGE_SECS,
-            Err(_) => true, // slightly future mtime still counts as recent
-        };
-        if !within_24h {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(b, _)| mtime > *b) {
-            best = Some((mtime, path));
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-/// Builds `<logs_dir>\battlemage-tester-bundle-<epoch>.zip` containing `tester-report.md`,
-/// present INI configs, `play.log`/`crashes.log` (tailed to 10 MiB each), and the newest
-/// recent `presentmon-*.csv` (within 24 hours).
-pub fn create_tester_bundle_zip(
-    resolved: &ResolvedPaths,
-    logs_dir: &Path,
-    report_md: &str,
-) -> Result<TesterBundleResult, String> {
-    use std::io::Write;
-
-    fs::create_dir_all(logs_dir)
-        .map_err(|e| format!("Failed creating logs dir {}: {e}", logs_dir.display()))?;
-
-    let epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let zip_path = logs_dir.join(format!("battlemage-tester-bundle-{epoch}.zip"));
-    let tmp_path = logs_dir.join(format!(
-        ".battlemage-tester-bundle-{}-{epoch}.zip.tmp",
-        std::process::id()
-    ));
-
-    let mut included_files = Vec::new();
-    let res = (|| -> Result<(), String> {
-        let f = fs::File::create(&tmp_path)
-            .map_err(|e| format!("Failed creating {}: {e}", tmp_path.display()))?;
-        let mut writer = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-
-        // 1. tester-report.md
-        writer
-            .start_file("tester-report.md", opts)
-            .map_err(|e| format!("ZIP write error for tester-report.md: {e}"))?;
-        writer
-            .write_all(report_md.as_bytes())
-            .map_err(|e| format!("ZIP write error for tester-report.md: {e}"))?;
-        included_files.push("tester-report.md".to_owned());
-
-        // 2. INI configs when present
-        for (entry_name, opt_path) in [
-            ("settings.ini", resolved.settings_ini.as_deref()),
-            ("menu_style.ini", resolved.menu_style_ini.as_deref()),
-            ("controls.ini", resolved.controls_ini.as_deref()),
-        ] {
-            if let Some(p) = opt_path.map(Path::new).filter(|p| p.is_file()) {
-                let data = fs::read(p)
-                    .map_err(|e| format!("Failed reading {}: {e}", p.display()))?;
-                writer
-                    .start_file(entry_name, opts)
-                    .map_err(|e| format!("ZIP write error for {entry_name}: {e}"))?;
-                writer
-                    .write_all(&data)
-                    .map_err(|e| format!("ZIP write error for {entry_name}: {e}"))?;
-                included_files.push(entry_name.to_owned());
-            }
-        }
-
-        // 3. play.log (logs_dir, fallback larp_root) & crashes.log (data\<title_id>\ next to
-        //    settings.ini first, then logs_dir, fallback larp_root), tailed to 10 MiB.
-        let larp_root = resolved.larp_root.as_deref().map(Path::new);
-        let settings_parent = resolved
-            .settings_ini
-            .as_deref()
-            .and_then(|p| Path::new(p).parent());
-        for log_name in ["play.log", "crashes.log"] {
-            let candidates = if log_name == "crashes.log" {
-                [
-                    settings_parent.map(|d| d.join(log_name)),
-                    Some(logs_dir.join(log_name)),
-                    larp_root.map(|r| r.join(log_name)),
-                ]
-            } else {
-                [
-                    Some(logs_dir.join(log_name)),
-                    larp_root.map(|r| r.join(log_name)),
-                    None,
-                ]
-            };
-            let candidate = candidates.into_iter().flatten().find(|p| p.is_file());
-            if let Some(p) = candidate {
-                let data = read_file_or_tail(&p, MAX_BUNDLE_LOG_BYTES)?;
-                writer
-                    .start_file(log_name, opts)
-                    .map_err(|e| format!("ZIP write error for {log_name}: {e}"))?;
-                writer
-                    .write_all(&data)
-                    .map_err(|e| format!("ZIP write error for {log_name}: {e}"))?;
-                included_files.push(log_name.to_owned());
-            }
-        }
-
-        // 4. Newest presentmon-*.csv modified within last 24 hours
-        if let Some(csv_path) = find_recent_presentmon_csv(logs_dir)
-            && let Some(csv_name) = csv_path.file_name().and_then(|n| n.to_str())
-        {
-            let data = read_file_or_tail(&csv_path, MAX_BUNDLE_LOG_BYTES)?;
-            writer
-                .start_file(csv_name, opts)
-                .map_err(|e| format!("ZIP write error for {csv_name}: {e}"))?;
-            writer
-                .write_all(&data)
-                .map_err(|e| format!("ZIP write error for {csv_name}: {e}"))?;
-            included_files.push(csv_name.to_owned());
-        }
-
-        let f = writer
-            .finish()
-            .map_err(|e| format!("Failed finalizing tester bundle ZIP: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("Failed syncing tester bundle ZIP: {e}"))?;
-        Ok(())
-    })();
-
-    if let Err(e) = res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if zip_path.exists() {
-        let _ = fs::remove_file(&zip_path);
-    }
-    fs::rename(&tmp_path, &zip_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Failed moving ZIP to {}: {e}", zip_path.display())
-    })?;
-
-    let size_bytes = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
-    Ok(TesterBundleResult {
-        archive_path: zip_path.to_string_lossy().into_owned(),
-        included_files,
-        size_bytes,
-    })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrashDiagnosis {
@@ -2166,7 +2000,7 @@ fn classify_crash_lines(
             .take(4)
             .find_map(|l| find_after_ascii_ci(l, "what helps:"))
             .map(str::to_owned)
-            .unwrap_or_else(|| "Save the Crash & Log ZIP and review the exact line above.".to_owned());
+            .unwrap_or_else(|| "Save the diagnostic ZIP and review the exact line above.".to_owned());
         return Some(CrashDiagnosis {
             kind: "known_cause".to_owned(),
             title: "Known Issue Detected".to_owned(),
@@ -2482,22 +2316,6 @@ pub fn diagnose_last_crash(
     diagnose_crash_logs(&play_tail, &crashes_tail, exit_code)
 }
 
-/// Creates the tester bundle ZIP and reveals it in Windows Explorer (`explorer.exe /select,"<zip>"`).
-pub fn export_tester_bundle(
-    resolved: &ResolvedPaths,
-    logs_dir: &Path,
-    report_md: &str,
-) -> Result<TesterBundleResult, String> {
-    let result = create_tester_bundle_zip(resolved, logs_dir, report_md)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let arg = format!("/select,\"{}\"", result.archive_path);
-        let _ = Command::new("explorer.exe").raw_arg(arg).spawn();
-    }
-    Ok(result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2763,83 +2581,9 @@ mod tests {
         assert!(md.contains("`72.4 FPS`"));
         assert!(md.contains("**[Pass] Windows Developer Mode:**"));
         assert!(md.contains("**[Warn] Resizable BAR:**"));
-        // Strict privacy assertions: zero username / C:\Users\ leakage
-        assert!(!md.to_ascii_lowercase().contains("c:\\users\\"));
         assert!(!md.contains("AliceSecret"));
         assert!(!md.contains("BobPrivate"));
-        assert!(md.contains("<USERPROFILE>"));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn create_tester_bundle_zip_writes_valid_archive_with_report_configs_logs_and_csv() {
-        use std::io::Read;
-
-        let base = std::env::temp_dir().join(format!(
-            "larp-launcher-bundle-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let logs_dir = base.join("logs");
-        let data_dir = base.join("data");
-        fs::create_dir_all(&logs_dir).unwrap();
-        fs::create_dir_all(&data_dir).unwrap();
-
-        let settings_ini = data_dir.join("settings.ini");
-        let menu_ini = data_dir.join("menu_style.ini");
-        let controls_ini = base.join("controls.ini");
-        fs::write(&settings_ini, "[picture]\nupscaler = xess\n").unwrap();
-        fs::write(&menu_ini, "console = series-s\n").unwrap();
-        fs::write(&controls_ini, "sensitivity = 1.0\n").unwrap();
-        fs::write(logs_dir.join("play.log"), "sample play log\n").unwrap();
-        fs::write(logs_dir.join("presentmon-999.csv"), "FrameTime\n16.6\n").unwrap();
-
-        let resolved = ResolvedPaths {
-            larp_root: Some(base.to_string_lossy().into_owned()),
-            settings_ini: Some(settings_ini.to_string_lossy().into_owned()),
-            menu_style_ini: Some(menu_ini.to_string_lossy().into_owned()),
-            controls_ini: Some(controls_ini.to_string_lossy().into_owned()),
-            logs_dir: Some(logs_dir.to_string_lossy().into_owned()),
-            ..ResolvedPaths::default()
-        };
-
-        let report_md = "## Battlemage Unified Tester Report\n- **GPU:** Mock\n";
-        let bundle = create_tester_bundle_zip(&resolved, &logs_dir, report_md)
-            .expect("bundle zip should be created");
-
-        assert!(Path::new(&bundle.archive_path).is_file());
-        assert!(bundle.size_bytes > 0);
-        for expected in [
-            "tester-report.md",
-            "settings.ini",
-            "menu_style.ini",
-            "controls.ini",
-            "play.log",
-            "presentmon-999.csv",
-        ] {
-            assert!(
-                bundle.included_files.iter().any(|f| f == expected),
-                "missing {expected} in {:?}",
-                bundle.included_files
-            );
-        }
-
-        // Open and verify ZIP archive contents are valid and readable.
-        let file = fs::File::open(&bundle.archive_path).unwrap();
-        let mut archive = zip::ZipArchive::new(file).expect("valid zip archive");
-        {
-            let mut report_entry = archive.by_name("tester-report.md").unwrap();
-            let mut extracted = String::new();
-            report_entry.read_to_string(&mut extracted).unwrap();
-            assert_eq!(extracted, report_md);
-        }
-        {
-            let mut settings_entry = archive.by_name("settings.ini").unwrap();
-            let mut settings_text = String::new();
-            settings_entry.read_to_string(&mut settings_text).unwrap();
-            assert!(settings_text.contains("upscaler = xess"));
-        }
+        assert!(md.contains("<REDACTED>"));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -3013,46 +2757,6 @@ mod tests {
         let report = build_tester_report(&input);
         assert!(report.contains("- **Launcher:** Battlemage Unified (`v0.5.0`)"));
         assert!(!report.contains("Battlemage Unified v0.3"));
-    }
-
-    #[test]
-    fn tester_bundle_packages_crashes_log_from_title_data_dir_first() {
-        let base = std::env::temp_dir().join(format!(
-            "larp-doctor-bundle-crashes-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let title_dir = base.join("data").join("7952987A");
-        let logs_dir = base.join("logs");
-        fs::create_dir_all(&title_dir).unwrap();
-        fs::create_dir_all(&logs_dir).unwrap();
-
-        let settings_ini = title_dir.join("settings.ini");
-        fs::write(&settings_ini, "resolution=1920x1080\n").unwrap();
-        fs::write(title_dir.join("crashes.log"), "crash-from-title-data\n").unwrap();
-        fs::write(logs_dir.join("crashes.log"), "stale-crash-from-logs\n").unwrap();
-        fs::write(logs_dir.join("play.log"), "play-log-content\n").unwrap();
-
-        let resolved = ResolvedPaths {
-            settings_ini: Some(settings_ini.to_string_lossy().into_owned()),
-            logs_dir: Some(logs_dir.to_string_lossy().into_owned()),
-            ..ResolvedPaths::default()
-        };
-
-        let result = create_tester_bundle_zip(&resolved, &logs_dir, "# report\n").unwrap();
-        assert!(result.included_files.iter().any(|f| f == "crashes.log"));
-        assert!(result.included_files.iter().any(|f| f == "play.log"));
-
-        let f = fs::File::open(&result.archive_path).unwrap();
-        let mut archive = zip::ZipArchive::new(f).unwrap();
-        let mut entry = archive.by_name("crashes.log").unwrap();
-        let mut contents = String::new();
-        std::io::Read::read_to_string(&mut entry, &mut contents).unwrap();
-        assert_eq!(contents, "crash-from-title-data\n");
-        drop(entry);
-        drop(archive);
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

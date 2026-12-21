@@ -1,0 +1,114 @@
+import { useEffect, useRef, useState } from "react";
+import { ipc } from "../ipc-contract";
+import { errText, fmtBytes } from "../lib/format";
+
+const symptoms = ["Crashed or froze", "Graphics look wrong", "Low FPS / stutter", "Won't start", "Other problem"];
+const event = "launcher:incident";
+
+export function openIncident(crashed = false) {
+  window.dispatchEvent(new CustomEvent(event, { detail: crashed }));
+}
+
+export function IncidentDialog() {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [symptom, select] = useState("");
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof ipc.previewReport>>>();
+  const [note, setNote] = useState("");
+  const [shot, setShot] = useState(false);
+  const [metrics, setMetrics] = useState(false);
+  const [message, setMessage] = useState("");
+  const [saved, setSaved] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const open = (e: Event) => {
+      setNote("");
+      setMessage("");
+      select((e as CustomEvent<boolean>).detail ? symptoms[0] : "");
+      dialog.current?.showModal();
+    };
+    window.addEventListener(event, open);
+    return () => window.removeEventListener(event, open);
+  }, []);
+
+  useEffect(() => {
+    setPreview(undefined);
+    setSaved("");
+    setShot(false);
+    setMetrics(false);
+    setMessage("");
+    if (!symptom) return;
+    let live = true;
+    setBusy(true);
+    const timer = window.setTimeout(() => {
+      if (live) setMessage("System check timed out. Preparing local files…");
+    }, 3000);
+    ipc.previewReport(symptom).then(p => {
+      if (live) { setPreview(p); setMessage(""); }
+    }).catch(e => { if (live) setMessage(errText(e)); }).finally(() => {
+      window.clearTimeout(timer);
+      if (live) setBusy(false);
+    });
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [symptom]);
+
+  const save = async () => {
+    if (!preview) return;
+    setBusy(true);
+    try {
+      const path = await ipc.saveReport(preview.token, note, shot, metrics);
+      setSaved(path);
+      setMessage("");
+    } catch (e) {
+      setMessage(errText(e));
+    } finally { setBusy(false); }
+  };
+
+  return (
+    <dialog ref={dialog} aria-labelledby="incident-heading" onClose={() => { select(""); setBusy(false); }}
+      className="m-auto rounded-xl p-5 backdrop:bg-black/60"
+      style={{ width: 610, maxWidth: "94vw", maxHeight: "90vh", background: "var(--bg-high)", color: "var(--text-primary)" }}>
+      <div className="flex flex-col gap-3 text-[13px]">
+        <div className="flex items-center justify-between">
+          <h2 id="incident-heading" className="text-lg font-bold">Fix or report a problem</h2>
+          <button className="l-btn" onClick={() => dialog.current?.close()}>Close</button>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {symptoms.map(s => <button key={s} disabled={busy} aria-pressed={symptom === s}
+            className={symptom === s ? "l-btn l-btn-primary" : "l-btn"} onClick={() => select(s)}>{s}</button>)}
+        </div>
+        {symptom === symptoms[1] && <p>Next time you see the problem, press F12 to save a screenshot and performance details.</p>}
+        {symptom && <label>What were you doing when this happened?
+          <input className="block w-full border rounded p-2 mt-1 bg-transparent" maxLength={300}
+            placeholder="Optional · leave out personal information" value={note} onChange={e => setNote(e.target.value)} />
+        </label>}
+        {busy && !message && <p role="status">Working…</p>}
+        {preview && <>
+          <p>{preview.check.status === "timed_out" ? "System check timed out" :
+            preview.check.checks?.filter(c => c.severity !== "ok").map(c => c.title).join(" · ") || "System check passed"} · Cache scan deferred</p>
+          <p className="whitespace-pre-wrap break-words">{preview.summary}</p>
+          {preview.snapshot && <label className="flex items-center gap-2">
+            <img width={120} src={preview.snapshot} alt="F12 preview" />
+            <input type="checkbox" disabled={!!saved} checked={shot} onChange={e => setShot(e.target.checked)} />
+            Include F12 screenshot and details (may show personal information)
+          </label>}
+          {preview.csvBytes > 0 && <label><input type="checkbox" disabled={!!saved} checked={metrics}
+            onChange={e => setMetrics(e.target.checked)} /> Include PresentMon data</label>}
+          <div className="rounded border p-3 text-xs break-words">
+            <strong>ZIP contents · about {fmtBytes(preview.bytes + (shot ? preview.shotBytes : 0) + (metrics ? preview.csvBytes : 0))} before compression</strong>
+            <p>{[...preview.files, ...(shot ? ["optional/snapshot.bmp", "optional/snapshot.txt"] : []),
+              ...(metrics ? ["optional/presentmon.csv"] : [])].join(" · ")}</p>
+          </div>
+          <div className="flex gap-2">
+            {!saved && <button disabled={busy} className="l-btn l-btn-primary" onClick={() => void save()}>Save Report ZIP</button>}
+            <button className="l-btn" onClick={() => void navigator.clipboard.writeText(preview.summary)
+              .then(() => setMessage("Summary copied.")).catch(e => setMessage(errText(e)))}>Copy Support Summary</button>
+          </div>
+        </>}
+        <p>Saved on your PC. Nothing is uploaded automatically.</p>
+        {saved && <p className="break-all">Saved {saved}</p>}
+        {message && <p role="status" className="break-all">{message}</p>}
+      </div>
+    </dialog>
+  );
+}

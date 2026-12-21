@@ -1,3 +1,4 @@
+import { openIncident } from "../components/IncidentDialog";
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
@@ -20,7 +21,7 @@ import {
 } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type DoctorReport } from "../ipc-contract";
-import { errText, fmtBytes, fmtMib } from "../lib/format";
+import { errText, fmtMib } from "../lib/format";
 import type { UiTranslateFn } from "../lib/i18n";
 import { Card } from "../components/ui";
 
@@ -161,24 +162,6 @@ export default function DoctorPage() {
     }
   };
 
-  const exportTesterBundle = async () => {
-    setDiagOut(uiT("doctor.buildingBundle"));
-    try {
-      const r = await ipc.exportTesterBundle();
-      const summary = [
-        uiT("doctor.bundleArchive", { path: r.archivePath }),
-        uiT("doctor.bundleSize", { size: fmtBytes(r.sizeBytes), bytes: r.sizeBytes.toLocaleString() }),
-        uiT("doctor.bundleFiles", { count: r.includedFiles.length, list: r.includedFiles.join(", ") }),
-      ].join("\n");
-      setDiagOut(summary);
-      ctx.notify(uiT("doctor.bundleExported", { size: fmtBytes(r.sizeBytes) }));
-    } catch (e) {
-      const msg = uiT("doctor.bundleFailed", { error: errText(e) });
-      setDiagOut(msg);
-      ctx.notify(msg);
-    }
-  };
-
   const hw = report?.hardware ?? ctx.hardware;
   const hwLoading = !hw && (busy || ctx.extrasStatus.hardware === "loading");
 
@@ -198,16 +181,9 @@ export default function DoctorPage() {
           <button
             type="button"
             className="l-btn"
-            onClick={() =>
-              void diag(uiT("doctor.diagBundleLogsLabel"), async () => {
-                const r = await ipc.runZipLogs();
-                return r.archivePath
-                  ? uiT("doctor.diagZipLogsPath", { path: r.archivePath, code: r.exitCode ?? "?" })
-                  : uiT("doctor.diagZipLogsOut", { code: r.exitCode ?? "?", output: r.output });
-              })
-            }
+            onClick={() => openIncident(Boolean(ctx.crashDiagnosis))}
           >
-            <MonitorDown size={14} /> {uiT("doctor.bundleLogsBtn")}
+            <MonitorDown size={14} /> Fix or report a problem
           </button>
           <button
             type="button"
@@ -387,7 +363,7 @@ export default function DoctorPage() {
           <button
             type="button"
             className="l-btn l-btn-primary"
-            onClick={() => void exportTesterBundle()}
+            onClick={() => openIncident(Boolean(ctx.crashDiagnosis))}
           >
             <Package size={14} /> {uiT("doctor.exportTesterBundle")}
           </button>

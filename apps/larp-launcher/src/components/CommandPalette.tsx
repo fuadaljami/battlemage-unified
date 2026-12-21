@@ -1,3 +1,4 @@
+import { openIncident } from "../components/IncidentDialog";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -108,21 +109,12 @@ export function CommandPalette() {
       {
         id: "a-zip-logs",
         group: "Actions",
-        label: "Save Crash & Log ZIP",
+        label: "Fix or report a problem",
         meta: "Bug report",
         icon: MonitorDown,
         run: () => {
           close();
-          void ipc
-            .runZipLogs()
-            .then((r) =>
-              ctx.notify(
-                r.archivePath
-                  ? `Saved log ZIP: ${r.archivePath}`
-                  : `zip-logs exit ${r.exitCode ?? "?"}: ${r.output}`,
-              ),
-            )
-            .catch((e) => ctx.notify(errText(e)));
+          openIncident();
         },
       },
     ];

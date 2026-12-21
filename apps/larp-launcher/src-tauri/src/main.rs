@@ -3,6 +3,7 @@
 mod bench;
 mod doctor;
 mod incidents;
+mod report;
 mod paths;
 mod runner;
 mod saves;
@@ -23,12 +24,12 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, async_runtime};
 use bench::{BenchProgressPayload, BenchReportDto, BenchRouteInfo};
 use doctor::{
     CacheInfo, CrashDiagnosis, DevModeResult, DoctorReport, HardwareInfo, NvProfileResult,
-    OpenFolderKind, TesterBundleResult, TesterReportInput,
+    OpenFolderKind, TesterReportInput,
 };
 use paths::{ResolvedPaths, SplashKind, resolve_paths, validate_data_dir, validate_larp_exe};
 use runner::{
     EVENT_CLOSE_REQUESTED, GameRunner, GameStatusPayload, LaunchMode, PresentMonResult,
-    RecommendResult, WarmProgressPayload, ZipLogsResult,
+    RecommendResult, WarmProgressPayload,
 };
 use saves::{
     ImportSavesResult, PlayerProfileInfo, RestoreResult, SaveSlotInfo, SnapshotInfo,
@@ -1195,16 +1196,6 @@ async fn start_presentmon_capture(app: State<'_, AppState>) -> Reply<PresentMonR
 }
 
 #[tauri::command]
-async fn run_zip_logs(app: State<'_, AppState>) -> Reply<ZipLogsResult> {
-    let st = app.inner().clone();
-    blocking(move || {
-        let resolved = st.resolved_paths();
-        runner::run_zip_logs(&resolved)
-    })
-    .await
-}
-
-#[tauri::command]
 async fn run_larp_recommend(app: State<'_, AppState>) -> Reply<RecommendResult> {
     let st = app.inner().clone();
     blocking(move || {
@@ -1275,21 +1266,6 @@ async fn diagnose_last_crash(
             .map(PathBuf::from)
             .unwrap_or_else(|| st.data_dir.join("logs"));
         Ok(doctor::diagnose_last_crash(&resolved, &logs, exit_code))
-    })
-    .await
-}
-
-#[tauri::command]
-async fn export_tester_bundle(app: State<'_, AppState>) -> Reply<TesterBundleResult> {
-    let st = app.inner().clone();
-    blocking(move || {
-        let (resolved, report_md) = assemble_tester_report(&st);
-        let logs = resolved
-            .logs_dir
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| st.data_dir.join("logs"));
-        doctor::export_tester_bundle(&resolved, &logs, &report_md)
     })
     .await
 }
@@ -1416,11 +1392,11 @@ fn main() {
             stop_benchmark,
             force_quit_app,
             start_presentmon_capture,
-            run_zip_logs,
             run_larp_recommend,
             diagnose_last_crash,
             build_tester_report,
-            export_tester_bundle,
+            report::preview_report,
+            report::save_report,
         ])
         .run(tauri::generate_context!())
         .expect("Battlemage Unified failed to start");
