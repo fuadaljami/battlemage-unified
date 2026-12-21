@@ -1855,6 +1855,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
+        // FfxApiResource slots immediately after exposure. Only DLSS reaches here.
+        let bias = crate::watermask::bias(list, render, [read(desc, 0xD8), read(desc, 0x108)]);
+        if let Some(mask) = &bias {
+            mask.before(list);
+        }
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
@@ -1886,11 +1891,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            if let Some(mask) = &bias {
+                mask.bind(map);
+            }
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            // NGX retains raw parameter values across calls, even on failure.
+            if let Some(mask) = &bias {
+                mask.clear(map);
+            }
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        if let Some(mask) = &bias {
+            mask.after(list);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.

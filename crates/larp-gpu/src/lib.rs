@@ -150,6 +150,7 @@ mod igdext;
 pub mod tablefill;
 mod vmcalls;
 mod watch;
+mod watermask;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
