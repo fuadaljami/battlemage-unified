@@ -88,7 +88,16 @@ pub fn family(hw: &Hardware) -> Family {
             _ => Family::AmdOther,
         },
         Vendor::Intel => match name.find("ARC").map(|i| &name[i..]) {
-            Some(arc) if arc.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.len() >= 4 && w.starts_with('B') && w[1..].chars().all(|c| c.is_ascii_digit())) => Family::ArcB,
+            Some(arc)
+                if arc.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+                    (w.len() >= 4
+                        && w.starts_with('B')
+                        && w[1..].chars().all(|c| c.is_ascii_digit()))
+                        || matches!(w, "130V" | "140V")
+                }) =>
+            {
+                Family::ArcB
+            }
             Some(arc) if arc.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.len() >= 4 && w.starts_with('A') && w[1..4].chars().all(|c| c.is_ascii_digit())) => Family::ArcA,
             _ => Family::IntelOther,
         },
@@ -759,8 +768,12 @@ mod tests {
         assert_eq!(f("AMD Radeon RX 580 Series", Vendor::Amd), Family::AmdOther);
         assert_eq!(f("AMD Radeon(TM) Graphics", Vendor::Amd), Family::AmdOther);
         assert_eq!(f("Intel(R) Arc(TM) B580 Graphics", Vendor::Intel), Family::ArcB);
+        assert_eq!(f("Intel(R) Arc(TM) B390 Graphics", Vendor::Intel), Family::ArcB);
+        assert_eq!(f("Intel(R) Arc(TM) 140V GPU", Vendor::Intel), Family::ArcB);
+        assert_eq!(f("Intel(R) Arc(TM) 130V GPU", Vendor::Intel), Family::ArcB);
         assert_eq!(f("Intel(R) Arc(TM) A770 Graphics", Vendor::Intel), Family::ArcA);
         assert_eq!(f("Intel(R) UHD Graphics 770", Vendor::Intel), Family::IntelOther);
+        assert_eq!(f("Intel(R) Iris(R) Xe Graphics", Vendor::Intel), Family::IntelOther);
     }
 
     /// The memory a driver reports for a card of each nominal size.

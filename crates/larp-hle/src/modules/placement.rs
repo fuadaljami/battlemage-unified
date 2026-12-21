@@ -213,8 +213,21 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
+/// The processors of the fastest class, and of the next ones while that is
+/// fewer than [`FEWEST_CORES`] cores (e.g. Arc B390 / handhelds with only 2
+/// fast cores cannot hold the title). Leaves 8C/16T, 6P+4E, and multi-CCD
+/// desktops unchanged.
+fn fastest_mask(cores: &[(u8, u64)]) -> Option<u64> {
+    const FEWEST_CORES: usize = 4;
+    let mut classes: Vec<u8> = cores.iter().map(|core| core.0).collect();
+    classes.sort_unstable_by(|a, b| b.cmp(a));
+    let least = *classes.get(FEWEST_CORES - 1).or(classes.last())?;
+    Some(cores.iter().filter(|core| core.0 >= least).fold(0, |all, core| all | core.1))
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where cache
+/// the fastest class (widened via [`fastest_mask`] when fewer than 4 fast
+/// cores exist), those under the largest third-level cache where cache
 /// sizes differ (or, with `LARP_CORES=ccd`, one sufficiently large domain
 /// when equal-sized L3 caches span multiple CCDs); otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
@@ -223,8 +236,7 @@ fn better() -> Option<u64> {
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
     let cores = classed_cores().ok()?;
-    let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
+    let fast = fastest_mask(&cores)?;
     // (size, the processors under it) of each third-level cache over them.
     let caches: Vec<(u64, u64)> = described(CACHE)
         .unwrap_or_default()
@@ -908,6 +920,37 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX, false), 0);
+    }
+
+    #[test]
+    fn too_few_fast_cores_take_the_next_class_under_their_cache() {
+        // 8C/16T desktop (e.g. Ryzen 7 5700X): all cores equal class.
+        let desktop_8c: Vec<_> = (0..8).map(|i| (0u8, 0b11u64 << (i * 2))).collect();
+        assert_eq!(super::fastest_mask(&desktop_8c), Some(0xffff));
+
+        // 6P+4E desktop (e.g. i5-12600KF / 13400): 6 P-cores >= 4, E-cores excluded.
+        let desktop_6p4e: Vec<_> = (0..6)
+            .map(|i| (1u8, 0b11u64 << (i * 2)))
+            .chain((0..4).map(|i| (0u8, 1u64 << (12 + i))))
+            .collect();
+        assert_eq!(super::fastest_mask(&desktop_6p4e), Some(0x0fff));
+
+        // 2P+8E+4LPE (Arc B390 / Core Ultra handheld): 2 fast cores < 4, widens to next class
+        // (P+E = 10 cores, excluding LPE class 0), then L3 mask intersects cleanly.
+        let b390: Vec<_> = (0..2)
+            .map(|i| (2u8, 1u64 << i))
+            .chain((2..10).map(|i| (1u8, 1u64 << i)))
+            .chain((10..14).map(|i| (0u8, 1u64 << i)))
+            .collect();
+        let fast_b390 = super::fastest_mask(&b390).unwrap();
+        assert_eq!(fast_b390, 0x03ff);
+        assert_eq!(largest_cache_mask(&[(12 << 20, 0x03ff)], fast_b390, false), 0x03ff);
+
+        // 2+4 handheld (e.g. Z1): 2 fast cores < 4, widens to all 6 cores.
+        let z1: Vec<_> = (0..6).map(|i| (u8::from(i < 2), 0b11u64 << (i * 2))).collect();
+        assert_eq!(super::fastest_mask(&z1), Some(0x0fff));
+
+        assert_eq!(super::fastest_mask(&[]), None);
     }
 
     #[test]
