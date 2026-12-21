@@ -376,7 +376,7 @@ export default function GraphicsPage() {
   };
 
   const stageValue = (row: UnifiedRow, nextVal: string) => {
-    if (ctx.disabled || row.noReader) return;
+    if (ctx.hardLocked || row.noReader) return;
     const saved = savedValueFor(row);
     const same = nextVal === saved;
     if (row.kind === "layer") {
@@ -430,7 +430,7 @@ export default function GraphicsPage() {
   };
 
   const applyDrafts = async () => {
-    if (dirtyCount === 0 || ctx.disabled) return;
+    if (dirtyCount === 0 || ctx.hardLocked) return;
     setApplying(true);
     try {
       await ctx.patch({
@@ -439,7 +439,11 @@ export default function GraphicsPage() {
         menu: Object.keys(draftMenu).length ? draftMenu : undefined,
       });
       discardDrafts();
-      ctx.notify(`Applied ${dirtyCount} change(s) to settings.ini.`);
+      ctx.notify(
+        ctx.running
+          ? `Applied ${dirtyCount} change(s) to settings.ini — restart the game to apply (use F10 for live changes).`
+          : `Applied ${dirtyCount} change(s) to settings.ini.`
+      );
     } catch (e) {
       ctx.notify(`Apply failed: ${errText(e)}`);
     } finally {
@@ -455,14 +459,14 @@ export default function GraphicsPage() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (dirtyCount > 0 && !applying && !ctx.disabled) {
+        if (dirtyCount > 0 && !applying && !ctx.hardLocked) {
           void applyDraftsRef.current();
         }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [dirtyCount, applying, ctx.disabled]);
+  }, [dirtyCount, applying, ctx.hardLocked]);
 
   // Auto-close inspector drawer when resizing back to desktop (>= 1024px)
   useEffect(() => {
@@ -866,7 +870,7 @@ export default function GraphicsPage() {
                 value={effectiveValueFor(row)}
                 savedValue={savedValueFor(row)}
                 selected={selectedKey === row.key}
-                disabled={ctx.disabled}
+                disabled={ctx.hardLocked}
                 onNavigate={moveSelection}
                 onSelect={() => {
                   setSelectedKey(row.key);
@@ -927,7 +931,7 @@ export default function GraphicsPage() {
             <InspectorPanel
               row={inspectedRow}
               value={inspectedVal}
-              disabled={ctx.disabled}
+              disabled={ctx.hardLocked}
               onCloseDrawer={() => setDrawerOpen(false)}
               onCopyKey={async () => {
                 try {
@@ -976,7 +980,7 @@ export default function GraphicsPage() {
             <button
               type="button"
               className="l-btn l-btn-primary !min-h-[30px]"
-              disabled={applying || ctx.disabled}
+              disabled={applying || ctx.hardLocked}
               onClick={() => void applyDrafts()}
             >
               {applying ? "Applying…" : "Apply to settings.ini"}
@@ -1017,7 +1021,7 @@ export default function GraphicsPage() {
             <button
               type="button"
               className="l-btn l-btn-primary"
-              disabled={applying || ctx.disabled}
+              disabled={applying || ctx.hardLocked}
               onClick={() => {
                 setDiffModalOpen(false);
                 void applyDrafts();

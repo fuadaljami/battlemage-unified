@@ -82,11 +82,23 @@ pub fn detect_external_larp_process() -> bool {
     false
 }
 
-/// Enforces D4 write lock: refuses INI/save writes while `larp.exe` is running.
+/// Enforces D4 write lock: refuses bulk/destructive INI, repair, SDK, or save writes while `larp.exe` is running.
 pub fn ensure_write_unlocked(larp_running: bool) -> Result<(), String> {
     if larp_running {
         Err(
             "Settings and saves are locked while larp.exe is running to avoid clobbering F10 menu changes or live saves."
+                .to_owned(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// Enforces the hard write lock for targeted `save_settings_patch` calls during shader warming or benchmark runs.
+pub fn ensure_patch_write_unlocked(hard_locked: bool) -> Result<(), String> {
+    if hard_locked {
+        Err(
+            "Settings are locked while shader pre-compilation or a benchmark is running."
                 .to_owned(),
         )
     } else {
@@ -1106,9 +1118,8 @@ pub fn save_settings_patch(
     menu_path: Option<&Path>,
     controls_path: Option<&Path>,
     patch: &SettingsPatch,
-    larp_running: bool,
+    _larp_running: bool,
 ) -> Result<AllSettingsSnapshot, String> {
-    ensure_write_unlocked(larp_running)?;
 
     for (k, v) in patch
         .settings
@@ -2470,12 +2481,59 @@ mod tests {
     fn d4_write_lock_refuses_writes_while_larp_is_running() {
         let dir = temp_dir("lock");
         let settings_path = dir.join("settings.ini");
-        let mut patch = SettingsPatch::default();
-        patch.settings.insert("upscaler".into(), "xess".into());
-        let err = save_settings_patch(Some(&settings_path), None, None, &patch, true)
-            .expect_err("must refuse while running");
+        let source_path = dir.join("import.ini");
+        let controls_path = dir.join("controls.ini");
+        fs::write(&source_path, "upscaler = xess\n").unwrap();
+
+        let err = ensure_write_unlocked(true).expect_err("bulk/repair lock must refuse while running");
         assert!(err.contains("locked"));
+
+        let hard_err = ensure_patch_write_unlocked(true)
+            .expect_err("hard lock must refuse writes during warm/benchmark");
+        assert!(hard_err.contains("locked"));
+        assert!(ensure_patch_write_unlocked(false).is_ok());
+
+        let profile_err = apply_controls_profile(&controls_path, "classic", true)
+            .expect_err("bulk controls profile overwrite must refuse while running");
+        assert!(profile_err.contains("locked"));
+        assert!(!controls_path.exists());
+
+        let import_err = import_settings_ini(&source_path, &settings_path, true)
+            .expect_err("bulk settings import must refuse while running");
+        assert!(import_err.contains("locked"));
         assert!(!settings_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l5_save_settings_patch_allowed_while_larp_running_preserves_other_keys() {
+        let dir = temp_dir("l5_patch_running");
+        let settings_path = dir.join("settings.ini");
+        let controls_path = dir.join("controls.ini");
+        fs::write(
+            &settings_path,
+            "[picture]\nupscaler = fsr\nframe_rate = 60\nmotion_blur = off\n",
+        )
+        .unwrap();
+
+        let mut patch = SettingsPatch::default();
+        patch.settings.insert("language".into(), "de".into());
+        patch.settings.insert("upscaler".into(), "xess".into());
+
+        let snap = save_settings_patch(Some(&settings_path), None, None, &patch, true)
+            .expect("targeted save_settings_patch must succeed while larp.exe is running");
+        assert_eq!(snap.settings.get("language").map(String::as_str), Some("de"));
+        assert_eq!(snap.settings.get("upscaler").map(String::as_str), Some("xess"));
+        assert_eq!(snap.settings.get("frame_rate").map(String::as_str), Some("60"));
+        assert_eq!(snap.settings.get("motion_blur").map(String::as_str), Some("off"));
+
+        // Bulk/repair locks remain enforced while larp.exe is running.
+        assert!(ensure_write_unlocked(true).is_err());
+        assert!(apply_controls_profile(&controls_path, "modern", true).is_err());
+        assert!(!controls_path.exists());
+        assert!(ensure_patch_write_unlocked(true).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 

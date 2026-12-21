@@ -12,6 +12,7 @@ import {
   Gamepad2,
   HeartPulse,
   History,
+  Info,
   Lock,
   PanelLeft,
   Play,
@@ -296,7 +297,8 @@ export default function App() {
   const running = gameStatus.running;
   const warming = Boolean(warmProgress?.running);
   const benching = Boolean(benchProgress?.running);
-  const disabled = running || warming || benching || starting;
+  const hardLocked = warming || benching || starting;
+  const disabled = running || hardLocked;
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -784,7 +786,7 @@ export default function App() {
 
   const patch = useCallback(
     async (p: SettingsPatch) => {
-      if (disabled) {
+      if (hardLocked) {
         notify(uiTRef.current("toast.settingsLocked"));
         throw new Error("locked");
       }
@@ -794,12 +796,12 @@ export default function App() {
       setSnap(next);
       void refreshRecommended();
     },
-    [disabled, notify, refreshRecommended]
+    [hardLocked, notify, refreshRecommended]
   );
 
   const setLocale = useCallback(
     (loc: string) => {
-      if (disabled) {
+      if (hardLocked) {
         notify(uiTRef.current("toast.settingsLocked"));
         return;
       }
@@ -807,13 +809,16 @@ export default function App() {
       void patch({ settings: { language: wire } })
         .then(() => {
           setLocaleState(loc);
+          if (running) {
+            notify(uiTRef.current("toast.languageUpdatedRestart"));
+          }
         })
         .catch((e) => {
           const msg = errText(e);
           if (msg !== "locked") notify(uiTRef.current("toast.saveLanguageFailed", { error: msg }));
         });
     },
-    [disabled, notify, patch]
+    [hardLocked, running, notify, patch]
   );
 
   const setSettingValue = useCallback(
@@ -1229,6 +1234,7 @@ export default function App() {
     refreshCrashDiagnosis,
     vramEstimate,
     activeEnv: bootstrap?.activeEnv ?? {},
+    hardLocked,
     disabled,
     patch,
     setSettingValue,
@@ -1466,6 +1472,7 @@ export default function App() {
                       <select
                         className="l-select w-full text-xs"
                         value={locale}
+                        disabled={hardLocked}
                         onChange={(e) => setLocale(e.target.value)}
                       >
                         <option value="auto">{uiT("common.auto")}</option>
@@ -1569,8 +1576,8 @@ export default function App() {
 
           {/* Main Content Column */}
           <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-            {/* D4 read-only lock banner (only while running/warming/benching) */}
-            {(running || warming || benching) && (
+            {/* Status banner: hard lock during warm/bench, calm restart notice while game is running */}
+            {(benching || warming) && (
               <div
                 className="flex items-center gap-2 px-4 py-1.5 text-[12px] font-semibold flex-none"
                 style={{
@@ -1584,9 +1591,24 @@ export default function App() {
                 <span>
                   {benching
                     ? `Benchmark running${benchProgress?.currentZoneName ? ` · ${benchProgress.currentZoneName}` : ""} — settings locked`
-                    : running
-                      ? "Game running — settings locked"
-                      : "Pre-compiling shaders — settings locked"}
+                    : "Pre-compiling shaders — settings locked"}
+                </span>
+              </div>
+            )}
+            {running && !benching && !warming && (
+              <div
+                className="flex items-center gap-2 px-4 py-1.5 text-[12px] font-medium flex-none"
+                style={{
+                  background: "var(--accent-soft)",
+                  borderBottom: "1px solid var(--accent-line)",
+                  color: "var(--info)",
+                }}
+                role="status"
+                aria-live="polite"
+              >
+                <Info size={14} />
+                <span>
+                  Game running — saved changes apply on next restart (use F10 in-game for live changes).
                 </span>
               </div>
             )}

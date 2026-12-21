@@ -113,7 +113,9 @@ export interface LauncherContextValue {
   refreshCrashDiagnosis: (exitCode?: number | null) => Promise<CrashDiagnosis | null>;
   vramEstimate: VramEstimate;
   activeEnv: Record<string, string>;
-  /** D4 read-only lock: true while the game, benchmark, or shader pre-compilation is running. */
+  /** Hard lock: true only while shader pre-compilation, benchmark, or game startup is active. */
+  hardLocked: boolean;
+  /** Session lock for bulk/destructive actions, saves, and process launches: true while running or hard-locked. */
   disabled: boolean;
 
   patch: (p: SettingsPatch) => Promise<void>;

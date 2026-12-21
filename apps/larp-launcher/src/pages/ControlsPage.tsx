@@ -704,7 +704,7 @@ export default function ControlsPage() {
                               type="button"
                               data-capture-action="1"
                               className="l-btn !px-2 !min-h-[28px] text-xs"
-                              disabled={ctx.disabled}
+                              disabled={ctx.hardLocked}
                               title={uiT("controls.bindEscTip")}
                               onClick={() => {
                                 setCapturing(null);
@@ -717,7 +717,7 @@ export default function ControlsPage() {
                               type="button"
                               data-capture-action="1"
                               className="l-btn !px-2 !min-h-[28px] text-xs"
-                              disabled={ctx.disabled}
+                              disabled={ctx.hardLocked}
                               title={uiT("controls.bindBackspaceTip")}
                               onClick={() => {
                                 setCapturing(null);
@@ -730,7 +730,7 @@ export default function ControlsPage() {
                               type="button"
                               data-capture-action="1"
                               className="l-btn !px-2 !min-h-[28px] text-xs"
-                              disabled={ctx.disabled}
+                              disabled={ctx.hardLocked}
                               title={uiT("controls.bindDeleteTip")}
                               onClick={() => {
                                 setCapturing(null);
@@ -745,7 +745,7 @@ export default function ControlsPage() {
                           type="button"
                           data-capture-action={isCapturing ? "1" : undefined}
                           className={`l-btn !min-w-[112px] tnum ${isCapturing ? "l-btn-primary" : ""}`}
-                          disabled={ctx.disabled}
+                          disabled={ctx.hardLocked}
                           onClick={() => setCapturing(isCapturing ? null : b.key)}
                           title={uiT("controls.clickToBindTip")}
                         >
@@ -761,7 +761,7 @@ export default function ControlsPage() {
                           type="button"
                           data-capture-action={isCapturing ? "1" : undefined}
                           className="l-btn !min-h-[28px]"
-                          disabled={ctx.disabled}
+                          disabled={ctx.hardLocked}
                           title={uiT("controls.clearToNoneTip")}
                           onClick={() => {
                             if (isCapturing) setCapturing(null);
@@ -849,7 +849,7 @@ function ToggleControlRow({
           { value: "1", label: uiT("common.on") },
         ]}
         value={on ? "1" : "0"}
-        disabled={ctx.disabled}
+        disabled={ctx.hardLocked}
         ariaLabel={label}
         onChange={(v) =>
           void ctx.setControlValue(controlKey, v).catch((err) => {
@@ -938,7 +938,7 @@ function ScalarRow({
           className="l-input min-w-[130px] tnum"
           value={value}
           placeholder={`${def}`}
-          disabled={ctx.disabled}
+          disabled={ctx.hardLocked}
           aria-label={label}
           onChange={(e) => {
             setDraft(e.target.value);

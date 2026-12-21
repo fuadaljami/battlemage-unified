@@ -259,6 +259,12 @@ impl GameRunner {
         is_any_larp_running(self.is_tracked_busy())
     }
 
+    /// Returns true only while shader pre-compilation or a benchmark run is active
+    /// (hard-lock operations that must refuse even targeted settings patches).
+    pub fn is_hard_locked(&self) -> bool {
+        self.is_warm_running() || self.is_bench_running()
+    }
+
     pub fn status(&self) -> GameStatusPayload {
         let guard = self.active.lock().unwrap();
         match guard.as_ref() {

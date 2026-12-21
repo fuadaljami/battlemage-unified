@@ -305,7 +305,7 @@ test("v0.6.1 launcher polish invariants hold across UI and backend", () => {
   assert.ok(gfx.includes("window.innerWidth < 1024"));
   assert.ok(gfx.includes("window.innerWidth >= 1024"));
   assert.ok(gfx.includes("hideDittoChoice"));
-  assert.ok(gfx.includes("!applying && !ctx.disabled"));
+  assert.ok(gfx.includes("!applying && !ctx.hardLocked"));
 
   // 11 & 12. Global modal shortcut block + Preset diff overhaul
   assert.ok(app.includes('[role="dialog"]'));
@@ -386,7 +386,7 @@ test("v0.6.1-test presets, crash diagnosis, startup alert, PID cleanup, console 
 
   // App.tsx: PID removed from visible running banner & footer
   const app = readSrc("App.tsx");
-  assert.ok(app.includes("Game running — settings locked"));
+  assert.ok(app.includes("Game running — saved changes apply on next restart (use F10 in-game for live changes)."));
   assert.ok(app.includes("Pre-compiling shaders — settings locked"));
   assert.ok(!app.includes("Running${gameStatus.pid ? ` (PID"));
   assert.ok(app.includes("refreshCrashDiagnosis"));

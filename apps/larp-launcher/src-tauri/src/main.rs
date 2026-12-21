@@ -416,6 +416,8 @@ async fn save_settings_patch(
     blocking(move || {
         let _io = st.settings_io.lock().unwrap();
         let resolved = st.resolved_paths();
+        let hard_locked = st.runner.is_hard_locked();
+        settings_io::ensure_patch_write_unlocked(hard_locked)?;
         let running = st.runner.is_busy();
         settings_io::save_settings_patch(
             resolved.settings_ini.as_deref().map(Path::new),
@@ -483,6 +485,7 @@ async fn apply_preset(app: State<'_, AppState>, preset_id: PresetId) -> Reply<Al
         let _io = st.settings_io.lock().unwrap();
         let resolved = st.resolved_paths();
         let running = st.runner.is_busy();
+        settings_io::ensure_write_unlocked(running)?;
         let hw = doctor::detect_hardware();
         let scan = sdk::sdk_scan(resolved.larp_exe.as_deref().map(Path::new), &st.hash_cache);
         let patch = settings_io::compute_preset_patch(

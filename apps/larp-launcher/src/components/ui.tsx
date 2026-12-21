@@ -636,7 +636,7 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
       ? uiT("common.autoValue", { value: setting.defaultValue })
       : uiT("common.auto")
     : uiT("common.gameDefault");
-  const controlDisabled = ctx.disabled || setting.noReader;
+  const controlDisabled = ctx.hardLocked || setting.noReader;
 
   const tLabelKey = `setting.${setting.key}.label`;
   const tLabel = ctx.t(tLabelKey);
@@ -752,9 +752,9 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
             color: "var(--accent-2)",
             borderColor: "var(--accent)",
             background: "transparent",
-            cursor: controlDisabled ? "not-allowed" : "pointer",
+            cursor: ctx.disabled || setting.noReader ? "not-allowed" : "pointer",
           }}
-          disabled={controlDisabled}
+          disabled={ctx.disabled || setting.noReader}
           onClick={() => void ctx.applyRecommendedKey(setting.key)}
           title={uiT("common.recommendedTip", { value: recDisplay })}
         >
@@ -952,7 +952,7 @@ export function StartControl({ start }: { start: StartDto }) {
         <DiscreteSlider
           stops={sliderStops}
           value={current}
-          disabled={ctx.disabled}
+          disabled={ctx.hardLocked}
           ariaLabel={displayLabel}
           isDefault={current === start.defaultValue}
           onResetDefault={() => void ctx.setStartValue(start, start.defaultValue)}
@@ -962,7 +962,7 @@ export function StartControl({ start }: { start: StartDto }) {
         <SegmentedControl
           options={segOptions}
           value={current}
-          disabled={ctx.disabled}
+          disabled={ctx.hardLocked}
           ariaLabel={displayLabel}
           onChange={(v) => void ctx.setStartValue(start, v)}
         />
@@ -970,7 +970,7 @@ export function StartControl({ start }: { start: StartDto }) {
         <select
           className="l-select min-w-[170px]"
           value={current}
-          disabled={ctx.disabled}
+          disabled={ctx.hardLocked}
           aria-label={displayLabel}
           onChange={(e) => void ctx.setStartValue(start, e.target.value)}
         >
