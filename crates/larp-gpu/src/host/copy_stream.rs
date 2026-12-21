@@ -124,7 +124,7 @@ fn emit(
     batch: bool,
     copy: impl FnMut(usize, u64),
 ) {
-    if batch && run.len() > 2 {
+    if batch && run.len() > 1 {
         run.sort_unstable_by_key(|&i| {
             let c = info(i);
             (c.0, c.1, c.2)
@@ -291,4 +291,11 @@ mod tests {
             assert_eq!(sequence(&input, true, true), sequence(&input, false, true));
         }
     }
+}
+
+#[test]
+fn two_reversed_adjacent_copies_coalesce() {
+    let mut copies = Vec::new();
+    emit(&mut [1, 0], |i| (1, 2, i as u64 * 64, i as u64 * 64, 64, 0), true, |i, len| copies.push((i, len)));
+    assert_eq!(copies, [(0, 128)]);
 }

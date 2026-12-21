@@ -1272,8 +1272,9 @@ mod oversized_generation_tests {
             oversized_generation_warning((1920, 1080), (2560, 1440), OFFERED),
             None
         );
+    }
 
-/// `frames_generated` is reached only after a frame is generated, so the
+    /// `frames_generated` is reached only after a frame is generated, so the
     /// states where it must say nothing are the ones before that: no window,
     /// no output size, and the once-per-run latch. The message itself is the
     /// helper's, covered above and by the sizing tests.
@@ -1295,7 +1296,6 @@ mod oversized_generation_tests {
         // most once, and nothing here asserts on the log text.
         OUTPUT_SIZE.store(((3840u64) << 32) | 2160, Ordering::Relaxed);
         frames_generated();
-    }
     }
 }
 
@@ -4624,6 +4624,8 @@ pub(crate) struct HostList {
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
+    has_open_uses: std::sync::atomic::AtomicBool,
+    ends_at_write: std::sync::atomic::AtomicBool,
     /// True after a buffer/global barrier was recorded on the list, so
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
@@ -4704,7 +4706,7 @@ pub(crate) struct HostList {
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
-    card_reads: Mutex<Vec<(usize, usize, usize)>>,
+    card_reads: CardEntries<(usize, usize, usize)>,
     /// Whether this list recorded ray-tracing traversal reads (`rt::structure`
     /// or `rt::heap_structures`) or acceleration-structure/positions writes
     /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`]
@@ -4727,12 +4729,12 @@ pub(crate) struct HostList {
     /// card copies write (copy, address, bytes), declared as shaders'
     /// writes are (`Step::GpuWrite`) so that the flight's landing puts
     /// them into title memory. Set anew at each submission of the list.
-    card_declared: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>>,
+    card_declared: CardEntries<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// With [`refresh_late`]: the ranges of host copies this submission's
     /// card copies write from another copy (copy, address, bytes, the
     /// other copy), kept closed until the flight lands ([`Closed`]). Set
     /// anew at each submission of the list.
-    card_closed: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>>,
+    card_closed: CardEntries<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>,
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
@@ -7589,10 +7591,6 @@ struct Deferred {
     /// (`crate::heapfeed::Reads`).
     #[cfg(feature = "diagnostics")]
     fed_reads: crate::heapfeed::Reads,
-    /// The list ends at a bottom-of-pipe value write that a queue may wait
-    /// for (`crate::list`'s cut at such a write): its submission signals
-    /// the host queue's fence right behind it ([`Host::submit`]).
-    ends_at_write: bool,
 }
 
 impl Deferred {
@@ -7636,7 +7634,6 @@ impl Deferred {
             heap_constants,
             #[cfg(feature = "diagnostics")]
             fed_reads,
-            ends_at_write,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -7664,7 +7661,6 @@ impl Deferred {
         heap_constants.reuse();
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
-        *ends_at_write = false;
     }
 }
 
@@ -8338,14 +8334,14 @@ impl Touch {
                     t.held.insert(key);
                 }
             }
-            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            for (shadow, address, len) in list.card_declared.read().as_deref().into_iter().flatten() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
             }
-            for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            for (shadow, address, len, from) in list.card_closed.read().as_deref().into_iter().flatten() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                 add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
             }
-            for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            for &(shadow, from, end) in list.card_reads.read().as_deref().into_iter().flatten() {
                 add(&mut t.steps, shadow, from, end);
             }
         }
@@ -8358,7 +8354,9 @@ impl Touch {
             t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
         }
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
-            *ranges = crate::shadow::joined(std::mem::take(ranges));
+            if ranges.len() > 1 {
+                *ranges = crate::shadow::joined(std::mem::take(ranges));
+            }
         }
         t
     }
@@ -10391,7 +10389,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             }
         }
         // What the list's card copies write ([`copy_late`]).
-        for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (shadow, address, len) in list.card_declared.read().as_deref().into_iter().flatten() {
             add(shadow, *address, *len);
         }
     }
@@ -10697,6 +10695,8 @@ impl Host {
                 prior_entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
+                has_open_uses: Default::default(),
+                ends_at_write: Default::default(),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
@@ -10721,15 +10721,15 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 bind_buffers: ListBindBuffers::new(std::sync::Arc::clone(&self.bind_spares)),
-                card_reads: Mutex::default(),
+                card_reads: CardEntries::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 work: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
-                card_declared: Mutex::default(),
-                card_closed: Mutex::default(),
+                card_declared: CardEntries::default(),
+                card_closed: CardEntries::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
@@ -14012,10 +14012,7 @@ impl Host {
             return true;
         }
         if list
-            .card_declared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .card_declared.read().as_deref().into_iter().flatten()
             .any(|(shadow, address, len)| {
                 let k = Arc::as_ptr(shadow) as usize;
                 let w = [(*address, *address + *len)];
@@ -14029,10 +14026,7 @@ impl Host {
             return true;
         }
         if list
-            .card_closed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .card_closed.read().as_deref().into_iter().flatten()
             .any(|(shadow, address, len, from)| {
                 let w = [(*address, *address + *len)];
                 let sk = Arc::as_ptr(shadow) as usize;
@@ -14051,10 +14045,7 @@ impl Host {
             return true;
         }
         if list
-            .card_reads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .card_reads.read().as_deref().into_iter().flatten()
             .any(|&(shadow, from, end)| {
                 let w = [(from, end)];
                 other.writes.get(&shadow).is_some_and(|r| ranges_meet(r, &w))
@@ -15238,7 +15229,7 @@ impl Host {
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
             for (&list, &group) in runs.iter().zip(&groups_of) {
-                for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                for (copy, address, len, from) in list.card_closed.read().as_deref().into_iter().flatten() {
                     let range = (*address, *address + *len);
                     match closed
                         .iter_mut()
@@ -15990,6 +15981,8 @@ impl HostList {
         {
             let mut deferred = self.deferred();
             deferred.clear();
+            self.has_open_uses.store(false, Ordering::Release);
+            self.ends_at_write.store(false, Ordering::Release);
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
@@ -16013,7 +16006,7 @@ impl HostList {
         self.mesh_pipeline.store(0, Ordering::Relaxed);
         self.mesh_root.store(0, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_reads.clear();
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
@@ -16025,8 +16018,8 @@ impl HostList {
         // constant slab with state `(0, false)`.
         self.bind_buffers.recycle_into(evicted);
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_declared.clear();
+        self.card_closed.clear();
         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
@@ -16939,7 +16932,7 @@ impl HostList {
             && self.skippable_after_steps()
             && self.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             && self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            && self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_reads.is_empty()
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
@@ -17094,7 +17087,7 @@ impl HostList {
             l.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             l.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
         }
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+        self.card_reads.push((
             std::ptr::from_ref(shadow) as usize,
             address as usize,
             end as usize,
@@ -17129,7 +17122,7 @@ impl HostList {
             let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
             dest.writing(dst, len);
         }
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).push((dest.clone(), dst, len));
+        self.card_declared.push((dest.clone(), dst, len));
         CARD_COPIES.with(|c| {
             c.borrow_mut().push(CardCopy {
                 src: source.clone(),
@@ -17353,12 +17346,12 @@ impl HostList {
     /// (`crate::list`'s cut there): its submission signals the host queue's
     /// fence behind it, and the write counts from that signal.
     pub(crate) fn end_at_write(&self) {
-        self.deferred().ends_at_write = true;
+        self.ends_at_write.store(true, Ordering::Release);
     }
 
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
     pub(crate) fn ends_at_write(&self) -> bool {
-        self.deferred().ends_at_write
+        self.ends_at_write.load(Ordering::Acquire)
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -17660,6 +17653,7 @@ impl HostList {
             return false;
         }
         d.open_uses.push(object.clone());
+        self.has_open_uses.store(true, Ordering::Release);
         drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
@@ -17677,7 +17671,12 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
-        std::mem::take(&mut self.deferred().open_uses)
+        if !self.has_open_uses.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut d = self.deferred();
+        self.has_open_uses.store(false, Ordering::Release);
+        std::mem::take(&mut d.open_uses)
     }
 
     /// What the list's refreshes are at: its number and how often
@@ -17873,8 +17872,8 @@ impl HostList {
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_declared.clear();
+        self.card_closed.clear();
         if !had_deferred {
             return false;
         }
@@ -17992,7 +17991,7 @@ impl HostList {
                                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
                                         shadow.closing(*a, b - a);
                                     }
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                    self.card_closed.push((
                                         shadow.clone(),
                                         *a,
                                         b - a,
@@ -24780,6 +24779,8 @@ pub(crate) mod pix_test_support {
             prior_entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
+            has_open_uses: Default::default(),
+            ends_at_write: Default::default(),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
@@ -24804,15 +24805,15 @@ pub(crate) mod pix_test_support {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             bind_buffers: ListBindBuffers::new(std::sync::Arc::new(BindSpares::new())),
-            card_reads: Mutex::default(),
+            card_reads: CardEntries::default(),
             rt_read: std::sync::atomic::AtomicBool::new(false),
             rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             work: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
-            card_declared: Mutex::default(),
-            card_closed: Mutex::default(),
+            card_declared: CardEntries::default(),
+            card_closed: CardEntries::default(),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             _alive: Counted::new(),
@@ -25609,6 +25610,8 @@ mod list7_tests {
             prior_entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
+            has_open_uses: Default::default(),
+            ends_at_write: Default::default(),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
@@ -25633,15 +25636,15 @@ mod list7_tests {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             bind_buffers: ListBindBuffers::new(std::sync::Arc::new(BindSpares::new())),
-            card_reads: Mutex::default(),
+            card_reads: CardEntries::default(),
             rt_read: std::sync::atomic::AtomicBool::new(false),
             rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             work: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
-            card_declared: Mutex::default(),
-            card_closed: Mutex::default(),
+            card_declared: CardEntries::default(),
+            card_closed: CardEntries::default(),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             _alive: Counted::new(),
@@ -26035,4 +26038,55 @@ mod alone_in_process {
         // One test run: a name that matches none passes with 0.
         assert!(out.status.success() && said.contains("1 passed;"), "{said}");
     }
+}
+
+/// The empty path avoids a lock. Both changes to the flag happen under
+/// the entries lock so a concurrent clear cannot hide a later push.
+struct CardEntries<T> {
+    entries: Mutex<Vec<T>>,
+    present: std::sync::atomic::AtomicBool,
+}
+
+impl<T> Default for CardEntries<T> {
+    fn default() -> Self {
+        Self { entries: Mutex::default(), present: Default::default() }
+    }
+}
+
+impl<T> CardEntries<T> {
+    fn is_empty(&self) -> bool {
+        !self.present.load(Ordering::Acquire)
+    }
+
+    fn push(&self, item: T) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.push(item);
+        self.present.store(true, Ordering::Release);
+    }
+
+    fn read(&self) -> Option<std::sync::MutexGuard<'_, Vec<T>>> {
+        (!self.is_empty()).then(|| self.entries.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn clear(&self) {
+        if let Some(mut entries) = self.read() {
+            entries.clear();
+            self.present.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[test]
+fn empty_card_entries_skip_the_lock_and_republish_after_clear() {
+    let entries = CardEntries::default();
+    let lock = entries.entries.lock().unwrap();
+    assert!(entries.read().is_none());
+    entries.clear();
+    drop(lock);
+    entries.push(1);
+    assert_eq!(*entries.read().unwrap(), [1]);
+    entries.clear();
+    assert!(entries.is_empty());
+    entries.push(2);
+    assert_eq!(*entries.read().unwrap(), [2]);
 }

@@ -1224,8 +1224,10 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
-/// Maps `s` at `at`.
-fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+/// Maps `s` at `at`, returning any replaced structure so the caller can drop it
+/// after releasing `MAP` lock.
+#[must_use]
+fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
@@ -1233,6 +1235,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
+    old
 }
 
 /// Takes the structure mapped at `at` out.
@@ -2586,7 +2589,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     });
     let Some((compact, size)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-        map().as_mut().and_then(|m| gone(m, dest));
+        let old = map().as_mut().and_then(|m| gone(m, dest));
+        drop(old);
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
@@ -2594,11 +2598,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut m = map();
-        let m = m.get_or_insert_with(BTreeMap::new);
+        let mut guard = map();
+        let m = guard.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            gone(m, dest);
+            let old = gone(m, dest);
+            release_after_unlock(guard, old);
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
@@ -2630,7 +2635,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         });
         if top && from_range.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
-            gone(m, dest);
+            let old = gone(m, dest);
+            release_after_unlock(guard, old);
             return;
         }
         let how = if compact.is_some() {
@@ -2688,7 +2694,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         keep_span(l, &from_span);
         keep_span(l, &span);
         let earlier = if top { earlier_of(m.get(&dest)) } else { Vec::new() };
-        put(
+        let old = put(
             m,
             dest,
             Structure {
@@ -2712,6 +2718,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 earlier,
             },
         );
+        release_after_unlock(guard, old);
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -3688,10 +3695,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
-            let mut m = map();
-            let m = m.get_or_insert_with(BTreeMap::new);
+            let mut guard = map();
+            let m = guard.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
-                gone(m, job.dest);
+                let old = gone(m, job.dest);
+                release_after_unlock(guard, old);
                 continue;
             };
             // In a reserved block the build writes only bytes its span was taken for at the call
@@ -3703,7 +3711,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
+                    let old = gone(m, job.dest);
+                    release_after_unlock(guard, old);
                     continue;
                 }
             }
@@ -3713,7 +3722,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // than the title gave it)
                 Some((_, range)) if need > range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
+                    let old = gone(m, job.dest);
+                    release_after_unlock(guard, old);
                     continue;
                 }
                 Some((at, _)) => Ok(at),
@@ -3790,7 +3800,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
             let earlier = if job.top { earlier_of(m.get(&job.dest)) } else { Vec::new() };
-            put(
+            let old = put(
                 m,
                 job.dest,
                 Structure {
@@ -3814,6 +3824,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     earlier,
                 },
             );
+            release_after_unlock(guard, old);
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -6406,4 +6417,22 @@ mod visibility_tests {
         assert_eq!(none_submitted.len(), 2, "nothing is dropped before a submitted version");
         assert_eq!(see(3, &dropped, &none_submitted), None);
     }
+}
+
+/// Release COM references only once another thread can acquire the map.
+fn release_after_unlock<T, U>(guard: T, old: U) {
+    drop(guard);
+    drop(old);
+}
+
+#[test]
+fn replaced_structure_releases_after_map_unlock() {
+    struct Probe<'a>(&'a std::sync::RwLock<()>);
+    impl Drop for Probe<'_> {
+        fn drop(&mut self) {
+            assert!(self.0.try_write().is_ok());
+        }
+    }
+    let lock = std::sync::RwLock::new(());
+    release_after_unlock(lock.write().unwrap(), Some(Probe(&lock)));
 }
