@@ -148,6 +148,10 @@ static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
+/// `throttle_half_scale` in `controls.ini`: trigger fraction while `throttle_half` is held driving.
+static THROTTLE_HALF_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+static PARTIAL_THROTTLE_ACTIVE: AtomicBool = AtomicBool::new(false);
+const DEFAULT_THROTTLE_HALF_SCALE: f32 = 0.5;
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -500,6 +504,13 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "none",
     },
     ControlMeta {
+        key: "throttle_half",
+        aliases: &[],
+        label: "Partial throttle (hold, in vehicle)",
+        about: "While driving (keyboard_driving), hold to cap keyboard gas/brake to throttle_half_scale (default 0.5 in controls.ini). Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
         key: "horn",
         aliases: &[],
         label: "Horn (in vehicle)",
@@ -684,6 +695,12 @@ struct Bindings {
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
+    /// Held while driving (`keyboard_driving`): caps keyboard gas/brake to `throttle_half_scale`.
+    throttle_half_vks: Vec<u8>,
+    /// Keys bound to `confirm` (used to lead `C::A` prompt order without changing gameplay binds).
+    confirm_vks: Vec<u8>,
+    /// Keys bound to `cancel` (used to lead `C::B` prompt order without changing gameplay binds).
+    cancel_vks: Vec<u8>,
     /// Held while driving (`keyboard_driving`): sounds the horn (presses LS). None by default.
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
@@ -908,6 +925,7 @@ struct ResolvedScalars {
     lmb_melee: bool,
     ads_sensitivity: f32,
     walk_scale: f32,
+    throttle_half_scale: f32,
     flight_mouse: bool,
     stick_drag_range: f32,
 }
@@ -943,6 +961,12 @@ fn resolve_scalars_from(
         .or_else(|| env_f32("LARP_WALK_SCALE"))
         .unwrap_or(DEFAULT_WALK_SCALE)
         .clamp(0.1, 0.95);
+    let throttle_half_scale = entries
+        .get("throttle_half_scale")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_THROTTLE_HALF_SCALE)
+        .clamp(0.1, 0.95);
     let flight_mouse = entries
         .get("flight_mouse")
         .map(|v| parse_ini_bool(v))
@@ -958,6 +982,7 @@ fn resolve_scalars_from(
         lmb_melee,
         ads_sensitivity,
         walk_scale,
+        throttle_half_scale,
         flight_mouse,
         stick_drag_range,
     }
@@ -1229,6 +1254,8 @@ fn build_bindings_with_diagnostics(custom: &HashMap<String, String>) -> (Binding
         }
     }
 
+    let confirm_vks = key_for_diag(custom, &["confirm"], 0x0D, &mut Vec::new());
+    let cancel_vks = key_for_diag(custom, &["cancel"], 0x08, &mut Vec::new());
     let bindings = Bindings {
         buttons,
         focus_vks: key_for_diag(custom, &["focus"], 0x14, &mut diagnostics),
@@ -1250,6 +1277,9 @@ fn build_bindings_with_diagnostics(custom: &HashMap<String, String>) -> (Binding
         right_stick_left: key_for_diag(custom, &["rightstickleft", "right_stick_left"], b'J', &mut diagnostics),
         right_stick_right: key_for_diag(custom, &["rightstickright", "right_stick_right"], b'L', &mut diagnostics),
         walk_vks: walk_keys(custom),
+        throttle_half_vks: optional_keys_diag(custom, &["throttle_half"], &mut diagnostics),
+        confirm_vks,
+        cancel_vks,
         horn_vks: optional_keys_diag(custom, &["horn"], &mut diagnostics),
         radio_vks: optional_keys_diag(custom, &["radio_wheel"], &mut diagnostics),
         headlights_vks: optional_keys_diag(custom, &["headlights"], &mut diagnostics),
@@ -1333,6 +1363,7 @@ fn sync_atomics(s: &LiveStore) {
     LMB_MELEE.store(s.scalars.lmb_melee, Ordering::Relaxed);
     ADS_SENS_BITS.store(s.scalars.ads_sensitivity.to_bits(), Ordering::Relaxed);
     WALK_SCALE_BITS.store(s.scalars.walk_scale.to_bits(), Ordering::Relaxed);
+    THROTTLE_HALF_SCALE_BITS.store(s.scalars.throttle_half_scale.to_bits(), Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
 }
@@ -2349,11 +2380,27 @@ fn bound_keys_for(cfg: &Bindings, flying: bool) -> Vec<(larp_core::pad::PadContr
             then(first, &[vk])
         }
     };
+    let prefer_prompt_keys = |preferred: &[u8], list: Vec<u8>| -> Vec<u8> {
+        let mut out = Vec::with_capacity(list.len());
+        for &vk in preferred {
+            if vk != 0 && list.contains(&vk) && !out.contains(&vk) {
+                out.push(vk);
+            }
+        }
+        for vk in list {
+            if !out.contains(&vk) {
+                out.push(vk);
+            }
+        }
+        out
+    };
     vec![
         (C::Menu, keys(MENU)),
         (C::View, keys(VIEW)),
-        (C::A, keys(A)),
-        (C::B, flight_first(&cfg.flight.yaw_right, keys(B))),
+        // 9C-4: confirm (default Enter) leads sprint (Shift) on A prompts;
+        // cancel (default Backspace) leads V/R on B prompts. Gameplay binds stay untouched.
+        (C::A, prefer_prompt_keys(&cfg.confirm_vks, keys(A))),
+        (C::B, flight_first(&cfg.flight.yaw_right, prefer_prompt_keys(&cfg.cancel_vks, keys(B)))),
         (C::X, flight_first(&cfg.flight.yaw_left, keys(X))),
         (C::Y, keys(Y)),
         (C::Up, keys(UP)),
@@ -2423,6 +2470,7 @@ pub(super) fn discard_motion() {
     ARMED_AIMING.store(false, Ordering::Relaxed);
     FLYING_NOW.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+    PARTIAL_THROTTLE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     crate::mousehook::clear_motion();
     reset_look_filter();
@@ -3738,6 +3786,21 @@ fn apply_driving_overrides(
     );
 }
 
+fn partial_throttle_scale() -> f32 {
+    match THROTTLE_HALF_SCALE_BITS.load(Ordering::Relaxed) {
+        0 => DEFAULT_THROTTLE_HALF_SCALE,
+        bits => f32::from_bits(bits).clamp(0.1, 0.95),
+    }
+}
+
+fn apply_partial_throttle(raw_trigger: f32, half_held: bool, scale: f32) -> f32 {
+    if half_held && raw_trigger > 0.0 {
+        raw_trigger.min(scale.clamp(0.1, 0.95))
+    } else {
+        raw_trigger
+    }
+}
+
 fn apply_driving_overrides_with_phone(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -3758,17 +3821,22 @@ fn apply_driving_overrides_with_phone(
         }
     };
     let explicit_lmb_trigger = cfg.left_trigger_vk == 0x01 || cfg.right_trigger_vk == 0x01;
+    let half_held = cfg.throttle_half_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk));
+    PARTIAL_THROTTLE_ACTIVE.store(half_held, Ordering::Relaxed);
+    let half_scale = partial_throttle_scale();
+    let kbd_brake = apply_partial_throttle(held_f32(keys, mb, &cfg.move_down), half_held, half_scale);
+    let kbd_gas = apply_partial_throttle(held_f32(keys, mb, &cfg.move_up), half_held, half_scale);
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel (unless LMB is explicitly bound to a trigger); in
     // Cinematic Camera, RMB / LMB stay LT / RT so `SPEED 1 / 2 / 3 [RMB] [LMB]`
     // prompts work directly alongside W / S.
     if cinematic {
-        *left_trigger = (*left_trigger).max(held_f32(keys, mb, &cfg.move_down));
-        *right_trigger = (*right_trigger).max(held_f32(keys, mb, &cfg.move_up));
+        *left_trigger = (*left_trigger).max(kbd_brake);
+        *right_trigger = (*right_trigger).max(kbd_gas);
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(held_f32(keys, mb, &cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(held_f32(keys, mb, &cfg.move_up));
+        *left_trigger = on(cfg.left_trigger_vk).max(kbd_brake);
+        *right_trigger = on(cfg.right_trigger_vk).max(kbd_gas);
         if !radial_wheel_active && !explicit_lmb_trigger && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
@@ -4110,17 +4178,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
-    } else if flying {
-        apply_flight_overrides(
-            &cfg,
-            keys,
-            mb,
-            &mut buttons,
-            &mut left_trigger,
-            &mut right_trigger,
-            &mut left_x,
-            &mut left_y,
-        );
+    } else {
+        PARTIAL_THROTTLE_ACTIVE.store(false, Ordering::Relaxed);
+        if flying {
+            apply_flight_overrides(
+                &cfg,
+                keys,
+                mb,
+                &mut buttons,
+                &mut left_trigger,
+                &mut right_trigger,
+                &mut left_x,
+                &mut left_y,
+            );
+        }
     }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
@@ -4979,6 +5050,9 @@ mod tests {
             right_stick_left: vec![b'J'],
             right_stick_right: vec![b'L'],
             walk_vks: Vec::new(),
+            throttle_half_vks: Vec::new(),
+            confirm_vks: vec![0x0D],
+            cancel_vks: vec![0x08],
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
@@ -5007,7 +5081,7 @@ mod tests {
         // while mouse & keyboard reads these.
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::X), vec![0x20]);
-        assert_eq!(keys_of(&bound, C::A), vec![0x10, 0x0D]);
+        assert_eq!(keys_of(&bound, C::A), vec![0x0D, 0x10]);
         assert_eq!(keys_of(&bound, C::Right), vec![b'E', 0x27]);
         assert_eq!(keys_of(&bound, C::LeftStick), vec![0x11]);
         assert_eq!(keys_of(&bound, C::RightStick), vec![b'C', 0x04]);
@@ -6933,7 +7007,7 @@ mod tests {
         assert_eq!(keys_of(&flight, C::RightTrigger), [b'W', 0x6B, 0x01, b'X']);
         assert_eq!(keys_of(&flight, C::LeftTrigger), [b'S', 0x6D, 0x02, b'Z']);
         assert_eq!(keys_of(&flight, C::X), [b'A', 0x67, b'B']);
-        assert_eq!(keys_of(&flight, C::B), [b'D', 0x69, 0x11, 0x08]);
+        assert_eq!(keys_of(&flight, C::B), [b'D', 0x69, 0x08, 0x11]);
         assert_eq!(keys_of(&flight, C::RightShoulder), [0x20, 0x60, b'Q', 0x04]);
         assert_eq!(keys_of(&flight, C::LeftStick), [b'G', 0x10]);
         assert_eq!(keys_of(&flight, C::LeftStickUp), [0x68, b'I']);
@@ -6969,5 +7043,102 @@ mod tests {
         assert_eq!(keys_of(&custom_flight, C::LeftStickDown), [b'K', 0x65, b'S']);
         assert_eq!(keys_of(&custom_flight, C::LeftStickLeft), [b'J', 0x64, b'A']);
         assert_eq!(keys_of(&custom_flight, C::LeftStickRight), [b'L', 0x66, b'D']);
+    }
+
+    #[test]
+    fn kbm_prompt_priority_leads_with_confirm_and_cancel() {
+        use larp_core::pad::PadControl as C;
+
+        let defaults = build_bindings(&parse_ini_text(""));
+        let prompts = bound_keys_of(&defaults);
+        let keys_of = |c: C| -> &[u8] {
+            prompts
+                .iter()
+                .find(|(k, _)| *k == c)
+                .map(|(_, v)| v.as_slice())
+                .unwrap_or(&[])
+        };
+        // 9C-4: Enter leads Shift on A; Backspace leads R on B.
+        assert_eq!(keys_of(C::A).first().copied(), Some(0x0D));
+        assert!(keys_of(C::A).contains(&0x10));
+        assert_eq!(keys_of(C::B).first().copied(), Some(0x08));
+        assert!(keys_of(C::B).contains(&b'R'));
+        // Gameplay bindings remain unchanged (Shift and Enter both still press A; R and Backspace press B).
+        assert_eq!(eval_buttons(&defaults, &[ks(0x10)], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&defaults, &[ks(0x0D)], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&defaults, &[ks(b'R')], 0, false, false, false), B);
+        assert_eq!(eval_buttons(&defaults, &[ks(0x08)], 0, false, false, false), B);
+
+        // Custom confirm binding leads Shift on A.
+        let custom = build_bindings(&parse_ini_text("confirm = G\n"));
+        let custom_prompts = bound_keys_of(&custom);
+        let a_keys = custom_prompts
+            .iter()
+            .find(|(k, _)| *k == C::A)
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[]);
+        assert_eq!(a_keys.first().copied(), Some(b'G'));
+        assert!(a_keys.contains(&0x10));
+    }
+
+    #[test]
+    fn partial_throttle_caps_keyboard_driving_triggers_and_resets_cleanly() {
+        let _g = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_bits = THROTTLE_HALF_SCALE_BITS.load(Ordering::Relaxed);
+        let prev_active = PARTIAL_THROTTLE_ACTIVE.load(Ordering::Relaxed);
+
+        let scalars = resolve_scalars_from(&parse_ini_text("throttle_half_scale = 0.35\n"), |_| None);
+        assert!((scalars.throttle_half_scale - 0.35).abs() < 1e-6);
+        let clamped_low = resolve_scalars_from(&parse_ini_text("throttle_half_scale = 0.01\n"), |_| None);
+        assert!((clamped_low.throttle_half_scale - 0.1).abs() < 1e-6);
+        let clamped_high = resolve_scalars_from(&parse_ini_text("throttle_half_scale = 1.5\n"), |_| None);
+        assert!((clamped_high.throttle_half_scale - 0.95).abs() < 1e-6);
+
+        assert!((apply_partial_throttle(1.0, true, 0.5) - 0.5).abs() < 1e-6);
+        assert!((apply_partial_throttle(1.0, false, 0.5) - 1.0).abs() < 1e-6);
+        assert_eq!(apply_partial_throttle(0.0, true, 0.5), 0.0);
+
+        THROTTLE_HALF_SCALE_BITS.store(0.4f32.to_bits(), Ordering::Relaxed);
+        let mut cfg = default_bindings();
+        cfg.throttle_half_vks = vec![0x11]; // Ctrl
+
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0f32, 0.0f32, 0.0f32);
+        apply_driving_overrides_with_phone(
+            &cfg,
+            &[ks(b'W'), ks(0x11)],
+            0,
+            false,
+            false,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert!((rt - 0.4).abs() < 1e-6, "expected partial gas 0.4, got {rt}");
+        assert!(PARTIAL_THROTTLE_ACTIVE.load(Ordering::Relaxed));
+
+        // Explicit trigger key still reaches 1.0.
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0f32, 0.0f32, 0.0f32);
+        apply_driving_overrides_with_phone(
+            &cfg,
+            &[ks(b'W'), ks(b'X'), ks(0x11)],
+            0,
+            false,
+            false,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert!((rt - 1.0).abs() < 1e-6);
+
+        // discard_motion (focus/capture loss) resets active partial-throttle flag.
+        discard_motion();
+        assert!(!PARTIAL_THROTTLE_ACTIVE.load(Ordering::Relaxed));
+
+        THROTTLE_HALF_SCALE_BITS.store(prev_bits, Ordering::Relaxed);
+        PARTIAL_THROTTLE_ACTIVE.store(prev_active, Ordering::Relaxed);
     }
 }

@@ -62,16 +62,18 @@ impl Taps {
         }
         self.lifted = lift;
         keys.buttons = (keys.buttons | u32::from(press & 0x3fff)) & !u32::from(lift & 0x3fff);
-        if press & (1 << 14) != 0 {
+        let lt_analog = keys.left_trigger > 0.0 && keys.left_trigger < 1.0;
+        let rt_analog = keys.right_trigger > 0.0 && keys.right_trigger < 1.0;
+        if !lt_analog && press & (1 << 14) != 0 {
             keys.left_trigger = 1.0;
         }
-        if press & (1 << 15) != 0 {
+        if !rt_analog && press & (1 << 15) != 0 {
             keys.right_trigger = 1.0;
         }
-        if lift & (1 << 14) != 0 {
+        if !lt_analog && lift & (1 << 14) != 0 {
             keys.left_trigger = 0.0;
         }
-        if lift & (1 << 15) != 0 {
+        if !rt_analog && lift & (1 << 15) != 0 {
             keys.right_trigger = 0.0;
         }
         keys
@@ -255,5 +257,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn partial_analog_trigger_values_are_not_clobbered_by_taps() {
+        let mut taps = Taps::default();
+        let half = PadState {
+            right_trigger: 0.45,
+            left_trigger: 0.72,
+            ..Default::default()
+        };
+        let out = taps.poll(half, true, 10_000);
+        assert!((out.right_trigger - 0.45).abs() < 1e-6);
+        assert!((out.left_trigger - 0.72).abs() < 1e-6);
+        taps.read(out);
+        let out2 = taps.poll(half, true, 20_000);
+        assert!((out2.right_trigger - 0.45).abs() < 1e-6);
+        assert!((out2.left_trigger - 0.72).abs() < 1e-6);
     }
 }
