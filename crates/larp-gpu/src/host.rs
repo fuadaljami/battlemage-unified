@@ -7034,10 +7034,13 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+    give_chunks_collecting(chunks, &mut Vec::new());
+}
+
+fn give_chunks_collecting(chunks: Vec<(Chunk, u64)>, freed: &mut Vec<Chunk>) {
     if chunks.is_empty() {
         return;
     }
-    let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let small = crate::cardmem::small_card();
@@ -7056,8 +7059,6 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
-    // Freed outside the lock.
-    drop(freed);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -8612,7 +8613,7 @@ struct Line {
     /// Host lists of landed flights, with when they landed: reset and given
     /// back by the lander ([`lander`]), on no thread a settle or the frame
     /// waits for. Only the relay adds to it, once the card has run them.
-    landed: Vec<(std::time::Instant, Vec<crate::list::Detached>, Vec<usize>)>,
+    landed: Vec<Landed>,
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
@@ -9893,7 +9894,37 @@ fn raise_relay_priority() {
     }
 }
 
+struct Landed {
+    at: std::time::Instant,
+    lists: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    // Keep pool overflow on this flight for release off-lock by the lander.
+    overflow: Option<Box<Overflow>>,
+}
+
+#[derive(Default)]
+struct Overflow {
+    chunks: Vec<Chunk>,
+    buffers: RecycledBindBuffers,
+}
+
+impl Landed {
+    fn give_back_landed(&mut self) {
+        if self.overflow.is_some() {
+            return;
+        }
+        let mut overflow = Box::<Overflow>::default();
+        // Detached owns each recording exclusively. Only indices actually
+        // run are eligible, just as in list::recycle. Repeats are harmless.
+        for &i in &self.order {
+            self.lists[i].host().give_back_landed(&mut overflow);
+        }
+        self.overflow = Some(overflow);
+    }
+}
+
 fn lander() {
+    let guard = &crate::pileup::GUARD;
     frame_thread();
     raise_relay_priority();
     loop {
@@ -9906,8 +9937,24 @@ fn lander() {
             std::mem::take(&mut line.landed)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
-        for (at, lists, order) in landed {
+        let mut pending = landed.into_iter();
+        let mut epoch = guard.epoch();
+        let mut scan = guard.early();
+        loop {
+            // Also cover a crossing while recycle was blocked in a driver call.
+            let current = guard.epoch();
+            if scan || epoch != current {
+                for flight in pending.as_mut_slice() {
+                    flight.give_back_landed();
+                }
+                scan = false;
+                epoch = current;
+            }
+            let Some(Landed { at, lists, order, overflow }) = pending.next() else { break };
+            let n = lists.len() as u64;
             crate::list::recycle(lists, &order);
+            guard.reset(n);
+            drop(overflow);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
@@ -13541,7 +13588,7 @@ impl Host {
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
-                    landed.push((flight.lists, flight.order));
+                    landed.push(Landed { at: std::time::Instant::now(), lists: flight.lists, order: flight.order, overflow: None });
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => settle_late_signal(fence, value),
@@ -13552,6 +13599,25 @@ impl Host {
             presents_landed(last);
         }
         self.log_messages();
+        // Account before publishing to LINE. Never take a pool lock under LINE.
+        if !landed.is_empty() {
+            let guard = &crate::pileup::GUARD;
+            let epoch = guard.epoch();
+            if guard.landed(landed.iter().map(|f| f.lists.len() as u64).sum()) {
+                if guard.epoch() != epoch {
+                    // Only this relay enqueues. Sweep older flights off-lock
+                    // and restore their FIFO order even if the lander stalls.
+                    let mut older = std::mem::take(&mut line().landed);
+                    if !older.is_empty() {
+                        older.append(&mut landed);
+                        landed = older;
+                    }
+                }
+                for flight in &mut landed {
+                    flight.give_back_landed();
+                }
+            }
+        }
         {
             let mut line = line();
             let Line {
@@ -13566,9 +13632,8 @@ impl Host {
                 ..
             } = &mut *line;
             if !landed.is_empty() {
-                let at = std::time::Instant::now();
-                kept.extend(landed.into_iter().map(|(lists, order)| (at, lists, order)));
-                let waiting: usize = kept.iter().map(|(_, lists, _)| lists.len()).sum();
+                kept.extend(landed);
+                let waiting: usize = kept.iter().map(|f| f.lists.len()).sum();
                 LAND_STATS[0].fetch_max(waiting as u64, Ordering::Relaxed);
             }
             in_hand.clear();
@@ -15990,6 +16055,26 @@ impl HostList {
         if let Err(e) = self.open_side(LEASE_LIST, &self.cmd) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+    }
+
+    /// GPU-complete detached lists only. Leave all other keeps, indirect
+    /// buffers, descriptor and presentation retirement to normal recycle.
+    fn give_back_landed(&self, overflow: &mut Overflow) {
+        let chunks = {
+            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (scratch.current, scratch.used) = (0, 0);
+            std::mem::take(&mut scratch.chunks)
+        };
+        give_chunks_collecting(chunks, &mut overflow.chunks);
+        let bind = &self.bind_buffers;
+        let constants = bind.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((buffer, ..)) = constants {
+            overflow.buffers.push_consts(bind.spares.give_const_collecting(buffer));
+        }
+        for slot in self.leases.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            crate::allocators::Lease::handoff(slot);
+        }
+        crate::allocators::Lease::handoff(&mut self.behind_after_lease.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     /// Once the list's last submission finished, with the list closed: what
@@ -24825,6 +24910,26 @@ pub(crate) mod pix_test_support {
 
     pub(crate) fn upload_bytes(list: &HostList) -> u64 {
         list.deferred().upload_bytes
+    }
+
+    #[test]
+    fn pileup_preserves_holds_uploads_and_indirect_buffers_until_recycle() {
+        let (mut list, _) = mock_host_list();
+        seed_idle_buffers(&mut list, 4 << 20, true);
+        let keep = Arc::new(());
+        list.hold(Box::new(keep.clone()));
+        let mut overflow = Overflow::default();
+        list.give_back_landed(&mut overflow);
+        list.give_back_landed(&mut overflow);
+        assert_eq!(overflow.chunks.len(), 1);
+        assert_eq!(list.scratch_kept(), 0);
+        assert!(list.bind_buffers.card_constants.lock().unwrap().is_none());
+        assert!(list.bind_buffers.indirect_args.lock().unwrap().is_some());
+        assert_eq!(upload_bytes(&list), 1 << 20);
+        assert_eq!(Arc::strong_count(&keep), 2);
+        list.release();
+        assert_eq!(Arc::strong_count(&keep), 1);
+        assert_eq!(upload_bytes(&list), 0);
     }
 
     /// Builds a standalone [`HostList`] backed by an in-memory COM vtable so

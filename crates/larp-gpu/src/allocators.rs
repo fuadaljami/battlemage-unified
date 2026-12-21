@@ -93,8 +93,8 @@ struct State {
     leases: u32,
     /// One of those lists is recording.
     recording: bool,
-    /// In a thread's allocators for the frame ([`Taken`]): lists may still
-    /// be opened on it.
+    /// Reserved by a recording thread ([`Taken`]) or a pending reset
+    /// ([`Idle::NeedsReset`]). The last lease must not reset it here.
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
@@ -115,6 +115,29 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// Transfer a closed list's exclusive allocator to the next borrower.
+    /// Shared, still-recording and over-cap leases stay for normal retirement.
+    pub(crate) fn handoff(slot: &mut Option<Self>) {
+        let Some(lease) = slot.as_ref() else { return };
+        let cap = idle_cap();
+        let mut state = lock(&lease.pooled);
+        if state.taken || state.recording || state.leases != 1 {
+            return;
+        }
+        // No other list or frame can claim this allocator. Reserve it for
+        // the queue so Lease::drop only decrements the last lease.
+        state.taken = true;
+        drop(state);
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = &mut free[lease.pooled.kind];
+        if bucket.len() >= cap {
+            lock(&lease.pooled).taken = false;
+            return;
+        }
+        bucket.push(Idle::NeedsReset(lease.pooled.clone()));
+        drop(slot.take());
+    }
+
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
@@ -141,8 +164,34 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+/// Both states count against the same per-kind idle cap.
+enum Idle<T> {
+    Ready(T),
+    NeedsReset(T),
+}
+
+impl<T> Idle<T> {
+    fn borrow_reset(self, reset: impl FnOnce(&T)) -> T {
+        match self {
+            Self::Ready(p) => p,
+            Self::NeedsReset(p) => {
+                reset(&p);
+                p
+            }
+        }
+    }
+}
+
+static FREE: Mutex<[Vec<Idle<Arc<Pooled>>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+
+#[test]
+fn borrower_resets_handed_off_allocator_before_use() {
+    use std::cell::Cell;
+    let pending = Idle::NeedsReset(Cell::new(0));
+    let borrowed = pending.borrow_reset(|calls| calls.set(calls.get() + 1));
+    assert_eq!(borrowed.get(), 1);
+    Idle::Ready(borrowed).borrow_reset(|_| panic!("already reset"));
+}
 
 /// Global idle allocator cap for the shared `FREE` pool.
 /// Caps only Intel Arc Alchemist (`small_card && is_xe_hpg && !per_list`),
@@ -158,26 +207,33 @@ fn global_idle_cap(small_card: bool, is_xe_hpg: bool, per_list: bool, over_targe
     }
 }
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>) {
+fn idle_cap() -> usize {
+    global_idle_cap(
+        crate::cardmem::small_card(),
+        crate::host::is_intel_xe_hpg(),
+        per_list(),
+        crate::cardmem::over_target(),
+    )
+}
+
+fn reset_allocator(pooled: &Pooled) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+fn free(pooled: Arc<Pooled>) {
+    reset_allocator(&pooled);
     let kind = pooled.kind;
-    let cap = global_idle_cap(
-        crate::cardmem::small_card(),
-        crate::host::is_intel_xe_hpg(),
-        per_list(),
-        crate::cardmem::over_target(),
-    );
+    let cap = idle_cap();
     let excess = {
         let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
         let bucket = &mut free[kind];
-        bucket.push(pooled);
+        bucket.push(Idle::Ready(pooled));
         if bucket.len() > cap {
             bucket.split_off(cap)
         } else {
@@ -354,7 +410,8 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
     let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
     let pooled = match kept {
-        Some(p) => p,
+        // Outside FREE, before claim and before any command list can open.
+        Some(idle) => idle.borrow_reset(|p| reset_allocator(p)),
         None => {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
@@ -463,7 +520,7 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {alive} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {alive} alive, {free} of them idle; host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,

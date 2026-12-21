@@ -135,6 +135,7 @@ mod nullviews;
 #[cfg(feature = "diagnostics")]
 mod skinstat;
 pub mod signature;
+mod pileup;
 pub mod texevents;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;

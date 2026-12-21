@@ -1080,12 +1080,36 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`] or [`IDLE_COMPUTE`]), if one is kept.
-fn idle_list_of(kind: u32) -> Option<crate::host::HostList> {
+/// Direct and compute lists return to separate pools.
+fn idle_pool(kind: u32) -> &'static IdlePool {
     if crate::queues::alloc_kind_for_title(kind) == crate::allocators::COMPUTE {
-        take_idle(&IDLE_COMPUTE)
+        &IDLE_COMPUTE
     } else {
-        take_idle(&IDLE)
+        &IDLE
+    }
+}
+
+fn idle_list_of(kind: u32, may_wait: bool) -> Option<crate::host::HostList> {
+    let pool = idle_pool(kind);
+    // take_idle returns before the wait, releasing the pool guard. Recording
+    // cuts and detach_parts enter before taking any resource locks. Locked
+    // submissions preflight separately, before Host::send_late.
+    take_idle(pool).or_else(|| {
+        if may_wait && crate::pileup::list_wait(|| !pool.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty()) {
+            take_idle(pool)
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn wait_before_submit(lists: &[This]) {
+    if !crate::pileup::GUARD.waiting() {
+        return;
+    }
+    if let Some(host) = lists.iter().find_map(|&this| host_list(this)) {
+        let pool = if host.is_compute() { &IDLE_COMPUTE } else { &IDLE };
+        crate::pileup::list_wait(|| !pool.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty());
     }
 }
 
@@ -1099,7 +1123,7 @@ fn take_idle(pool: &IdlePool) -> Option<crate::host::HostList> {
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
 fn fresh_list_of(kind: u32) -> Option<crate::host::HostList> {
-    match idle_list_of(kind) {
+    match idle_list_of(kind, true) {
         Some(list) => {
             list.open();
             Some(list)
@@ -1117,8 +1141,8 @@ fn fresh_list_of(kind: u32) -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list_of(kind: u32) -> Option<crate::host::HostList> {
-    idle_list_of(kind).or_else(|| {
+fn spare_list_of(kind: u32, may_wait: bool) -> Option<crate::host::HostList> {
+    idle_list_of(kind, may_wait).or_else(|| {
         crate::host::host().and_then(|h| {
             let alloc_kind = crate::queues::alloc_kind_for_title(kind);
             let mut list = h.new_closed_list_of(alloc_kind).ok()?;
@@ -1535,7 +1559,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         }
         // SAFETY: one of our lists, closed and submitted: read kind before taking spare.
         let kind = unsafe { (*this.cast::<List>()).kind };
-        let Some(fresh) = spare_list_of(kind) else {
+        let Some(fresh) = spare_list_of(kind, true) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1633,7 +1657,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         }
         // SAFETY: one of our lists, closed and submitted: read kind before taking spare.
         let kind = unsafe { (*this.cast::<List>()).kind };
-        let Some(fresh) = spare_list_of(kind) else {
+        let Some(fresh) = spare_list_of(kind, false) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records

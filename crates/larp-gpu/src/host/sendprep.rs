@@ -302,6 +302,7 @@ fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
+    crate::list::wait_before_submit(lists);
     let mut evicted = super::RecycledBindBuffers::default();
     host.send_late(&mut evicted, |submitted, evicted| {
         execute_locked(host, submitted, evicted, lists, queue)
