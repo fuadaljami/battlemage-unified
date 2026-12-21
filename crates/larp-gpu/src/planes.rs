@@ -267,10 +267,51 @@ impl Pass {
         pipeline
     }
 
+    /// Return the cached value, retrying initialization after an error.
+    fn cached_try_init<'a, T, E>(
+        cache: &'a OnceLock<T>,
+        init_lock: &Mutex<()>,
+        init: impl FnOnce() -> Result<T, E>,
+    ) -> Result<&'a T, E> {
+        if let Some(value) = cache.get() {
+            return Ok(value);
+        }
+        let _guard = init_lock.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(value) = cache.get() {
+            return Ok(value);
+        }
+        let value = init()?;
+        let _ = cache.set(value);
+        Ok(cache.get().expect("successful initializer sets the cache"))
+    }
+
+    /// The bytecode does not depend on the target format or blend state. Compile
+    /// each entry point once (`host::compile` uses flags `0, 0`) and borrow the
+    /// same bytes for every plane PSO (#460).
+    fn shader_bytecode() -> windows::core::Result<&'static (Vec<u8>, Vec<u8>)> {
+        static BYTECODE: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+        static BYTECODE_INIT: Mutex<()> = Mutex::new(());
+
+        Self::cached_try_init(&BYTECODE, &BYTECODE_INIT, || {
+            let vertex = crate::host::compile(
+                SOURCE,
+                windows::core::s!("corner"),
+                windows::core::s!("vs_5_1"),
+            )
+            .map_err(|error| error.code())?;
+            let pixel = crate::host::compile(
+                SOURCE,
+                windows::core::s!("texel"),
+                windows::core::s!("ps_5_1"),
+            )
+            .map_err(|error| error.code())?;
+            Ok((vertex, pixel))
+        })
+        .map_err(|code| windows::core::Error::new(code, "plane shader bytecode compilation failed"))
+    }
+
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
-        use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let (vs, ps) = Self::shader_bytecode()?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -508,5 +549,38 @@ mod tests {
     #[test]
     fn aspect_viewport_fills_a_native_32_10_window() {
         assert!(aspect_viewport_for([3840, 1200], [3840, 1200]).is_none());
+    }
+
+    #[test]
+    fn bytecode_cache_retries_after_failed_initialization() {
+        let cache = OnceLock::new();
+        let init_lock = Mutex::new(());
+        let attempts = std::cell::Cell::new(0);
+
+        let first: Result<&u32, &str> = Pass::cached_try_init(&cache, &init_lock, || {
+            attempts.set(attempts.get() + 1);
+            Err("transient compile failure")
+        });
+        assert_eq!(first, Err("transient compile failure"));
+
+        let second: Result<&u32, &str> = Pass::cached_try_init(&cache, &init_lock, || {
+            attempts.set(attempts.get() + 1);
+            Ok(42)
+        });
+        assert_eq!(second, Ok(&42));
+
+        let third: Result<&u32, &str> = Pass::cached_try_init(&cache, &init_lock, || {
+            panic!("a successful bytecode cache must not compile again")
+        });
+        assert_eq!(third, Ok(&42));
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn plane_shaders_compile_and_are_cached() {
+        let first = Pass::shader_bytecode().expect("plane shaders");
+        let second = Pass::shader_bytecode().expect("cached plane shaders");
+        assert!(std::ptr::eq(first.0.as_ptr(), second.0.as_ptr()));
+        assert!(std::ptr::eq(first.1.as_ptr(), second.1.as_ptr()));
     }
 }
