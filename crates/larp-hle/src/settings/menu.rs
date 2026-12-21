@@ -1015,6 +1015,15 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    if def.target == larp_game::settings::Target::UnlockBrokenSettings && s.live {
+        // Reapply the five saved picks without changing any file entries.
+        for row in &mut s.opts {
+            if super::visual_limit(row.def.key, 0.0).is_some() {
+                row.queued = Some(row.wanted);
+            }
+        }
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.

@@ -82,6 +82,7 @@ pub enum Target {
     /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
     /// 1 on.
     WeatherFix,
+    UnlockBrokenSettings,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -118,6 +119,7 @@ impl Target {
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("game default"),
             Target::WeatherFix => Some("off"),
+            Target::UnlockBrokenSettings => Some("false"),
         }
     }
 
@@ -141,6 +143,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::UnlockBrokenSettings
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -641,6 +644,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "unlock_broken_settings",
+        page: Page::Picture,
+        label: "Unlock broken settings",
+        about: "Allow higher sun and soft shadows, tree and imposter quality, and light transmission. May cause glowing hair, blocky shadows, missing trees or noisy faces. Crash guards stay active.",
+        target: Target::UnlockBrokenSettings,
+        choices: &[c("false", 0.0), c("true", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "weather_fix",
         page: Page::Picture,
         label: "Weather fix",
@@ -1066,7 +1079,7 @@ pub const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.language", &["language"]),
             ("look.section.weather", &["weather_fix"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.menu", &["unlock_broken_settings", "*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -1297,7 +1310,7 @@ pub const QUALITY_PRESETS: &[QualityPreset] = &[
             ("shadow_grass_shadows", "ultra"),
             ("shadow_long_shadows", "on"),
             ("shadow_particle_shadows", "on"),
-            ("rt_directional_shadows", "high"),
+            ("rt_directional_shadows", "low"),
             ("rt_local_shadows", "low"),
             ("rt_dynamic_shadows", "on"),
             ("rt_lod_light_shadows", "on"),

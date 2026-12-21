@@ -86,6 +86,13 @@ impl Opt {
     /// Pure dynamic `When` evaluation against an explicit capability snapshot.
     fn when_with(&self, ctx: DynamicWhenCtx) -> When {
         match self.def.when {
+            _ if self.def.key == "rt_local_shadows" && ctx.live => {
+                match RT_LOCAL_BOOT.load(Ordering::Relaxed) {
+                    1 => When::Start("Requires restart (started with the Low shadow pool)"),
+                    2 => When::Now,
+                    _ => self.def.when,
+                }
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && ctx.hud_virtual =>
             {
@@ -210,9 +217,114 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// A change waits for the manager's update: the one thing the update's
-/// hook reads while none does.
+/// A menu change waits for the manager's update.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+// The local shadow pool cannot grow after startup. 0 = unknown, 1 = one
+// slot (Low), 2 = 33 slots. No visual preference can override this.
+static RT_LOCAL_BOOT: AtomicU32 = AtomicU32::new(0);
+
+fn unlocked(opts: &[Opt]) -> bool {
+    opts.iter().find(|o| o.def.target == Target::UnlockBrokenSettings)
+        .and_then(Opt::written) == Some(1.0)
+}
+
+fn visual_limit(key: &str, title: f64) -> Option<f64> {
+    match key {
+        "rt_directional_shadows" | "shadow_soft_shadows" => Some(0.0),
+        "tree_quality" | "imposter_quality" | "alpha_transmission" => Some(title),
+        _ => None,
+    }
+}
+
+fn guarded(key: &str, value: f64, title: f64, unlock: bool, boot: u32) -> f64 {
+    match key {
+        "rt_local_shadows" if boot == 1 => value.min(0.0),
+        "global_illumination_quality" if value >= 3.0 => 2.0,
+        _ if !unlock => visual_limit(key, title).map_or(value, |max| value.min(max)),
+        _ => value,
+    }
+}
+
+fn effective(o: &Opt, value: f64, unlock: bool) -> f64 {
+    let key = o.def.key;
+    let applied = guarded(key, value, o.title.unwrap_or(value), unlock, RT_LOCAL_BOOT.load(Ordering::Relaxed));
+    if applied != value {
+        static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&key) {
+            said.push(key);
+            drop(said);
+            tracing::info!(key, requested = value, applied, "settings limit applied");
+        }
+    }
+    applied
+}
+
+// After world load, ask the manager to rebuild passes once at the title's
+// safe defaults, then return to the user's Low/off settings 60 frames later.
+// Keep the original picks throughout, including across the manager's apply.
+static PHASES_BUILT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static RT_CYCLE: AtomicU8 = AtomicU8::new(2);
+static RT_CYCLE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RT_BOOT_LOW: AtomicU8 = AtomicU8::new(0);
+
+pub fn render_phases_built() {
+    PHASES_BUILT.get_or_init(std::time::Instant::now);
+}
+
+fn cycle_bit(key: &str) -> u8 {
+    match key {
+        "global_illumination_quality" => 1,
+        "rt_lod_light_shadows" => 2,
+        "rt_dynamic_shadows" => 4,
+        "rt_directional_shadows" => 8,
+        _ => 0, // In particular, never cycle the local shadow pool.
+    }
+}
+
+fn rt_boot_cycle() -> Option<u8> {
+    match RT_CYCLE.load(Ordering::Acquire) {
+        0 if PHASES_BUILT.get()?.elapsed().as_secs() >= 20 => Some(1),
+        1 if larp_gpu::frame::current().saturating_sub(RT_CYCLE_FRAME.load(Ordering::Relaxed)) >= 60 => Some(2),
+        _ => None,
+    }
+}
+
+fn cycling(o: &Opt) -> bool {
+    RT_BOOT_LOW.load(Ordering::Relaxed) & cycle_bit(o.def.key) != 0
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn tier1_crash_guards_hold_even_when_unlock_broken_settings_is_true() {
+        for unlock in [false, true] {
+            assert_eq!(guarded("global_illumination_quality", 3.0, 3.0, unlock, 2), 2.0);
+            for level in [1.0, 2.0, 3.0] {
+                assert_eq!(guarded("rt_local_shadows", level, 0.0, unlock, 1), 0.0);
+                for boot in [0, 2] {
+                    assert_eq!(guarded("rt_local_shadows", level, 0.0, unlock, boot), level);
+                }
+            }
+        }
+        assert_eq!(cycle_bit("rt_local_shadows"), 0);
+    }
+
+    #[test]
+    fn tier2_visual_holds_clamp_by_default_and_release_when_unlocked() {
+        for (key, limit) in [
+            ("rt_directional_shadows", 0.0), ("shadow_soft_shadows", 0.0),
+            ("tree_quality", 1.0), ("imposter_quality", 1.0), ("alpha_transmission", 1.0),
+        ] {
+            assert_eq!(guarded(key, 3.0, 1.0, false, 1), limit);
+            assert_eq!(guarded(key, 0.0, 1.0, false, 1), 0.0);
+            assert_eq!(guarded(key, 3.0, 1.0, true, 1), 3.0);
+        }
+    }
+}
 /// The title's settings manager update's condition was hooked: a change
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
@@ -411,6 +523,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix => switch_value(&text),
+        Target::UnlockBrokenSettings => None,
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -488,6 +601,7 @@ fn env_values(s: &Setting) -> String {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::UnlockBrokenSettings => names(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
@@ -526,6 +640,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::UnlockBrokenSettings => {}
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -583,6 +698,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::UnlockBrokenSettings => String::new(),
         Target::HdrOutput => larp_gpu::hdr::status(),
         Target::HdrPaperWhite | Target::HdrPeakNits => larp_gpu::hdr::sub_status(),
         Target::FirstPerson => crate::firstperson::status(),
@@ -1166,6 +1282,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::UnlockBrokenSettings
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1221,6 +1338,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::UnlockBrokenSettings
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1247,6 +1365,8 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let unlock = unlocked(&s.opts);
+    let mut low = 0;
     let mut ours = Vec::new();
     let mut own = Vec::new();
     for o in &mut s.opts {
@@ -1259,30 +1379,46 @@ pub unsafe fn applying(block: *mut u8) {
         };
         if first {
             own.push((o.def.key, o.number(was)));
+            o.title = Some(was);
         }
-        match o.written() {
-            None => o.title = Some(was),
-            Some(v) => {
-                if first {
-                    o.title = Some(was);
-                }
-                // SAFETY: as above, and writable (the caller).
-                unsafe { put(block, o.def.target, v) };
-                if first {
-                    ours.push(format!(
-                        "{} {} (the title's {})",
-                        o.def.key,
-                        o.number(v),
-                        o.number(was)
-                    ));
-                }
-                if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
-                    println!(
-                        "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
-                    );
-                }
+        let key = o.def.key;
+        let requested = o.written();
+        let value = if !first && RT_CYCLE.load(Ordering::Relaxed) == 1 && cycling(o) {
+            o.title.unwrap_or(was)
+        } else {
+            requested.unwrap_or(was)
+        };
+        let applied = effective(o, value, unlock);
+        if first {
+            if key == "rt_local_shadows" {
+                RT_LOCAL_BOOT.store(if applied <= 0.0 { 1 } else { 2 }, Ordering::Relaxed);
+            }
+            if applied == 0.0 && applied < guarded(key, was, was, unlock, 0) {
+                low |= cycle_bit(key);
             }
         }
+        if requested.is_none() && applied == was {
+            // A later block may already contain our clamp. Keep the original
+            // baseline for reset, the boot cycle, and unlocking in F10.
+            if visual_limit(key, was).is_none() && cycle_bit(key) == 0 && key != "rt_local_shadows" {
+                o.title = Some(was);
+            }
+            continue;
+        }
+        // SAFETY: as above, and writable (the caller).
+        unsafe { put(block, o.def.target, applied) };
+        if first {
+            ours.push(format!("{} {} (the title's {})", key, o.number(applied), o.number(was)));
+        }
+        if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != applied {
+            println!(
+                "frame rate     the title's settings held a cap of {was} frames a second: made {applied} (LARP_FRAME_RATE)"
+            );
+        }
+    }
+    if first {
+        RT_BOOT_LOW.store(low, Ordering::Relaxed);
+        RT_CYCLE.store(if low == 0 { 2 } else { 0 }, Ordering::Release);
     }
     // The cap now in the block, ours or the title's: the frame clock's.
     for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
@@ -1364,7 +1500,8 @@ pub unsafe fn asking(manager: usize) {
 unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    let cycle = rt_boot_cycle();
+    if cycle.is_none() && !QUEUED.load(Ordering::Acquire) {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1391,11 +1528,19 @@ unsafe fn hand_over(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let unlock = unlocked(&s.opts);
+    if let Some(step) = cycle {
+        RT_CYCLE_FRAME.store(larp_gpu::frame::current(), Ordering::Relaxed);
+        RT_CYCLE.store(step, Ordering::Release);
+    }
     for o in &mut s.opts {
-        let Some(pick) = o.queued.take() else {
+        if let Some(pick) = o.queued.take() {
+            o.running = pick;
+            // A newer menu choice supersedes the boot-time request.
+            RT_BOOT_LOW.fetch_and(!cycle_bit(o.def.key), Ordering::Relaxed);
+        } else if cycle.is_none() || !cycling(o) {
             continue;
-        };
-        o.running = pick;
+        }
         // The hold follows the change now: the set may take it as no change
         // (the title's block already held that value), and then no apply
         // ([`applying`]) follows to update it, e.g. `1` to `default` with the
@@ -1404,8 +1549,13 @@ unsafe fn hand_over(manager: usize) {
             lod_want(o.written());
         }
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(value) = (if cycle == Some(1) && cycling(o) {
+                o.title
+            } else {
+                o.written().or(o.title)
+            })
         {
+            let v = effective(o, value, unlock);
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));

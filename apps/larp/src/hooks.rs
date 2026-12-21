@@ -1396,6 +1396,7 @@ extern "system" fn phases_created() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
+    larp_hle::settings::render_phases_built();
     result
 }
 

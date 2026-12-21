@@ -330,6 +330,7 @@ fn clean_default_display(raw: &str) -> String {
 fn item_modified(s: &State, item: Item) -> bool {
     match item {
         Item::QualityPreset => super::extra::active_quality_preset(s).is_some(),
+        Item::Opt(o) if s.opts[o].def.key == "unlock_broken_settings" => s.opts[o].wanted == Some(1),
         Item::Opt(o) => s.opts[o].env.is_none() && s.opts[o].wanted.is_some(),
         Item::See => menu::see(s) != menu::SEE_DEFAULT,
         Item::Text => text_size(s).0 != TEXTS[0].0,
@@ -479,7 +480,8 @@ fn is_toggle_item(s: &State, item: Item) -> bool {
         Item::Opt(o) => {
             let opt = &s.opts[o];
             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
-            opt.env.is_none() && opt.wanted.is_some() && texts == ["off", "on"]
+            opt.def.key == "unlock_broken_settings"
+                || (opt.env.is_none() && opt.wanted.is_some() && texts == ["off", "on"])
         }
         _ => false,
     }
@@ -753,6 +755,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                     Some(var) => {
                         s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]))
+                    }
+                    None if s.opts[o].def.key == "unlock_broken_settings" => {
+                        let enable = act & RESET == 0 && s.opts[o].wanted != Some(1);
+                        menu::change(s, o, Some(usize::from(enable)));
                     }
                     None if act & RESET != 0 => menu::change(s, o, None),
                     None => {
@@ -1898,6 +1904,7 @@ fn view(s: &mut State) -> View {
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let active_idx = menu::index(opt.wanted);
                             let control = match opt.wanted {
+                                pick if opt.def.key == "unlock_broken_settings" => Control::Switch(pick == Some(1)),
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ if is_forced_stepper(opt.def.key) => Control::Choice {
                                     active: Some(active_idx),
@@ -2347,7 +2354,7 @@ fn view(s: &mut State) -> View {
             let when = opt.when(s.live);
             let pending_restart = opt.wanted != opt.running && matches!(when, When::Start(_));
             let mut gr = None;
-            let effect = match (&opt.env, opt.def.env) {
+            let mut effect = match (&opt.env, opt.def.env) {
                 (Some((text, _)), Some(var)) => {
                     gr = Some(GuardrailBox {
                         title: t("look.guardrail.locked_title").to_owned(),
@@ -2380,6 +2387,19 @@ fn view(s: &mut State) -> View {
                     }
                 }
             };
+            let held = opt.written().or(opt.title).and_then(|value| {
+                let applied = super::guarded(
+                    opt.def.key, value, opt.title.unwrap_or(value), super::unlocked(&s.opts),
+                    super::RT_LOCAL_BOOT.load(std::sync::atomic::Ordering::Relaxed),
+                );
+                (applied != value).then(|| opt.number(applied))
+            });
+            if opt.def.key == "rt_local_shadows" && matches!(when, When::Start(_)) {
+                effect.label = "Requires restart".to_owned();
+            } else if let Some(value) = &held {
+                effect.label = format!("Held at {value}");
+                st.push(format!("Your saved choice is unchanged. The title uses {value}."));
+            }
             if gr.is_none() {
                 if opt.def.key == "global_illumination_quality" {
                     gr = Some(GuardrailBox {
@@ -2419,7 +2439,17 @@ fn view(s: &mut State) -> View {
                     clean_default_display(&opt.display_text(opt.wanted)),
                 ),
             };
-            let diff = if pending_restart {
+            let diff = if let Some(value) = held {
+                DiffWell {
+                    single_line: None,
+                    left_label: "ACTIVE NOW".to_owned(),
+                    left_value: value,
+                    right_label: "SAVED".to_owned(),
+                    right_value: cur_val,
+                    pending_restart: false,
+                    modified: selected_modified,
+                }
+            } else if pending_restart {
                 DiffWell {
                     single_line: None,
                     left_label: "ACTIVE NOW".to_owned(),
@@ -4493,6 +4523,28 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+        }
+    }
+
+    #[test]
+    fn broken_settings_switch_preserves_saved_values_and_other_keys() {
+        let mut s = fresh_state();
+        s.file = file::File::parse("tree_quality = ultra\ncustom_key = keep ; comment\n");
+        let index = s.opts.iter().position(|o| o.def.key == "unlock_broken_settings").unwrap();
+        let all = tabs(&s);
+        let (tab, row) = all.iter().enumerate().find_map(|(tab, t)| {
+            rows(t).iter().position(|item| matches!(item, Item::Opt(i) if *i == index))
+                .map(|row| (tab, row))
+        }).unwrap();
+        s.menu.look.tab = tab;
+        s.menu.look.row.resize(all.len(), 0);
+        s.menu.look.row[tab] = row;
+        for enabled in [true, false] {
+            act_on(&mut s, CONFIRM);
+            assert_eq!(crate::settings::unlocked(&s.opts), enabled);
+            let saved = s.file.text();
+            assert!(saved.contains(&format!("unlock_broken_settings = {enabled}")));
+            assert!(saved.contains("tree_quality = ultra\ncustom_key = keep ; comment"));
         }
     }
 

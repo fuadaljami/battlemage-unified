@@ -260,7 +260,8 @@ pub(super) fn default_text() -> String {
                 tail.push_str(&format!(" {var} wins over it."));
             }
             out.push_str(&format!("; {tail}\n"));
-            out.push_str(&format!("{} = default\n", s.key));
+            let initial = if s.key == "unlock_broken_settings" { "false" } else { "default" };
+            out.push_str(&format!("{} = {initial}\n", s.key));
         }
     }
     // The layer's own keys (`super::LAYER_KEYS`), not in the menu.
