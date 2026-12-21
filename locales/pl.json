@@ -170,6 +170,8 @@
         "look.start.ds_haptics.label": "Haptyka USB DualSense",
         "look.start.ds_lightbar.about": "Steruje paskiem LED DualSense na żywo: dynamiczne efekty gry, stały kolor lub wyłączona dioda LED.",
         "look.start.ds_lightbar.label": "Pasek świetlny DualSense",
+        "look.start.ds_touchpad_click.about": "Przypisuje kliknięcie panelu DualSense / DualShock 4 do przycisku Widok. Wyłącz, jeśli Steam Input lub DSX już go mapuje (haptyka i pasek świetlny działają nadal).",
+        "look.start.ds_touchpad_click.label": "Kliknięcie panelu dotykowego DualSense",
         "look.start.ds_trigger_strength.about": "Skaluje na żywo siłę adaptacyjnych spustów DualSense (Silna, Średnia, Słaba lub Wył.).",
         "look.start.ds_trigger_strength.label": "Siła spustów DualSense",
         "look.start.ds_triggers.about": "Przesyła efekty spustów i wibracje spustów z gry do kontrolera DualSense.",

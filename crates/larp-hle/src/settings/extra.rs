@@ -222,6 +222,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
         return;
     }
+    if o.key == "ds_touchpad_click" {
+        crate::modules::gameinput::set_touchpad_click_enabled(value != "0");
+        println!("settings       menu: ds_touchpad_click -> {}", name(o.values[to].1));
+        return;
+    }
     if o.key == "ds_haptics" {
         let now = crate::modules::gameinput::set_dualsense_haptics(value);
         println!(

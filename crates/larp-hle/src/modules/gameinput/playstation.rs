@@ -844,7 +844,25 @@ fn apply_split_click(state: &mut PadState, create_held: bool) {
 /// triggers, as in the DualSense's short one), and its full Bluetooth report
 /// 0x11 is that two bytes further in; 0x11 is never a USB report, so it
 /// needs no transport.
+fn buttons_from_bytes(bytes: &[u8], touchpad_click_enabled: bool) -> u32 {
+    BUTTONS
+        .iter()
+        .filter(|&&(byte, mask, _)| {
+            (touchpad_click_enabled || !(byte == 2 && mask == 0x02)) && bytes[byte] & mask != 0
+        })
+        .fold(hat(bytes[0]), |all, &(_, _, bit)| all | bit)
+}
+
 pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadState> {
+    parse_with_touchpad_click(pad, report, bluetooth, super::touchpad_click_enabled())
+}
+
+fn parse_with_touchpad_click(
+    pad: Sony,
+    report: &[u8],
+    bluetooth: bool,
+    touchpad_click_enabled: bool,
+) -> Option<PadState> {
     // Offsets of the sticks (LX LY RX RY), the triggers (L2 R2) and the
     // three button bytes.
     let (sticks, triggers, buttons) = report_offsets(pad, *report.first()?, bluetooth)?;
@@ -855,10 +873,7 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     // 0 to 255 with 128 centred; down is positive on the pad, up here.
     let axis = |v: u8| ((f32::from(v) - 127.5) / 127.5).clamp(-1.0, 1.0);
     Some(PadState {
-        buttons: BUTTONS
-            .iter()
-            .filter(|&&(byte, mask, _)| bytes[byte] & mask != 0)
-            .fold(hat(bytes[0]), |all, &(_, _, bit)| all | bit),
+        buttons: buttons_from_bytes(bytes, touchpad_click_enabled),
         left_trigger: f32::from(report[triggers]) / 255.0,
         right_trigger: f32::from(report[triggers + 1]) / 255.0,
         left_x: axis(report[sticks]),
@@ -2263,6 +2278,19 @@ mod tests {
         let pad = parse(Sony::DualSense, &report, true).unwrap();
         assert_eq!(pad.buttons, B | DOWN | VIEW);
         assert!((pad.left_trigger - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn touchpad_click_can_be_disabled_without_affecting_create_share() {
+        let touch_only = dualsense_usb([128; 4], [0; 2], [0x08, 0x00, 0x02]);
+        assert_eq!(parse_with_touchpad_click(Sony::DualSense, &touch_only, false, true).unwrap().buttons, VIEW);
+        assert_eq!(parse_with_touchpad_click(Sony::DualSense, &touch_only, false, false).unwrap().buttons, 0);
+
+        let create_and_touch = dualsense_usb([128; 4], [0; 2], [0x08, 0x10, 0x02]);
+        assert_eq!(
+            parse_with_touchpad_click(Sony::DualSense, &create_and_touch, false, false).unwrap().buttons,
+            VIEW
+        );
     }
 
     // Ported from VIscosity's hid.rs tests (commit d8db7a0), adapted to

@@ -171,6 +171,8 @@
         "look.start.ds_haptics.label": "DualSense USB haptics",
         "look.start.ds_lightbar.about": "Controls the DualSense LED light bar live: follow the game’s dynamic light effects, pick a fixed colour, or turn the LED off.",
         "look.start.ds_lightbar.label": "DualSense light bar",
+        "look.start.ds_touchpad_click.about": "Maps pressing the DualSense / DualShock 4 touchpad to View. Turn Off if Steam Input or DSX already binds the touchpad click (keeps haptics and light bar).",
+        "look.start.ds_touchpad_click.label": "DualSense touchpad click",
         "look.start.ds_trigger_strength.about": "Live strength scaling for DualSense adaptive triggers (Strong, Medium, Weak, or Off), matching the console trigger effect intensity setting.",
         "look.start.ds_trigger_strength.label": "DualSense trigger intensity",
         "look.start.ds_triggers.about": "Sends the game’s trigger effects and trigger rumble to a DualSense.",

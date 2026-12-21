@@ -939,6 +939,12 @@ pub const STARTS: &[Start] = &[
         first: Some("LARP_DS_HAPTICS"),
     },
     Start {
+        key: "ds_touchpad_click",
+        store: Store::Menu,
+        values: &[("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: None,
+    },
+    Start {
         key: "haptics_gain",
         store: Store::Menu,
         values: &[
@@ -1088,7 +1094,7 @@ pub const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "+ds_touchpad_click"]),
         ],
     ),
     (
@@ -1500,7 +1506,7 @@ mod renamed_tests {
     #[test]
     fn promoted_starts_layout_and_defaults_stay_intact() {
         use super::{LAYOUT, STARTS, UNTESTED_TABS, default_start_index, untested_tab};
-        assert_eq!(STARTS.len(), 29);
+        assert_eq!(STARTS.len(), 30);
         let scale = STARTS.iter().find(|s| s.key == "panel_scale").expect("panel_scale");
         assert_eq!(scale.values[default_start_index(scale)].0, "100");
         let color = STARTS.iter().find(|s| s.key == "panel_color").expect("panel_color");

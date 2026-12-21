@@ -554,6 +554,20 @@ pub enum RunnerPhaseKind {
     Done,
 }
 
+const MIN_SHOT_SETTLE_S: f64 = 0.5;
+
+/// Computes the extra settle wait inside `Phase::Measure` before taking a
+/// benchmark screenshot so zones with short/zero `settle_s` don't capture
+/// mid-stream or black right after teleporting.
+pub fn shot_delay_in_measure_s(zone_settle_s: f64, zone_seconds: f64) -> f64 {
+    let remaining = (MIN_SHOT_SETTLE_S - zone_settle_s.max(0.0)).max(0.0);
+    if zone_seconds > 0.0 {
+        remaining.min(zone_seconds * 0.5)
+    } else {
+        0.0
+    }
+}
+
 /// Deterministic settle/hold/fly benchmark state machine.
 pub struct BenchRunner {
     route: Route,
@@ -707,7 +721,8 @@ impl BenchRunner {
             }
             Phase::Measure { zone: idx, elapsed_s, mut half_switched, mut shot_taken } => {
                 let zone = self.route.zones[idx].clone();
-                if self.shots && !shot_taken {
+                let shot_delay_s = shot_delay_in_measure_s(zone.settle_s, zone.seconds);
+                if self.shots && !shot_taken && elapsed_s >= shot_delay_s {
                     host.capture_shot_at(idx + 1, &zone.name);
                     shot_taken = true;
                 }
@@ -1385,5 +1400,52 @@ mod tests {
         assert_eq!(host.envs, vec![(Some(12), Some(1)), (Some(22), Some(2))]);
         assert!((host.last_cam[0] - 10.0).abs() < 1e-4);
         assert!(host.logs.iter().any(|l| l.contains("zone=z0 samples=2")));
+    }
+
+    #[test]
+    fn shot_waits_for_minimum_settle_when_zone_settle_is_zero() {
+        struct ShotHost {
+            shots: Vec<String>,
+        }
+        impl BenchHost for ShotHost {
+            fn is_faded_in(&mut self) -> bool { true }
+            fn setup_zone(&mut self, _zone: &Zone, _pos: [f32; 3]) {}
+            fn set_camera(&mut self, _pos: [f32; 3], _rot: [f32; 3]) {}
+            fn set_env(&mut self, _hour: Option<i32>, _weather: Option<u32>) {}
+            fn capture_shot(&mut self, zone_name: &str) { self.shots.push(zone_name.to_owned()); }
+            fn release_camera(&mut self) {}
+            fn log(&mut self, _line: &str) {}
+        }
+        assert!((shot_delay_in_measure_s(0.0, 4.0) - 0.5).abs() < 1e-9);
+        assert!((shot_delay_in_measure_s(0.2, 4.0) - 0.3).abs() < 1e-9);
+        assert_eq!(shot_delay_in_measure_s(1.0, 4.0), 0.0);
+        assert!((shot_delay_in_measure_s(0.0, 0.6) - 0.3).abs() < 1e-9);
+
+        let route = Route {
+            name: "settle-shot".to_owned(),
+            zones: vec![Zone {
+                name: "z0".to_owned(),
+                seconds: 2.0,
+                settle_s: 0.0,
+                start: [0.0; 3],
+                end: [1.0, 0.0, 0.0],
+                rot: [0.0; 3],
+                hour: None,
+                hour_after_half: None,
+                weather: None,
+                weather_after_half: None,
+                step_ms: 0,
+            }],
+        };
+        let mut runner = BenchRunner::new(route, true);
+        let mut host = ShotHost { shots: vec![] };
+        runner.tick(0.016, &mut host); // WaitFadeIn -> Settle
+        runner.tick(0.016, &mut host); // Settle -> Measure (elapsed_s = 0.0)
+        runner.tick(0.25, &mut host); // Measure tick at 0.0s -> still settling, no shot yet
+        assert!(host.shots.is_empty(), "shot fired before minimum settle delay");
+        runner.tick(0.30, &mut host); // Measure tick at 0.25s -> still < 0.5s
+        assert!(host.shots.is_empty(), "shot fired at 0.25s < 0.5s");
+        runner.tick(0.10, &mut host); // Measure tick at 0.55s >= 0.5s -> captures shot
+        assert_eq!(host.shots, vec!["z0"]);
     }
 }

@@ -170,6 +170,8 @@
         "look.start.ds_haptics.label": "Háptica USB DualSense",
         "look.start.ds_lightbar.about": "Controla a barra de luz LED do DualSense ao vivo: segue os efeitos dinâmicos do jogo, escolhe uma cor fixa ou desliga o LED.",
         "look.start.ds_lightbar.label": "Barra de luz DualSense",
+        "look.start.ds_touchpad_click.about": "Mapeia o clique do touchpad DualSense / DualShock 4 para Exibir. Desative se o Steam Input ou DSX já mapear o clique (mantém háptica e barra de luz).",
+        "look.start.ds_touchpad_click.label": "Clique do touchpad DualSense",
         "look.start.ds_trigger_strength.about": "Ajusta ao vivo a intensidade dos gatilhos adaptáveis do DualSense (Forte, Média, Fraca ou Desligado).",
         "look.start.ds_trigger_strength.label": "Intensidade dos gatilhos DualSense",
         "look.start.ds_triggers.about": "Envia os efeitos e a vibração dos gatilhos do jogo para um DualSense.",

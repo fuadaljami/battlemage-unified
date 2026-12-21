@@ -173,6 +173,8 @@
         "look.start.ds_haptics.label": "DualSense USB 觸覺回饋",
         "look.start.ds_lightbar.about": "即時控制 DualSense LED 燈條：跟隨遊戲動態燈效、選擇固定顏色或關閉 LED。",
         "look.start.ds_lightbar.label": "DualSense 燈條",
+        "look.start.ds_touchpad_click.about": "將 DualSense / DualShock 4 觸控板按壓對應為檢視鍵。若 Steam Input 或 DSX 已綁定觸控板按壓請關閉（保留觸覺回饋與燈條）。",
+        "look.start.ds_touchpad_click.label": "DualSense 觸控板按壓",
         "look.start.ds_trigger_strength.about": "即時調整 DualSense 自適應扳機阻力強度（強、中、弱或關閉）。",
         "look.start.ds_trigger_strength.label": "DualSense 扳機強度",
         "look.start.ds_triggers.about": "將遊戲的扳機效果與扳機震動傳送到 DualSense。",

@@ -174,6 +174,8 @@
         "look.start.ds_haptics.label": "DualSense USB-Haptik",
         "look.start.ds_lightbar.about": "Steuert die DualSense-Lichtleiste sofort: dynamische Spieleffekte, feste Farbe oder LED aus.",
         "look.start.ds_lightbar.label": "DualSense-Lichtleiste",
+        "look.start.ds_touchpad_click.about": "Ordnet den Klick auf das DualSense-/DualShock-4-Touchpad der Ansichtstaste zu. Ausschalten, wenn Steam Input oder DSX den Klick bereits belegt (Haptik und Lichtleiste bleiben erhalten).",
+        "look.start.ds_touchpad_click.label": "DualSense-Touchpad-Klick",
         "look.start.ds_trigger_strength.about": "Skaliert die Stärke der adaptiven DualSense-Trigger live (Stark, Mittel, Schwach oder Aus).",
         "look.start.ds_trigger_strength.label": "DualSense-Triggerstärke",
         "look.start.ds_triggers.about": "Sendet die Trigger-Effekte und -Vibration des Spiels an einen DualSense.",

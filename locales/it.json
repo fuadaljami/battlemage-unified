@@ -171,6 +171,8 @@
         "look.start.ds_haptics.label": "Vibrazione USB DualSense",
         "look.start.ds_lightbar.about": "Controlla subito la barra luminosa del DualSense: segue gli effetti di luce dinamici del gioco, usa un colore fisso oppure spegne il LED.",
         "look.start.ds_lightbar.label": "Barra luminosa DualSense",
+        "look.start.ds_touchpad_click.about": "Associa la pressione del touchpad DualSense / DualShock 4 a Visualizza. Disattiva se Steam Input o DSX assegna già il clic (mantiene aptica e barra luminosa).",
+        "look.start.ds_touchpad_click.label": "Clic touchpad DualSense",
         "look.start.ds_trigger_strength.about": "Scala subito la forza dei trigger adattivi del DualSense (Forte, Media, Debole o Spenta), come l'impostazione dell'intensità dell'effetto dei trigger sulla console.",
         "look.start.ds_trigger_strength.label": "Intensità trigger DualSense",
         "look.start.ds_triggers.about": "Invia a un DualSense gli effetti dei grilletti del gioco e la vibrazione dei grilletti.",

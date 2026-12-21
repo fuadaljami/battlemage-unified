@@ -1065,6 +1065,9 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    crate::modules::gameinput::set_touchpad_click_enabled(
+        menu_value(&path, "ds_touchpad_click").as_deref() != Some("0"),
+    );
     *state() = Some(State {
         path,
         file,

@@ -333,10 +333,17 @@ struct Raw {
     axes: [i16; AXES],
 }
 
-fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
+fn buttons_from(pressed: impl FnMut(c_int) -> bool) -> u32 {
+    buttons_from_with_touchpad(pressed, super::touchpad_click_enabled())
+}
+
+fn buttons_from_with_touchpad(
+    mut pressed: impl FnMut(c_int) -> bool,
+    touchpad_click_enabled: bool,
+) -> u32 {
     BUTTONS
         .iter()
-        .filter(|&&(button, _)| pressed(button))
+        .filter(|&&(button, _)| (touchpad_click_enabled || button != 20) && pressed(button))
         .fold(0, |all, (_, bit)| all | bit)
 }
 
@@ -615,5 +622,27 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn touchpad_click_can_be_disabled_in_sdl_without_affecting_back() {
+        const SDL_GAMEPAD_BUTTON_BACK: c_int = 4;
+        const SDL_GAMEPAD_BUTTON_TOUCHPAD: c_int = 20;
+
+        assert_eq!(
+            buttons_from_with_touchpad(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD, true),
+            VIEW
+        );
+        assert_eq!(
+            buttons_from_with_touchpad(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD, false),
+            0
+        );
+        assert_eq!(
+            buttons_from_with_touchpad(
+                |b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD || b == SDL_GAMEPAD_BUTTON_BACK,
+                false
+            ),
+            VIEW
+        );
     }
 }

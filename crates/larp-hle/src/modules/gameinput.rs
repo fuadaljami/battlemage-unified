@@ -132,6 +132,19 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
     playstation::set_live_trigger_intensity(spec);
 }
 
+static TOUCHPAD_CLICK_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Whether DualSense / DualShock 4 touchpad click maps to `VIEW`.
+pub fn touchpad_click_enabled() -> bool {
+    TOUCHPAD_CLICK_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Live switch for mapping DualSense / DualShock 4 touchpad click to `VIEW`.
+pub fn set_touchpad_click_enabled(enabled: bool) {
+    TOUCHPAD_CLICK_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
 /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).

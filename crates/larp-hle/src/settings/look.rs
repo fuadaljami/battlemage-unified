@@ -1515,6 +1515,19 @@ fn console_name(series_s: bool) -> &'static str {
     }
 }
 
+fn console_choice_pills(
+    console_words: &[String],
+    chosen: bool,
+    running: bool,
+    fixed: bool,
+) -> Vec<(String, bool)> {
+    let shown = if fixed { running } else { chosen };
+    vec![
+        (console_words[0].clone(), !shown),
+        (console_words[1].clone(), shown),
+    ]
+}
+
 fn console_short(series_s: bool) -> &'static str {
     if series_s {
         "Series S"
@@ -2196,6 +2209,7 @@ fn view(s: &mut State) -> View {
                     | "graphics_preset"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
+                    | "ds_touchpad_click"
                     | "haptics_gain"
                     | "sensitivity"
                     | "invert_y"
@@ -2312,10 +2326,7 @@ fn view(s: &mut State) -> View {
                 }),
                 gr,
                 Vec::new(),
-                vec![
-                    (console_words[0].clone(), !chosen),
-                    (console_words[1].clone(), chosen),
-                ],
+                console_choice_pills(&console_words, chosen, running, fixed),
             )
         }
         Some(Item::Opt(o)) => {
@@ -5119,6 +5130,25 @@ mod tests {
         assert_eq!(menu::series_s(&s), running_s);
         act_on(&mut s, RESET);
         assert_eq!(menu::series_s(&s), running_s);
+    }
+
+    #[test]
+    fn console_choice_pills_highlight_running_profile_when_cli_locked() {
+        let words = vec!["Series X".to_owned(), "Series S".to_owned()];
+        // Unlocked: highlight chosen (settings.ini) profile.
+        assert_eq!(
+            console_choice_pills(&words, true, false, false),
+            vec![("Series X".to_owned(), false), ("Series S".to_owned(), true)]
+        );
+        // Locked by CLI `--console`: highlight running profile, not stale chosen value.
+        assert_eq!(
+            console_choice_pills(&words, true, false, true),
+            vec![("Series X".to_owned(), true), ("Series S".to_owned(), false)]
+        );
+        assert_eq!(
+            console_choice_pills(&words, false, true, true),
+            vec![("Series X".to_owned(), false), ("Series S".to_owned(), true)]
+        );
     }
 
     /// Composites straight-alpha RGBA overlay pixels over a bright daylight sky

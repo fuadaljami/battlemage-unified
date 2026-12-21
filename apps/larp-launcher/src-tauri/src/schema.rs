@@ -385,8 +385,8 @@ mod tests {
     #[test]
     fn schema_matches_upstream_counts_and_defaults() {
         let bundle = build_schema_bundle().expect("schema bundle builds cleanly");
-        assert_eq!(bundle.settings.len(), 115);
-        assert_eq!(bundle.starts.len(), 29);
+        assert_eq!(bundle.settings.len(), 116);
+        assert_eq!(bundle.starts.len(), 30);
 
         let scale = bundle
             .starts
@@ -519,8 +519,8 @@ mod tests {
         let fresh = build_schema_bundle().expect("fresh schema build succeeds");
         assert_eq!(first, &fresh);
         assert_eq!(first.locales.len(), 11);
-        assert_eq!(first.settings.len(), 115);
-        assert_eq!(first.starts.len(), 29);
+        assert_eq!(first.settings.len(), 116);
+        assert_eq!(first.starts.len(), 30);
 
         let first_json = serde_json::to_string(first).expect("serialize first cached bundle");
         let second_json = serde_json::to_string(second).expect("serialize second cached bundle");

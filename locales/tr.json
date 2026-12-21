@@ -171,6 +171,8 @@
         "look.start.ds_haptics.label": "DualSense USB haptics",
         "look.start.ds_lightbar.about": "DualSense LED ışık barını canlı ayarlar: oyunun dinamik ışık efektlerini takip eder, sabit renk seçer veya LED’i kapatır.",
         "look.start.ds_lightbar.label": "DualSense ışık barı",
+        "look.start.ds_touchpad_click.about": "DualSense / DualShock 4 dokunmatik yüzey tıklamasını Görünüm tuşuna atar. Steam Input veya DSX bu tıklamayı zaten atıyorsa kapatın (haptik ve ışık barı çalışmaya devam eder).",
+        "look.start.ds_touchpad_click.label": "DualSense dokunmatik yüzey tıklaması",
         "look.start.ds_trigger_strength.about": "DualSense uyarlanabilir tetik direnci şiddetini canlı ölçekler (Güçlü, Orta, Hafif veya Kapalı).",
         "look.start.ds_trigger_strength.label": "DualSense tetik şiddeti",
         "look.start.ds_triggers.about": "Oyunun tetik efektlerini ve titreşimini DualSense’e gönderir.",
