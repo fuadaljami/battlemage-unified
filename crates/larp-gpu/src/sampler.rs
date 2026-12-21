@@ -120,27 +120,43 @@ fn note_bias(first: f32, second: f32, host: f32) {
     );
 }
 
+/// Automatic `+1.0` bias clamp applied only when XeSS is actively upscaling
+/// (`scale < 1.0`) and `LARP_MIP_BIAS` is off.
+fn level_bias_add(xess_upscaling: bool, mip_bias_off: bool) -> f32 {
+    if xess_upscaling && mip_bias_off {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 /// The host's level bias for the console description's two, its LOD bias
 /// (word 11) and its secondary LOD bias (word 12): their sum, within what
-/// the host takes.
+/// the host takes. `add` levels are taken off a negative secondary bias,
+/// clamped at zero so positive secondary biases are never shifted.
 ///
 /// The console's sampler has both: `LOD_BIAS` (signed 5.8) and
 /// `LOD_BIAS_SEC` (signed 1.4), each added to the computed level. The
 /// second holds no more than -2 to 1.9375, so a larger one stops there as
 /// the hardware's field does. A word that is no number is no bias.
-fn level_bias(first: f32, second: f32) -> f32 {
+fn level_bias(first: f32, second: f32, add: f32) -> f32 {
     /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
     const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
     let number = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let sum = number(first) + number(second).clamp(SECOND.0, SECOND.1);
-    sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+    let second = number(second).clamp(SECOND.0, SECOND.1);
+    let second = if second < 0.0 {
+        (second + add).min(0.0)
+    } else {
+        second
+    };
+    (number(first) + second).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
 /// Applies [`level_bias`] when `enabled`, or returns `first` bit-for-bit when
 /// `LARP_SAMPLER_LOD_BIAS2` is off.
-fn level_bias_with(first: f32, second: f32, enabled: bool) -> f32 {
+fn level_bias_with(first: f32, second: f32, enabled: bool, add: f32) -> f32 {
     if enabled {
-        level_bias(first, second)
+        level_bias(first, second, add)
     } else {
         first
     }
@@ -153,7 +169,8 @@ fn level_bias_with(first: f32, second: f32, enabled: bool) -> f32 {
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     let enabled = secondary_bias_on();
-    let bias = level_bias_with(f(11), f(12), enabled);
+    let add = level_bias_add(crate::mip_bias::xess_upscaling(), crate::mip_bias::is_off());
+    let bias = level_bias_with(f(11), f(12), enabled, add);
     if enabled {
         note_bias(f(11), f(12), bias);
     }
@@ -179,39 +196,53 @@ mod tests {
 
     #[test]
     fn level_bias_sums_primary_and_secondary() {
-        assert_eq!(level_bias(0.0, -1.585), -1.585);
-        assert_eq!(level_bias(-0.5, -1.0), -1.5);
+        assert_eq!(level_bias(0.0, -1.585, 0.0), -1.585);
+        assert_eq!(level_bias(-0.5, -1.0, 0.0), -1.5);
     }
 
     #[test]
     fn level_bias_clamps_secondary_to_signed_1_4_range() {
-        assert_eq!(level_bias(0.0, -5.0), -2.0);
-        assert_eq!(level_bias(0.0, 4.0), 31.0 / 16.0);
-        assert_eq!(level_bias(-1.0, -5.0), -3.0);
-        assert_eq!(level_bias(1.0, 4.0), 1.0 + 1.9375);
+        assert_eq!(level_bias(0.0, -5.0, 0.0), -2.0);
+        assert_eq!(level_bias(0.0, 4.0, 0.0), 31.0 / 16.0);
+        assert_eq!(level_bias(-1.0, -5.0, 0.0), -3.0);
+        assert_eq!(level_bias(1.0, 4.0, 0.0), 1.0 + 1.9375);
     }
 
     #[test]
     fn level_bias_clamps_sum_to_d3d12_limits() {
         assert_eq!(
-            level_bias(D3D12_MIP_LOD_BIAS_MIN, -2.0),
+            level_bias(D3D12_MIP_LOD_BIAS_MIN, -2.0, 0.0),
             D3D12_MIP_LOD_BIAS_MIN
         );
         assert_eq!(
-            level_bias(D3D12_MIP_LOD_BIAS_MAX, 1.5),
+            level_bias(D3D12_MIP_LOD_BIAS_MAX, 1.5, 0.0),
             D3D12_MIP_LOD_BIAS_MAX
         );
-        assert_eq!(level_bias(-100.0, -2.0), D3D12_MIP_LOD_BIAS_MIN);
-        assert_eq!(level_bias(100.0, 1.9375), D3D12_MIP_LOD_BIAS_MAX);
+        assert_eq!(level_bias(-100.0, -2.0, 0.0), D3D12_MIP_LOD_BIAS_MIN);
+        assert_eq!(level_bias(100.0, 1.9375, 0.0), D3D12_MIP_LOD_BIAS_MAX);
     }
 
     #[test]
     fn level_bias_treats_non_finite_as_zero() {
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(level_bias(bad, -1.25), -1.25);
-            assert_eq!(level_bias(-0.75, bad), -0.75);
-            assert_eq!(level_bias(bad, bad), 0.0);
+            assert_eq!(level_bias(bad, -1.25, 0.0), -1.25);
+            assert_eq!(level_bias(-0.75, bad, 0.0), -0.75);
+            assert_eq!(level_bias(bad, bad, 0.0), 0.0);
         }
+    }
+
+    #[test]
+    fn level_bias_xess_add_matrix() {
+        // Only XeSS with scale < 1.0 and LARP_MIP_BIAS off gets +1.0.
+        assert_eq!(level_bias_add(true, true), 1.0);
+        assert_eq!(level_bias_add(true, false), 0.0);
+        assert_eq!(level_bias_add(false, true), 0.0);
+        assert_eq!(level_bias_add(false, false), 0.0);
+        // Clamps negative secondary bias toward 0.0 without shifting positive biases.
+        assert_eq!(level_bias(0.0, -2.0, 1.0), -1.0);
+        assert_eq!(level_bias(0.0, -0.5, 1.0), 0.0);
+        assert_eq!(level_bias(0.25, 0.5, 1.0), 0.75);
+        assert_eq!(level_bias(0.5, -5.0, 1.0), -0.5);
     }
 
     #[test]
@@ -249,13 +280,14 @@ mod tests {
 
     #[test]
     fn level_bias_with_enabled_vs_disabled_preserves_word_11() {
-        assert_eq!(level_bias_with(0.25, -1.5, true), -1.25);
-        assert_eq!(level_bias_with(0.25, -1.5, false), 0.25);
+        assert_eq!(level_bias_with(0.25, -1.5, true, 0.0), -1.25);
+        assert_eq!(level_bias_with(0.25, -1.5, true, 1.0), -0.25);
+        assert_eq!(level_bias_with(0.25, -1.5, false, 1.0), 0.25);
         assert_eq!(
-            level_bias_with(-0.0f32, -2.0, false).to_bits(),
+            level_bias_with(-0.0f32, -2.0, false, 1.0).to_bits(),
             (-0.0f32).to_bits()
         );
-        assert_eq!(level_bias_with(0.5, f32::NAN, false), 0.5);
-        assert!(level_bias_with(f32::NAN, -1.0, false).is_nan());
+        assert_eq!(level_bias_with(0.5, f32::NAN, false, 1.0), 0.5);
+        assert!(level_bias_with(f32::NAN, -1.0, false, 1.0).is_nan());
     }
 }

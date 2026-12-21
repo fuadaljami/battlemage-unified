@@ -208,6 +208,14 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
+/// Seeds mip bias scale and whether XeSS is actively upscaling before boot `CreateSamplerX`.
+fn seed_mip_bias(asked: u32, scale: f32) {
+    let scaling = scale.is_finite() && scale > 0.0 && scale < 1.0;
+    crate::mip_bias::seed_initial_scale(scale);
+    let is_xess = asked == XESS || (asked == DEFAULT && crate::host::is_intel() && ready(XESS));
+    crate::mip_bias::seed_xess_upscaling(is_xess && scaling);
+}
+
 /// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`], [`DITTO`] or [`XESS`];
 /// `None` (or any other number) for the default. From any thread, taken at the
 /// title's frame reset (module comment).
@@ -217,8 +225,7 @@ pub fn ask_upscaler(which: Option<u32>) {
     if which == OWN {
         crate::mip_bias::clear_scale();
     } else {
-        let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
-        crate::mip_bias::seed_initial_scale(scale);
+        seed_mip_bias(which, f32::from_bits(ASKED_SCALE.load(Relaxed)));
     }
 }
 
@@ -241,8 +248,9 @@ pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
 pub fn ask_scale(scale: f64) {
     let s = scale as f32;
     ASKED_SCALE.store(s.to_bits(), Relaxed);
-    if ASKED_UPSCALER.load(Relaxed) != OWN {
-        crate::mip_bias::seed_initial_scale(s);
+    let asked = ASKED_UPSCALER.load(Relaxed);
+    if asked != OWN {
+        seed_mip_bias(asked, s);
     } else {
         crate::mip_bias::clear_scale();
     }
@@ -453,8 +461,25 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: transformer preset for Performance
+/// and Ultra Performance.
 const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: NVIDIA's transformer preset for
+/// DLAA, Quality, Balanced and Ultra Quality.
+const PRESET_K: u32 = 11;
+/// The `PerfQualityValue` of each `*.Hint.Render.Preset.*` hint in
+/// [`make_feature`]'s order: DLAA, Quality, Balanced, Performance,
+/// Ultra Performance, Ultra Quality.
+const HINT_MODES: [i32; 6] = [5, 2, 1, 0, 3, 4];
+
+/// Super Resolution's preset for a `PerfQualityValue`: M for Performance (0)
+/// and Ultra Performance (3), K for the rest.
+fn sr_preset(quality: i32) -> u32 {
+    match quality {
+        0 | 3 => PRESET_M,
+        _ => PRESET_K,
+    }
+}
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -832,7 +857,8 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
+    /// Explicit `LARP_DLSS_PRESET` override; `None` selects K/M per mode ([`sr_preset`]).
+    preset: Option<u32>,
     negate_jitter: bool,
 }
 
@@ -1002,31 +1028,35 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
+/// The explicit preset override (`LARP_DLSS_PRESET`), or `None` for the
+/// per-mode default ([`sr_preset`]: K for DLAA/Quality/Balanced/Ultra Quality,
+/// M for Performance/Ultra Performance).
+fn preset() -> Option<u32> {
     let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
-        );
-        PRESET_M
-    })
+    match parse_preset(value.as_deref()) {
+        Ok(n) => n,
+        Err(v) => {
+            tracing::warn!(
+                "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): using per-mode defaults (K/M)"
+            );
+            None
+        }
+    }
 }
 
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+/// Unset or blank is `None` (per-mode K/M); anything else is the trimmed value, refused.
+fn parse_preset(value: Option<&str>) -> Result<Option<u32>, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
-        return Ok(PRESET_M);
+        return Ok(None);
     }
     match v.parse::<u32>() {
-        Ok(n @ 0..=15) => Ok(n),
+        Ok(n @ 0..=15) => Ok(Some(n)),
         Ok(_) => Err(v),
         Err(_) => match v.to_ascii_uppercase().as_bytes() {
-            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
+            [c @ b'A'..=b'O'] => Ok(Some(u32::from(c - b'A') + 1)),
             _ => Err(v),
         },
     }
@@ -1152,10 +1182,10 @@ pub fn prepare() -> Result<String, String> {
         preset,
         negate_jitter,
     });
+    let preset_label = preset.map_or_else(|| "auto (K/M)".to_owned(), preset_name);
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {preset_label}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1247,6 +1277,8 @@ struct Context {
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// Embedded per-context history restart tracker (gap + frozen jitter).
+    history_rules: Mutex<crate::historyrules::HistoryRules>,
     /// Made for FSR / DittoSR: the runtime's side ([`crate::fsr`]); none, for DLSS or XeSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: Intel's Super Resolution side ([`crate::xess`]).
@@ -1390,6 +1422,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
+        history_rules: Mutex::new(crate::historyrules::HistoryRules::default()),
         fsr,
         xess,
     };
@@ -1594,15 +1627,18 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
+    for (hint, mode) in [
         c"DLSS.Hint.Render.Preset.DLAA",
         c"DLSS.Hint.Render.Preset.Quality",
         c"DLSS.Hint.Render.Preset.Balanced",
         c"DLSS.Hint.Render.Preset.Performance",
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
-    ] {
-        map.set_u32(hint, ngx.preset);
+    ]
+    .into_iter()
+    .zip(HINT_MODES)
+    {
+        map.set_u32(hint, ngx.preset.unwrap_or_else(|| sr_preset(mode)));
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1627,7 +1663,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(ngx.preset.unwrap_or_else(|| sr_preset(quality))),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1782,6 +1818,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return FFX_ERROR;
     };
     crate::mip_bias::set_scale(render[0], render[1], upscale[0], upscale[1]);
+    crate::mip_bias::set_xess_upscaling(false);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
@@ -1874,7 +1911,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, reset);
+            let rule_reset = ctx
+                .history_rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check(jitter, reset)
+                .is_some();
+            let reset = feature.history.needs_reset(dispatch, reset || rule_reset);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -1964,7 +2007,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, PRESET_K, PRESET_M, parse_negate_jitter, parse_preset, sr_preset};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -2025,16 +2068,16 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
+        // Unset or blank: None (per-mode K/M), nothing to say.
         for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+            assert_eq!(parse_preset(value), Ok(None), "{value:?}");
         }
-        assert_eq!(parse_preset(Some("L")), Ok(12));
-        assert_eq!(parse_preset(Some(" k ")), Ok(11));
-        assert_eq!(parse_preset(Some("13")), Ok(13));
-        assert_eq!(parse_preset(Some("0")), Ok(0));
-        assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
+        assert_eq!(parse_preset(Some("L")), Ok(Some(12)));
+        assert_eq!(parse_preset(Some(" k ")), Ok(Some(11)));
+        assert_eq!(parse_preset(Some("13")), Ok(Some(13)));
+        assert_eq!(parse_preset(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_preset(Some("15")), Ok(Some(15)));
+        // Refused, with the trimmed value for the warning: caller falls back to K/M.
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
         assert_eq!(parse_preset(Some("KL")), Err("KL"));
@@ -2042,6 +2085,12 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+        assert_eq!(sr_preset(0), PRESET_M); // Performance
+        assert_eq!(sr_preset(3), PRESET_M); // Ultra Performance
+        assert_eq!(sr_preset(1), PRESET_K); // Balanced
+        assert_eq!(sr_preset(2), PRESET_K); // Quality
+        assert_eq!(sr_preset(4), PRESET_K); // Ultra Quality
+        assert_eq!(sr_preset(5), PRESET_K); // DLAA
     }
 
     #[test]

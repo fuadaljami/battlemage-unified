@@ -13,12 +13,12 @@
 //!
 //! Interaction with `LARP_SAMPLER_LOD_BIAS2`:
 //! `crates/larp-gpu/src/sampler.rs` implements `LARP_SAMPLER_LOD_BIAS2` (on by
-//! default), which applies the console title's own hardware secondary bias
-//! (`words[12]`, `LOD_BIAS_SEC`, clamped to `[-2.0, 1.9375]`) — NOT an
-//! upscaler offset. `adjust_console` preserves `crate::sampler::console(words)`
-//! directly so `LARP_MIP_BIAS` stacks on top of the title's native bias
-//! without silently dropping `words[12]` or conflicting with
-//! `LARP_SAMPLER_LOD_BIAS2`.
+//! default), which applies the console title's hardware secondary bias
+//! (`words[12]`, `LOD_BIAS_SEC`, clamped to `[-2.0, 1.9375]`). When
+//! `LARP_MIP_BIAS` is off and XeSS is actively upscaling (`scale < 1.0`),
+//! `sampler.rs` automatically adds `+1.0` to negative secondary biases (clamped
+//! at `0.0`) so XeSS matches Intel's `log2(ratio)` recommendation instead of
+//! the title's FidelityFX `log2(ratio) - 1.0` bias, without blurring DLSS/FSR.
 //!
 //! Kept as the title made them: comparison samplers, minimum and maximum
 //! reduction samplers, samplers whose LOD range is flat (no mip filter, or
@@ -56,6 +56,8 @@ static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
 /// Set once `set_scale` has received real dispatch dimensions so preset seeding
 /// cannot overwrite live runtime dimensions afterwards.
 static DISPATCH_SEEN: AtomicBool = AtomicBool::new(false);
+/// True only while the active upscaler is XeSS and its scale is strictly `< 1.0`.
+static XESS_UPSCALING: AtomicBool = AtomicBool::new(false);
 /// Set once the one-time histogram summary has been logged so steady-state
 /// sampler creation never touches the stats mutex.
 static SUMMARISED: AtomicBool = AtomicBool::new(false);
@@ -111,9 +113,33 @@ pub(crate) fn set_scale(rw: u32, rh: u32, dw: u32, dh: u32) {
     RENDER_RATIO.store(bits, Relaxed);
 }
 
+/// Whether `LARP_MIP_BIAS` is configured to `Mode::Off`.
+pub(crate) fn is_off() -> bool {
+    mode() == Mode::Off
+}
+
+/// True only while the active upscaler is XeSS and its render ratio is `< 1.0`.
+pub(crate) fn xess_upscaling() -> bool {
+    XESS_UPSCALING.load(Relaxed)
+}
+
+/// Updates whether XeSS is actively upscaling (`scale < 1.0`) from live dispatch.
+pub(crate) fn set_xess_upscaling(active: bool) {
+    XESS_UPSCALING.store(active, Relaxed);
+}
+
+/// Seeds whether XeSS will be actively upscaling before boot-time `CreateSamplerX`.
+/// Ignored once any live upscaler dispatch has run.
+pub(crate) fn seed_xess_upscaling(active: bool) {
+    if !DISPATCH_SEEN.load(Relaxed) {
+        XESS_UPSCALING.store(active, Relaxed);
+    }
+}
+
 /// Clears the active render-to-display ratio when the upscaler turns off.
 pub(crate) fn clear_scale() {
     RENDER_RATIO.store(0, Relaxed);
+    XESS_UPSCALING.store(false, Relaxed);
 }
 
 /// Seeds an initial render-to-display ratio after config load (before boot-time

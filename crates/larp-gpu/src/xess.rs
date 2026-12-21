@@ -1213,6 +1213,7 @@ struct RuntimeState {
     velocity_scale: Option<[f32; 2]>,
     exposure_multiplier: Option<f32>,
     had_nonzero_jitter: bool,
+    history_rules: crate::historyrules::HistoryRules,
     sanitizer: Option<SanitizeScratch>,
     contract_tracker: InputContractTracker,
 }
@@ -1371,6 +1372,7 @@ fn make_runtime(api: &Api, output: Size2, render: Size2, flags: u32) -> Result<A
             velocity_scale: None,
             exposure_multiplier: None,
             had_nonzero_jitter: false,
+            history_rules: crate::historyrules::HistoryRules::default(),
             sanitizer: None,
             contract_tracker: InputContractTracker::default(),
         }),
@@ -1419,6 +1421,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let output = Size2 { x: title.upscale[0], y: title.upscale[1] };
             let render = Size2 { x: title.render[0], y: title.render[1] };
             crate::mip_bias::set_scale(render.x, render.y, output.x, output.y);
+            crate::mip_bias::set_xess_upscaling(
+                crate::mip_bias::ratio_from_dims(render.x, render.y, output.x, output.y).is_some(),
+            );
             let has_exposure = host[EXPOSURE].is_some() && (ctx_flags & FFX_AUTO_EXPOSURE == 0);
             let has_reactive = use_reactive && host[REACTIVE].is_some();
             let flags = flags_of(ctx_flags, has_exposure, has_reactive);
@@ -1466,8 +1471,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 let exp_mul = exposure_multiplier_for(flags, title.pre_exposure, pre_exposure_override());
                 let mut xess_state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
                 let mut next_had_nonzero_jitter = xess_state.had_nonzero_jitter;
+                let rule_reset = xess_state
+                    .history_rules
+                    .check(title.jitter, title.reset != 0)
+                    .is_some();
                 let reset_history = compute_reset_history(
-                    title.reset != 0,
+                    title.reset != 0 || rule_reset,
                     title.jitter,
                     &mut next_had_nonzero_jitter,
                 );

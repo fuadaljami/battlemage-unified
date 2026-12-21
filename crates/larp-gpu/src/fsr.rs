@@ -179,6 +179,8 @@ struct Runtime {
     library: ffx::Library,
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    /// Embedded per-context history restart tracker (gap + frozen jitter).
+    history_rules: Mutex<crate::historyrules::HistoryRules>,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -344,7 +346,16 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    (
+        Context {
+            runtime: Some(Arc::new(Runtime {
+                library,
+                context: Mutex::new(context),
+                history_rules: Mutex::new(crate::historyrules::HistoryRules::default()),
+            })),
+        },
+        ffx::OK,
+    )
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -457,6 +468,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 title.upscale[0],
                 title.upscale[1],
             );
+            crate::mip_bias::set_xess_upscaling(false);
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list().as_raw();
@@ -476,6 +488,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     d.pre_exposure = pre_exposure;
                 }
             }
+            let mut rules = runtime.history_rules.lock().unwrap_or_else(|e| e.into_inner());
+            if rules.check(d.jitter, d.reset != 0).is_some() {
+                d.reset = 1;
+            }
+            drop(rules);
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.

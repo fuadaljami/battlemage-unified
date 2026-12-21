@@ -60,6 +60,7 @@ pub mod mip_bias;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+mod historyrules;
 pub mod xess;
 pub mod xefg;
 mod fsrfg;
