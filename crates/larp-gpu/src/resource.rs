@@ -2442,6 +2442,15 @@ impl HostTexture {
         }
     }
 
+    /// Wraps a real D3D12 resource in a [`HostTexture`] for unit/hardware tests.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        layout: u32,
+    ) -> HostTexture {
+        HostTexture::new(texture, layout)
+    }
+
     /// Builds a standalone [`HostTexture`] backed by a minimal in-memory COM
     /// `IUnknown` vtable so layout and cut-list unit tests never create a
     /// hardware D3D12 device.

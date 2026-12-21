@@ -277,6 +277,10 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// Per host queue, the value of `fences[q]` that `copy_queue` was told to
+    /// wait for last before writing buffers still written in flight on `q`
+    /// ([`Host::copies_behind_hosts`]).
+    copy_waited_host: Mutex<[u64; 2]>,
     /// Fence signalled on `copy_queue` behind early mip uploads
     /// (`LARP_COPY_ENGINE=early`, [`Host::mips_early_send`]), separate from
     /// `copy_fence` so buffer copies do not wait behind mip uploads.
@@ -4418,6 +4422,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            copy_waited_host: Mutex::new([0; 2]),
             early_fence,
             early_sent: std::sync::atomic::AtomicU64::new(0),
             early_waited: std::sync::atomic::AtomicU64::new(0),
@@ -8398,6 +8403,9 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
+    /// Raw `ID3D12Resource` pointers of buffers this submission may write on
+    /// the GPU (used to order `copy_queue` uploads behind in-flight writers).
+    written_bufs: FastSet<usize>,
     /// Whether any list in this submission read or wrote host ray-tracing
     /// acceleration structures / positions pools (`larpcity/larp` #5507).
     rt_read: bool,
@@ -8433,21 +8441,25 @@ impl Touch {
                             add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len)
                         }
                         Step::GpuWrite(shadow, address, len) => {
-                            add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                            add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                            t.written_bufs.insert(shadow.buffer.as_raw() as usize);
                         }
                         _ => {}
                     }
                 }
-                for &key in deferred.copies_held.keys() {
+                for (&key, shadow) in &deferred.copies_held {
                     t.held.insert(key);
+                    t.written_bufs.insert(shadow.buffer.as_raw() as usize);
                 }
             }
             for (shadow, address, len) in list.card_declared.read().as_deref().into_iter().flatten() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                t.written_bufs.insert(shadow.buffer.as_raw() as usize);
             }
             for (shadow, address, len, from) in list.card_closed.read().as_deref().into_iter().flatten() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                 add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+                t.written_bufs.insert(shadow.buffer.as_raw() as usize);
             }
             for &(shadow, from, end) in list.card_reads.read().as_deref().into_iter().flatten() {
                 add(&mut t.steps, shadow, from, end);
@@ -8459,7 +8471,10 @@ impl Touch {
         }
         t.fills.extend(noted.read.iter().copied());
         if let Some(plan) = card {
-            t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
+            for r in &plan.ranges {
+                t.card.insert(Arc::as_ptr(&r.shadow) as usize);
+                t.written_bufs.insert(r.shadow.buffer.as_raw() as usize);
+            }
         }
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
             if ranges.len() > 1 {
@@ -11456,6 +11471,10 @@ impl Host {
         if count == 0 {
             return;
         }
+        // Order `copy_queue` behind any in-flight `GRAPHICS` / `COMPUTE` flight
+        // that may still be writing one of our destination buffers (prevents
+        // cross-queue write-write races on reused buffer objects/shadows).
+        self.copies_behind_hosts(copies);
         // Fence value that the next `signal_copies()` under `self.submitted`
         // will signal behind all lists submitted before it.
         let copy_at = next_copy_fence(self.copy_sent.load(Ordering::Acquire));
@@ -11552,6 +11571,76 @@ impl Host {
                 record_copy_stream_emitted(&local);
             }
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Orders `self.copy_queue` behind any in-flight `GRAPHICS` or `COMPUTE`
+    /// submission that may still be writing any destination buffer in `copies`.
+    /// Called under `self.submitted`; every fence value waited on is already
+    /// signalled on its host queue, so the wait is strictly acyclic.
+    fn copies_behind_hosts(&self, copies: &[CopyRef<'_>]) {
+        let mut targets: FastSet<usize> = FastSet::default();
+        for c in copies {
+            targets.insert(c.to.as_raw() as usize);
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let mut waited_snapshot = *self.copy_waited_host.lock().unwrap_or_else(|e| e.into_inner());
+        let mut need = [0u64; 2];
+        let mut progress_by_q = [FenceProgress::Completed(0); 2];
+        let mut check_q = [false; 2];
+        for q in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            let latest = self.signalled[q].load(Ordering::Acquire);
+            if latest <= waited_snapshot[q] {
+                continue;
+            }
+            let progress = fence_progress(&self.fences[q], "host queue fence for copy queue");
+            if matches!(progress, FenceProgress::DeviceRemoved) || progress.can_elide_wait(latest) {
+                continue;
+            }
+            progress_by_q[q] = progress;
+            check_q[q] = true;
+        }
+        if !check_q[0] && !check_q[1] {
+            return;
+        }
+        {
+            let line = line();
+            for q in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+                if !check_q[q] {
+                    continue;
+                }
+                let FenceProgress::Completed(done) = progress_by_q[q] else {
+                    continue;
+                };
+                let floor = done.max(waited_snapshot[q]);
+                let flights: Vec<(u64, Option<&Touch>)> = line
+                    .line
+                    .iter()
+                    .filter_map(|item| match item {
+                        Late::Run(flight) if flight.queue == q && flight.fence > floor => {
+                            Some((flight.fence, flight.touch_ref()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                need[q] = copy_host_wait_targets(&flights, &targets);
+            }
+        }
+        let mut waited = self.copy_waited_host.lock().unwrap_or_else(|e| e.into_inner());
+        for q in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            let val = need[q];
+            if val <= waited[q] || !check_q[q] || progress_by_q[q].can_elide_wait(val) {
+                continue;
+            }
+            // SAFETY: our copy queue and `self.fences[q]`, at a value already signalled on queue `q`.
+            if let Err(e) = unsafe { self.copy_queue.Wait(&self.fences[q], val) } {
+                fail(format_args!("the copy queue could not be told to wait for a host queue ({e})"));
+            }
+            waited[q] = val;
+            waited_snapshot[q] = val;
+            crate::cardzones::behind(q, crate::cardzones::WAIT_COPY);
         }
     }
 
@@ -14746,7 +14835,9 @@ impl Host {
             for key in textures {
                 touch.textures.insert(key, TexUse { write: false, bracket: true });
             }
-            self.graphics_lists(&touch, 0);
+            if let Some((wait_val, wait_why)) = self.graphics_lists(&touch, 0) {
+                self.order(crate::queues::GRAPHICS, wait_val, wait_why);
+            }
         }
         let fence = crate::submitzones::host(|| {
             // Behind every copy the copy queue was sent so far (including early
@@ -15295,11 +15386,7 @@ impl Host {
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
         let mut deferred_wait: Option<(u64, usize)> = None;
-        let fill_reads = if deferred_wait.is_some() && !noted.read.is_empty() {
-            noted.read.clone()
-        } else {
-            Vec::new()
-        };
+        let mut fill_reads: Vec<usize> = Vec::new();
         let touch = if late {
             let from = submitted[queue];
             if own {
@@ -15309,11 +15396,17 @@ impl Host {
                 } else {
                     self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup)
                 };
+                if deferred_wait.is_some() && !noted.read.is_empty() {
+                    fill_reads = noted.read.clone();
+                }
                 Some(FlightTouch::Ready(t))
             } else if queue == crate::queues::GRAPHICS {
                 if self.has_flights(crate::queues::COMPUTE, floor) {
                     let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
                     deferred_wait = self.graphics_lists(&t, floor);
+                    if deferred_wait.is_some() && !noted.read.is_empty() {
+                        fill_reads = noted.read.clone();
+                    }
                     Some(FlightTouch::Ready(t))
                 } else {
                     Some(FlightTouch::Pending {
@@ -15325,6 +15418,9 @@ impl Host {
             } else if self.has_flights(crate::queues::GRAPHICS, floor) {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
                 deferred_wait = self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
+                if deferred_wait.is_some() && !noted.read.is_empty() {
+                    fill_reads = noted.read.clone();
+                }
                 Some(FlightTouch::Ready(t))
             } else {
                 self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
@@ -25493,6 +25589,35 @@ pub(crate) fn layouts_from_in_list(
     resolve_layouts_for_read_copy(copy.shape(), &submitted, in_list, fallback_layout)
 }
 
+/// Whether a submitted layout may be trusted directly when resolving the
+/// starting layout of an in-list read-copy bracket (`texture::alias` /
+/// `dlssfg::dispatched`): includes read-only layouts plus `COPY_DEST` /
+/// `DIRECT_QUEUE_COPY_DEST` so a copy-dest texture is never mis-bracketed as
+/// `LAYOUT_SHADER_RESOURCE`.
+fn trust_submitted_for_read_copy(layout: u32) -> bool {
+    crate::barriers::is_read_layout(layout)
+        || matches!(
+            layout,
+            crate::barriers::LAYOUT_COPY_DEST | crate::barriers::LAYOUT_DIRECT_COPY_DEST
+        )
+}
+
+/// Returns the newest flight fence value that writes (or has unknown `Touch`)
+/// any destination buffer in `targets`, or `0` if none conflict.
+fn copy_host_wait_targets(flights: &[(u64, Option<&Touch>)], targets: &FastSet<usize>) -> u64 {
+    let mut need = 0u64;
+    for &(fence, touch) in flights {
+        let conflicts = match touch {
+            None => true,
+            Some(t) => targets.iter().any(|k| t.written_bufs.contains(k)),
+        };
+        if conflicts && fence > need {
+            need = fence;
+        }
+    }
+    need
+}
+
 /// Pure subresource-layout resolver backing [`HostList::layouts_for_read_copy`]
 /// (`larpcity/larp` #5502).
 fn resolve_layouts_for_read_copy(
@@ -25503,7 +25628,7 @@ fn resolve_layouts_for_read_copy(
 ) -> Vec<([u32; 6], u32)> {
     if in_list.is_empty() {
         if !submitted.is_empty()
-            && submitted.iter().all(|&(_, l)| crate::barriers::is_read_layout(l))
+            && submitted.iter().all(|&(_, l)| trust_submitted_for_read_copy(l))
         {
             return submitted.to_vec();
         }
@@ -25519,7 +25644,7 @@ fn resolve_layouts_for_read_copy(
     let starts_whole = in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX;
     if !starts_whole {
         if submitted.len() == 1 && submitted[0].0 == crate::barriers::WHOLE {
-            let seed = if crate::barriers::is_read_layout(submitted[0].1) {
+            let seed = if trust_submitted_for_read_copy(submitted[0].1) {
                 submitted[0].1
             } else {
                 fallback_layout
@@ -25530,7 +25655,7 @@ fn resolve_layouts_for_read_copy(
             for &(sub, l) in submitted {
                 if sub[1] == 0
                     && (sub[0] as usize) < each.len()
-                    && crate::barriers::is_read_layout(l)
+                    && trust_submitted_for_read_copy(l)
                 {
                     each[sub[0] as usize] = l;
                 }
@@ -26419,4 +26544,120 @@ fn format_close_failure_distinguishes_oom_from_invalid_command() {
         "expected invalid-command phrasing, got: {inv_msg}"
     );
     assert!(!inv_msg.contains("out of memory"));
+}
+
+#[test]
+fn resolve_layouts_for_read_copy_preserves_copy_dest_and_direct_copy_dest() {
+    use crate::barriers::{
+        LAYOUT_COPY_DEST, LAYOUT_DIRECT_COPY_DEST, LAYOUT_SHADER_RESOURCE, WHOLE,
+    };
+    const LAYOUT_RENDER_TARGET: u32 = 2;
+
+    // `COPY_DEST` and `DIRECT_QUEUE_COPY_DEST` must never be rewritten to
+    // `LAYOUT_SHADER_RESOURCE` when `in_list` is empty.
+    assert_eq!(
+        resolve_layouts_for_read_copy(
+            [1, 1, 1],
+            &[(WHOLE, LAYOUT_COPY_DEST)],
+            &[],
+            LAYOUT_SHADER_RESOURCE,
+        ),
+        vec![(WHOLE, LAYOUT_COPY_DEST)],
+    );
+    assert_eq!(
+        resolve_layouts_for_read_copy(
+            [1, 1, 1],
+            &[(WHOLE, LAYOUT_DIRECT_COPY_DEST)],
+            &[],
+            LAYOUT_SHADER_RESOURCE,
+        ),
+        vec![(WHOLE, LAYOUT_DIRECT_COPY_DEST)],
+    );
+    // Partial in-list barrier on subresource 1 preserves submitted `COPY_DEST` on subresource 0.
+    assert_eq!(
+        resolve_layouts_for_read_copy(
+            [2, 1, 1],
+            &[(WHOLE, LAYOUT_COPY_DEST)],
+            &[([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)],
+            LAYOUT_SHADER_RESOURCE,
+        ),
+        vec![
+            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_DEST),
+            ([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+        ],
+    );
+    // Per-subresource submitted `COPY_DEST` stays `COPY_DEST`.
+    assert_eq!(
+        resolve_layouts_for_read_copy(
+            [2, 1, 1],
+            &[
+                ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_DEST),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            ],
+            &[([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)],
+            LAYOUT_SHADER_RESOURCE,
+        ),
+        vec![
+            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_DEST),
+            ([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+        ],
+    );
+    // Non-copy-dest write layouts (e.g. `RENDER_TARGET`) keep existing fallback behavior.
+    assert_eq!(
+        resolve_layouts_for_read_copy(
+            [1, 1, 1],
+            &[(WHOLE, LAYOUT_RENDER_TARGET)],
+            &[],
+            LAYOUT_SHADER_RESOURCE,
+        ),
+        vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+    );
+}
+
+#[test]
+fn copy_host_wait_targets_orders_only_conflicting_or_unknown_flights() {
+    let mut targets = FastSet::default();
+    targets.insert(0x2000usize);
+
+    let mut t_disjoint = Touch::default();
+    t_disjoint.written_bufs.insert(0x1000usize);
+
+    let mut t_hit = Touch::default();
+    t_hit.written_bufs.insert(0x2000usize);
+
+    assert_eq!(copy_host_wait_targets(&[(10, Some(&t_disjoint))], &targets), 0);
+    assert_eq!(
+        copy_host_wait_targets(&[(10, Some(&t_hit)), (12, Some(&t_disjoint))], &targets),
+        10
+    );
+    assert_eq!(
+        copy_host_wait_targets(&[(10, Some(&t_disjoint)), (15, None)], &targets),
+        15
+    );
+}
+
+#[test]
+fn deferred_wait_split_blocks_on_prelude_fill_conflict() {
+    let (run0, _log0) = pix_test_support::mock_host_list();
+    let (run1, _log1) = pix_test_support::mock_host_list();
+    let shadow_key = 0xdead_beefusize;
+    let mut other = Touch::default();
+    other.writes.insert(shadow_key, vec![(0, 64)]);
+
+    // With empty fill_reads, no conflict is seen; with the prelude fill read
+    // populated on run 1, the split point is placed at run 1's first list (2).
+    assert_eq!(
+        Host::deferred_wait_split(&[&run0, &run1], &[0, 2], &[(0, 0), (0, 1)], &[], &[&other]),
+        None
+    );
+    assert_eq!(
+        Host::deferred_wait_split(
+            &[&run0, &run1],
+            &[0, 2],
+            &[(0, 0), (0, 1)],
+            &[shadow_key],
+            &[&other]
+        ),
+        Some(2)
+    );
 }

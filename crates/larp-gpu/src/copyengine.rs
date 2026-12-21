@@ -662,4 +662,292 @@ mod tests {
             issues.join("\n")
         );
     }
+
+    /// Live D3D12 Debug Layer test for `G3-5`:
+    /// 1) Enhanced Barrier `COPY_DEST` -> `COPY_SOURCE` -> `COPY_DEST` ->
+    ///    `SHADER_RESOURCE` on a `DIRECT` list (resolved through
+    ///    `host::resolve_layouts_for_read_copy` / `barriers::bracket_for_layouts`).
+    /// 2) Cross-queue `DIRECT` write -> `COPY` queue write -> `DIRECT` read
+    ///    ordering on a reused `DEFAULT` buffer (mirroring `Host::copies_behind_hosts`).
+    #[test]
+    fn live_b580_debug_layer_copy_dest_bracket_and_cross_queue_write_order() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let factory: IDXGIFactory4 = match unsafe { CreateDXGIFactory1() } {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("SKIP live_b580_debug_layer_copy_dest_bracket_and_cross_queue_write_order: no DXGI factory ({e})");
+                return;
+            }
+        };
+        let mut intel = None;
+        for i in 0.. {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if desc.VendorId == 0x8086 && desc.Flags & 2 == 0 {
+                let name = String::from_utf16_lossy(
+                    desc.Description.split(|&c| c == 0).next().unwrap_or(&desc.Description),
+                );
+                intel = Some((adapter, name));
+                break;
+            }
+        }
+        let Some((adapter, adapter_name)) = intel else {
+            eprintln!("SKIP live_b580_debug_layer_copy_dest_bracket_and_cross_queue_write_order: no Intel adapter found");
+            return;
+        };
+
+        let mut debug: Option<ID3D12Debug> = None;
+        if let Err(e) = unsafe { D3D12GetDebugInterface(&mut debug) } {
+            eprintln!("SKIP live_b580_debug_layer_copy_dest_bracket_and_cross_queue_write_order: debug layer unavailable ({e})");
+            return;
+        }
+        unsafe { debug.as_ref().unwrap().EnableDebugLayer() };
+
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice on Intel adapter");
+        let device = device.expect("device");
+        let device10: ID3D12Device10 = device.cast().expect("ID3D12Device10");
+        let info_queue: ID3D12InfoQueue = device.cast().expect("ID3D12InfoQueue");
+        unsafe { info_queue.ClearStoredMessages() };
+
+        let direct_queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("direct queue");
+        let direct_fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("direct fence");
+        let (copy_queue, copy_fence) = queue_made(&device).expect("copy queue");
+
+        let direct_alloc: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.expect("direct alloc");
+        let direct_list: ID3D12GraphicsCommandList7 = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &direct_alloc, None)
+        }
+        .expect("direct list");
+        unsafe { direct_list.Close() }.expect("close direct");
+
+        let copy_alloc: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }.expect("copy alloc");
+        let copy_list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &copy_alloc, None)
+        }
+        .expect("copy list");
+        unsafe { copy_list.Close() }.expect("close copy");
+
+        let event = unsafe { CreateEventW(None, false, false, None) }.expect("event");
+        let wait_fence = |fence: &ID3D12Fence, val: u64| unsafe {
+            if fence.GetCompletedValue() < val {
+                fence.SetEventOnCompletion(val, event).expect("SetEventOnCompletion");
+                assert_eq!(WaitForSingleObject(event, 10_000), WAIT_OBJECT_0, "GPU fence timeout");
+            }
+        };
+
+        let make_buffer = |heap_type: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, size: u64| -> ID3D12Resource {
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: size,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut res,
+                )
+            }
+            .expect("buffer");
+            res.unwrap()
+        };
+
+        const W: u32 = 16;
+        const H: u32 = 4;
+        const ROW: u32 = 256;
+        let size = (ROW * H) as u64;
+        let pat_a: Vec<u8> = (0..size as usize).map(|i| (i as u8).wrapping_mul(3).wrapping_add(1)).collect();
+        let pat_b: Vec<u8> = (0..size as usize).map(|i| (i as u8).wrapping_mul(7).wrapping_add(0x5A)).collect();
+
+        let upload_a = make_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, size);
+        let upload_b = make_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, size);
+        let shared_buf = make_buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, size);
+        let readback = make_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, size);
+        let readback_tex = make_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, size);
+
+        for (buf, pat) in [(&upload_a, &pat_a), (&upload_b, &pat_b)] {
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                buf.Map(0, None, Some(&mut ptr)).expect("map upload");
+                std::ptr::copy_nonoverlapping(pat.as_ptr(), ptr.cast::<u8>(), pat.len());
+                buf.Unmap(0, None);
+            }
+        }
+
+        // Scenario 1: Enhanced-Barrier texture created in COPY_DEST; resolved
+        // via `resolve_layouts_for_read_copy` (with `fallback_layout = SRV`) and
+        // bracketed to COPY_SOURCE and back to COPY_DEST, then transitioned to SRV.
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            device10.CreateCommittedResource3(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: W as u64,
+                    Height: H,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                D3D12_BARRIER_LAYOUT_COPY_DEST,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                None,
+                &mut tex,
+            )
+        }
+        .expect("tex COPY_DEST");
+        let tex = tex.unwrap();
+        let host_tex = crate::resource::HostTexture::new_for_test(tex.clone(), crate::barriers::LAYOUT_COPY_DEST);
+        let layouts = crate::host::layouts_from_in_list(&host_tex, &[], crate::barriers::LAYOUT_SHADER_RESOURCE);
+        assert_eq!(layouts, vec![(crate::barriers::WHOLE, crate::barriers::LAYOUT_COPY_DEST)]);
+        let (to_src, back_to_dst) = crate::barriers::bracket_for_layouts(
+            &host_tex,
+            &layouts,
+            crate::barriers::ACCESS_COPY_SOURCE,
+        );
+        assert_eq!(to_src[0].layout, [crate::barriers::LAYOUT_COPY_DEST, crate::barriers::LAYOUT_COPY_SOURCE]);
+        assert_eq!(back_to_dst[0].layout, [crate::barriers::LAYOUT_COPY_SOURCE, crate::barriers::LAYOUT_COPY_DEST]);
+
+        let loc_tex = |t: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(t) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let loc_buf = |b: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(b) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: W,
+                        Height: H,
+                        Depth: 1,
+                        RowPitch: ROW,
+                    },
+                },
+            },
+        };
+
+        unsafe {
+            direct_alloc.Reset().expect("reset direct alloc 1");
+            direct_list.Reset(&direct_alloc, None).expect("reset direct list 1");
+            direct_list.CopyTextureRegion(&loc_tex(&tex), 0, 0, 0, &loc_buf(&upload_a), None);
+            crate::barriers::record_textures(&direct_list, &to_src);
+            direct_list.CopyTextureRegion(&loc_buf(&readback_tex), 0, 0, 0, &loc_tex(&tex), None);
+            crate::barriers::record_textures(&direct_list, &back_to_dst);
+            crate::barriers::record_textures(&direct_list, &[crate::barriers::Texture {
+                sync: [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL_SHADING],
+                access: [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_SHADER_RESOURCE],
+                layout: [crate::barriers::LAYOUT_COPY_DEST, crate::barriers::LAYOUT_SHADER_RESOURCE],
+                resource: tex.as_raw(),
+                sub: crate::barriers::WHOLE,
+                flags: 0,
+            }]);
+            // Scenario 2 step 1: DIRECT writes pattern A into `shared_buf`.
+            direct_list.CopyBufferRegion(&shared_buf, 0, &upload_a, 0, size);
+            direct_list.Close().expect("close direct list 1");
+            direct_queue.ExecuteCommandLists(&[Some(direct_list.cast().unwrap())]);
+            direct_queue.Signal(&direct_fence, 1).expect("signal direct 1");
+
+            // Scenario 2 step 2: COPY queue waits behind DIRECT's write before writing pattern B.
+            copy_queue.Wait(&direct_fence, 1).expect("copy wait direct 1");
+            copy_alloc.Reset().expect("reset copy alloc");
+            copy_list.Reset(&copy_alloc, None).expect("reset copy list");
+            copy_list.CopyBufferRegion(&shared_buf, 0, &upload_b, 0, size);
+            copy_list.Close().expect("close copy list");
+            copy_queue.ExecuteCommandLists(&[Some(copy_list.cast().unwrap())]);
+            copy_queue.Signal(&copy_fence, 1).expect("signal copy 1");
+
+            // Scenario 2 step 3: DIRECT waits behind COPY queue and reads pattern B back.
+            direct_queue.Wait(&copy_fence, 1).expect("direct wait copy 1");
+            wait_fence(&direct_fence, 1);
+            direct_alloc.Reset().expect("reset direct alloc 2");
+            direct_list.Reset(&direct_alloc, None).expect("reset direct list 2");
+            direct_list.CopyBufferRegion(&readback, 0, &shared_buf, 0, size);
+            direct_list.Close().expect("close direct list 2");
+            direct_queue.ExecuteCommandLists(&[Some(direct_list.cast().unwrap())]);
+            direct_queue.Signal(&direct_fence, 2).expect("signal direct 2");
+        }
+        wait_fence(&direct_fence, 2);
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut ptr)).expect("map readback");
+            let got = std::slice::from_raw_parts(ptr.cast::<u8>(), pat_b.len());
+            assert_eq!(got, pat_b.as_slice(), "reused buffer must hold pattern B");
+            readback.Unmap(0, None);
+        }
+
+        let count = unsafe { info_queue.GetNumStoredMessagesAllowedByRetrievalFilter() };
+        let mut issues = Vec::new();
+        for i in 0..count {
+            let mut len = 0usize;
+            if unsafe { info_queue.GetMessage(i, None, &mut len) }.is_err() || len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; len];
+            let msg_ptr = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            if unsafe { info_queue.GetMessage(i, Some(msg_ptr), &mut len) }.is_err() {
+                continue;
+            }
+            let msg = unsafe { &*msg_ptr };
+            if matches!(
+                msg.Severity,
+                D3D12_MESSAGE_SEVERITY_CORRUPTION
+                    | D3D12_MESSAGE_SEVERITY_ERROR
+                    | D3D12_MESSAGE_SEVERITY_WARNING
+            ) {
+                let text = unsafe {
+                    let bytes = std::slice::from_raw_parts(msg.pDescription.cast::<u8>(), msg.DescriptionByteLength);
+                    String::from_utf8_lossy(bytes.split(|&b| b == 0).next().unwrap_or(bytes)).into_owned()
+                };
+                issues.push(format!("[sev={} id={}] {text}", msg.Severity.0, msg.ID.0));
+            }
+        }
+        unsafe { let _ = CloseHandle(event); };
+        eprintln!(
+            "live_b580_debug_layer_copy_dest_bracket_and_cross_queue_write_order: adapter={adapter_name} stored_msgs={count} issues={}",
+            issues.len()
+        );
+        assert!(
+            issues.is_empty(),
+            "D3D12 Debug Layer reported {} errors/warnings on {adapter_name}:\n{}",
+            issues.len(),
+            issues.join("\n")
+        );
+    }
 }
