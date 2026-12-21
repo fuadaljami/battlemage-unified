@@ -309,15 +309,19 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+fn is_close_message(message: u32, wparam: WPARAM) -> bool {
+    message == wm::WM_CLOSE || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A user close (close button, Alt+F4, window/taskbar menu, or WM_CLOSE from another app/F10);
+    // a console title never sees one, so handle both WM_CLOSE and WM_SYSCOMMAND/SC_CLOSE cleanly.
+    if is_close_message(message, wparam) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -600,5 +604,16 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+
+    #[test]
+    fn close_message_handles_wm_close_and_sc_close_only() {
+        assert!(is_close_message(wm::WM_CLOSE, 0));
+        assert!(is_close_message(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize));
+        // Win32 ignores the low 4 bits of SC_* system command wparam.
+        assert!(is_close_message(wm::WM_SYSCOMMAND, (wm::SC_CLOSE as usize) | 0x0002));
+        assert!(!is_close_message(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize));
+        assert!(!is_close_message(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
+        assert!(!is_close_message(wm::WM_NCDESTROY, 0));
     }
 }

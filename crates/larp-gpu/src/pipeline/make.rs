@@ -2202,13 +2202,21 @@ fn world_load_admits(p: &Pending) -> bool {
         return true;
     }
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+    if world_load_reads_commit(marked) {
         refresh_drawn_commit_guard();
     }
     if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+}
+
+/// Whether [`world_load_admits`] refreshes the commit guard first: every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`]th creation, and never once [`WORLD_LOAD_MAX`]
+/// is reached (every cap is a multiple of the stride, so otherwise every later
+/// creation re-reads system commit under the guard lock; 9B-6 / palmline 7ad8a13).
+fn world_load_reads_commit(marked: u64) -> bool {
+    marked < WORLD_LOAD_MAX && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.
@@ -4100,6 +4108,17 @@ mod tests {
             2 << 30
         );
         assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_full_world_load_stops_reading_the_commit() {
+        assert!(world_load_reads_commit(0));
+        assert!(world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE));
+        assert!(!world_load_reads_commit(DRAWN_COMMIT_CHECK_STRIDE + 1));
+        assert!(world_load_reads_commit(WORLD_LOAD_MAX - DRAWN_COMMIT_CHECK_STRIDE));
+        assert!(!world_load_reads_commit(WORLD_LOAD_MAX - 1));
+        assert!(!world_load_reads_commit(WORLD_LOAD_MAX));
+        assert!(!world_load_reads_commit(WORLD_LOAD_MAX + DRAWN_COMMIT_CHECK_STRIDE));
     }
 
     #[test]
