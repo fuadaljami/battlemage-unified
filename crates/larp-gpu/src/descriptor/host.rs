@@ -1980,12 +1980,15 @@ impl HostHeap {
         let pass = matches!(again, Again::Placed(_));
         let mut again = !matches!(again, Again::No);
         // An unchanged title record can still show an earlier read-only upload.
-        if for_draw && !again && prev_made == key
+        if (for_draw || in_heap_pass()) && !again && prev_made == key
             && let Some(view) = view.as_ref().filter(|v| writable_buffer(v))
             && let Some((base, width)) = buffer_extent(view)
         {
-            let wanted = writable_copy(base, width, crate::shadow::find);
-            again = !wanted.is_some_and(|copy| self.shows(index, &copy.buffer) == Some(true));
+            let evicted = crate::bufobj::shader_writes(base, width);
+            again = match crate::shadow::find(base, width) {
+                Some(copy) => copy.uploaded() || self.shows(index, &copy.buffer) != Some(true),
+                None => evicted || self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            };
         }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's

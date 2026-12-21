@@ -213,9 +213,9 @@ impl Object {
     /// once per reason and creation chain, and the staged views over it are
     /// made again at their next use (`crate::descriptor::stage`), whose
     /// lookup gives them its mirrored copy.
-    pub(crate) fn leave(&self, why: Leave) {
+    pub(crate) fn leave(&self, why: Leave) -> bool {
         if self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_err() {
-            return;
+            return false;
         }
         add(LEFT + why as usize - 1, 1);
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
@@ -246,6 +246,7 @@ impl Object {
                 );
             }
         }
+        true
     }
 
     /// Diagnostics: why it left the class, in words (`None`: in it).
@@ -689,13 +690,10 @@ impl ObjectIndex {
             })
     }
 
-    fn leave_over(&self, at: usize, len: usize, why: Leave) {
-        if len == 0 {
-            return;
-        }
+    fn leave_over(&self, at: usize, len: usize, why: Leave) -> bool {
         let end = at.saturating_add(len);
-        if !self.may_meet(at, end) {
-            return;
+        if len == 0 || !self.may_meet(at, end) {
+            return false;
         }
         let mut first: Option<Arc<Object>> = None;
         let mut rest: Vec<Arc<Object>> = Vec::new();
@@ -709,12 +707,11 @@ impl ObjectIndex {
                 }
             }
         }
-        if let Some(o) = first {
-            o.leave(why);
-            for o in rest {
-                o.leave(why);
-            }
+        let mut changed = first.is_some_and(|o| o.leave(why));
+        for o in rest {
+            changed |= o.leave(why);
         }
+        changed
     }
 }
 
@@ -899,10 +896,10 @@ pub(crate) fn destination(at: usize, len: usize) {
 /// Resolve writable views against the mirror. Leaving at dispatch time
 /// would strand the first shader stores in the uploaded copy.
 #[inline]
-pub(crate) fn shader_writes(address: u64, len: u64) {
-    if let Ok(at) = usize::try_from(address) {
-        leave_over(at, usize::try_from(len).unwrap_or(usize::MAX), Leave::ShaderWrites);
-    }
+pub(crate) fn shader_writes(address: u64, len: u64) -> bool {
+    usize::try_from(address).is_ok_and(|at| {
+        OBJECTS.leave_over(at, usize::try_from(len).unwrap_or(usize::MAX), Leave::ShaderWrites)
+    })
 }
 
 #[cfg(test)]
@@ -1541,7 +1538,8 @@ mod tests {
         });
         idx.leave_over(start + 17, 0, Leave::ShaderWrites);
         assert!(objects.iter().all(|o| o.in_class()));
-        idx.leave_over(start + 16, 17, Leave::ShaderWrites);
+        assert!(idx.leave_over(start + 16, 17, Leave::ShaderWrites));
+        assert!(!idx.leave_over(start + 16, 17, Leave::ShaderWrites));
         assert!(objects[0].in_class() && objects[3].in_class());
         for object in &objects[1..3] {
             assert!(!object.in_class());

@@ -352,7 +352,7 @@ pub(crate) fn unpack_after_denoise(list: &HostList, state: &mut State, role: Rol
     };
     list.hold(Box::new(lease));
     let sync_shader =
-        if list.alloc_kind() == crate::allocators::COMPUTE && crate::queues::real_compute_queue() {
+        if list.is_compute() {
             D3D12_BARRIER_SYNC_COMPUTE_SHADING
         } else {
             D3D12_BARRIER_SYNC_ALL_SHADING

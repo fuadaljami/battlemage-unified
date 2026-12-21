@@ -275,7 +275,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // Bracket `source` to `LAYOUT_COPY_SOURCE` around the read into
     // `through.buffer` when its current layout does not hold `COPY_SOURCE`
     // (e.g. `LAYOUT_SHADER_RESOURCE`, `larpcity/larp` #5502).
-    let (to_copy, back_from_copy) = if let Some(copy) = &source_copy {
+    let enhanced = crate::host::enhanced_barriers_supported();
+    let (to_copy, back_from_copy) = if let Some(copy) = source_copy.as_ref().filter(|_| enhanced) {
         let (to, back) = crate::barriers::bracket_in_list(
             list,
             copy,
@@ -311,19 +312,30 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // the footprints and rests in the common state between copies.
     unsafe {
         let l = list.list();
-        let l7 = list.list7();
-        crate::barriers::record_textures(l7, &to_copy);
+        if enhanced {
+            crate::barriers::record_textures(list.list7(), &to_copy);
+        }
         l.ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             l.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
-        crate::barriers::record_textures(l7, &back_from_copy);
+        if enhanced {
+            crate::barriers::record_textures(list.list7(), &back_from_copy);
+        }
         l.ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        alias_writes(list.is_compute(), record, || {
+        let write = || {
             for (index, (_, of_read)) in through.parts.iter().enumerate() {
                 l.CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
             }
-        });
+        };
+        if enhanced {
+            alias_writes(list.is_compute(), record, write);
+        } else {
+            l.ResourceBarrier(&[crate::host::transition(to, common, written)]);
+            write();
+            l.ResourceBarrier(&[crate::host::transition(to, written, common)]);
+            list.noted_barrier();
+        }
         l.ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);

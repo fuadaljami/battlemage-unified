@@ -1798,12 +1798,12 @@ pub(crate) fn cast_at(
     }
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    let placed; // Keep a placed target through hosted, dropping outside TARGETS_AT.
+    let _placed; // Keep a placed target through hosted, dropping outside TARGETS_AT.
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
         let (written, pin) = current_target(&targets, address)?;
-        placed = pin;
+        _placed = pin;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
             return None;
@@ -1818,9 +1818,6 @@ pub(crate) fn cast_at(
     // lists that name it ran, and rewrites the views placed at it.
     match hosted(written, true) {
         Some((copy, _)) if copy.casts().contains(&format) => {
-            if let Some(entry) = placed {
-                texture_at_cache::pin(entry)?;
-            }
             Some(Ok((written, copy)))
         }
         _ => Some(Err(Left::NotCastable)),
@@ -2685,11 +2682,11 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     if this.is_null() {
         return None;
     }
-    let made = hosted(this, true)?;
+    let made = hosted(this, true);
     if made_for_views(this) {
         texture_at_cache::handed_off(this);
     }
-    Some(made)
+    made
 }
 
 /// Whether the host wrote texture `this` by a copy or resolve
@@ -3802,6 +3799,20 @@ impl Drop for Placed {
 #[cfg(test)]
 static REAP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+fn externally_held<C, T>((copy, twin): &(Arc<C>, Option<Arc<T>>)) -> bool {
+    Arc::strong_count(copy) > 1 || twin.as_ref().is_some_and(|t| Arc::strong_count(t) > 1)
+}
+
+#[cfg(test)]
+#[test]
+fn staged_twin_alone_keeps_evicted_identity() {
+    let made = (Arc::new(()), Some(Arc::new(())));
+    let twin = made.1.clone();
+    assert!(externally_held(&made));
+    drop(twin);
+    assert!(!externally_held(&made));
+}
+
 /// Called only after both pager locks are gone. Detach a snapshot so even
 /// a large batch of immediately releasable entries drains in one pass.
 /// Release can itself enqueue a placed alias, so do it without the queue lock.
@@ -3820,7 +3831,7 @@ pub(crate) fn reap_evicted_held() {
         return;
     }
     pending.retain(|held| {
-        resource(held.get()).host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(copy, _)| Arc::strong_count(copy) > 1)
+        resource(held.get()).host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(externally_held)
     });
     if !pending.is_empty() {
         let mut queue = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
@@ -4491,8 +4502,11 @@ pub(crate) mod placed_unmap_tests {
         padded[13] = 17;
         let new = texture_at(at, &padded).unwrap();
         assert_ne!(old, new);
-        assert!(weak.upgrade().is_none());
+        assert!(weak.upgrade().is_some());
         texture_at_cache::handed_off(new);
+        assert!(weak.upgrade().is_some());
+        texture_at_cache::handed_off(old);
+        assert!(weak.upgrade().is_none());
         cleanup(at);
         assert!(!present(at));
     }

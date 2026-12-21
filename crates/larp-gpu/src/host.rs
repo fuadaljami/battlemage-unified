@@ -17051,7 +17051,7 @@ impl HostList {
 
     /// Whether this host list is backed by a hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue.
     pub(crate) fn is_compute(&self) -> bool {
-        self.alloc_kind == crate::allocators::COMPUTE
+        self.alloc_kind == crate::allocators::COMPUTE && crate::queues::real_compute_queue()
     }
 
     /// Notes that a buffer or global barrier was recorded on this list.

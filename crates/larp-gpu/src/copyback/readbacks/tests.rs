@@ -556,6 +556,19 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
 }
 
 #[test]
+fn landing_started_during_snapshot_prevents_publication() {
+    let rb = test_readback(&[0; 4]);
+    let before = *rb.hash.lock().unwrap();
+    assert!(!rb.try_snapshot(&mut [0; 4], &mut |dst| {
+        dst.fill(1);
+        rb.begin_land();
+    }));
+    assert_eq!(*rb.hash.lock().unwrap(), before);
+    assert_eq!(rb.seq.load(Relaxed), 1);
+    rb.finish_land(None);
+}
+
+#[test]
 fn upload_retries_a_landing_and_publishes_only_the_second_sample() {
     let rb = test_readback(&[0; 4]);
     let mut out = [0; 4];
@@ -580,7 +593,11 @@ fn unsettled_upload_preserves_odd_sequence_and_close_consumes_resend_once() {
     let rb = test_readback(&bytes);
     rb.begin_land();
     let mut out = [0; 4];
-    rb.snapshot_upload(&mut out, |dst| dst.copy_from_slice(&bytes));
+    rb.snapshot_upload(&mut out, |dst| {
+        assert!(!rb.resend.load(Relaxed));
+        closing(&rb);
+        dst.copy_from_slice(&bytes);
+    });
     assert_eq!(out, bytes);
     assert_eq!(rb.seq.load(Relaxed), 3);
     assert!(rb.resend.load(Relaxed));

@@ -1523,6 +1523,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     // address, and its list, submitted after this one was recorded, may still run first.
     let keep_current = |s: &Structure| {
         list.keep(&s.resource);
+        if let Some(lease) = &s.lease {
+            list.hold(Box::new(lease.clone()));
+        }
         keep_span(list, &s.span);
         if let Some(holds) = &s.holds {
             keep_holds(list, holds);

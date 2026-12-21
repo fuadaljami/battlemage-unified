@@ -33,7 +33,7 @@ fn select<T>(
     // Reactive first, composition only if there is no usable reactive mask.
     masks.into_iter().find_map(|mask| {
         let title = mask.resource as This;
-        if title.is_null() || mask.description.width == 0 || mask.description.height == 0 {
+        if title.is_null() || mask.description.width < render[0] || mask.description.height < render[1] {
             return None;
         }
         Some(Bias { title, _keep: resolve(title)?, moved: plan(mask.state) })
@@ -82,6 +82,15 @@ mod tests {
         m.description.height = 32;
         m.state = ffx::STATE_UNORDERED_ACCESS;
         m
+    }
+
+    #[test]
+    fn dummy_reactive_falls_back_only_to_full_size_composition() {
+        let mut dummy = mask(1);
+        dummy.description.width = 1;
+        dummy.description.height = 1;
+        assert_eq!(select([64, 32], [dummy, mask(2)], Some).unwrap().title as usize, 2);
+        assert!(select([64, 32], [dummy, dummy], Some).is_none());
     }
 
     #[test]

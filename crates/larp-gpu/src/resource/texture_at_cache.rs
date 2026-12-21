@@ -5,7 +5,7 @@
 //! (GPL-3.0). A live allocation can already be evicted, so both fast and
 //! slow answers must pass the entry's eviction check. Whether the cache is
 //! on or off, the answer is pinned on its thread ([`pin`]) until the caller
-//! has taken the host copy ([`handed_off`]) or asks again.
+//! has taken the host copy ([`handed_off`]) or four newer lookups displace it.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
@@ -18,7 +18,7 @@ const LIMIT: usize = 16_384;
 
 thread_local! {
     static LOCAL: RefCell<Entries> = RefCell::new(Entries::default());
-    static PIN: RefCell<Option<Arc<Placed>>> = const { RefCell::new(None) };
+    static PIN: RefCell<Vec<Arc<Placed>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn resolve(
@@ -58,11 +58,18 @@ pub(super) fn lookup(
     pin(table(address, key).filter(|entry| entry.live())?)
 }
 
-pub(super) fn pin(found: Arc<Placed>) -> Option<This> {
+fn pin(found: Arc<Placed>) -> Option<This> {
     let this = found.get()?;
     // Even with lookup caching off the borrowed pointer needs an owner.
     // During TLS teardown we cannot return a safe raw answer.
-    let previous = PIN.try_with(|pin| pin.replace(Some(found))).ok()?;
+    let previous = PIN.try_with(|pins| {
+        let mut pins = pins.borrow_mut();
+        let old = pins.iter().position(|p| Arc::ptr_eq(p, &found))
+            .or_else(|| (pins.len() == 4).then_some(0))
+            .map(|i| pins.remove(i));
+        pins.push(found);
+        old
+    }).ok()?;
     drop(previous);
     Some(this)
 }
@@ -70,7 +77,7 @@ pub(super) fn pin(found: Arc<Placed>) -> Option<This> {
 pub(super) fn handed_off(this: This) {
     let previous = PIN.try_with(|pin| {
         let mut pin = pin.borrow_mut();
-        if pin.as_ref().and_then(|p| p.get()) == Some(this) { pin.take() } else { None }
+        pin.iter().position(|p| p.get() == Some(this)).map(|i| pin.remove(i))
     });
     drop(previous);
 }

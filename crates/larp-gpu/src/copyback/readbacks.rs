@@ -172,11 +172,10 @@ impl Readback {
         std::sync::atomic::fence(Ordering::Acquire);
         let hash = *blake3::hash(out).as_bytes();
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
-        if self.seq.load(Ordering::Acquire) != seq {
+        if self.seq.compare_exchange(seq, seq.wrapping_add(2), Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
         *slot = Some(hash);
-        self.seq.fetch_add(2, Ordering::Release);
         true
     }
 
@@ -209,9 +208,9 @@ impl Readback {
             return;
         }
         add(UPLOAD_UNSETTLED, 1);
-        self.resend.store(true, Ordering::Release);
         read(out);
         self.finish_upload(*blake3::hash(out).as_bytes());
+        self.resend.store(true, Ordering::Release);
     }
 
     const TRIES: usize = 8;
