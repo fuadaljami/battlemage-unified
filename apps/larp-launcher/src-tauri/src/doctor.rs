@@ -1380,9 +1380,9 @@ pub struct TesterReportInput<'a> {
 /// no personal paths or Windows usernames leak into shared Markdown reports.
 pub fn sanitize_privacy(input: &str) -> String {
     let mut out = redact_users_paths(input);
-    for key in ["USERNAME","USERPROFILE"] {
+    for key in ["USERNAME", "USERPROFILE"] {
         if let Ok(value) = std::env::var(key) && !value.is_empty() {
-            out = replace_ascii_case_insensitive(&out,&value,"<REDACTED>");
+            out = replace_ascii_case_insensitive(&out, &value, "<REDACTED>");
         }
     }
     // Drop the entire value, including quoted or whitespace-separated continuations.
@@ -1390,8 +1390,9 @@ pub fn sanitize_privacy(input: &str) -> String {
         for (i, _) in line.match_indices('=') {
             let prefix = &line[..i];
             let name = prefix.trim_end().rsplit(|c:char| !c.is_ascii_alphanumeric() && c!='_').next().unwrap_or("");
-            if !name.is_empty() && (name.bytes().any(|b|b.is_ascii_uppercase()) && name == name.to_ascii_uppercase()
+            if !name.is_empty() && (name.bytes().any(|b| b.is_ascii_uppercase()) && name == name.to_ascii_uppercase()
                 || std::env::var_os(name).is_some() || prefix.to_ascii_lowercase().contains("env:")
+                || prefix.to_ascii_lowercase().contains("env ")
                 || ["token","password","secret","api_key"].contains(&name.to_ascii_lowercase().as_str())) {
                 return format!("{prefix}=<REDACTED>{}",if line.ends_with('\n') {"\n"} else {""});
             }
@@ -1443,7 +1444,7 @@ fn redact_users_paths(input: &str) -> String {
             while end < bytes.len()
                 && !matches!(
                     bytes[end],
-                    b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'`' | b')' | b']' | b',' | b';'
+                    b'\\' | b'/' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'`' | b')' | b']' | b',' | b';'
                 )
             {
                 end += 1;
@@ -1872,7 +1873,9 @@ fn parse_stream_refusals(line: &str) -> Option<u64> {
 
 fn is_fatal_log_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    lower.contains("known cause:")
+    lower.contains("panicked at")
+        || lower.contains("fatal error")
+        || lower.contains("known cause:")
         || lower.contains("unhandled exception")
         || lower.contains("host gpu failure")
         || lower.contains("0x8007000e")
@@ -2013,7 +2016,7 @@ fn classify_crash_lines(
         });
     }
 
-    // 2. Windows out of virtual memory / commit limit (0x8007000E / E_OUTOFMEMORY).
+    // E_OUTOFMEMORY alone cannot distinguish system commit pressure from GPU allocation failure.
     if let Some(line) = lines.iter().rev().find(|l| {
         let low = l.to_ascii_lowercase();
         low.contains("0x8007000e") || low.contains("e_outofmemory")
@@ -2060,7 +2063,7 @@ fn classify_crash_lines(
             kind: "device_removed".to_owned(),
             title: format!("GPU Driver Hang / Device Removed ({code})"),
             cause,
-            fix: "Disable 3x Frame Generation if enabled, update your GPU driver, or capture a DRED log.".to_owned(),
+            fix: "Check for a GPU driver update or capture a DRED log.".to_owned(),
             exit_code,
             evidence_line: Some(line.to_owned()),
             dred_enabled,

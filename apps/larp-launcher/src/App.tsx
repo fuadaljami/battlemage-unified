@@ -1521,7 +1521,7 @@ export default function App() {
                 }}
                 title={
                   hardware
-                    ? `${hardware.gpuName ?? "GPU"} · ${hardware.driverVersion} · ReBAR ${hardware.rebarStatus}`
+                    ? `${hardware.gpuName ?? "GPU"} · ${hardware.driverVersion} · GPU Upload Heap ${hardware.rebarStatus}`
                     : "Detecting adapter"
                 }
               >
@@ -1556,7 +1556,7 @@ export default function App() {
                     </div>
                     <div className="mono-sm text-[10.5px] truncate" style={{ color: "var(--text-muted)" }}>
                       {hardware
-                        ? `${hardware.driverVersion} · ReBAR ${hardware.rebarStatus === "Enabled" ? "ON" : hardware.rebarStatus}`
+                        ? `${hardware.driverVersion} · GPU Upload Heap ${hardware.rebarStatus === "Enabled" ? "ON" : hardware.rebarStatus}`
                         : runtimeReady
                           ? "Runtime ready"
                           : "larp.exe missing"}

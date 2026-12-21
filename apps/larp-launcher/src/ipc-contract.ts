@@ -602,7 +602,13 @@ export interface RecommendResult {
 
 export const ipc = {
   // Bootstrap & State
+  applyRepair: (proposalId: string) => invoke<void>("apply_repair", { proposalId }),
   previewReport: (symptom: string) => invoke<{
+    repairs: Array<{
+      proposal_id: string; rule_id: string; incident_id: string; target: string;
+      expected_file_sha256: string; key: string; old: string; new: string; evidence: string; undo: boolean;
+    }>;
+    repairNotice?: string;
     token: number; summary: string; files: string[]; bytes: number;
     snapshot: string | null; shotBytes: number; csvBytes: number;
     check: { status?: string; checks?: DoctorCheck[] };

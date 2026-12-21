@@ -40,6 +40,7 @@ pub fn crashes(logs: &Path, r: &ResolvedPaths) -> Vec<u8> {
 }
 
 pub fn begin(
+    data: &Path,
     logs: &Path,
     r: &ResolvedPaths,
     pid: u32,
@@ -67,9 +68,46 @@ pub fn begin(
                 .last()
         })
         .unwrap_or("series-x");
-    let start = now();
-    let meta = json!({"schema_version":1,"incident_id":format!("{start:012}-{pid}-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos()),"utc":doctor::format_utc_timestamp(start),"started":start,"pid":pid,"larp_exe":r.larp_exe,"profile":console,"runtime_commit":null,"effective_settings_known":false,"repair_attempted":false});
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let start = timestamp.as_secs();
+    let mut meta = json!({
+        "schema_version": 1, "incident_id": format!("{start:012}-{:09}-{pid}",timestamp.subsec_nanos()),
+        "utc": doctor::format_utc_timestamp(start), "started": start, "pid": pid,
+        "larp_exe": r.larp_exe, "profile": console, "runtime_commit": null,
+        "effective_settings_known": false, "repair_attempted": false
+    });
+    if let Err(e) = crate::repair::retry(data, &active, &mut meta, true, r) {
+        eprintln!("Repair tracking unavailable: {e}");
+    }
     atomic_write(&active.join("incident.json"), meta.to_string().as_bytes())
+}
+
+fn parse_header(m: &mut Value, line: &str) -> bool {
+    if !line.contains("larp ") {
+        return false;
+    }
+    let Some((build, commit)) = line
+        .split_once("build ")
+        .and_then(|(_, v)| v.split_once(", commit "))
+    else {
+        return false;
+    };
+    m["runtime_commit"] = json!(commit.split_whitespace().next());
+    m["runtime_build"] = json!(build.split_whitespace().next());
+    true
+}
+
+pub fn record_header(logs: &Path, line: &str) {
+    let path = logs.join("incidents/active/incident.json");
+    if let Ok(bytes) = fs::read(&path)
+        && let Ok(mut m) = serde_json::from_slice::<Value>(&bytes)
+        && m.is_object()
+        && parse_header(&mut m, line)
+    {
+        let _ = atomic_write(&path, m.to_string().as_bytes());
+    }
 }
 
 pub fn failed(root: &Path) -> Vec<PathBuf> {
@@ -88,7 +126,12 @@ pub fn failed(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-pub fn finish(logs: &Path, r: &ResolvedPaths, code: Option<i32>) -> Result<(), String> {
+pub fn finish(
+    data: &Path,
+    logs: &Path,
+    r: &ResolvedPaths,
+    code: Option<i32>,
+) -> Result<(), String> {
     let root = logs.join("incidents");
     let active = root.join("active");
     let path = active.join("incident.json");
@@ -97,25 +140,17 @@ pub fn finish(logs: &Path, r: &ResolvedPaths, code: Option<i32>) -> Result<(), S
     }
     let mut m: Value = serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
+    if !m.is_object() {
+        return Err("Invalid incident metadata".into());
+    }
     let bytes = play(logs).map_err(|e| e.to_string())?;
     let log = doctor::decode_log_bytes(&bytes);
     let crash = crashes(logs, r);
     let diagnosis = doctor::diagnose_crash_logs(&log, &doctor::decode_log_bytes(&crash), code);
-    if let Some(line) = log
-        .lines()
-        .take(128)
-        .find(|l| l.contains("larp ") && l.contains("build ") && l.contains(", commit "))
-    {
-        m["runtime_commit"] = json!(
-            line.split(", commit ")
-                .nth(1)
-                .and_then(|v| v.split_whitespace().next())
-        );
-        m["runtime_build"] = json!(
-            line.split("build ")
-                .nth(1)
-                .and_then(|v| v.split_whitespace().next())
-        );
+    for line in log.lines().take(128) {
+        if parse_header(&mut m, line) {
+            break;
+        }
     }
     m["ended"] = json!(if code.is_some() {
         now()
@@ -145,6 +180,9 @@ pub fn finish(logs: &Path, r: &ResolvedPaths, code: Option<i32>) -> Result<(), S
         }
         last
     };
+    if let Err(e) = crate::repair::retry(data, &active, &mut m, false, r) {
+        eprintln!("Repair tracking unavailable: {e}");
+    }
     atomic_write(&active.join("play.log"), &bytes)?;
     atomic_write(&active.join("crashes.log"), &crash)?;
     atomic_write(&path, m.to_string().as_bytes())?;
@@ -160,7 +198,7 @@ fn recovery_before_truncation_and_retention() {
     let logs = std::env::temp_dir().join(format!("incident-test-{}-{}", std::process::id(), now()));
     let r = ResolvedPaths::default();
     for pid in 1..=4 {
-        begin(&logs, &r, pid, None).unwrap();
+        begin(&logs, &logs, &r, pid, None).unwrap();
         fs::write(
             logs.join("play.log"),
             format!(
@@ -169,7 +207,7 @@ fn recovery_before_truncation_and_retention() {
             ),
         )
         .unwrap();
-        finish(&logs, &r, None).unwrap();
+        finish(&logs, &logs, &r, None).unwrap();
         fs::write(logs.join("play.log"), "").unwrap();
     }
     let dirs = failed(&logs.join("incidents"));

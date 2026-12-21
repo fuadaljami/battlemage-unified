@@ -254,7 +254,7 @@ export function SetupWizard() {
                   </div>
                   <span className="mono-sm flex-none" style={{ color: "var(--text-muted)" }}>
                     {hw
-                      ? `${fmtMib(hw.vramMb)} · ReBAR ${hw.rebarStatus === "Enabled" ? "ON" : hw.rebarStatus} · ${hw.driverVersion}`
+                      ? `${fmtMib(hw.vramMb)} · GPU Upload Heap ${hw.rebarStatus === "Enabled" ? "ON" : hw.rebarStatus} · ${hw.driverVersion}`
                       : "Pending"}
                   </span>
                 </div>

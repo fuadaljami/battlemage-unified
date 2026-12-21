@@ -46,13 +46,13 @@ pub fn detect_external_larp_process() -> bool {
     };
 
     let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return false;
+        return true;
     };
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut found = false;
+    let mut found = true;
     if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
         loop {
             let end = entry
@@ -65,7 +65,8 @@ pub fn detect_external_larp_process() -> bool {
                 found = true;
                 break;
             }
-            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+            if let Err(e) = unsafe { Process32NextW(snap, &mut entry) } {
+                found = e.code() != windows::Win32::Foundation::ERROR_NO_MORE_FILES.to_hresult();
                 break;
             }
         }
@@ -94,7 +95,7 @@ pub fn ensure_write_unlocked(larp_running: bool) -> Result<(), String> {
 }
 
 /// Quote-aware `;` / `#` value splitter mirroring `crates/larp-hle/src/settings/file.rs`.
-fn split_value(value: &str) -> (&str, Option<usize>) {
+pub(crate) fn split_value(value: &str) -> (&str, Option<usize>) {
     let start = value.len() - value.trim_start().len();
     if let Some(rest) = value[start..].strip_prefix('"') {
         let mut quotes = rest.match_indices('"').map(|(at, _)| at);
@@ -2135,6 +2136,12 @@ mod tests {
                 .find(|r| r.key == k)
                 .map(|r| r.target.as_str())
         }
+
+        let mut uma = mock_hw(GpuVendor::Intel, 8192);
+        uma.is_uma = true;
+        uma.total_ram_mb = 18432;
+        let safe = preset_preview(PresetId::Recommended, &cur, &uma, true, true);
+        assert_eq!(get(&safe, "stream_budget"), Some("2560"));
 
         // vram_mb == 0 fails closed to 8 GB conservative tier (never uncapped full textures)
         let unknown_vram = mock_hw(GpuVendor::Nvidia, 0);

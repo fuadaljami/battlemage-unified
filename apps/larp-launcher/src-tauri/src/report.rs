@@ -42,10 +42,13 @@ fn text(bytes: &[u8]) -> Vec<u8> {
 pub fn source(logs: &Path, crash: bool) -> PathBuf {
     let root = logs.join("incidents");
     let failed = incidents::failed(&root).pop();
+    if root.join("active/incident.json").is_file() {
+        return root.join("active");
+    }
     if crash && let Some(p) = &failed {
         return p.clone();
     }
-    [failed, Some(root.join("last")), Some(root.join("active"))]
+    [failed, Some(root.join("last"))]
         .into_iter()
         .flatten()
         .filter_map(|d| {
@@ -180,6 +183,9 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
                 "effective_settings_known": false, "repair_attempted": false
             })
         });
+    if !meta.is_object() {
+        meta = json!({"schema_version":1,"incident_id":"manual"});
+    }
     let id = meta["incident_id"]
         .as_str()
         .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
@@ -201,6 +207,13 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(json!([]));
+    if history.as_array().is_some_and(|records| {
+        records
+            .iter()
+            .any(|rec| rec["incident_id"] == id && rec["applied_sha256"].is_string())
+    }) {
+        meta["repair_attempted"] = json!(true);
+    }
     for v in [&mut meta, &mut check, &mut history] {
         scrub(v)
     }
@@ -210,10 +223,10 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
         env!("CARGO_PKG_VERSION"),
         id,
         symptom,
-        meta["runtime_commit"],
-        meta["gpu"],
-        meta["driver"],
-        meta["profile"],
+        meta["runtime_commit"].as_str().unwrap_or("Unknown runtime"),
+        meta["gpu"].as_str().unwrap_or("Unknown GPU"),
+        meta["driver"].as_str().unwrap_or("Unknown driver"),
+        meta["profile"].as_str().unwrap_or("Unknown profile"),
         d["title"]
             .as_str()
             .unwrap_or("No confirmed crash diagnosis"),
@@ -334,25 +347,42 @@ impl IncidentReport {
 #[tauri::command]
 pub async fn preview_report(app: State<'_, AppState>, symptom: String) -> Reply<Value> {
     let st = app.inner().clone();
-    blocking(move||{
- let r=st.resolved_paths();
- let (tx,rx)=std::sync::mpsc::channel();
- let paths=r.clone();
- std::thread::spawn(move||{let _=tx.send(json!(doctor::run_doctor(&paths)));});
- let mut check=rx.recv_timeout(Duration::from_millis(2400)).unwrap_or(json!({"status":"timed_out"}));
- check["cache"]=json!("deferred");
- let report=prepare(&r,&st.data_dir,&symptom,check.clone());
- let preview = json!({
-     "token": report.token, "summary": report.summary,
-     "files": report.files.keys().chain(std::iter::once(&"contents.json")).collect::<Vec<_>>(),
-     "bytes": report.files.values().map(Vec::len).sum::<usize>() + 512,
-     "snapshot": report.snapshot.get("optional/snapshot.bmp").and_then(|b|thumbnail(b)),
-     "shotBytes": report.snapshot.values().map(Vec::len).sum::<usize>(),
-     "csvBytes": report.csv.as_ref().map_or(0, Vec::len), "check": check
- });
- *REVIEW.lock().unwrap()=Some(report);
- Ok(preview)
- }).await
+    blocking(move || {
+        let r = st.resolved_paths();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let paths = r.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(json!(doctor::run_doctor(&paths)));
+        });
+        let mut check = rx.recv_timeout(Duration::from_millis(2400))
+            .unwrap_or(json!({"status": "timed_out"}));
+        check["cache"] = json!("deferred");
+        let logs = r.logs_dir.as_ref().map(PathBuf::from)
+            .unwrap_or_else(|| st.data_dir.join("logs"));
+        let repairs = match st.settings_io.try_lock() {
+            Ok(_guard) => {
+                let dir = source(&logs, symptom == "Crashed or froze");
+                crate::repair::proposals(&st.data_dir, &r, &dir, symptom == "Graphics look wrong")
+            }
+            Err(_) => Err("Settings are busy. Try again after the current operation.".to_owned()),
+        };
+        let report = prepare(&r, &st.data_dir, &symptom, check.clone());
+        let (proposals, notice) = match repairs {
+            Ok(list) => (list, None),
+            Err(message) => (Vec::new(), Some(message)),
+        };
+        let preview = json!({
+            "repairNotice": notice, "repairs": proposals,
+            "token": report.token, "summary": report.summary,
+            "files": report.files.keys().chain(std::iter::once(&"contents.json")).collect::<Vec<_>>(),
+            "bytes": report.files.values().map(Vec::len).sum::<usize>() + 512,
+            "snapshot": report.snapshot.get("optional/snapshot.bmp").and_then(|b|thumbnail(b)),
+            "shotBytes": report.snapshot.values().map(Vec::len).sum::<usize>(),
+            "csvBytes": report.csv.as_ref().map_or(0, Vec::len), "check": check
+        });
+        *REVIEW.lock().unwrap() = Some(report);
+        Ok(preview)
+    }).await
 }
 
 #[tauri::command]
@@ -385,7 +415,21 @@ fn archive_and_clipboard_share_redaction_without_runtime() {
         settings_ini: Some(ini.display().to_string()),
         ..Default::default()
     };
-    let report = prepare(&r, &data, &secret, json!({"info":secret}));
+    let incident = logs.join("incidents/last");
+    fs::create_dir_all(&incident).unwrap();
+    let evidence =
+        json!({"incident_id":"test","diagnosis":{"evidenceLine":secret},"larp_exe":secret});
+    fs::write(incident.join("incident.json"), evidence.to_string()).unwrap();
+    for name in ["settings.ini", "menu_style.ini", "play.log", "crashes.log"] {
+        fs::write(incident.join(name), &secret).unwrap();
+    }
+    fs::write(
+        data.join("repair-history.json"),
+        json!([{"note":secret}]).to_string(),
+    )
+    .unwrap();
+    let report = prepare(&r, &data, "Graphics look wrong", json!({"info":secret}));
+    assert!(report.summary.contains("<REDACTED>"));
     let clean = |s: &str| {
         assert!(!s.contains("PrivateName") && !s.contains("notpublic"));
         if let Ok(user) = std::env::var("USERNAME") {

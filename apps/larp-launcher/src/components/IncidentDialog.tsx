@@ -1,3 +1,4 @@
+import { useLauncher } from "../context";
 import { useEffect, useRef, useState } from "react";
 import { ipc } from "../ipc-contract";
 import { errText, fmtBytes } from "../lib/format";
@@ -10,6 +11,7 @@ export function openIncident(crashed = false) {
 }
 
 export function IncidentDialog() {
+  const ctx = useLauncher();
   const dialog = useRef<HTMLDialogElement>(null);
   const [symptom, select] = useState("");
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof ipc.previewReport>>>();
@@ -52,6 +54,23 @@ export function IncidentDialog() {
     return () => { live = false; window.clearTimeout(timer); };
   }, [symptom]);
 
+  const apply = async (id: string) => {
+    setBusy(true);
+    try {
+      await ipc.applyRepair(id);
+      setPreview(undefined);
+      setShot(false);
+      setMetrics(false);
+      setSaved("");
+      setMessage("Settings updated. Refreshing the report…");
+      await ctx.refreshBootstrap();
+      setPreview(await ipc.previewReport(symptom));
+      setMessage("Settings updated. You can review the result before playing.");
+    } catch (e) {
+      setMessage(errText(e));
+    } finally { setBusy(false); }
+  };
+
   const save = async () => {
     if (!preview) return;
     setBusy(true);
@@ -87,6 +106,21 @@ export function IncidentDialog() {
           <p>{preview.check.status === "timed_out" ? "System check timed out" :
             preview.check.checks?.filter(c => c.severity !== "ok").map(c => c.title).join(" · ") || "System check passed"} · Cache scan deferred</p>
           <p className="whitespace-pre-wrap break-words">{preview.summary}</p>
+          {preview.repairNotice && <p>Repair unavailable · {preview.repairNotice}</p>}
+          {preview.repairs.map(q => (
+            <div key={q.proposal_id} className="rounded border p-3 flex flex-col items-start gap-2 break-all">
+              <strong>{q.key} · {q.old} → {q.new}</strong>
+              <p>{q.evidence}</p>
+              <details className="text-xs">
+                <summary>{q.target}</summary>
+                <p>{q.rule_id} · incident {q.incident_id} · proposal {q.proposal_id}</p>
+                <p>SHA-256 {q.expected_file_sha256}</p>
+              </details>
+              <button className="l-btn" disabled={busy || ctx.disabled} onClick={() => void apply(q.proposal_id)}>
+                {q.undo ? "Undo repair" : "Back up and apply fix"}
+              </button>
+            </div>
+          ))}
           {preview.snapshot && <label className="flex items-center gap-2">
             <img width={120} src={preview.snapshot} alt="F12 preview" />
             <input type="checkbox" disabled={!!saved} checked={shot} onChange={e => setShot(e.target.checked)} />

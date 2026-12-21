@@ -458,7 +458,7 @@ impl GameRunner {
         fs::create_dir_all(&logs_dir)
             .map_err(|e| format!("Failed creating logs dir {}: {e}", logs_dir.display()))?;
         let play_log_path = logs_dir.join("play.log");
-        crate::incidents::finish(&logs_dir, &resolved, None)?;
+        crate::incidents::finish(&launcher_data_dir, &logs_dir, &resolved, None)?;
         let log_file = open_shared_log(&play_log_path)?;
         let shared_log = Arc::new(Mutex::new(log_file));
 
@@ -466,7 +466,7 @@ impl GameRunner {
             .spawn()
             .map_err(|e| format!("Failed to spawn {}: {e}", larp_exe.display()))?;
         let pid = child.id();
-        if let Err(e) = crate::incidents::begin(&logs_dir, &resolved, pid, launch_prefs.console_override.as_deref()) {
+        if let Err(e) = crate::incidents::begin(&launcher_data_dir, &logs_dir, &resolved, pid, launch_prefs.console_override.as_deref()) {
             eprintln!("Incident recording unavailable: {e}");
         }
 
@@ -538,10 +538,10 @@ impl GameRunner {
             .then(|| (self.bench_progress.clone(), started_instant));
         let mut pumps = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            pumps.push(spawn_log_pump(stdout, "stdout", shared_log.clone(), app.clone(), bench_hook));
+            pumps.push(spawn_log_pump(logs_dir.clone(), stdout, "stdout", shared_log.clone(), app.clone(), bench_hook));
         }
         if let Some(stderr) = child.stderr.take() {
-            pumps.push(spawn_log_pump(stderr, "stderr", shared_log.clone(), app.clone(), None));
+            pumps.push(spawn_log_pump(logs_dir.clone(), stderr, "stderr", shared_log.clone(), app.clone(), None));
         }
 
         // 6. Live 2 s XGameSave watcher (debounced 3 s after last commit)
@@ -1307,6 +1307,7 @@ fn open_shared_log(path: &Path) -> Result<fs::File, String> {
 }
 
 fn spawn_log_pump<R: std::io::Read + Send + 'static>(
+    logs_dir: PathBuf,
     reader: R,
     stream_name: &'static str,
     log_file: Arc<Mutex<fs::File>>,
@@ -1323,6 +1324,9 @@ fn spawn_log_pump<R: std::io::Read + Send + 'static>(
             let trimmed = strip_ansi(line.trim_end_matches(&['\r', '\n'][..]));
             if let Ok(mut f) = log_file.lock() {
                 let _ = writeln!(f, "{trimmed}");
+                if trimmed.contains(", commit ") {
+                    crate::incidents::record_header(&logs_dir, &trimmed);
+                }
             }
             if let Some((ref progress, started)) = bench_hook
                 && let Some(ev) = bench::parse_bench_line(&trimmed)
@@ -1453,9 +1457,12 @@ fn wait_for_session_end(
     };
 
     for pump in pumps { let _ = pump.join(); }
-    if let Err(e) = crate::incidents::finish(play_log_path.parent().unwrap(), &resolved, exit_code) {
+    let io = settings_io_lock.lock().unwrap();
+    if let Err(e) = crate::incidents::finish(&launcher_data_dir, play_log_path.parent().unwrap(), &resolved, exit_code) {
         eprintln!("Incident finalization failed: {e}");
     }
+
+    drop(io);
 
     // Clear active session BEFORE emitting/reloading so D4 lock unlocks cleanly.
     {

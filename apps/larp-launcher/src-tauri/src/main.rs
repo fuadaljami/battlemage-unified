@@ -4,6 +4,7 @@ mod bench;
 mod doctor;
 mod incidents;
 mod report;
+mod repair;
 mod paths;
 mod runner;
 mod saves;
@@ -1283,6 +1284,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = launcher_data_dir();
+            let _ = repair::prune(&data_dir);
             let webview_dir = data_dir.join("webview2");
             fs::create_dir_all(&webview_dir)?;
 
@@ -1397,6 +1399,7 @@ fn main() {
             build_tester_report,
             report::preview_report,
             report::save_report,
+            repair::apply_repair,
         ])
         .run(tauri::generate_context!())
         .expect("Battlemage Unified failed to start");

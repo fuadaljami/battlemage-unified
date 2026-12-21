@@ -114,7 +114,7 @@ export function CommandPalette() {
         icon: MonitorDown,
         run: () => {
           close();
-          openIncident();
+          openIncident(Boolean(ctx.crashDiagnosis));
         },
       },
     ];

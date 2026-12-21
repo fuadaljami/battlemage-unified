@@ -982,7 +982,7 @@ export default function PlayPage() {
               }}
             >
               <AlertTriangle size={15} className="flex-none" />
-              <span>Resizable BAR is disabled — enable Above 4G Decoding &amp; ReBAR in BIOS for full GPU throughput.</span>
+              <span>D3D12 did not report GPU Upload Heap support. This check cannot confirm BIOS ReBAR settings.</span>
             </div>
           )}
           {vramHigh && (
@@ -1176,7 +1176,7 @@ export default function PlayPage() {
               className="l-btn l-btn-ghost !min-h-[26px] !px-2 text-[11.5px]"
               onClick={(e) => {
                 e.stopPropagation();
-                openIncident();
+                openIncident(Boolean(ctx.crashDiagnosis));
               }}
             >
               <MonitorDown size={12} /> Save Log ZIP

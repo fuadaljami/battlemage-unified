@@ -287,7 +287,7 @@ export default function DoctorPage() {
             />
             <Field label={uiT("doctor.fieldVram")} value={fmtMib(hw.vramMb)} />
             <Field label={uiT("doctor.fieldDriver")} value={hw.driverVersion || "—"} />
-            <Field label={uiT("doctor.fieldRebar")} value={hw.rebarStatus || "—"} />
+            <Field label="D3D12 GPU Upload Heap" value={hw.rebarStatus || "—"} />
             <Field label={uiT("doctor.fieldPowerPlan")} value={report?.powerPlanName ?? "—"} />
             <Field label={uiT("doctor.fieldRamCommit")} value={`${fmtMib(hw.totalRamMb)} / ${fmtMib(hw.commitLimitMb)}`} />
             <Field label={uiT("doctor.fieldCpuCores")} value={String(hw.logicalCores)} />
