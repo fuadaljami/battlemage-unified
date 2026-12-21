@@ -3728,6 +3728,55 @@ pub(crate) fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 
+/// Serializes appends to `warm-bad.txt` so concurrent or repeated timeout
+/// recordings never corrupt or duplicate entries.
+static WARM_BAD_WRITE: Mutex<()> = Mutex::new(());
+
+fn append_warm_bad_timeout(path: &std::path::Path, key: &str, fingerprint: &str) -> bool {
+    use std::io::Write;
+    let listed = std::fs::read_to_string(path).unwrap_or_default();
+    if parse_bad_keys(&listed, fingerprint).contains(key) {
+        return false;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let line = format_bad_entry(key, fingerprint, "timeout");
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return false;
+    };
+    let prefix = if !listed.is_empty() && !listed.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    write!(f, "{prefix}{line}\n").is_ok()
+}
+
+/// Records a pipeline key that hung inside the driver compiler into
+/// `warm-bad.txt` tagged with the current [`warm_fingerprint`].
+///
+/// Returns `true` when newly appended, `false` if `LARP_WARM_BAD=0`,
+/// `blobs::dir()` is unavailable, or `key` is already active for this
+/// fingerprint.
+pub(crate) fn record_warm_bad_timeout(key: &str) -> bool {
+    if warm_bad_disabled() {
+        return false;
+    }
+    let Some(dir) = super::blobs::dir() else {
+        return false;
+    };
+    let fingerprint = warm_fingerprint();
+    let recorded = {
+        let _write = WARM_BAD_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        append_warm_bad_timeout(&dir.join(WARM_BAD_FILE), key, &fingerprint)
+    };
+    bad_keys(|keys| {
+        keys.insert(key.to_owned());
+    });
+    recorded
+}
+
 /// Whether the driver's compiler crashes are caught
 /// (`LARP_COMPILER_GUARD=0`: not).
 fn guard_on() -> bool {
@@ -4797,6 +4846,44 @@ mod tests {
         // The second crash's entry, with the strike before it, lists the key.
         let both = format!("{strike}\n{}\n", format_bad_entry(key, fp, "ended the compiler in two runs"));
         assert_eq!(parse_bad_keys(&both, fp), HashSet::from([key.to_owned()]));
+    }
+
+    #[test]
+    fn record_warm_bad_timeout_appends_dedups_and_expires_with_fingerprint() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("larp-warm-bad-timeout-test-{}-{nonce}", std::process::id()));
+        let path = dir.join(WARM_BAD_FILE);
+        let key = "0123456789abcdef0123456789abcdef";
+        let fp_old = "8899aabbccddeeff";
+        let fp_new = "0011223344556677";
+
+        std::fs::create_dir_all(&dir).unwrap();
+        // Seed without a trailing newline to confirm appends start cleanly on a new line.
+        std::fs::write(&path, "# existing comment").unwrap();
+
+        assert!(append_warm_bad_timeout(&path, key, fp_old));
+        assert!(!append_warm_bad_timeout(&path, key, fp_old));
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            content,
+            format!("# existing comment\n{key} fp={fp_old} timeout\n")
+        );
+        assert_eq!(parse_bad_keys(&content, fp_old), HashSet::from([key.to_owned()]));
+        assert!(parse_bad_keys(&content, fp_new).is_empty());
+
+        // Fingerprint change (driver or translator update) retries and re-records cleanly.
+        assert!(append_warm_bad_timeout(&path, key, fp_new));
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_bad_keys(&content, fp_new), HashSet::from([key.to_owned()]));
+        assert_eq!(content.lines().count(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
