@@ -934,8 +934,11 @@ pub(crate) fn report_cut_stats() {
     );
 }
 
-fn cut_units_after_failed_fresh_list(after_units: u32, eff: u32) -> u32 {
-    if eff > 0 && after_units >= eff { 0 } else { after_units }
+/// Preserves the still-open host list's accumulated unit cost when acquiring a
+/// fresh host list fails, so subsequent calls keep retrying the cut on the next
+/// boundary instead of zeroing `cut_units` and silently overfilling past 64 KiB.
+fn cut_units_after_failed_fresh_list(current_units: u32, after_units: u32) -> u32 {
+    current_units.saturating_add(after_units)
 }
 
 /// Splits `list` onto a fresh host list, replaying draw state and handing over
@@ -959,8 +962,7 @@ fn cut_long_list(list: &mut List, after_units: u32) {
         ONCE.call_once(|| {
             tracing::warn!("command lists: no host list for cutting a long list (said once)");
         });
-        let eff = effective_cut_limit(list_cut(), crate::host::is_intel());
-        list.cut_units = cut_units_after_failed_fresh_list(after_units, eff);
+        list.cut_units = cut_units_after_failed_fresh_list(list.cut_units, after_units);
         return;
     };
     let open = crate::query::hand_over(current);
@@ -5835,12 +5837,22 @@ mod list_cut_tests {
     }
 
     #[test]
-    fn failed_fresh_list_backs_off_cut_units_cleanly() {
+    fn failed_fresh_list_preserves_saturated_cut_units() {
         let eff = effective_cut_limit(192, true);
-        let next = cut_units_after_failed_fresh_list(4, eff);
-        assert_eq!(next, 4);
-        assert!(matches!(decide_cut(next, 4, 192, true), CutDecision::Keep(8)));
-        assert_eq!(cut_units_after_failed_fresh_list(eff, eff), 0);
+        // Keeping the saturated host list open must retain accumulated units so
+        // the next recording boundary retries cutting instead of zeroing.
+        let next = cut_units_after_failed_fresh_list(eff - 2, 4);
+        assert_eq!(next, eff + 2);
+        assert!(matches!(decide_cut(next, 1, 192, true), CutDecision::Cut { .. }));
+
+        // Pre-mesh zero-unit cut retry also keeps the saturated count intact.
+        let pre_mesh = cut_units_after_failed_fresh_list(eff, 0);
+        assert_eq!(pre_mesh, eff);
+        assert!(matches!(decide_cut(pre_mesh, 1, 192, true), CutDecision::Cut { .. }));
+
+        // Large single-op and overflow boundaries saturate without wrapping to 0.
+        assert_eq!(cut_units_after_failed_fresh_list(eff, eff), eff * 2);
+        assert_eq!(cut_units_after_failed_fresh_list(u32::MAX - 2, 10), u32::MAX);
     }
 
     #[test]

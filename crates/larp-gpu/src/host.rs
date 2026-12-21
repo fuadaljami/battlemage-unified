@@ -800,16 +800,74 @@ type EarlyFlight = (
 );
 static EARLY_FLIGHT: Mutex<Vec<EarlyFlight>> = Mutex::new(Vec::new());
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FenceProgress {
+    Completed(u64),
+    DeviceRemoved,
+}
+
+impl FenceProgress {
+    /// Whether GPU work signalled at `target` is confirmed retired and safe to
+    /// drop or reclaim. Never treats `DeviceRemoved` as completed.
+    const fn is_retired(self, target: u64) -> bool {
+        matches!(self, Self::Completed(done) if done >= target)
+    }
+
+    /// Whether a queue-to-queue `Wait` for `target` can safely be elided
+    /// because the fence has already reached `target`. Never treats
+    /// `DeviceRemoved` as completed.
+    const fn can_elide_wait(self, target: u64) -> bool {
+        matches!(self, Self::Completed(done) if done >= target)
+    }
+}
+
+const fn classify_fence_value(raw: u64) -> FenceProgress {
+    if raw == u64::MAX {
+        FenceProgress::DeviceRemoved
+    } else {
+        FenceProgress::Completed(raw)
+    }
+}
+
+static FENCE_REMOVED_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn fence_progress(fence: &ID3D12Fence, what: &str) -> FenceProgress {
+    // SAFETY: plain query on a live fence.
+    let progress = classify_fence_value(unsafe { fence.GetCompletedValue() });
+    if matches!(progress, FenceProgress::DeviceRemoved)
+        && !FENCE_REMOVED_LOGGED.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!(what, "fence reported u64::MAX (device removed; logged once)");
+    }
+    progress
+}
+
 /// Returns `fence.GetCompletedValue()`, treating `u64::MAX` (device removed)
 /// as `0` so callers never mistake a removed device for completed GPU work.
 fn completed_value(fence: &ID3D12Fence, what: &str) -> u64 {
-    // SAFETY: plain query on a live fence.
-    let done = unsafe { fence.GetCompletedValue() };
-    if done == u64::MAX {
-        tracing::warn!(what, "copy engine: fence reported u64::MAX (device removed)");
-        0
+    match fence_progress(fence, what) {
+        FenceProgress::Completed(done) => done,
+        FenceProgress::DeviceRemoved => 0,
+    }
+}
+
+fn format_close_failure(
+    code: windows::core::HRESULT,
+    e: &windows::core::Error,
+    ctx: &str,
+    alloc_counts: (u64, usize),
+    avail_ram_mb: Option<u64>,
+) -> String {
+    if code == windows::Win32::Foundation::E_OUTOFMEMORY {
+        let (alive, free) = alloc_counts;
+        format!(
+            "a host command list did not close ({e}): out of memory while recording or closing ({ctx}; allocators alive={alive} free={free} avail_phys_ram_mb={avail_ram_mb:?})"
+        )
     } else {
-        done
+        format!(
+            "a host command list did not close ({e}): a command recorded into it was invalid ({ctx})"
+        )
     }
 }
 
@@ -2456,13 +2514,19 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         return;
     };
-    let reached = |fence: &ID3D12Fence, value: u64| {
-        // SAFETY: a plain query; the fence and this thread's event.
-        unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
+    let reached = |fence: &ID3D12Fence, value: u64, what: &str| -> bool {
+        match fence_progress(fence, what) {
+            FenceProgress::DeviceRemoved => return false,
+            FenceProgress::Completed(done) if done >= value => return true,
+            FenceProgress::Completed(_) => {}
         }
+        // SAFETY: the fence and this thread's event.
+        let armed = unsafe { fence.SetEventOnCompletion(value, event).is_ok() };
+        if armed {
+            // SAFETY: this thread's event, armed by SetEventOnCompletion.
+            unsafe { WaitForSingleObject(event, INFINITE) };
+        }
+        !matches!(fence_progress(fence, what), FenceProgress::DeviceRemoved)
     };
     let other = crate::queues::other(queue);
     loop {
@@ -2476,22 +2540,28 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
                 state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        reached(&clock.fences[queue], before);
-        // SAFETY: a plain query.
-        if unsafe { clock.host[other].GetCompletedValue() } >= value {
-            continue;
+        if !reached(&clock.fences[queue], before, "card clock wait fence") {
+            return;
+        }
+        match fence_progress(&clock.host[other], "card clock other queue fence") {
+            FenceProgress::DeviceRemoved => return,
+            FenceProgress::Completed(done) if done >= value => continue,
+            FenceProgress::Completed(_) => {}
         }
         {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             state.held[queue] = Some(std::time::Instant::now());
             clock_both(&mut state);
         }
-        reached(&clock.host[other], value);
+        let ok = reached(&clock.host[other], value, "card clock other queue fence");
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(since) = state.held[queue].take() {
             CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         clock_both(&mut state);
+        if !ok {
+            return;
+        }
     }
 }
 
@@ -3024,9 +3094,9 @@ type EarlyBuffers = (u64, Vec<ID3D12Resource>);
 static EARLY_BUFFERS: Mutex<Vec<EarlyBuffers>> = Mutex::new(Vec::new());
 
 fn release_early(host: &Host) {
-    // SAFETY: query only, with the host fence alive. A later append can
-    // safely wait for the next sweep if this snapshot misses it.
-    let completed = unsafe { host.copy_fence.GetCompletedValue() };
+    let FenceProgress::Completed(completed) = fence_progress(&host.copy_fence, "early buffers copy fence") else {
+        return;
+    };
     let mut held = EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let ready = held.partition_point(|(at, _)| *at <= completed);
     let expired: Vec<_> = held.drain(..ready).collect();
@@ -10084,8 +10154,17 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                // SAFETY: plain queries.
-                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                let progress = host
+                    .fences
+                    .each_ref()
+                    .map(|f| fence_progress(f, "relay host queue fence"));
+                if progress.iter().any(|p| matches!(p, FenceProgress::DeviceRemoved)) {
+                    return;
+                }
+                let completed = progress.map(|p| match p {
+                    FenceProgress::Completed(done) => done,
+                    FenceProgress::DeviceRemoved => 0,
+                });
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -11508,10 +11587,13 @@ impl Host {
         if value <= waited[queue] {
             return;
         }
+        let progress = fence_progress(&self.copy_fence, "copy queue fence");
+        if matches!(progress, FenceProgress::DeviceRemoved) {
+            return;
+        }
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        if progress.can_elide_wait(value) {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -13805,8 +13887,14 @@ impl Host {
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value <= waited[queue] {
+            return false;
+        }
+        let progress = fence_progress(
+            &self.fences[crate::queues::other(queue)],
+            "other host queue fence",
+        );
+        if matches!(progress, FenceProgress::DeviceRemoved) || progress.can_elide_wait(value) {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -13969,8 +14057,7 @@ impl Host {
         {
             let other = crate::queues::other(queue);
             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-            // SAFETY: a plain query.
-            let done = unsafe { self.fences[other].GetCompletedValue() };
+            let done = completed_value(&self.fences[other], "other host queue fence");
             crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -14023,8 +14110,7 @@ impl Host {
                 {
                     let other = crate::queues::other(queue);
                     let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-                    // SAFETY: a plain query.
-                    let done = unsafe { self.fences[other].GetCompletedValue() };
+                    let done = completed_value(&self.fences[other], "other host queue fence");
                     crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
                 }
                 #[cfg(not(feature = "diagnostics"))]
@@ -14049,8 +14135,7 @@ impl Host {
         if latest <= floor {
             return false;
         }
-        // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let done = completed_value(&self.fences[of], "host queue flights fence");
         latest > floor.max(done)
     }
 
@@ -14067,8 +14152,7 @@ impl Host {
             return None;
         }
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
-        // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        let done = completed_value(&self.fences[of], "host queue flights fence");
         let floor = floor.max(done);
         if latest <= floor {
             return None;
@@ -14326,9 +14410,12 @@ impl Host {
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
             return;
         }
+        let progress = fence_progress(&self.tiles_fence, "tile mappings fence");
+        if matches!(progress, FenceProgress::DeviceRemoved) {
+            return;
+        }
         self.tiles_waited.store(value, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
+        if progress.can_elide_wait(value) {
             return;
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
@@ -14453,18 +14540,24 @@ impl Host {
     /// the compute queue counts as running while it stands there.)
     fn behind_fetch(&self) {
         let mark = {
-            let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
-            match mark.as_mut() {
-                Some(m) if m.told < m.value => {
-                    m.told = m.value;
-                    Some((m.fence.clone(), m.value))
-                }
+            let mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+            match mark.as_ref() {
+                Some(m) if m.told < m.value => Some((m.fence.clone(), m.value)),
                 _ => None,
             }
         };
         let Some((fence, value)) = mark else { return };
-        // SAFETY: a plain query.
-        if unsafe { fence.GetCompletedValue() } >= value {
+        let progress = fence_progress(&fence, "relay fetch fence");
+        if matches!(progress, FenceProgress::DeviceRemoved) {
+            return;
+        }
+        {
+            let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = mark.as_mut() {
+                m.told = m.told.max(value);
+            }
+        }
+        if progress.can_elide_wait(value) {
             return;
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
@@ -16021,9 +16114,14 @@ impl HostList {
                 self.work.load(Ordering::Relaxed),
                 open,
             );
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid ({ctx})"
-            ));
+            let msg = format_close_failure(
+                e.code(),
+                &e,
+                &ctx,
+                crate::allocators::counts(),
+                available_physical_ram().map(|bytes| bytes / (1024 * 1024)),
+            );
+            fail(format_args!("{msg}"));
         }
         self.closed_side(LEASE_LIST);
     }
@@ -22141,8 +22239,10 @@ impl Host {
         let p = presenter.as_mut()?;
         {
             let mut uses = PRESENT_USES.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the queue owns a reference to each fence being queried.
-            let done = uses.extract_if(.., |u| unsafe { u.fence.GetCompletedValue() >= u.value })
+            let done = uses
+                .extract_if(.., |u| {
+                    fence_progress(&u.fence, "present uses fence").is_retired(u.value)
+                })
                 .collect::<Vec<_>>();
             drop(uses);
             for u in done {
@@ -26268,4 +26368,55 @@ fn empty_card_entries_skip_the_lock_and_republish_after_clear() {
     assert!(entries.is_empty());
     entries.push(2);
     assert_eq!(*entries.read().unwrap(), [2]);
+}
+
+#[test]
+fn classify_fence_value_distinguishes_completed_and_device_removed() {
+    assert_eq!(classify_fence_value(0), FenceProgress::Completed(0));
+    assert_eq!(classify_fence_value(1), FenceProgress::Completed(1));
+    assert_eq!(classify_fence_value(u64::MAX - 1), FenceProgress::Completed(u64::MAX - 1));
+    assert_eq!(classify_fence_value(u64::MAX), FenceProgress::DeviceRemoved);
+}
+
+#[test]
+fn fence_progress_predicates_never_retire_or_elide_on_device_removed() {
+    let removed = classify_fence_value(u64::MAX);
+    assert!(!removed.is_retired(0));
+    assert!(!removed.is_retired(1));
+    assert!(!removed.is_retired(u64::MAX));
+    assert!(!removed.can_elide_wait(0));
+    assert!(!removed.can_elide_wait(1));
+    assert!(!removed.can_elide_wait(u64::MAX));
+
+    let done = classify_fence_value(42);
+    assert!(done.is_retired(0));
+    assert!(done.is_retired(42));
+    assert!(!done.is_retired(43));
+    assert!(done.can_elide_wait(42));
+    assert!(!done.can_elide_wait(43));
+}
+
+#[test]
+fn format_close_failure_distinguishes_oom_from_invalid_command() {
+    let oom_code = windows::Win32::Foundation::E_OUTOFMEMORY;
+    let oom_err = windows::core::Error::from(oom_code);
+    let oom_msg = format_close_failure(oom_code, &oom_err, "id=7", (12, 3), Some(4096));
+    assert!(
+        oom_msg.contains("out of memory while recording or closing"),
+        "expected OOM phrasing, got: {oom_msg}"
+    );
+    assert!(
+        oom_msg.contains("id=7; allocators alive=12 free=3 avail_phys_ram_mb=Some(4096)"),
+        "expected allocator/RAM diagnostics, got: {oom_msg}"
+    );
+    assert!(!oom_msg.contains("command recorded into it was invalid"));
+
+    let inv_code = windows::Win32::Foundation::E_INVALIDARG;
+    let inv_err = windows::core::Error::from(inv_code);
+    let inv_msg = format_close_failure(inv_code, &inv_err, "id=9", (12, 3), None);
+    assert!(
+        inv_msg.contains("a command recorded into it was invalid (id=9)"),
+        "expected invalid-command phrasing, got: {inv_msg}"
+    );
+    assert!(!inv_msg.contains("out of memory"));
 }
