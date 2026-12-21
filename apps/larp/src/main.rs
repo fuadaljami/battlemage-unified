@@ -9,6 +9,7 @@ mod bench;
 mod census;
 mod copyback;
 mod fgtools;
+mod hair;
 mod header;
 mod heap_events;
 mod hooks;
