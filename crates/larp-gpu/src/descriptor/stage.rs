@@ -51,9 +51,8 @@
 //! sees the view answer no more at its first look, and every list that may
 //! have looked before is live with a serial at or below the stamp. So what a
 //! live list found stands until it ends: a slot it named shows the same
-//! view, and the view (its record, its resolved copy or texture) is read
-//! through a plain reference, with no lock and no reference count taken for
-//! the list ([`take`], [`find`]). A list that stays live holds back every view that
+//! view. A bind also takes a short strong lease while reading the view
+//! ([`take`], [`find`]). A list that stays live holds back every view that
 //! ends after it was made live (the report gives the age of the oldest).
 //!
 //! A view the title made of no resource (its own null views, shown where a
@@ -124,7 +123,9 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
+mod gate;
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -187,7 +188,7 @@ struct Heap {
     /// ([`FrameSet::add`], stored before the owner): what a record that
     /// carries the slot is found by while its owner is the record's set.
     /// Null once the slot went back.
-    framed: Box<[AtomicPtr<Framed>]>,
+    framed: Box<[gate::Word<Framed>]>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Heap {}
@@ -223,7 +224,7 @@ pub(crate) fn use_region(
         base,
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
-        framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+        framed: (0..slots).map(|_| gate::Word::default()).collect(),
     });
     if made.is_err() {
         tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
@@ -349,7 +350,7 @@ impl FrameSet {
             FRAMED_TO.fetch_max(framed.range.1, SeqCst);
         }
         let framed = Arc::new(framed);
-        heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
+        heap.framed[slot as usize].publish(&framed);
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
@@ -473,10 +474,11 @@ impl Drop for Ended {
             && !slots.is_empty()
         {
             for f in &framed {
+                // The set owns the slot and backing. Close admission before either goes.
+                heap.framed[f.slot as usize].clear();
                 // Per-frame views describe placed memory inline. Their title object is never needed.
                 super::host::null_for(&f.view, cpu(heap, f.slot));
                 super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
-                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -886,7 +888,7 @@ struct Entry {
     /// Where `kept` is, for a bind to read with no lock ([`kept_answering`]):
     /// stored before the key that names its slot, and cleared or replaced
     /// before the view is let go ([`retire`]); null none.
-    view: AtomicPtr<Kept>,
+    view: gate::Word<Kept>,
     /// Of an entry of [`PLACED_TABLE`]: the generation it is given out at
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
@@ -1309,7 +1311,7 @@ pub(crate) fn of_ended_set(index: u32) -> bool {
     let Some(slot) = index.checked_sub(heap.base).map(|s| s as usize).filter(|&s| s < heap.owner.len()) else {
         return false;
     };
-    heap.owner[slot].load(Acquire) == 0 && !heap.framed[slot].load(Acquire).is_null()
+    heap.owner[slot].load(Acquire) == 0 && !heap.framed[slot].named().is_null()
 }
 
 /// Where a staged slot was found.
@@ -1333,28 +1335,18 @@ pub(crate) struct Taken {
     pub(crate) made: bool,
 }
 
-/// What a taken slot shows: a kept view or a view of per-frame memory by
-/// where it lies, with no reference count taken. What a live list took is
-/// let go only after the list ends ([`Live`]).
+/// The bind owns the lease. Live list ordering separately protects GPU use.
 enum Shows {
-    Kept(*const Kept),
-    Framed(*const Framed),
-}
-
-/// The view at `p`, which a live list took ([`Shows`]).
-fn live_ref<'a, T>(p: *const T) -> &'a T {
-    // SAFETY: what a live list found is let go only after the list ends
-    // (the module notes, "The order of lists"), and a [`Taken`] is used
-    // within the bind that took it, while its list is live.
-    unsafe { &*p }
+    Kept(Arc<Kept>),
+    Framed(Arc<Framed>),
 }
 
 impl Taken {
     fn kept(kept: &Arc<Kept>, found: Found, made: bool) -> Self {
-        Taken { shows: Shows::Kept(Arc::as_ptr(kept)), found, made }
+        Taken { shows: Shows::Kept(kept.clone()), found, made }
     }
 
-    fn framed(framed: *const Framed, found: Found, made: bool) -> Self {
+    fn framed(framed: Arc<Framed>, found: Found, made: bool) -> Self {
         Taken { shows: Shows::Framed(framed), found, made }
     }
 
@@ -1362,15 +1354,15 @@ impl Taken {
     /// names.
     pub(crate) fn index(&self) -> u32 {
         match &self.shows {
-            Shows::Kept(k) => live_ref(*k).staged.index,
-            Shows::Framed(f) => live_ref(*f).index,
+            Shows::Kept(k) => k.staged.index,
+            Shows::Framed(f) => f.index,
         }
     }
 
     pub(crate) fn view(&self) -> &View {
         match &self.shows {
-            Shows::Kept(k) => &live_ref(*k).view,
-            Shows::Framed(f) => &live_ref(*f).view,
+            Shows::Kept(k) => &k.view,
+            Shows::Framed(f) => &f.view,
         }
     }
 
@@ -1381,11 +1373,9 @@ impl Taken {
         }
         match &self.shows {
             Shows::Kept(k) => {
-                let k: &Kept = live_ref(*k);
                 k.resolved.as_ref().zip(k.range).map(|(c, range)| (r(c), k.stamp, range))
             }
             Shows::Framed(f) => {
-                let f: &Framed = live_ref(*f);
                 f.resolved.as_ref().map(|c| (r(c), f.stamp, f.range))
             }
         }
@@ -1395,7 +1385,7 @@ impl Taken {
     /// kept that ([`Kept::texture`]).
     pub(crate) fn texture(&self) -> Option<&super::host::TextureUse> {
         match &self.shows {
-            Shows::Kept(k) => live_ref(*k).texture.as_ref(),
+            Shows::Kept(k) => k.texture.as_ref(),
             Shows::Framed(_) => None,
         }
     }
@@ -1405,8 +1395,8 @@ impl Taken {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn why(&self) -> u8 {
         match &self.shows {
-            Shows::Kept(k) => live_ref(*k).staged.why,
-            Shows::Framed(f) => live_ref(*f).why,
+            Shows::Kept(k) => k.staged.why,
+            Shows::Framed(f) => f.why,
         }
     }
 }
@@ -1429,8 +1419,7 @@ pub(crate) enum Got {
 /// The entry of a table's list for record `r` (no constant buffer view:
 /// those are the draw's): its staged view, found or made now, for the list
 /// `live`, which is live ([`Live::begin`]): what it gives stands until that
-/// list ends. Nothing is taken for the list: no lock of what is found, no
-/// reference count.
+/// list ends. The bind's lease can end as soon as it finishes reading.
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
@@ -1480,10 +1469,11 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
 /// set's.
 fn take_carried(c: &Carried) -> Option<Taken> {
     let heap = heap()?;
-    let framed = heap.framed.get(c.slot as usize)?.load(Acquire).cast_const();
-    (!framed.is_null() && live_ref(framed).slot == c.slot
-        && kept_view_usable(live_ref(framed).store_ready))
-        .then(|| Taken::framed(framed, Found::Carried, false))
+    let word = heap.framed.get(c.slot as usize)?;
+    let framed = word.lease(word.named())?;
+    (framed.slot == c.slot && heap.owner[c.slot as usize].load(Acquire) == c.serial
+        && kept_view_usable(framed.store_ready))
+        .then_some(Taken::framed(framed, Found::Carried, false))
 }
 
 /// The frame number a use is noted at.
@@ -1528,12 +1518,12 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
 /// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
 /// with no lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
-fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
+fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<Arc<Kept>> {
     if !answers(key, generation) {
         return None;
     }
-    let kept = e.view.load(Acquire).cast_const();
-    (!kept.is_null() && kept_answers(live_ref(kept), key, generation, words)).then_some(kept)
+    let kept = e.view.lease(e.view.named())?;
+    kept_answers(&kept, key, generation, words).then_some(kept)
 }
 
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
@@ -1541,8 +1531,11 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
 fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+    // The gate belongs to the entry, which can be reused long before
+    // Staged::drop. Unpublish under the writer lock before retiring the old Arc.
+    e.view.clear();
     let old = held.replace(kept.clone());
-    e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
+    e.view.publish(kept);
     e.used.store(now, Relaxed);
     let was = e.key.swap(new, AcqRel);
     if was != 0 && was != new {
@@ -1727,7 +1720,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
             && kept_view_usable(f.store_ready)
         {
             count(N::FallbackFound);
-            return Some(Got::Staged(Taken::framed(Arc::as_ptr(f), Found::Fallback, false)));
+            return Some(Got::Staged(Taken::framed(f.clone(), Found::Fallback, false)));
         }
         if !make {
             return Some(Got::Gone);
@@ -1742,7 +1735,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         Some(match m.frame(heap, view, range) {
             Ok((framed, _)) => {
                 count(N::FallbackMade);
-                let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
+                let taken = Taken::framed(framed.clone(), Found::Fallback, true);
                 m.fallback.insert(key, framed);
                 Got::Staged(taken)
             }
@@ -2279,7 +2272,7 @@ fn sweep_table_incremental(
             e.used.store(0, Relaxed);
             // Its key cleared, then its place: it answers no more, and
             // ends.
-            e.view.store(std::ptr::null_mut(), Release);
+            e.view.clear();
             if let Some(kept) = held.take() {
                 count(let_go);
                 if kept.range.is_some()
@@ -2980,7 +2973,7 @@ mod tests {
                         continue;
                     }
                     e.used.store(0, Relaxed);
-                    e.view.store(std::ptr::null_mut(), Release);
+                    e.view.clear();
                     if let Some(kept) = held.take() {
                         let ready = old_order.lock().unwrap().retire_batch(std::iter::once(Ended::Kept(kept)));
                         old_allocs += 1;
