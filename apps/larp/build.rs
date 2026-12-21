@@ -164,6 +164,10 @@ fn gather_include(path: &Path) -> Option<&'static str> {
 /// non-Intel DXIL outputs remain byte-identical and non-Intel hosts keep the translation.
 fn intel_only(path: &Path) -> bool {
     gather_include(path).is_some()
+        || matches!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("7842e2ce8ccd9280.compute.hlsl" | "5e3dd99e0f067aee.compute.hlsl")
+        )
 }
 
 /// The compiler: a file's path wherever one can be told, so that it is
@@ -338,6 +342,7 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let is_intel_only = intel_only(path);
         // A flag-only edit must regenerate both heap sizes, even when
         // the shader inputs themselves have not changed.
         let from = if native_matmul(path) {
@@ -346,6 +351,8 @@ fn replacements() {
         } else if let Some(inc) = gather_include(path) {
             let shared = modified(&sources.join(inc)).expect("missing gather include");
             from.max(modified(Path::new("build.rs"))).max(Some(shared))
+        } else if is_intel_only {
+            from.max(modified(Path::new("build.rs")))
         } else {
             from
         };
@@ -361,7 +368,6 @@ fn replacements() {
         // with it into `intel/`, the builds an Intel card under Windows takes
         // (`larp-gpu` `shader_replace::host_build`). Without the define the source is what
         // it was, and so are the other folders' files.
-        let is_intel_only = intel_only(path);
         let needs_intel = is_intel_only
             || source.contains(INTEL_DEFINE)
             || source.lines().any(|line| {
