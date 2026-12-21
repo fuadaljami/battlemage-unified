@@ -399,6 +399,7 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
+        resend: AtomicBool::new(false),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
@@ -552,4 +553,42 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         "readers must judge an uncontested compare Equal (not_judged={})",
         not_judged_count.load(Relaxed)
     );
+}
+
+#[test]
+fn upload_retries_a_landing_and_publishes_only_the_second_sample() {
+    let rb = test_readback(&[0; 4]);
+    let mut out = [0; 4];
+    let mut calls = 0;
+    rb.snapshot_upload(&mut out, |dst| {
+        calls += 1;
+        dst.fill(calls);
+        if calls == 1 {
+            rb.begin_land();
+            rb.finish_land(None);
+        }
+    });
+    assert_eq!(out, [2; 4]);
+    assert_eq!(*rb.hash.lock().unwrap(), Some(*blake3::hash(&out).as_bytes()));
+    assert_eq!(rb.seq.load(Relaxed), 4);
+    assert!(!rb.resend.load(Relaxed));
+}
+
+#[test]
+fn unsettled_upload_preserves_odd_sequence_and_close_consumes_resend_once() {
+    let bytes = [7; 4];
+    let rb = test_readback(&bytes);
+    rb.begin_land();
+    let mut out = [0; 4];
+    rb.snapshot_upload(&mut out, |dst| dst.copy_from_slice(&bytes));
+    assert_eq!(out, bytes);
+    assert_eq!(rb.seq.load(Relaxed), 3);
+    assert!(rb.resend.load(Relaxed));
+    rb.finish_land(Some(*blake3::hash(&bytes).as_bytes()));
+    assert_eq!(rb.seq.load(Relaxed), 4);
+    let before = EVER[UPLOAD_RESENT].load(Relaxed);
+    closing(&rb);
+    assert!(!rb.resend.load(Relaxed));
+    closing(&rb);
+    assert_eq!(EVER[UPLOAD_RESENT].load(Relaxed), before + 1);
 }
