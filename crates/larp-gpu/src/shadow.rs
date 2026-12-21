@@ -782,6 +782,71 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
+/// [`outside`] in the storage of `skip` (moist_larp 549ae965): each write
+/// read can expose at most one gap before it, so compaction never overwrites
+/// an unread write; only the trailing gap can grow the list.
+pub(crate) fn outside_in_place(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    // A single write sized exactly can leave two gaps: no growth for the second.
+    if let &[(a, b)] = skip.as_slice()
+        && skip.capacity() == 1
+        && from < a
+        && a < b
+        && b < to
+    {
+        return vec![(from, a), (b, to)];
+    }
+    skip.sort_unstable();
+    let mut count = 0;
+    let mut at = from;
+    for read in 0..skip.len() {
+        let (a, b) = skip[read];
+        // Guard against empty or already-passed ranges (e.g. `(5, 5)`).
+        if a >= b || b <= at {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
+        if a > at {
+            skip[count] = (at, a);
+            count += 1;
+        }
+        at = at.max(b);
+    }
+    skip.truncate(count);
+    if at < to {
+        skip.push((at, to));
+    }
+    skip
+}
+
+/// [`joined`] in the storage of `ranges`.
+pub(crate) fn joined_in_place(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut count = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if count > 0 && from <= ranges[count - 1].1 {
+            ranges[count - 1].1 = ranges[count - 1].1.max(to);
+        } else {
+            ranges[count] = (from, to);
+            count += 1;
+        }
+    }
+    ranges.truncate(count);
+    ranges
+}
+
+/// Exact reads clipped to `[start, end)` and joined, in the list they came in.
+fn clip_exact(mut ranges: Vec<(usize, usize)>, start: usize, end: usize) -> Vec<(usize, usize)> {
+    ranges.retain_mut(|(lo, hi)| {
+        *lo = (*lo).max(start);
+        *hi = (*hi).min(end);
+        *lo < *hi
+    });
+    joined_in_place(ranges)
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -2912,43 +2977,48 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
-        // Diagnostics: the bytes left alone under shader writes
-        // (`crate::askwhy`).
-        #[cfg(feature = "diagnostics")]
-        if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
-            crate::askwhy::busy(to - from - left);
-        }
         // A merged refresh can span a taken buffer even when no view
         // reads it. Split before final-range and write-watch accounting:
         // a page with a hole must not be marked fully copied.
         crate::regions::skip_taken(from, to, &mut busy);
-        // Diagnostics: the write-combined heap's bytes asked about, by
-        // class (`crate::wcheap`).
+        self.update_gaps(from, to, busy)
+    }
+
+    /// Rest of [`Shadow::update`]: one in-place gap list serves finals,
+    /// diagnostics, and plain refresh, with no allocation when `busy` is empty.
+    fn update_gaps(&self, from: usize, to: usize, busy: Vec<(usize, usize)>) -> usize {
+        let whole = [(from, to)];
+        let split;
+        let has_writes = !busy.is_empty();
+        let gaps = if has_writes {
+            split = outside_in_place(from, to, busy);
+            split.as_slice()
+        } else {
+            &whole[..]
+        };
+        #[cfg(feature = "diagnostics")]
+        if has_writes && crate::askwhy::on() {
+            let left: usize = gaps.iter().map(|r| r.1 - r.0).sum();
+            crate::askwhy::busy(to - from - left);
+        }
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            crate::wcheap::refresh(&self.held, gaps);
         }
-        // Final ranges there (`crate::finals`): taken once per generation,
-        // never asked about; the rest as below.
-        if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
-                return bytes;
-            }
+        if crate::finals::touches(from, to)
+            && let Some(bytes) = self.update_final(gaps)
+        {
+            return bytes;
         }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            let gaps = outside(from, to, busy);
-            #[cfg(feature = "diagnostics")]
-            {
-                GAPS[0].fetch_add(1, Ordering::Relaxed);
-                GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
-            }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
+        if !has_writes {
+            return self.update_free(from, to);
         }
-        self.update_free(from, to)
+        #[cfg(feature = "diagnostics")]
+        {
+            GAPS[0].fetch_add(1, Ordering::Relaxed);
+            GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
+        }
+        gaps.iter().map(|&(a, e)| self.update_free(a, e)).sum()
     }
 
     /// [`Shadow::update`] of `gaps` (in order, apart; where no shader
@@ -2963,7 +3033,8 @@ impl Shadow {
         let mut bytes = 0;
         // The parts outside final ranges, each with its gap.
         let mut pieces: Vec<(usize, usize, (usize, usize))> = Vec::new();
-        for &(from, to) in gaps {
+        // The gaps before the first final range are listed only once one is met.
+        for (i, &(from, to)) in gaps.iter().enumerate() {
             let once = |a: usize, b: usize| {
                 #[cfg(feature = "diagnostics")]
                 crate::regions::why(a, b, crate::regions::Why::Final);
@@ -2971,11 +3042,15 @@ impl Shadow {
             };
             match crate::finals::refresh(&self.held, from, to, crate::finals::Path::Refresh, once) {
                 Some((plain, copied)) => {
+                    if !any {
+                        pieces.extend(gaps[..i].iter().map(|&(a, b)| (a, b, (a, b))));
+                    }
                     any = true;
                     bytes += copied;
                     pieces.extend(plain.into_iter().map(|(a, b)| (a, b, (from, to))));
                 }
-                None => pieces.push((from, to, (from, to))),
+                None if any => pieces.push((from, to, (from, to))),
+                None => {}
             }
         }
         if !any {
@@ -3205,11 +3280,11 @@ impl Shadow {
     /// ranges the copy holds lie (`crate::finals`).
     /// Returns the ranges after joining, the bytes copied and the bytes
     /// left alone under shader writes.
-    pub(crate) fn take_exact(&self, ranges: &[(usize, usize)]) -> (usize, usize, usize) {
+    pub(crate) fn take_exact(&self, ranges: Vec<(usize, usize)>) -> (usize, usize, usize) {
         if self.owned {
             return (0, 0, 0);
         }
-        let ranges = self.cut(ranges);
+        let ranges = clip_exact(ranges, self.start as usize, (self.start + self.len) as usize);
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
@@ -3244,13 +3319,6 @@ impl Shadow {
         }
         let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
         (ranges.len(), copied, asked - free_bytes)
-    }
-
-    /// `ranges` of title memory cut to the buffer, in order, those that
-    /// overlap or touch as one.
-    fn cut(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect())
     }
 
     /// The ranges shaders of a submission not yet copied back may be
@@ -6079,5 +6147,68 @@ mod shadow_radix_tests {
     fn mirror_has(start: u64, resource: usize) -> bool {
         let _map = buffers();
         RADIX_MIRROR.lock().unwrap_or_else(|e| e.into_inner()).handles.contains_key(&(start, resource))
+    }
+
+    /// Old and in-place gap, join, and clip lists agree on random inputs and empty ranges.
+    #[test]
+    fn in_place_lists_match_the_old_ones() {
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..50_000 {
+            let count = next(9);
+            let mut ranges: Vec<(usize, usize)> = (0..count)
+                .map(|_| {
+                    let a = next(80);
+                    (a, a + next(20))
+                })
+                .collect();
+            if next(5) == 0 {
+                ranges.shrink_to_fit();
+            }
+            let (from, to) = {
+                let a = next(90);
+                (a, a + next(40))
+            };
+            let busy: Vec<_> = ranges
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < e && a < to && e > from)
+                .collect();
+            assert_eq!(
+                outside_in_place(from, to, busy.clone()),
+                outside(from, to, busy.clone()),
+                "{from}..{to} {busy:?}"
+            );
+            let mut tight = busy.clone();
+            tight.shrink_to_fit();
+            assert_eq!(
+                outside_in_place(from, to, tight),
+                outside(from, to, busy),
+                "tight {from}..{to}"
+            );
+            assert_eq!(joined_in_place(ranges.clone()), joined(ranges.clone()), "{ranges:?}");
+            let cut = joined(
+                ranges
+                    .iter()
+                    .map(|&(a, b)| (a.max(from), b.min(to)))
+                    .filter(|r| r.0 < r.1)
+                    .collect(),
+            );
+            assert_eq!(clip_exact(ranges.clone(), from, to), cut, "clip {from}..{to} {ranges:?}");
+        }
+        // Defensive guard: empty range `(5, 5)` never splits or corrupts `at`.
+        assert_eq!(outside_in_place(0, 10, vec![(5, 5)]), [(0, 10)]);
+        assert_eq!(outside_in_place(0, 10, vec![(5, 5), (2, 4)]), [(0, 2), (4, 10)]);
+        let mut writes = Vec::with_capacity(8);
+        writes.extend([(6, 10), (4, 7), (13, 14), (12, 13), (25, 30), (0, 2)]);
+        let storage = writes.as_ptr();
+        let gaps = outside_in_place(3, 20, writes);
+        assert_eq!(gaps, [(3, 4), (10, 12), (14, 20)]);
+        assert_eq!(storage, gaps.as_ptr());
+        assert_eq!(outside_in_place(4, usize::MAX, vec![(0, 5), (6, usize::MAX)]), [(5, 6)]);
+        assert_eq!(clip_exact(vec![(0, usize::MAX)], 7, usize::MAX), [(7, usize::MAX)]);
     }
 }

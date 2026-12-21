@@ -109,6 +109,19 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod decode_pool;
+
+/// A decode page's buffer ([`decode_pool`]).
+struct DecodedPage(ID3D12Resource);
+
+// SAFETY: a D3D12 resource (free-threaded); a list writes it only while it holds the page.
+unsafe impl Send for DecodedPage {}
+// SAFETY: as above.
+unsafe impl Sync for DecodedPage {}
+
+/// The decode pages kept for reuse across recordings.
+static DECODE_POOL: Mutex<Vec<Arc<decode_pool::Page<DecodedPage>>>> = Mutex::new(Vec::new());
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -3424,7 +3437,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             indices + j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)).sum::<u64>()
         })
         .sum();
-    let out = (decoded > 0).then(|| buffer(decoded, temp_state, "ray tracing decoded inputs")).flatten();
+    let mut page = if decoded > 0 {
+        decode_pool::take(
+            &DECODE_POOL,
+            decoded,
+            decode_pool::slots(crate::cardmem::over_target()),
+            |size| buffer(size, temp_state, "ray tracing decoded inputs").map(DecodedPage),
+        )
+    } else {
+        None
+    };
+    let out = page.as_ref().map(|p| p.resource.0.clone());
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0 && out.is_none() {
@@ -3503,6 +3526,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     written.extend(out.into_iter().chain(kept_out));
+    if let Some(page) = page.take() {
+        l.hold(Box::new(page));
+    }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);

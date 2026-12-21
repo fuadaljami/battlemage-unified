@@ -5994,12 +5994,12 @@ impl<R> BindSpares<R> {
         buffer: std::sync::Arc<R>,
         cap: u64,
     ) -> SpareExcess<std::sync::Arc<R>> {
-        let excess = give_spare_collecting(
-            &self.indirect_spare,
-            buffer,
-            cap,
-            INDIRECT_SPARE_MOST,
-        );
+        let most = if crate::cardmem::over_target() {
+            0
+        } else {
+            INDIRECT_SPARE_MOST
+        };
+        let excess = give_spare_collecting(&self.indirect_spare, buffer, cap, most);
         #[cfg(feature = "diagnostics")]
         self.indirect_counters.note_evictions(excess.dropped_count());
         excess
@@ -6008,6 +6008,21 @@ impl<R> BindSpares<R> {
     fn give_indirect(&self, buffer: std::sync::Arc<R>, cap: u64) {
         let excess = self.give_indirect_collecting(buffer, cap);
         drop(excess);
+    }
+
+    /// When `over_budget` is true, drains idle indirect scratch buffers and
+    /// returns them so the caller drops `ID3D12Resource` outside the lock.
+    fn evict_indirect_if_over(&self, over_budget: bool) -> Vec<std::sync::Arc<R>> {
+        if !over_budget {
+            return Vec::new();
+        }
+        let drained = {
+            let mut spare = self.indirect_spare.lock().unwrap_or_else(|e| e.into_inner());
+            spare.drain_all()
+        };
+        #[cfg(feature = "diagnostics")]
+        self.indirect_counters.note_evictions(drained.len() as u64);
+        drained
     }
 
     #[cfg(feature = "diagnostics")]
@@ -6143,6 +6158,9 @@ impl<R> ListBindBuffers<R> {
         R: Clone,
     {
         let needed = size.max(INDIRECT_GRANULARITY);
+        // Evict idle indirect scratch buffers outside the lock when VRAM is over budget.
+        let evicted = self.spares.evict_indirect_if_over(crate::cardmem::over_target());
+        drop(evicted);
         let mut prev = 0;
         let hit = {
             let slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
@@ -6863,6 +6881,25 @@ mod spare_tests {
         assert_eq!(drops.load(Ordering::SeqCst), 2);
         assert!(!drop_saw_lock_held.load(Ordering::SeqCst));
         spares.drain();
+    }
+
+    #[test]
+    fn indirect_spare_evicts_outside_lock_when_over_budget() {
+        let spares: BindSpares<u32> = BindSpares::new();
+        spares.give_indirect(Arc::new(1), 64 << 10);
+        spares.give_indirect(Arc::new(2), 128 << 10);
+        assert!(spares.evict_indirect_if_over(false).is_empty());
+        let evicted = spares.evict_indirect_if_over(true);
+        assert_eq!(evicted.len(), 2);
+        assert!(spares.evict_indirect_if_over(true).is_empty());
+    }
+
+    #[test]
+    fn card_copies_merge_only_apart_from_the_send_up() {
+        assert!(spans_apart(&[(0, 256), (1024, 2048)], &[(256, 512), (2048, 4096)]));
+        assert!(!spans_apart(&[(0, 256)], &[(255, 512)]));
+        assert!(!spans_apart(&[(1024, 2048)], &[(0, 4096)]));
+        assert!(spans_apart(&[], &[(0, 1)]));
     }
 
     #[test]
@@ -8924,6 +8961,18 @@ pub(crate) fn refresh_late() -> bool {
 /// from `src`'s buffer at `from` into `dst`'s at `to`, `len` bytes. Ahead
 /// of all the lists, as the title buffer copies done on the CPU and the
 /// refreshes are (their bytes go up before the lists).
+/// A buffer's card addresses, `[start, end)`.
+fn resource_span(resource: &ID3D12Resource) -> (u64, u64) {
+    // SAFETY: a live buffer.
+    let (at, len) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
+    (at, at.saturating_add(len))
+}
+
+/// Whether no span of `a` overlaps one of `b` (aliases in one heap share addresses).
+fn spans_apart(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.iter().all(|&(s, e)| b.iter().all(|&(t, f)| e <= t || f <= s))
+}
+
 struct CardCopy {
     src: std::sync::Arc<crate::shadow::Shadow>,
     from: u64,
@@ -12662,6 +12711,24 @@ impl Host {
         if !copies.is_empty() {
             self.behind_copies(crate::queues::GRAPHICS);
         }
+        // Merge copies between host copies into the end of the send-up list
+        // when no buffer overlaps anything the send-up touches. Both run on
+        // `GRAPHICS` (separate from `COPY_ENGINE=early`) with no inter-copy barriers.
+        let merge_copies = !dirty.is_empty() && !copies.is_empty() && {
+            let mut touched = vec![resource_span(&work.differs.0)];
+            for (shadow, _) in &dirty {
+                touched.push(resource_span(&shadow.buffer));
+                if let Some((staging, before, _)) = shadow.card_sides() {
+                    touched.push(resource_span(staging));
+                    touched.extend(before.as_ref().map(resource_span));
+                }
+            }
+            let copied: Vec<(u64, u64)> = copies
+                .iter()
+                .flat_map(|c| [resource_span(&c.src.buffer), resource_span(&c.dst.buffer)])
+                .collect();
+            spans_apart(&touched, &copied)
+        };
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
@@ -12678,7 +12745,7 @@ impl Host {
                         list.Reset(allocator, None)
                     })?;
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
-                    let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
+                    let copy_dirty_ranges = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
@@ -12691,7 +12758,7 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        copies(shadow, staging, ranges);
+                        copy_dirty_ranges(shadow, staging, ranges);
                         if before.is_some() && !ranges.is_empty() {
                             barriers.push(transition(
                                 &shadow.buffer,
@@ -12734,6 +12801,11 @@ impl Host {
                             list.Dispatch(run.pieces, 1, 1);
                         }
                     }
+                    if merge_copies {
+                        for c in &copies {
+                            list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
+                        }
+                    }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
@@ -12749,13 +12821,9 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
-        // Behind the send-up, in a list of their own (every buffer starts
-        // it in the common state and is in one state there: a copy's
-        // source, or its destination): the copies between host copies,
-        // behind the flights' shader writes (the graphics queue's by its
-        // order, the compute queue's by the wait above), ahead of the
-        // submission's lists.
-        if !copies.is_empty() {
+        // Behind the send-up, in a list of their own (unless merged into the
+        // send-up's list above).
+        if !copies.is_empty() && !merge_copies {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
@@ -18200,7 +18268,7 @@ impl Batch {
 
     /// Brings what was gathered for a copy up to date, timed.
     fn update(gathered: Gathered) {
-        let Gathered { shadow, from, to, .. } = &gathered;
+        let Gathered { ref shadow, ref from, ref to, .. } = gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
             // Why it asks (`crate::askwhy`).
@@ -18223,17 +18291,21 @@ impl Batch {
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         if !gathered.exact.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            let bounds = (!gathered.exact_members.is_empty()).then(|| {
+                let low = gathered.exact.iter().map(|r| r.0).min().unwrap_or(0);
+                let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
+                (low, high)
+            });
             let started = std::time::Instant::now();
-            let (ranges, copied, busy) = shadow.take_exact(&gathered.exact);
+            let (ranges, copied, busy) = shadow.take_exact(gathered.exact);
             let us = started.elapsed().as_micros() as u64;
             #[cfg(feature = "diagnostics")]
             crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, us);
             #[cfg(not(feature = "diagnostics"))]
             let _ = (ranges, busy);
             #[cfg(feature = "diagnostics")]
-            if !gathered.exact_members.is_empty() {
-                let low = gathered.exact.iter().map(|r| r.0).min().unwrap_or(0);
-                let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
+            if let Some((low, high)) = bounds {
                 crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
             }
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
