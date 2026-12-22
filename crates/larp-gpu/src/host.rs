@@ -8063,8 +8063,22 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+fn landable(line: &[Option<(usize, u64)>], progress: [FenceProgress; 2]) -> usize {
+    if progress.contains(&FenceProgress::DeviceRemoved) {
+        return 0;
+    }
+    line.iter().position(|f| f.is_some_and(|(q, f)| !progress[q].is_retired(f))).unwrap_or(line.len())
+}
+
+#[test]
+fn detached_recordings_wait_for_their_queue_and_never_land_on_removal() {
+    use FenceProgress::{Completed, DeviceRemoved};
+    let line = [Some((1, 7)), Some((0, 10))];
+    assert_eq!(landable(&line, [Completed(11), Completed(6)]), 0);
+    assert_eq!(landable(&line, [Completed(9), Completed(7)]), 1);
+    assert_eq!(landable(&line, [Completed(10), Completed(7)]), 2);
+    assert_eq!(landable(&line, [Completed(10), classify_fence_value(u64::MAX)]), 0);
+    assert_eq!(landable(&line, [DeviceRemoved, Completed(7)]), 0);
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -10162,11 +10176,7 @@ fn relay_worker() {
                 if progress.iter().any(|p| matches!(p, FenceProgress::DeviceRemoved)) {
                     return;
                 }
-                let completed = progress.map(|p| match p {
-                    FenceProgress::Completed(done) => done,
-                    FenceProgress::DeviceRemoved => 0,
-                });
-                let n = landable(&fences, completed);
+                let n = landable(&fences, progress);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
@@ -16183,6 +16193,18 @@ impl HostList {
             crate::allocators::Lease::handoff(slot);
         }
         crate::allocators::Lease::handoff(&mut self.behind_after_lease.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// Exclusive owner of a cancelled recording. No asynchronous submission
+    /// can borrow this list (those own Detached). Skip all title close work.
+    pub(crate) fn close_cancelled(&mut self) -> windows::core::Result<()> {
+        let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(lease) = leases[LEASE_LIST].as_ref().filter(|l| l.recording()) {
+            // SAFETY: this lease is recording and the title surrendered the list.
+            unsafe { self.cmd.Close()? };
+            lease.closed();
+        }
+        Ok(())
     }
 
     /// Once the list's last submission finished, with the list closed: what

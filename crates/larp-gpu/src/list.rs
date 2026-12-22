@@ -156,15 +156,8 @@ impl OpenEvents {
     }
 }
 
-/// Dropped title lists' recorded host lists, kept for the run with
-/// `LARP_COMMAND_MEMORY=keep` (the default on an Intel card under Windows,
-/// [`keep_command_memory`]) so their command memory is never released while
-/// other lists run (#2246). Empty on every other host. A dropped host that
-/// holds no recording ([`crate::host::HostList::released`]: the closed spare
-/// a submission left in the title list, or a new closed list) has no command
-/// memory to protect and goes back to [`IDLE`] for reuse instead
-/// ([`dropped_sink`]); only a host a title recorded into and never submitted
-/// stays here for the run.
+/// Only poisoned recordings whose Close failed. D3D12 cannot reset those.
+/// Submitted recordings stay on the host flight line until fence retirement.
 static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
 
 /// Read-only snapshot of [`KEPT_DROPPED`] and [`IDLE`] host-list pool sizes
@@ -207,64 +200,31 @@ pub(crate) fn pool_stats() -> PoolStats {
     }
 }
 
-/// Where a dropped title list's host list goes: back to [`IDLE`] when it was
-/// given back already ([`crate::host::HostList::released`], holding no
-/// allocator and nothing recorded since), so the next [`fresh_list`] /
-/// [`spare_list`] reuses it as it reuses every recycled list; otherwise —
-/// recorded into, submitted or not — into [`KEPT_DROPPED`] for the run, its
-/// command memory never released under [`keep_command_memory`] (#2246).
-/// Releasing a recorded host here instead would reset its allocator under a
-/// recording that never ran, which `HostList::release`'s contract (only once
-/// the last submission finished) does not cover.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DroppedSink {
-    Idle,
-    Kept,
-}
-
-fn dropped_sink(released: bool) -> DroppedSink {
-    if released {
-        DroppedSink::Idle
-    } else {
-        DroppedSink::Kept
-    }
-}
-
-impl DroppedSink {
-    fn park(self, host: crate::host::HostList, idle: &mut Vec<Idle>, kept: &mut Vec<Idle>) {
-        match self {
-            Self::Idle => idle.push(Idle::released(host)),
-            Self::Kept => {
-                // Async submissions detach their hosts. Borrowed submissions
-                // wait, so this recording can no longer consume descriptors.
-                crate::xess::discard_sanitize_slots(host.id());
-                kept.push(Idle(host, 0));
-            }
+// Async submissions transfer ownership to Detached, borrowed submissions
+// wait before returning. Only cancelled or already retired lists reach here.
+fn return_cancelled(mut host: crate::host::HostList) {
+    if !host.released() {
+        crate::xess::discard_sanitize_slots(host.id());
+        if let Err(error) = host.close_cancelled() {
+            tracing::warn!(%error, "cannot recycle a failed command list");
+            KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).push(Idle(host, 0));
+            return;
         }
+        host.release_for_idle_collecting(&mut Default::default());
     }
+    let pool = idle_pool(host.is_compute());
+    Idle::released(host).admit(&mut pool.lock().unwrap_or_else(|e| e.into_inner()), true);
 }
 
 impl Drop for List {
     fn drop(&mut self) {
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
         if keep_command_memory() {
-            let mut hosts = Vec::new();
             if let Some(host) = self.host.take() {
-                hosts.push(host);
+                return_cancelled(host);
             }
-            hosts.extend(std::mem::take(&mut self.earlier).into_iter().map(|part| part.host));
-            let mut idle = Vec::new();
-            let mut kept = Vec::new();
-            for host in hosts {
-                dropped_sink(host.released()).park(host, &mut idle, &mut kept);
-            }
-            for item in idle {
-                let mut pool = idle_pool(item.0.is_compute()).lock().unwrap_or_else(|e| e.into_inner());
-                pool.1 += item.1;
-                pool.0.push(item);
-            }
-            if !kept.is_empty() {
-                KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).extend(kept);
+            for part in self.earlier.drain(..) {
+                return_cancelled(part.host);
             }
         }
     }
@@ -534,7 +494,7 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// cnf-larp-arc-b580 (`ed0a635e`), on Intel Arc Battlemage (`32.0.101.9175`) releasing
 /// command lists or allocators that recorded title draws causes `0x8000...` GPU page
 /// faults in other running lists (#2246).
-fn keep_command_memory() -> bool {
+pub(crate) fn keep_command_memory() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
         let keep = match std::env::var("LARP_COMMAND_MEMORY").ok().as_deref().map(str::trim) {
@@ -1215,17 +1175,16 @@ fn recycle_into_pool(
     reuse: bool,
     evicted: &mut crate::host::RecycledBindBuffers,
 ) {
-    // detach normally supplies every index in order. Even in keep mode,
-    // never release or shrink a recording absent from the submission.
+    // Detached owns closed recordings. Entries absent from the order
+    // never ran, while all others have passed the relay's fence check.
     let landed = |i: usize, mut host: crate::host::HostList, evicted: &mut crate::host::RecycledBindBuffers| {
         if ran.get(i) != Some(&i) && !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-            if keep_all {
-                crate::xess::discard_sanitize_slots(host.id());
-                KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).push(Idle(host, 0));
+            if !keep_all {
+                return None;
             }
-            return None;
+            crate::xess::discard_sanitize_slots(host.id());
         }
         host.release_for_idle_collecting(evicted);
         Some(Idle::released(host))
@@ -1775,14 +1734,24 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list_of(crate::queues::alloc_kind_for_title(kind)) {
-            Ok(mut list) => {
-                list.mark_title();
-                Some(list)
+        host: crate::host::host().and_then(|h| {
+            // Reuse on title creation too, otherwise create/drop loops grow
+            // the keep pool even at constant concurrent list count.
+            if keep_command_memory() {
+                if let Some(list) = idle_list_of(kind, false) {
+                    list.open();
+                    return Some(list);
+                }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "command lists: no host command list");
-                None
+            match h.new_list_of(crate::queues::alloc_kind_for_title(kind)) {
+                Ok(mut list) => {
+                    list.mark_title();
+                    Some(list)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "command lists: no host command list");
+                    None
+                }
             }
         }),
         state: {
@@ -1859,7 +1828,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
+        if !list.earlier.is_empty() && keep_command_memory() {
+            for part in list.earlier.drain(..) {
+                return_cancelled(part.host);
+            }
+        } else {
+            list.earlier.clear();
+        }
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -6087,30 +6062,22 @@ mod list_cut_tests {
     }
 
     #[test]
-    fn dropped_sink_parks_unsubmitted_recordings_without_release() {
-        let (mut idle, mut kept) = (Vec::new(), Vec::new());
-        let (mut host, log) = mock_host_list();
-        seed_idle_buffers(&mut host, 4 << 20, true);
-        let id = host.id();
-        let scratch = host.scratch_kept();
-        // Simulate the occupied allocator slot without opening a D3D12 device.
-        let released = crate::host::all_leases_released(&[Some(1u8), None, None]);
-        dropped_sink(released).park(host, &mut idle, &mut kept);
-        assert!(idle.is_empty());
-        assert_eq!(kept.len(), 1);
-        let Idle(parked, charge) = kept.pop().unwrap();
-        assert_eq!(charge, 0);
-        assert_eq!(parked.id(), id); // release() always changes the recording id
-        assert_eq!(parked.scratch_kept(), scratch);
-        assert_eq!(upload_bytes(&parked), 1 << 20);
-        assert_eq!(parked.indirect_capacity(), 4 << 20);
-        log.assert_no_failures();
-
-        let (mut spare, _) = mock_host_list();
-        seed_idle_buffers(&mut spare, 2 << 20, false);
-        dropped_sink(spare.released()).park(spare, &mut idle, &mut kept);
-        assert!(kept.is_empty());
-        assert_eq!(idle.pop().unwrap().1, 2 << 20);
+    fn unsubmitted_recordings_return_without_dropping_the_list() {
+        use windows::core::Interface;
+        for reuse in [false, true] {
+            let pool = IdlePool::default();
+            let (mut host, log) = mock_host_list();
+            seed_idle_buffers(&mut host, 4 << 20, true);
+            let id = host.id();
+            let cmd = host.list().as_raw();
+            recycle_into_pool(&pool, vec![detached_mock(host)], &[], true, reuse, &mut Default::default());
+            let host = take_idle(&pool).unwrap();
+            assert_eq!(host.list().as_raw(), cmd);
+            assert_ne!(host.id(), id);
+            assert!(host.released());
+            assert_eq!((host.scratch_kept(), upload_bytes(&host), host.indirect_capacity()), (0, 0, 0));
+            log.assert_no_failures();
+        }
     }
 
     #[test]
@@ -6164,24 +6131,13 @@ mod list_cut_tests {
 
         // 3. 3-lease `all_leases_released` parity (list, prelude, behind).
         assert!(crate::host::all_leases_released::<u8>(&[None, None, None]));
-        assert_eq!(
-            dropped_sink(crate::host::all_leases_released::<u8>(&[None, None, None])),
-            DroppedSink::Idle
-        );
+
         // Any unreleased slot (main list, prelude, or behind) returns false so the
         // host is never recycled to IDLE with a live allocator lease.
         assert!(!crate::host::all_leases_released(&[Some(0u8), None, None]));
         assert!(!crate::host::all_leases_released(&[None, Some(1u8), None]));
         assert!(!crate::host::all_leases_released(&[None, None, Some(2u8)]));
         assert!(!crate::host::all_leases_released(&[Some(0u8), Some(1u8), Some(2u8)]));
-        assert_eq!(
-            dropped_sink(crate::host::all_leases_released(&[None, Some(1u8), None])),
-            DroppedSink::Kept
-        );
-        assert_eq!(
-            dropped_sink(crate::host::all_leases_released(&[None, None, Some(2u8)])),
-            DroppedSink::Kept
-        );
     }
 
     #[test]

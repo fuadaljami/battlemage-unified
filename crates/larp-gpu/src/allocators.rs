@@ -162,6 +162,10 @@ impl Lease {
         // If another handoff filled the bucket, FREE drops before pooled.
     }
 
+    pub(crate) fn recording(&self) -> bool {
+        self.recording.load(Relaxed)
+    }
+
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
@@ -237,6 +241,11 @@ fn global_idle_cap(
 }
 
 fn idle_cap() -> usize {
+    // Neither last-lease return nor early handoff may evict an allocator
+    // while other Intel command lists are running (#2246).
+    if crate::host::is_intel() && crate::list::keep_command_memory() {
+        return usize::MAX;
+    }
     global_idle_cap(
         crate::cardmem::small_card(),
         crate::host::is_intel_xe_hpg,
