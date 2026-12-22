@@ -697,10 +697,6 @@ struct Bindings {
     walk_vks: Vec<u8>,
     /// Held while driving (`keyboard_driving`): caps keyboard gas/brake to `throttle_half_scale`.
     throttle_half_vks: Vec<u8>,
-    /// Keys bound to `confirm` (used to lead `C::A` prompt order without changing gameplay binds).
-    confirm_vks: Vec<u8>,
-    /// Keys bound to `cancel` (used to lead `C::B` prompt order without changing gameplay binds).
-    cancel_vks: Vec<u8>,
     /// Held while driving (`keyboard_driving`): sounds the horn (presses LS). None by default.
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
@@ -1254,8 +1250,6 @@ fn build_bindings_with_diagnostics(custom: &HashMap<String, String>) -> (Binding
         }
     }
 
-    let confirm_vks = key_for_diag(custom, &["confirm"], 0x0D, &mut Vec::new());
-    let cancel_vks = key_for_diag(custom, &["cancel"], 0x08, &mut Vec::new());
     let bindings = Bindings {
         buttons,
         focus_vks: key_for_diag(custom, &["focus"], 0x14, &mut diagnostics),
@@ -1278,8 +1272,6 @@ fn build_bindings_with_diagnostics(custom: &HashMap<String, String>) -> (Binding
         right_stick_right: key_for_diag(custom, &["rightstickright", "right_stick_right"], b'L', &mut diagnostics),
         walk_vks: walk_keys(custom),
         throttle_half_vks: optional_keys_diag(custom, &["throttle_half"], &mut diagnostics),
-        confirm_vks,
-        cancel_vks,
         horn_vks: optional_keys_diag(custom, &["horn"], &mut diagnostics),
         radio_vks: optional_keys_diag(custom, &["radio_wheel"], &mut diagnostics),
         headlights_vks: optional_keys_diag(custom, &["headlights"], &mut diagnostics),
@@ -2380,27 +2372,11 @@ fn bound_keys_for(cfg: &Bindings, flying: bool) -> Vec<(larp_core::pad::PadContr
             then(first, &[vk])
         }
     };
-    let prefer_prompt_keys = |preferred: &[u8], list: Vec<u8>| -> Vec<u8> {
-        let mut out = Vec::with_capacity(list.len());
-        for &vk in preferred {
-            if vk != 0 && list.contains(&vk) && !out.contains(&vk) {
-                out.push(vk);
-            }
-        }
-        for vk in list {
-            if !out.contains(&vk) {
-                out.push(vk);
-            }
-        }
-        out
-    };
     vec![
         (C::Menu, keys(MENU)),
         (C::View, keys(VIEW)),
-        // 9C-4: confirm (default Enter) leads sprint (Shift) on A prompts;
-        // cancel (default Backspace) leads V/R on B prompts. Gameplay binds stay untouched.
-        (C::A, prefer_prompt_keys(&cfg.confirm_vks, keys(A))),
-        (C::B, flight_first(&cfg.flight.yaw_right, prefer_prompt_keys(&cfg.cancel_vks, keys(B)))),
+        (C::A, keys(A)),
+        (C::B, flight_first(&cfg.flight.yaw_right, keys(B))),
         (C::X, flight_first(&cfg.flight.yaw_left, keys(X))),
         (C::Y, keys(Y)),
         (C::Up, keys(UP)),
@@ -5051,8 +5027,6 @@ mod tests {
             right_stick_right: vec![b'L'],
             walk_vks: Vec::new(),
             throttle_half_vks: Vec::new(),
-            confirm_vks: vec![0x0D],
-            cancel_vks: vec![0x08],
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
@@ -5081,7 +5055,7 @@ mod tests {
         // while mouse & keyboard reads these.
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::X), vec![0x20]);
-        assert_eq!(keys_of(&bound, C::A), vec![0x0D, 0x10]);
+        assert_eq!(keys_of(&bound, C::A), vec![0x10, 0x0D]);
         assert_eq!(keys_of(&bound, C::Right), vec![b'E', 0x27]);
         assert_eq!(keys_of(&bound, C::LeftStick), vec![0x11]);
         assert_eq!(keys_of(&bound, C::RightStick), vec![b'C', 0x04]);
@@ -7007,7 +6981,7 @@ mod tests {
         assert_eq!(keys_of(&flight, C::RightTrigger), [b'W', 0x6B, 0x01, b'X']);
         assert_eq!(keys_of(&flight, C::LeftTrigger), [b'S', 0x6D, 0x02, b'Z']);
         assert_eq!(keys_of(&flight, C::X), [b'A', 0x67, b'B']);
-        assert_eq!(keys_of(&flight, C::B), [b'D', 0x69, 0x08, 0x11]);
+        assert_eq!(keys_of(&flight, C::B), [b'D', 0x69, 0x11, 0x08]);
         assert_eq!(keys_of(&flight, C::RightShoulder), [0x20, 0x60, b'Q', 0x04]);
         assert_eq!(keys_of(&flight, C::LeftStick), [b'G', 0x10]);
         assert_eq!(keys_of(&flight, C::LeftStickUp), [0x68, b'I']);
@@ -7046,39 +7020,30 @@ mod tests {
     }
 
     #[test]
-    fn kbm_prompt_priority_leads_with_confirm_and_cancel() {
+    fn kbm_prompt_priority_keeps_gameplay_keys_ahead_of_confirm_and_cancel() {
         use larp_core::pad::PadControl as C;
 
+        // Raw defaults: Shift (0x10) leads Enter (0x0D) on A; R leads Backspace (0x08) on B.
         let defaults = build_bindings(&parse_ini_text(""));
-        let prompts = bound_keys_of(&defaults);
-        let keys_of = |c: C| -> &[u8] {
-            prompts
-                .iter()
-                .find(|(k, _)| *k == c)
-                .map(|(_, v)| v.as_slice())
-                .unwrap_or(&[])
-        };
-        // 9C-4: Enter leads Shift on A; Backspace leads R on B.
-        assert_eq!(keys_of(C::A).first().copied(), Some(0x0D));
-        assert!(keys_of(C::A).contains(&0x10));
-        assert_eq!(keys_of(C::B).first().copied(), Some(0x08));
-        assert!(keys_of(C::B).contains(&b'R'));
-        // Gameplay bindings remain unchanged (Shift and Enter both still press A; R and Backspace press B).
-        assert_eq!(eval_buttons(&defaults, &[ks(0x10)], 0, false, false, false), A);
-        assert_eq!(eval_buttons(&defaults, &[ks(0x0D)], 0, false, false, false), A);
-        assert_eq!(eval_buttons(&defaults, &[ks(b'R')], 0, false, false, false), B);
-        assert_eq!(eval_buttons(&defaults, &[ks(0x08)], 0, false, false, false), B);
+        let default_prompts = bound_keys_of(&defaults);
+        assert_eq!(keys_of(&default_prompts, C::A), vec![0x10, 0x0D]);
+        assert_eq!(keys_of(&default_prompts, C::B), vec![b'R', 0x08]);
 
-        // Custom confirm binding leads Shift on A.
-        let custom = build_bindings(&parse_ini_text("confirm = G\n"));
-        let custom_prompts = bound_keys_of(&custom);
-        let a_keys = custom_prompts
-            .iter()
-            .find(|(k, _)| *k == C::A)
-            .map(|(_, v)| v.as_slice())
-            .unwrap_or(&[]);
-        assert_eq!(a_keys.first().copied(), Some(b'G'));
-        assert!(a_keys.contains(&0x10));
+        // Classic PC profile: Space (0x20) leads Enter (0x0D) on A; Ctrl (0x11) leads Backspace (0x08) on B.
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        let classic_prompts = bound_keys_of(&classic);
+        assert_eq!(keys_of(&classic_prompts, C::A).first().copied(), Some(0x20));
+        assert_ne!(keys_of(&classic_prompts, C::A).first().copied(), Some(0x0D));
+        assert!(keys_of(&classic_prompts, C::A).contains(&0x0D));
+        assert_eq!(keys_of(&classic_prompts, C::B).first().copied(), Some(0x11));
+        assert_ne!(keys_of(&classic_prompts, C::B).first().copied(), Some(0x08));
+        assert!(keys_of(&classic_prompts, C::B).contains(&0x08));
+
+        // Gameplay bindings remain intact (both gameplay and confirm/cancel keys still press A/B).
+        assert_eq!(eval_buttons(&classic, &[ks(0x20)], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&classic, &[ks(0x0D)], 0, false, false, false), A);
+        assert_eq!(eval_buttons(&classic, &[ks(0x11)], 0, false, false, false), B);
+        assert_eq!(eval_buttons(&classic, &[ks(0x08)], 0, false, false, false), B);
     }
 
     #[test]
