@@ -32,6 +32,7 @@
 //! next build. A build that wrote into that folder is therefore followed by
 //! one more run of the script, which writes nothing.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -124,12 +125,8 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
             continue;
         }
         println!("cargo:rerun-if-changed={}", path.display());
-        // These private includes are tracked only for their own users below.
-        if matches!(kind, "hlsli" | "h")
-            && !path.ends_with("replace/matmul.hlsli")
-            && !path.ends_with("replace/gather_classified.hlsli")
-            && !path.ends_with("replace/gather_secondary.hlsli")
-        {
+        // This private include is tracked only for its own users below.
+        if matches!(kind, "hlsli" | "h") && !path.ends_with("replace/matmul.hlsli") {
             *newest = (*newest).max(modified(&path));
         }
     }
@@ -147,27 +144,13 @@ fn native_matmul(path: &Path) -> bool {
     )
 }
 
-/// Private include shared by the Intel-only gather replacements (`ArcVI 2744c809`).
-fn gather_include(path: &Path) -> Option<&'static str> {
-    match path.file_name().and_then(|s| s.to_str()) {
-        Some("915ed81ea580a276.compute.hlsl" | "87df99711607dd60.compute.hlsl") => {
-            Some("gather_classified.hlsli")
-        }
-        Some("8a7b68076089f7a8.compute.hlsl" | "bc6ca78d5425c179.compute.hlsl") => {
-            Some("gather_secondary.hlsli")
-        }
-        _ => None,
-    }
-}
-
 /// Replacements compiled solely into `intel/` (and `intel/heap-2097152/`) so
 /// non-Intel DXIL outputs remain byte-identical and non-Intel hosts keep the translation.
 fn intel_only(path: &Path) -> bool {
-    gather_include(path).is_some()
-        || matches!(
-            path.file_name().and_then(|s| s.to_str()),
-            Some("7842e2ce8ccd9280.compute.hlsl" | "5e3dd99e0f067aee.compute.hlsl")
-        )
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("7842e2ce8ccd9280.compute.hlsl" | "5e3dd99e0f067aee.compute.hlsl")
+    )
 }
 
 /// The compiler: a file's path wherever one can be told, so that it is
@@ -306,6 +289,7 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
+    let mut expected_dxil: HashSet<PathBuf> = HashSet::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -348,18 +332,14 @@ fn replacements() {
         let from = if native_matmul(path) {
             let shared = modified(&sources.join("matmul.hlsli")).expect("missing MatMul include");
             from.max(modified(Path::new("build.rs"))).max(Some(shared))
-        } else if let Some(inc) = gather_include(path) {
-            let shared = modified(&sources.join(inc)).expect("missing gather include");
-            from.max(modified(Path::new("build.rs"))).max(Some(shared))
         } else if is_intel_only {
             from.max(modified(Path::new("build.rs")))
         } else {
             from
         };
-        let uses_layout = gather_include(path).is_some()
-            || source.lines().any(|line| {
-                line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
-            });
+        let uses_layout = source.lines().any(|line| {
+            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+        });
         // Blackwell now uses the compact structured -O3 build. Keep both
         // heap sizes of the sidecar for explicit -Od and oversized packs.
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
@@ -403,6 +383,7 @@ fn replacements() {
         for (dir, heap_size, opt_flag, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
+            expected_dxil.insert(to.clone());
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
@@ -436,4 +417,19 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    prune_stale_dxil(&out, &expected_dxil);
+}
+
+fn prune_stale_dxil(dir: &Path, expected: &HashSet<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            prune_stale_dxil(&path, expected);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("dxil")
+            && !expected.contains(&path)
+        {
+            std::fs::remove_file(&path)
+                .unwrap_or_else(|e| panic!("remove stale {}: {e}", path.display()));
+        }
+    }
 }

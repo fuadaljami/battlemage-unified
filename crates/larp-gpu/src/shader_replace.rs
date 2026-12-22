@@ -2365,7 +2365,7 @@ mod shadow_ray_tile_sync_tests {
     #[test]
     fn intel_only_replacement_is_hidden_on_non_intel_hosts() {
         let intel = super::File {
-            path: std::path::PathBuf::from("intel/915ed81ea580a276.compute.dxil"),
+            path: std::path::PathBuf::from("intel/5e3dd99e0f067aee.compute.dxil"),
             bytes: Vec::new(),
             digest_set: false,
             bindings: Vec::new(),
@@ -2499,14 +2499,6 @@ mod shadow_ray_tile_sync_tests {
             unsafe { device.CreateRootSignature(0, rs_bytes) }.expect("CreateRootSignature")
         };
 
-        let rs_classified = make_rs(&[
-            sampler(0, false), sampler(1, false), sampler(2, false), sampler(3, false),
-            sampler(4, false), sampler(5, false), sampler(6, false), sampler(7, true),
-        ]);
-        let rs_secondary = make_rs(&[
-            sampler(0, false), sampler(1, false), sampler(2, false), sampler(3, false),
-            sampler(4, false), sampler(5, false), sampler(6, true),
-        ]);
         let rs_191 = make_rs(&[
             sampler(0, false), sampler(1, false), sampler(2, false), sampler(3, true),
             sampler(4, false),
@@ -2517,15 +2509,7 @@ mod shadow_ray_tile_sync_tests {
             .join("..")
             .join("target")
             .join("shader-replace");
-        let cases: [(&str, &ID3D12RootSignature); 14] = [
-            ("intel/915ed81ea580a276.compute.dxil", &rs_classified),
-            ("intel/heap-2097152/915ed81ea580a276.compute.dxil", &rs_classified),
-            ("intel/87df99711607dd60.compute.dxil", &rs_classified),
-            ("intel/heap-2097152/87df99711607dd60.compute.dxil", &rs_classified),
-            ("intel/8a7b68076089f7a8.compute.dxil", &rs_secondary),
-            ("intel/heap-2097152/8a7b68076089f7a8.compute.dxil", &rs_secondary),
-            ("intel/bc6ca78d5425c179.compute.dxil", &rs_secondary),
-            ("intel/heap-2097152/bc6ca78d5425c179.compute.dxil", &rs_secondary),
+        let cases: [(&str, &ID3D12RootSignature); 6] = [
             ("191ecaed66eea3b1.compute.dxil", &rs_191),
             ("heap-2097152/191ecaed66eea3b1.compute.dxil", &rs_191),
             ("nvidia-od/191ecaed66eea3b1.compute.dxil", &rs_191),
