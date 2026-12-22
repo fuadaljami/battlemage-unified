@@ -131,7 +131,7 @@ pub(crate) fn host_native_16bit() -> bool {
 /// Whether the host is an Intel GPU on Windows' own D3D12 (`VendorId == 0x8086`, not under
 /// Wine): Intel's Windows driver and compiler (`igc-default64.dll`), which the workarounds
 /// for an Arc card are for (#2246). One relaxed load on any other host.
-pub(crate) fn is_intel() -> bool {
+pub fn is_intel() -> bool {
     let vendor = host_vendor();
     vendor == INTEL && intel_for(vendor, on_wine()).0
 }

@@ -1193,7 +1193,8 @@ pub const QUALITY_PRESETS: &[QualityPreset] = &[
             // Floor >= medium prevents RTGI lighting-flash regressions on Low.
             ("global_illumination_quality", "medium"),
             ("lighting_quality", "low"),
-            ("directional_shadow_quality", "low"),
+            // Floor >= medium matches launcher presets and avoids killing outdoor sun shadows.
+            ("directional_shadow_quality", "medium"),
             ("local_shadow_quality", "low"),
             ("shadow_soft_shadows", "low"),
             ("shadow_grass_shadows", "low"),
@@ -1576,6 +1577,13 @@ mod quality_preset_tests {
                     assert_eq!(
                         value, "low",
                         "preset {} must never set rt_local_shadows above low (got {value})",
+                        preset.id
+                    );
+                }
+                if key == "directional_shadow_quality" {
+                    assert_ne!(
+                        value, "low",
+                        "preset {} must never set directional_shadow_quality below medium (kills outdoor sun shadows)",
                         preset.id
                     );
                 }

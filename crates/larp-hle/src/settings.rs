@@ -74,6 +74,7 @@ struct DynamicWhenCtx {
     xefg_installed: bool,
     xess_chosen: bool,
     slfg_ready: bool,
+    is_intel: bool,
 }
 
 impl Opt {
@@ -138,6 +139,9 @@ impl Opt {
             When::Now | When::Reset if !ctx.live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
+            When::Reset if ctx.is_intel && self.def.target.in_block() => {
+                When::Start("takes effect at the next start on Intel Arc (avoids live renderer reset shadow/VRAM glitches)")
+            }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !ctx.dlss_live => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
@@ -158,6 +162,7 @@ impl Opt {
             xefg_installed: larp_gpu::xefg::installed(),
             xess_chosen: larp_gpu::dlssfg::xess_chosen(),
             slfg_ready: larp_gpu::slfg::ready(),
+            is_intel: larp_gpu::is_intel(),
         })
     }
 
@@ -2362,6 +2367,7 @@ mod tests {
             xefg_installed: false,
             xess_chosen: false,
             slfg_ready: false,
+            is_intel: false,
         };
 
         // frame_generator: when XeFG owns the swap chain, switching requires next start.
@@ -2463,6 +2469,46 @@ mod tests {
             let vhud_dead = super::DynamicWhenCtx { hud_virtual: true, hud_live: false, ..non_uw_ctx };
             assert_eq!(opt.when_with(vhud_live), When::Reset);
             assert!(matches!(opt.when_with(vhud_dead), When::Start(_)));
+        }
+
+        // Intel Arc: title-owned When::Reset settings defer to next start (avoids live renderer
+        // reset shadow/VRAM glitches), while non-Intel stays When::Reset and layer-owned live
+        // controls (including running XeFG frame_generation) stay When::Now.
+        let intel_ctx = super::DynamicWhenCtx { is_intel: true, ..base_ctx };
+        // `resolution` is already `When::Start(_)` on all GPUs; verify it stays `When::Start(_)` on Intel.
+        assert!(matches!(make_opt("resolution", None).when_with(intel_ctx), When::Start(_)));
+        for key in [
+            "motion_blur",
+            "directional_shadow_quality",
+            "global_illumination_quality",
+            "reflection_quality",
+        ] {
+            let opt = make_opt(key, None);
+            assert_eq!(
+                opt.when_with(base_ctx),
+                When::Reset,
+                "{key} must stay When::Reset on non-Intel"
+            );
+            assert_eq!(
+                opt.when_with(intel_ctx),
+                When::Start("takes effect at the next start on Intel Arc (avoids live renderer reset shadow/VRAM glitches)"),
+                "{key} must downgrade to When::Start on Intel Arc"
+            );
+        }
+        let intel_xefg = super::DynamicWhenCtx { is_intel: true, ..xefg_active_ctx };
+        for pick in [None, Some("off"), Some("2x"), Some("3x"), Some("4x")] {
+            assert_eq!(
+                make_opt("frame_generation", pick).when_with(intel_xefg),
+                When::Now,
+                "frame_generation must remain When::Now on Intel Arc with active XeFG for {pick:?}"
+            );
+        }
+        for key in ["frame_rate", "upscaler_sharpening", "exposure", "gamma", "vignette", "language"] {
+            assert_eq!(
+                make_opt(key, None).when_with(intel_ctx),
+                When::Now,
+                "layer-owned {key} must stay When::Now on Intel Arc"
+            );
         }
     }
 
