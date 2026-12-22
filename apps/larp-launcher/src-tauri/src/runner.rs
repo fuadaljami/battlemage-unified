@@ -739,6 +739,17 @@ impl GameRunner {
             cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         }
 
+        if !shaders_only_flag && crate::doctor::clear_warm_bad(cache_dir.as_deref()) {
+            let _ = app.emit(
+                EVENT_LOG,
+                LogLinePayload {
+                    stream: "launcher".to_owned(),
+                    text: "Cleared stale warm-bad.txt before full shader pre-compilation."
+                        .to_owned(),
+                },
+            );
+        }
+
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn {} warm: {e}", larp_exe.display()))?;
@@ -1282,7 +1293,7 @@ fn wait_for_warm_end(
     };
 
     if should_prune {
-        match crate::doctor::prune_old_cache(cache_dir.as_deref()) {
+        match crate::doctor::prune_old_cache_keep_quarantine(cache_dir.as_deref()) {
             Ok(res) if res.freed_bytes > 0 => {
                 let mb = (res.freed_bytes as f64) / (1024.0 * 1024.0);
                 let label = if mb >= 10.0 {
@@ -2174,13 +2185,13 @@ mod tests {
         let pref_off = LaunchPrefs { dispatch_overlap: Some("off".into()), ..LaunchPrefs::default() };
         let pref_invalid = LaunchPrefs { dispatch_overlap: Some("bogus".into()), ..LaunchPrefs::default() };
 
-        // Intel defaults to "all" -> LARP_DISPATCH_OVERLAP=1.
+        // Intel defaults to "skinning" -> LARP_DISPATCH_OVERLAP=skinning.
         for hw in [&b580, &b570, &a750, &lnl] {
-            assert_eq!(dispatch_overlap_env(&default_prefs, Some(hw)), Some(("LARP_DISPATCH_OVERLAP", "1")));
+            assert_eq!(dispatch_overlap_env(&default_prefs, Some(hw)), Some(("LARP_DISPATCH_OVERLAP", "skinning")));
             assert_eq!(dispatch_overlap_env(&pref_all, Some(hw)), Some(("LARP_DISPATCH_OVERLAP", "1")));
             assert_eq!(dispatch_overlap_env(&pref_skinning, Some(hw)), Some(("LARP_DISPATCH_OVERLAP", "skinning")));
             assert_eq!(dispatch_overlap_env(&pref_off, Some(hw)), None);
-            assert_eq!(dispatch_overlap_env(&pref_invalid, Some(hw)), Some(("LARP_DISPATCH_OVERLAP", "1")));
+            assert_eq!(dispatch_overlap_env(&pref_invalid, Some(hw)), Some(("LARP_DISPATCH_OVERLAP", "skinning")));
         }
 
         // Non-Intel always omits LARP_DISPATCH_OVERLAP regardless of preference.

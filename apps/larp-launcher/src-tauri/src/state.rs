@@ -120,10 +120,10 @@ pub fn normalize_dispatch_overlap(pref: Option<&str>) -> Option<&'static str> {
 }
 
 /// Intel Arc GPUs (`vendor_id == 0x8086`: Battlemage, Alchemist, Lunar Lake/UMA) default to
-/// `"all"` for `LARP_DISPATCH_OVERLAP`; non-Intel GPUs always default to `"off"`.
+/// `"skinning"` for `LARP_DISPATCH_OVERLAP`; non-Intel GPUs always default to `"off"`.
 pub fn default_dispatch_overlap_for_hardware(vendor_id: u32) -> &'static str {
     if vendor_id == 0x8086 {
-        "all"
+        "skinning"
     } else {
         "off"
     }
@@ -624,22 +624,22 @@ mod tests {
         assert_eq!(legacy.dispatch_overlap, None);
         assert!(legacy.skip_to_iis);
 
-        // Hardware defaults: Intel Arc = "all", NVIDIA/AMD/unknown = "off".
-        assert_eq!(default_dispatch_overlap_for_hardware(0x8086), "all");
+        // Hardware defaults: Intel Arc = "skinning", NVIDIA/AMD/unknown = "off".
+        assert_eq!(default_dispatch_overlap_for_hardware(0x8086), "skinning");
         assert_eq!(default_dispatch_overlap_for_hardware(0x10de), "off");
         assert_eq!(default_dispatch_overlap_for_hardware(0x1002), "off");
         assert_eq!(default_dispatch_overlap_for_hardware(0), "off");
 
         // Intel honors explicit values (case-insensitive, trimmed) and falls back on invalid/unset.
-        assert_eq!(effective_dispatch_overlap(None, 0x8086), "all");
+        assert_eq!(effective_dispatch_overlap(None, 0x8086), "skinning");
         assert_eq!(effective_dispatch_overlap(Some("off"), 0x8086), "off");
         assert_eq!(effective_dispatch_overlap(Some(" OFF "), 0x8086), "off");
         assert_eq!(effective_dispatch_overlap(Some("skinning"), 0x8086), "skinning");
         assert_eq!(effective_dispatch_overlap(Some(" Skinning "), 0x8086), "skinning");
         assert_eq!(effective_dispatch_overlap(Some("all"), 0x8086), "all");
         assert_eq!(effective_dispatch_overlap(Some("ALL"), 0x8086), "all");
-        assert_eq!(effective_dispatch_overlap(Some("invalid"), 0x8086), "all");
-        assert_eq!(effective_dispatch_overlap(Some(""), 0x8086), "all");
+        assert_eq!(effective_dispatch_overlap(Some("invalid"), 0x8086), "skinning");
+        assert_eq!(effective_dispatch_overlap(Some(""), 0x8086), "skinning");
 
         // Non-Intel ALWAYS resolves to "off" even when pref is explicitly "all" or "skinning".
         for vendor_id in [0x10de_u32, 0x1002_u32, 0_u32] {

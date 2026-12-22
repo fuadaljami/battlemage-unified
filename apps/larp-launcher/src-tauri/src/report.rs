@@ -307,6 +307,19 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
     };
     files.insert("logs/play.log", text(&play));
     files.insert("logs/crashes.log", text(&crash));
+    if let Some(cache_root) = r.cache_dir.as_deref().map(Path::new)
+        && fs::symlink_metadata(cache_root).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m))
+    {
+        let pipelines = cache_root.join("pipelines");
+        if fs::symlink_metadata(&pipelines).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
+            let warm_bad = pipelines.join("warm-bad.txt");
+            if fs::symlink_metadata(&warm_bad).is_ok_and(|m| m.is_file() && !is_reparse_point(&m))
+                && let Ok(bytes) = doctor::read_file_or_tail(&warm_bad, 65536)
+            {
+                files.insert("logs/warm-bad.txt", text(&bytes));
+            }
+        }
+    }
     for (name, path) in [
         ("settings.ini", &r.settings_ini),
         ("menu_style.ini", &r.menu_style_ini),
@@ -334,9 +347,15 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
         "diagnostics/repair-history.json",
         history.to_string().into_bytes(),
     );
+    let warm_bad_note = if files.contains_key("logs/warm-bad.txt") {
+        "\nQuarantined shaders: logs/warm-bad.txt included\n"
+    } else {
+        ""
+    };
     files.insert(
         "REPORT.md",
-        format!("# Incident report\n\n{summary}\n\nRecent repairs: {history}\n").into_bytes(),
+        format!("# Incident report\n\n{summary}\n\nRecent repairs: {history}\n{warm_bad_note}")
+            .into_bytes(),
     );
     let mut snapshot = Files::new();
     if let Some(title) = &r.title_data_dir {
@@ -626,4 +645,83 @@ fn report_bmp_fallback_case_insensitive_and_empty_incident_id() {
     assert!(!base.join("repair-history.json").exists());
 
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn report_bundles_warm_bad_when_present_and_omits_when_absent() {
+    let base = std::env::temp_dir().join(format!("report-warm-bad-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let logs = base.join("logs");
+    let cache = base.join("cache");
+    let pipes = cache.join("pipelines");
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir_all(&pipes).unwrap();
+
+    let r = ResolvedPaths {
+        logs_dir: Some(logs.display().to_string()),
+        cache_dir: Some(cache.display().to_string()),
+        ..Default::default()
+    };
+
+    // Absent: cleanly omitted from ZIP, contents.json, and REPORT.md.
+    let rep_absent = prepare(&r, &base, "Graphics look wrong", json!({}));
+    assert!(!rep_absent.files.contains_key("logs/warm-bad.txt"));
+    let zip_absent_path = rep_absent.save(String::new(), false, false).unwrap();
+    let mut zip_absent = zip::ZipArchive::new(fs::File::open(zip_absent_path).unwrap()).unwrap();
+    assert!(zip_absent.by_name("logs/warm-bad.txt").is_err());
+    let mut contents_absent = String::new();
+    zip_absent
+        .by_name("contents.json")
+        .unwrap()
+        .read_to_string(&mut contents_absent)
+        .unwrap();
+    assert!(!contents_absent.contains("logs/warm-bad.txt"));
+    drop(zip_absent);
+
+    // Present (>64 KiB with redactable path at tail): capped at 64 KiB, redacted, listed.
+    let warm_bad = pipes.join("warm-bad.txt");
+    let mut payload = "0123456789abcdef timeout\n".repeat(3000);
+    payload.push_str(r"C:\Users\PrivateName\shader.bin");
+    assert!(payload.len() > 65536);
+    fs::write(&warm_bad, &payload).unwrap();
+
+    let rep_present = prepare(&r, &base, "Graphics look wrong", json!({}));
+    assert!(rep_present.files.contains_key("logs/warm-bad.txt"));
+    let zip_present_path = rep_present.save(String::new(), false, false).unwrap();
+    let mut zip_present = zip::ZipArchive::new(fs::File::open(zip_present_path).unwrap()).unwrap();
+    let mut wb = String::new();
+    zip_present
+        .by_name("logs/warm-bad.txt")
+        .unwrap()
+        .read_to_string(&mut wb)
+        .unwrap();
+    assert!(wb.len() <= 65536);
+    assert!(wb.contains(r"C:\Users\<REDACTED>\shader.bin"));
+    assert!(!wb.contains("PrivateName"));
+
+    let mut contents_present = String::new();
+    zip_present
+        .by_name("contents.json")
+        .unwrap()
+        .read_to_string(&mut contents_present)
+        .unwrap();
+    let contents_json: Value = serde_json::from_str(&contents_present).unwrap();
+    assert!(
+        contents_json["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "logs/warm-bad.txt")
+    );
+
+    let mut report_md = String::new();
+    zip_present
+        .by_name("REPORT.md")
+        .unwrap()
+        .read_to_string(&mut report_md)
+        .unwrap();
+    assert!(report_md.contains("logs/warm-bad.txt"));
+    drop(zip_present);
+
+    let _ = fs::remove_dir_all(&base);
 }

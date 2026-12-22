@@ -142,11 +142,11 @@ export default function PlayPage() {
   const dispatchOverlapMode = effectiveDispatchOverlap(ctx.state?.launch, ctx.hardware);
   const dispatchOverlapPill =
     dispatchOverlapMode === "all"
-      ? dispatchOverlapAuto
-        ? "AUTO · ALL"
-        : "ALL"
+      ? "ALL"
       : dispatchOverlapMode === "skinning"
-        ? "SKINNING"
+        ? dispatchOverlapAuto
+          ? "AUTO · SKINNING"
+          : "SKINNING"
         : "OFF";
   const setDispatchOverlap = async (next: DispatchOverlapMode) => {
     if (savingDispatchOverlap) return;

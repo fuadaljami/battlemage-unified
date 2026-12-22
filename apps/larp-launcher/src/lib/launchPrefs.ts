@@ -40,12 +40,12 @@ export function normalizeDispatchOverlap(
 
 /**
  * Intel Arc GPUs (`vendorId === 0x8086`: Battlemage, Alchemist, Lunar Lake/UMA) default to
- * `"all"` for `LARP_DISPATCH_OVERLAP`; non-Intel GPUs always default to `"off"`.
+ * `"skinning"` for `LARP_DISPATCH_OVERLAP`; non-Intel GPUs always default to `"off"`.
  */
 export function defaultDispatchOverlapForHardware(
   hw: HardwareInfo | null | undefined,
 ): DispatchOverlapMode {
-  return hw?.vendorId === 0x8086 ? "all" : "off";
+  return hw?.vendorId === 0x8086 ? "skinning" : "off";
 }
 
 export function effectiveDispatchOverlap(

@@ -24,7 +24,7 @@ function makeHw(vendorId, deviceId, vramMb, isUma = false) {
   };
 }
 
-test("Compute Overlap defaults to all on Intel Arc and stays off on non-Intel or null hardware", () => {
+test("Compute Overlap defaults to skinning on Intel Arc and stays off on non-Intel or null hardware", () => {
   const b580 = makeHw(0x8086, 0xe20b, 12288, false);
   const b570 = makeHw(0x8086, 0xe20c, 10240, false);
   const a750 = makeHw(0x8086, 0x56a1, 8192, false);
@@ -34,14 +34,14 @@ test("Compute Overlap defaults to all on Intel Arc and stays off on non-Intel or
   const rx7600 = makeHw(0x1002, 0x7480, 8192, false);
 
   for (const hw of [b580, b570, a750, a770, uma130v]) {
-    assert.equal(defaultDispatchOverlapForHardware(hw), "all");
-    assert.equal(effectiveDispatchOverlap({ dispatchOverlap: null }, hw), "all");
-    assert.equal(effectiveDispatchOverlap({}, hw), "all");
+    assert.equal(defaultDispatchOverlapForHardware(hw), "skinning");
+    assert.equal(effectiveDispatchOverlap({ dispatchOverlap: null }, hw), "skinning");
+    assert.equal(effectiveDispatchOverlap({}, hw), "skinning");
     assert.equal(effectiveDispatchOverlap({ dispatchOverlap: "off" }, hw), "off");
     assert.equal(effectiveDispatchOverlap({ dispatchOverlap: "skinning" }, hw), "skinning");
     assert.equal(effectiveDispatchOverlap({ dispatchOverlap: "all" }, hw), "all");
     assert.equal(effectiveDispatchOverlap({ dispatchOverlap: " SKINNING " }, hw), "skinning");
-    assert.equal(effectiveDispatchOverlap({ dispatchOverlap: "invalid" }, hw), "all");
+    assert.equal(effectiveDispatchOverlap({ dispatchOverlap: "invalid" }, hw), "skinning");
   }
 
   for (const hw of [rtx5060, rx7600, null]) {
