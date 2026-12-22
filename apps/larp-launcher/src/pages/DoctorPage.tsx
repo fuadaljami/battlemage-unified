@@ -340,7 +340,7 @@ export default function DoctorPage() {
         <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
           Hardware Note:
         </span>{" "}
-        Primary validation targets Intel Arc Battlemage (Xe2-HPG, 12 GB B580). Windows Intel Alchemist (Xe-HPG) support is experimental — keep shaders pre-compiled and verify VRAM headroom before launching.
+        Primary validation targets Intel Arc Battlemage (B580 / B570), plus Windows Intel Arc Alchemist (A770 / A750 / A580 — Lite RT auto-enabled on 8 GB discrete cards) and Lunar Lake (130V) support. Keep shaders pre-compiled and verify VRAM headroom before launching.
       </div>
 
       <Card title={uiT("doctor.checksTitle")} subtitle={uiT("doctor.checksSub")}>
@@ -535,6 +535,15 @@ export default function DoctorPage() {
           </li>
           <li>
             <span className="tnum font-semibold">FAST_FP</span> — {uiT("doctor.guardrailFastFp")}
+          </li>
+          <li>
+            <span className="tnum font-semibold">LARP_DISPATCH_OVERLAP=1 (All)</span> — {uiT("doctor.guardrailDispatchOverlap")}
+          </li>
+          <li>
+            <span className="tnum font-semibold">keep_graphics_pipelines = on</span> — {uiT("doctor.guardrailKeepGfxPipelines")}
+          </li>
+          <li>
+            <span className="tnum font-semibold">LARP_RT=off</span> — {uiT("doctor.guardrailRtOff")}
           </li>
         </ul>
         <p className="text-xs mt-3" style={{ color: "var(--text-muted)" }}>

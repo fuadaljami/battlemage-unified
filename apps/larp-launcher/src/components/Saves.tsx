@@ -344,7 +344,8 @@ export function triggerLabel(trigger: string, uiT?: UiTranslateFn): string {
 }
 
 const AUTO_SNAPSHOT_KEEP_LIMIT = 20;
-const PAGE_SIZE = 20;
+const INLINE_LIMIT = 4;
+const MODAL_PAGE_SIZE = 15;
 
 function isAutoSnapshotTrigger(trigger: string): boolean {
   const norm = trigger.trim().toLowerCase().replaceAll("-", "_");
@@ -360,16 +361,29 @@ export function SnapshotsPanel() {
   const [verifiedIds, setVerifiedIds] = useState<string[]>([]);
   const [filterKind, setFilterKind] = useState<"all" | "manual" | "auto">("all");
   const [search, setSearch] = useState("");
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [modalPage, setModalPage] = useState(0);
 
   useEffect(() => {
     setVerifyMsg(null);
-    setVisibleCount(PAGE_SIZE);
+    setModalPage(0);
   }, [ctx.state?.activeProfile]);
 
   useEffect(() => {
-    setVisibleCount(PAGE_SIZE);
+    setModalPage(0);
   }, [filterKind, search]);
+
+  useEffect(() => {
+    if (!browserOpen || restoreTarget) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setBrowserOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [browserOpen, restoreTarget]);
 
   const autoCount = ctx.snapshots.filter((s) => isAutoSnapshotTrigger(s.trigger)).length;
   const excessAutoCount = Math.max(0, autoCount - AUTO_SNAPSHOT_KEEP_LIMIT);
@@ -452,6 +466,111 @@ export function SnapshotsPanel() {
   });
 
   const lastVerifiedSnap = ctx.snapshots.find((s) => verifiedIds.includes(s.id)) ?? null;
+  const inlineSnapshots = filteredSnapshots.slice(0, INLINE_LIMIT);
+  const totalPages = Math.max(1, Math.ceil(filteredSnapshots.length / MODAL_PAGE_SIZE));
+  const safePage = Math.min(modalPage, totalPages - 1);
+  const pageStart = safePage * MODAL_PAGE_SIZE;
+  const modalSnapshots = filteredSnapshots.slice(pageStart, pageStart + MODAL_PAGE_SIZE);
+
+  const renderVerifyBanner = () =>
+    verifyMsg && (
+      <div
+        className="rounded-lg px-3.5 py-2.5 text-[12.5px] mb-3 flex items-center justify-between gap-3 flex-wrap"
+        style={{
+          background: verifyMsg.ok ? "var(--ok-soft)" : "var(--danger-soft)",
+          border: `1px solid ${verifyMsg.ok ? "var(--ok-line)" : "var(--danger-line)"}`,
+          color: verifyMsg.ok ? "var(--ok)" : "var(--danger)",
+        }}
+      >
+        <div className="flex gap-2 items-start min-w-0 flex-1">
+          {verifyMsg.ok ? (
+            <ShieldCheck size={16} className="flex-none mt-0.5" />
+          ) : (
+            <ShieldAlert size={16} className="flex-none mt-0.5" />
+          )}
+          <div className="min-w-0">
+            {!verifyMsg.ok && <div className="font-semibold">Hash Mismatch</div>}
+            <span>{verifyMsg.message}</span>
+          </div>
+        </div>
+        {!verifyMsg.ok && lastVerifiedSnap && (
+          <button
+            type="button"
+            className="l-btn l-btn-danger flex-none"
+            disabled={ctx.disabled || busyId !== null}
+            onClick={() => {
+              setBrowserOpen(false);
+              setRestoreTarget(lastVerifiedSnap);
+            }}
+          >
+            <RotateCcw size={13} /> Restore Last Verified
+          </button>
+        )}
+      </div>
+    );
+
+  const renderFilterBar = () => (
+    <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
+      <div className="l-seg" role="group" aria-label="Filter backup snapshots">
+        {(["all", "manual", "auto"] as const).map((kind) => (
+          <button
+            key={kind}
+            type="button"
+            className={`l-seg-btn ${filterKind === kind ? "l-seg-btn-active" : ""}`}
+            aria-pressed={filterKind === kind}
+            onClick={() => setFilterKind(kind)}
+          >
+            {kind === "all" ? "All" : kind === "manual" ? "Manual" : "Auto"}
+          </button>
+        ))}
+      </div>
+      <input
+        type="text"
+        className="l-input w-56 max-w-full text-[12px]"
+        placeholder="Search snapshots…"
+        aria-label="Search backup snapshots"
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+      />
+    </div>
+  );
+
+  const renderSnapshotRow = (s: SnapshotInfo, inModal: boolean) => (
+    <li key={s.id} className="py-2.5 flex items-start justify-between gap-3 flex-wrap">
+      <div className="min-w-0">
+        <div className="font-semibold text-[13px]">
+          {triggerLabel(s.trigger, uiT)}
+          <span className="tnum font-normal ml-2" style={{ color: "var(--text-muted)" }}>
+            {fmtEpoch(s.createdEpoch, ctx.resolvedLocale)}
+          </span>
+        </div>
+        <div className="text-xs truncate" style={{ color: "var(--text-muted)" }}>
+          {uiT("saves.snapshotMeta", { id: s.id, files: s.fileCount, size: fmtBytes(s.totalBytes) })}
+        </div>
+      </div>
+      <div className="flex gap-2 flex-none">
+        <button
+          type="button"
+          className="l-btn"
+          disabled={busyId !== null}
+          onClick={() => void verify(s)}
+        >
+          <CheckCircle2 size={14} /> {uiT("saves.verifyBtn")}
+        </button>
+        <button
+          type="button"
+          className="l-btn"
+          disabled={ctx.disabled || busyId !== null}
+          onClick={() => {
+            if (inModal) setBrowserOpen(false);
+            setRestoreTarget(s);
+          }}
+        >
+          <RotateCcw size={14} /> {uiT("saves.restoreBtn")}
+        </button>
+      </div>
+    </li>
+  );
 
   const doRestore = async () => {
     if (!restoreTarget) return;
@@ -508,65 +627,10 @@ export function SnapshotsPanel() {
           </>
         }
       >
-        {verifyMsg && (
-          <div
-            className="rounded-lg px-3.5 py-2.5 text-[12.5px] mb-3 flex items-center justify-between gap-3 flex-wrap"
-            style={{
-              background: verifyMsg.ok ? "var(--ok-soft)" : "var(--danger-soft)",
-              border: `1px solid ${verifyMsg.ok ? "var(--ok-line)" : "var(--danger-line)"}`,
-              color: verifyMsg.ok ? "var(--ok)" : "var(--danger)",
-            }}
-          >
-            <div className="flex gap-2 items-start min-w-0 flex-1">
-              {verifyMsg.ok ? (
-                <ShieldCheck size={16} className="flex-none mt-0.5" />
-              ) : (
-                <ShieldAlert size={16} className="flex-none mt-0.5" />
-              )}
-              <div className="min-w-0">
-                {!verifyMsg.ok && <div className="font-semibold">Hash Mismatch</div>}
-                <span>{verifyMsg.message}</span>
-              </div>
-            </div>
-            {!verifyMsg.ok && lastVerifiedSnap && (
-              <button
-                type="button"
-                className="l-btn l-btn-danger flex-none"
-                disabled={ctx.disabled || busyId !== null}
-                onClick={() => setRestoreTarget(lastVerifiedSnap)}
-              >
-                <RotateCcw size={13} /> Restore Last Verified
-              </button>
-            )}
-          </div>
-        )}
+        {renderVerifyBanner()}
 
         {/* Compact Filter Bar (All | Manual | Auto + search) */}
-        {ctx.snapshots.length > 0 && (
-          <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
-            <div className="l-seg" role="group" aria-label="Filter backup snapshots">
-              {(["all", "manual", "auto"] as const).map((kind) => (
-                <button
-                  key={kind}
-                  type="button"
-                  className={`l-seg-btn ${filterKind === kind ? "l-seg-btn-active" : ""}`}
-                  aria-pressed={filterKind === kind}
-                  onClick={() => setFilterKind(kind)}
-                >
-                  {kind === "all" ? "All" : kind === "manual" ? "Manual" : "Auto"}
-                </button>
-              ))}
-            </div>
-            <input
-              type="text"
-              className="l-input w-56 max-w-full text-[12px]"
-              placeholder="Search snapshots…"
-              aria-label="Search backup snapshots"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
-        )}
+        {ctx.snapshots.length > 0 && renderFilterBar()}
 
         {ctx.snapshots.length === 0 ? (
           ctx.extrasStatus.saves === "loading" ? (
@@ -588,66 +652,77 @@ export function SnapshotsPanel() {
         ) : (
           <>
             <ul className="flex flex-col l-divide-y">
-              {filteredSnapshots.slice(0, visibleCount).map((s) => (
-                <li key={s.id} className="py-2.5 flex items-start justify-between gap-3 flex-wrap">
-                  <div className="min-w-0">
-                    <div className="font-semibold text-[13px]">
-                      {triggerLabel(s.trigger, uiT)}
-                      <span className="tnum font-normal ml-2" style={{ color: "var(--text-muted)" }}>
-                        {fmtEpoch(s.createdEpoch, ctx.resolvedLocale)}
-                      </span>
-                    </div>
-                    <div className="text-xs truncate" style={{ color: "var(--text-muted)" }}>
-                      {uiT("saves.snapshotMeta", { id: s.id, files: s.fileCount, size: fmtBytes(s.totalBytes) })}
-                    </div>
-                  </div>
-                  <div className="flex gap-2 flex-none">
-                    <button
-                      type="button"
-                      className="l-btn"
-                      disabled={busyId !== null}
-                      onClick={() => void verify(s)}
-                    >
-                      <CheckCircle2 size={14} /> {uiT("saves.verifyBtn")}
-                    </button>
-                    <button
-                      type="button"
-                      className="l-btn"
-                      disabled={ctx.disabled || busyId !== null}
-                      onClick={() => setRestoreTarget(s)}
-                    >
-                      <RotateCcw size={14} /> {uiT("saves.restoreBtn")}
-                    </button>
-                  </div>
-                </li>
-              ))}
+              {inlineSnapshots.map((s) => renderSnapshotRow(s, false))}
             </ul>
-            {filteredSnapshots.length > visibleCount && (
+            {(filteredSnapshots.length > INLINE_LIMIT || ctx.snapshots.length > INLINE_LIMIT) && (
               <div className="flex items-center justify-between gap-2 pt-3 mt-1 border-t flex-wrap" style={{ borderColor: "var(--border-subtle)" }}>
-                <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-                  Showing {visibleCount} of {filteredSnapshots.length} snapshot(s)
+                <span className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
+                  Showing {inlineSnapshots.length} of {filteredSnapshots.length} backup(s)
                 </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    className="l-btn !min-h-[28px] text-xs"
-                    onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
-                  >
-                    Show {Math.min(PAGE_SIZE, filteredSnapshots.length - visibleCount)} more
-                  </button>
-                  <button
-                    type="button"
-                    className="l-btn l-btn-ghost !min-h-[28px] text-xs"
-                    onClick={() => setVisibleCount(filteredSnapshots.length)}
-                  >
-                    Show all
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className="l-btn !min-h-[28px] text-xs"
+                  title="Show all backups"
+                  onClick={() => {
+                    setModalPage(0);
+                    setBrowserOpen(true);
+                  }}
+                >
+                  View all backups ({filteredSnapshots.length > INLINE_LIMIT ? filteredSnapshots.length : ctx.snapshots.length})
+                </button>
               </div>
             )}
           </>
         )}
       </Card>
+
+      {browserOpen && !restoreTarget && (
+        <Modal
+          title={`All backups (${ctx.snapshots.length})`}
+          wide
+          onClose={() => setBrowserOpen(false)}
+        >
+          {renderVerifyBanner()}
+          {renderFilterBar()}
+          {filteredSnapshots.length === 0 ? (
+            <p className="text-xs py-4 text-center" style={{ color: "var(--text-muted)" }}>
+              No snapshots match your filter.
+            </p>
+          ) : (
+            <>
+              <ul className="flex flex-col l-divide-y">
+                {modalSnapshots.map((s) => renderSnapshotRow(s, true))}
+              </ul>
+              <div
+                className="flex items-center justify-between gap-3 pt-3 mt-2 border-t flex-wrap"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <span className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
+                  Page {safePage + 1} of {totalPages} · Showing {pageStart + 1}–{pageStart + modalSnapshots.length} of {filteredSnapshots.length}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    className="l-btn !min-h-[28px] text-xs"
+                    disabled={safePage === 0}
+                    onClick={() => setModalPage((p) => Math.max(0, p - 1))}
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    className="l-btn !min-h-[28px] text-xs"
+                    disabled={safePage >= totalPages - 1}
+                    onClick={() => setModalPage((p) => Math.min(totalPages - 1, p + 1))}
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </Modal>
+      )}
 
       {restoreTarget && (
         <Modal title={uiT("saves.restoreModalTitle")} onClose={() => setRestoreTarget(null)}>
