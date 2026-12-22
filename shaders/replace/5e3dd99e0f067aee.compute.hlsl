@@ -30,6 +30,8 @@ cbuffer UserData : register(b0, space0)
 ByteAddressBuffer table_lists  : register(t252, space1);
 ByteAddressBuffer view_shifts  : register(t253, space1);
 ByteAddressBuffer view_strides : register(t255, space1);
+#define LARP_HAS_VIEW_STRIDES
+#include "intel_table_atomics.hlsli"
 
 struct RawCBV
 {
@@ -628,9 +630,13 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupThreadID)
         bool inHeap = (uavWord >> 31u) != 0u;
         uint uavSlot = min(inHeap ? HEAP_VIEW_SLOT : uavWord, NULL_SLOT);
         uint uavShift = inHeap ? (uavWord << 4u) : view_shift(uavWord);
-        RWByteAddressBuffer cntBuf = ResourceDescriptorHeap[uavSlot];
         uint prevCount = 0u;
+#ifdef LARP_COMMITTED_GUARD
+        intel_table_atomic_add(uavSlot, shifted_off(emitterIdx << 2u, uavShift), totalReq, prevCount);
+#else
+        RWByteAddressBuffer cntBuf = ResourceDescriptorHeap[uavSlot];
         cntBuf.InterlockedAdd(shifted_off(emitterIdx << 2u, uavShift), totalReq, prevCount);
+#endif
 
         uint groupOutBase = poolHdr.y + prevCount;
         g_groupOutBase = groupOutBase;
