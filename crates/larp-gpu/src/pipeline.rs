@@ -613,17 +613,27 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+pub(crate) use make::ForBind;
+
+/// A graphics draw holds the returned pin until the list has bound the PSO.
+pub(crate) fn host_for_bind<'a>(this: This) -> Option<ForBind<'a>> {
+    if this.is_null() {
+        return None;
+    }
+    make::for_bind(&pipeline(this).host)
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn quad_pipeline<'a>(this: This) -> Option<ForBind<'a>> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::for_bind(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
 pub(crate) use make::trim_second;

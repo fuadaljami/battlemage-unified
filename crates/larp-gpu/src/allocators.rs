@@ -221,10 +221,15 @@ fn borrower_resets_handed_off_allocator_before_use() {
 /// Caps only Intel Arc Alchemist (`small_card && is_xe_hpg && !per_list`),
 /// leaving Battlemage (`per_list`), large cards (`!small_card`), non-Intel 8 GB
 /// cards (NVIDIA/AMD), and Wine/Proton unbounded.
-fn global_idle_cap(small_card: bool, is_xe_hpg: bool, per_list: bool, over_target: bool) -> usize {
-    if !small_card || !is_xe_hpg || per_list {
+fn global_idle_cap(
+    small_card: bool,
+    is_xe_hpg: impl FnOnce() -> bool,
+    per_list: impl FnOnce() -> bool,
+    over_target: impl FnOnce() -> bool,
+) -> usize {
+    if !small_card || !is_xe_hpg() || per_list() {
         usize::MAX
-    } else if over_target {
+    } else if over_target() {
         12
     } else {
         16
@@ -234,9 +239,9 @@ fn global_idle_cap(small_card: bool, is_xe_hpg: bool, per_list: bool, over_targe
 fn idle_cap() -> usize {
     global_idle_cap(
         crate::cardmem::small_card(),
-        crate::host::is_intel_xe_hpg(),
-        per_list(),
-        crate::cardmem::over_target(),
+        crate::host::is_intel_xe_hpg,
+        per_list,
+        crate::cardmem::over_target,
     )
 }
 
@@ -285,20 +290,18 @@ mod tests {
 
     #[test]
     fn global_idle_cap_leaves_battlemage_and_non_intel_unbounded_and_caps_alchemist_small_card_shared() {
-        // Large cards stay unbounded regardless of vendor/mode.
-        assert_eq!(global_idle_cap(false, false, false, false), usize::MAX);
-        assert_eq!(global_idle_cap(false, false, false, true), usize::MAX);
-        assert_eq!(global_idle_cap(false, true, false, false), usize::MAX);
-        assert_eq!(global_idle_cap(false, false, true, false), usize::MAX);
-        // Non-Intel / Wine small cards (e.g. RTX 5060 8 GB, RX 7600 8 GB) stay unbounded.
-        assert_eq!(global_idle_cap(true, false, false, false), usize::MAX);
-        assert_eq!(global_idle_cap(true, false, false, true), usize::MAX);
-        // Per-list mode stays unbounded even on small-card Xe-HPG.
-        assert_eq!(global_idle_cap(true, true, true, false), usize::MAX);
-        assert_eq!(global_idle_cap(true, true, true, true), usize::MAX);
-        // Alchemist small-card shared pool keeps the 16 / 12 cap.
-        assert_eq!(global_idle_cap(true, true, false, false), 16);
-        assert_eq!(global_idle_cap(true, true, false, true), 12);
+        let unneeded = || panic!("unbounded pool took LOOK");
+        for (small, hpg, per_list) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            assert_eq!(global_idle_cap(small, || hpg, || per_list, unneeded), usize::MAX);
+        }
+        assert_eq!(global_idle_cap(true, || true, || false, || false), 16);
+        assert_eq!(global_idle_cap(true, || true, || false, || true), 12);
     }
 
     #[test]

@@ -279,10 +279,10 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
-    /// Last draw timestamp in ms for `LARP_PIPELINE_TRIM` (small-card Alchemist only).
+    /// Last draw timestamp in ms for `LARP_PIPELINE_TRIM` (opt-in on Alchemist).
     used_ms: AtomicU64,
-    /// Serializes trim take vs recreate on `PsoSlot::Trimmable`.
-    trim_lock: Mutex<()>,
+    /// Serializes recreation and eviction, and counts draws still binding this PSO.
+    trim_lock: Mutex<usize>,
     /// Whether this pipeline has been registered in `TRIMMABLE`.
     trim_listed: AtomicBool,
 }
@@ -364,7 +364,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             base: None,
             used_ms: AtomicU64::new(0),
-            trim_lock: Mutex::new(()),
+            trim_lock: Mutex::new(0),
             trim_listed: AtomicBool::new(false),
         }
     }
@@ -389,7 +389,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
             used_ms: AtomicU64::new(0),
-            trim_lock: Mutex::new(()),
+            trim_lock: Mutex::new(0),
             trim_listed: AtomicBool::new(false),
         }
     }
@@ -1309,11 +1309,29 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    let made = p.made.get()?.as_ref()?;
-    if trim_on() && !made.compute {
-        return ensure_trimmed_pso(p, made);
+    p.made.get()?.as_ref()
+}
+
+/// Keep the selected graphics PSO resident through the caller's bind, even
+/// if the recording thread is suspended longer than TRIM_IDLE_MS.
+pub(crate) struct TrimPin<'a>(&'a Pending);
+
+impl Drop for TrimPin<'_> {
+    fn drop(&mut self) {
+        *self.0.trim_lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
     }
-    Some(made)
+}
+
+pub(crate) type ForBind<'a> = (&'a HostPipeline, Option<TrimPin<'a>>);
+
+pub(super) fn for_bind(p: &Arc<Pending>) -> Option<ForBind<'_>> {
+    let made = ready(p)?;
+    let pin = if trim_on() && !made.compute {
+        Some(ensure_trimmed_pso(p, made)?)
+    } else {
+        None
+    };
+    Some((made, pin))
 }
 
 /// Graphics pipelines a draw has used, for the VRAM trim ([`trim_second`]).
@@ -1323,27 +1341,19 @@ static MADE_AGAIN: AtomicU64 = AtomicU64::new(0);
 const TRIM_IDLE_MS: u64 = 60_000;
 const TRIM_PER_SECOND: usize = 64;
 
-fn trim_on_for(asked: Option<&str>, is_xe_hpg: bool, small_card: bool) -> bool {
-    if !is_xe_hpg {
-        return false;
-    }
-    match asked.map(str::trim) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => true,
-        _ => small_card,
-    }
+fn trim_on_for(asked: Option<&str>, is_xe_hpg: bool) -> bool {
+    is_xe_hpg && asked.map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"].iter().any(|s| v.eq_ignore_ascii_case(s))
+    })
 }
 
-/// Whether graphics pipeline trimming is active. Strictly `false` on Battlemage,
-/// NVIDIA, and AMD (which always use `PsoSlot::Static`); defaults `true` only
-/// on `is_intel_xe_hpg() && cardmem::small_card()`.
+/// Opt-in only: dropping PSOs freed 0 MiB on the A580 and caused 597 ms stalls.
 pub(super) fn trim_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = trim_on_for(
             std::env::var("LARP_PIPELINE_TRIM").ok().as_deref(),
             crate::host::is_intel_xe_hpg(),
-            crate::cardmem::small_card(),
         );
         if on {
             tracing::info!(
@@ -1356,25 +1366,35 @@ pub(super) fn trim_on() -> bool {
     })
 }
 
-fn ensure_trimmed_pso<'a>(p: &Arc<Pending>, made: &'a HostPipeline) -> Option<&'a HostPipeline> {
-    let now = crate::host::now_ms().max(1);
+fn ensure_trimmed_pso<'a>(p: &'a Arc<Pending>, made: &HostPipeline) -> Option<TrimPin<'a>> {
     if !p.trim_listed.swap(true, Ordering::Relaxed) {
         TRIMMABLE.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
     }
-    if made.pso.is_present() {
-        p.used_ms.store(now, Ordering::Relaxed);
-        return Some(made);
+    pin_for_bind(p, || {
+        if !made.pso.is_present() {
+            let again = p.host()?;
+            made.pso.put(again.pso.into_pso());
+            MADE_AGAIN.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(())
+    })
+}
+
+fn pin_for_bind(p: &Pending, ensure: impl FnOnce() -> Option<()>) -> Option<TrimPin<'_>> {
+    let mut pins = p.trim_lock.lock().unwrap_or_else(|e| e.into_inner());
+    ensure()?;
+    p.used_ms.store(crate::host::now_ms().max(1), Ordering::Release);
+    *pins += 1;
+    Some(TrimPin(p))
+}
+
+fn lock_for_trim(p: &Pending, cutoff: u64) -> Option<std::sync::MutexGuard<'_, usize>> {
+    let pins = p.trim_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let used = p.used_ms.load(Ordering::Acquire);
+    if *pins != 0 || used == 0 || used >= cutoff {
+        return None;
     }
-    let _guard = p.trim_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if made.pso.is_present() {
-        p.used_ms.store(now, Ordering::Release);
-        return Some(made);
-    }
-    let again = p.host()?;
-    made.pso.put(again.pso.into_pso());
-    p.used_ms.store(now, Ordering::Release);
-    MADE_AGAIN.fetch_add(1, Ordering::Relaxed);
-    Some(made)
+    Some(pins)
 }
 
 fn trim_pick(used: &[(usize, u64)], cutoff: u64, most: usize) -> Vec<usize> {
@@ -1383,7 +1403,7 @@ fn trim_pick(used: &[(usize, u64)], cutoff: u64, most: usize) -> Vec<usize> {
     old.into_iter().take(most).map(|(i, _)| i).collect()
 }
 
-/// Once a second: while over VRAM target on small-card Alchemist, releases PSOs
+/// Once a second: while over VRAM target on opted-in Alchemist, releases PSOs
 /// of graphics pipelines unused for [`TRIM_IDLE_MS`] (up to [`TRIM_PER_SECOND`]).
 pub(crate) fn trim_second() {
     if !trim_on() {
@@ -1405,11 +1425,9 @@ pub(crate) fn trim_second() {
                 .collect()
         };
         for p in candidates {
-            let _guard = p.trim_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let u = p.used_ms.load(Ordering::Acquire);
-            if u == 0 || u >= cutoff {
+            let Some(_guard) = lock_for_trim(&p, cutoff) else {
                 continue;
-            }
+            };
             if let Some(Some(made)) = p.made.get()
                 && let Some(pso) = made.pso.take()
             {
@@ -1441,24 +1459,37 @@ mod trim_tests {
 
     #[test]
     fn trim_on_gates_strictly_to_small_card_alchemist() {
-        // Default: ONLY is_intel_xe_hpg() && small_card() is true.
-        assert!(trim_on_for(None, true, true));
-        assert!(!trim_on_for(None, true, false));
-        assert!(!trim_on_for(None, false, true));
-        assert!(!trim_on_for(None, false, false));
-
-        // Explicit off disables even on small-card Alchemist.
-        assert!(!trim_on_for(Some("0"), true, true));
-        assert!(!trim_on_for(Some(" OFF "), true, true));
-
-        // Explicit on can enable large-card Alchemist, never B580/NV/AMD (!is_xe_hpg).
-        assert!(trim_on_for(Some("1"), true, false));
-        assert!(!trim_on_for(Some("1"), false, true));
-        assert!(!trim_on_for(Some("1"), false, false));
+        for asked in [None, Some("0"), Some(" OFF "), Some("false"), Some("no"), Some("other")] {
+            assert!(!trim_on_for(asked, true));
+            assert!(!trim_on_for(asked, false));
+        }
+        for asked in ["1", " ON ", "true", "Yes"] {
+            assert!(trim_on_for(Some(asked), true));
+            assert!(!trim_on_for(Some(asked), false));
+        }
 
         let used = [(0, 5_000), (1, 0), (2, 1_000), (3, 90_000), (4, 3_000)];
         assert_eq!(trim_pick(&used, 60_000, 2), vec![2, 4]);
         assert!(trim_pick(&used, 500, 10).is_empty());
+    }
+
+    #[test]
+    fn trim_cannot_evict_during_check_or_before_last_bind_finishes() {
+        let p = Pending::new(Vec::new(), None);
+        p.used_ms.store(1, Ordering::Relaxed);
+        let first = pin_for_bind(&p, || {
+            assert!(p.trim_lock.try_lock().is_err());
+            Some(())
+        })
+        .unwrap();
+        let second = pin_for_bind(&p, || Some(())).unwrap();
+        let used = p.used_ms.load(Ordering::Acquire);
+        drop(first);
+        assert!(lock_for_trim(&p, used + 1).is_none());
+        drop(second);
+        assert!(lock_for_trim(&p, used).is_none());
+        assert!(pin_for_bind(&p, || None).is_none());
+        assert!(lock_for_trim(&p, used + 1).is_some());
     }
 
     #[test]

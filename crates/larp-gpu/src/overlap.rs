@@ -68,16 +68,22 @@ fn is_skinning(phase: &str) -> bool {
     phase.strip_prefix(SKINNING).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
 
+fn wanted(groups: [u32; 3], mode: Mode) -> bool {
+    if groups.contains(&0) {
+        return false;
+    }
+    match mode {
+        Mode::Off => false,
+        Mode::Skinning => is_skinning(crate::cardzones::phase()),
+        Mode::All => true,
+    }
+}
+
 /// Records a dispatch of `groups` into `list`, which has everything set, as
 /// an indirect one. False if it is not one to record so, or cannot be: then
 /// nothing was recorded.
 pub(crate) fn dispatch(list: &HostList, groups: [u32; 3]) -> bool {
-    let wanted = match mode() {
-        Mode::Off => false,
-        Mode::Skinning => is_skinning(crate::cardzones::phase()),
-        Mode::All => true,
-    };
-    if !wanted || !crate::barriers::direct_list(list) {
+    if !wanted(groups, mode()) || !crate::barriers::direct_list(list) {
         return false;
     }
     const DISPATCH: u32 = windows::Win32::Graphics::Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
@@ -100,6 +106,14 @@ pub(crate) fn dispatch(list: &HostList, groups: [u32; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_groups_skip_indirect_dispatch() {
+        assert!(wanted([1, 1, 1], Mode::All));
+        for groups in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
+            assert!(!wanted(groups, Mode::All));
+        }
+    }
 
     #[test]
     fn dispatches_overlap_only_when_asked_and_on_intel() {

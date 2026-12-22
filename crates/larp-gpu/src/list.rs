@@ -258,12 +258,10 @@ impl Drop for List {
             for host in hosts {
                 dropped_sink(host.released()).park(host, &mut idle, &mut kept);
             }
-            if !idle.is_empty() {
-                let mut pool = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-                for item in idle {
-                    pool.1 += item.1;
-                    pool.0.push(item);
-                }
+            for item in idle {
+                let mut pool = idle_pool(item.0.is_compute()).lock().unwrap_or_else(|e| e.into_inner());
+                pool.1 += item.1;
+                pool.0.push(item);
             }
             if !kept.is_empty() {
                 KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).extend(kept);
@@ -1083,16 +1081,18 @@ fn spare_state() -> crate::draw::State {
 }
 
 /// Direct and compute lists return to separate pools.
-fn idle_pool(kind: u32) -> &'static IdlePool {
-    if crate::queues::alloc_kind_for_title(kind) == crate::allocators::COMPUTE {
-        &IDLE_COMPUTE
-    } else {
-        &IDLE
-    }
+fn idle_pool(compute: bool) -> &'static IdlePool {
+    if compute { &IDLE_COMPUTE } else { &IDLE }
+}
+
+#[test]
+fn released_spares_return_to_their_own_pool() {
+    assert!(std::ptr::eq(idle_pool(true), &IDLE_COMPUTE));
+    assert!(std::ptr::eq(idle_pool(false), &IDLE));
 }
 
 fn idle_list_of(kind: u32, may_wait: bool) -> Option<crate::host::HostList> {
-    let pool = idle_pool(kind);
+    let pool = idle_pool(crate::queues::alloc_kind_for_title(kind) == crate::allocators::COMPUTE);
     // take_idle returns before the wait, releasing the pool guard. Recording
     // cuts and detach_parts enter before taking any resource locks. Locked
     // submissions preflight separately, before Host::send_late.
@@ -1110,7 +1110,7 @@ pub(crate) fn wait_before_submit(lists: &[This]) {
         return;
     }
     if let Some(host) = lists.iter().find_map(|&this| host_list(this)) {
-        let pool = if host.is_compute() { &IDLE_COMPUTE } else { &IDLE };
+        let pool = idle_pool(host.is_compute());
         crate::pileup::list_wait(|| !pool.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty());
     }
 }

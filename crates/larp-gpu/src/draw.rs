@@ -3205,13 +3205,14 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    fn quad_pipeline<'p>(&mut self, base: crate::pipeline::ForBind<'p>) -> crate::pipeline::ForBind<'p> {
+        let p = base.0;
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
         let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
-            return p;
+            return base;
         };
         #[cfg(feature = "diagnostics")]
         {
@@ -3222,16 +3223,16 @@ impl State {
         }
         match crate::pipeline::quad_pipeline(self.pipeline as This) {
             // (the same geometry stage, or none, as the draw was checked for)
-            Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
+            Some((v, pin)) if v.rects == p.rects && v.mesh == p.mesh => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
                 self.quad_bits = pixels;
-                v
+                (v, pin)
             }
             _ => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
-                p
+                base
             }
         }
     }
@@ -3914,9 +3915,10 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(base) = crate::pipeline::host_for_bind(self.pipeline as This) else {
             return false;
         };
+        let p = base.0;
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
@@ -3925,7 +3927,7 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
-        let p = self.quad_pipeline(p);
+        let (p, _pin) = self.quad_pipeline(base);
         if !self.bind(list, p, false) {
             return false;
         }
@@ -6234,10 +6236,10 @@ impl State {
         if self.host_rests == list.rests() {
             return true;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(base) = crate::pipeline::host_for_bind(self.pipeline as This) else {
             return false;
         };
-        let p = self.quad_pipeline(p);
+        let (p, _pin) = self.quad_pipeline(base);
         if !p.mesh {
             return false;
         }
@@ -6297,21 +6299,22 @@ impl State {
         {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(base) = crate::pipeline::host_for_bind(self.pipeline as This) else {
             return false;
         };
+        let p = base.0;
         if p.compute || !p.mesh {
             return false;
         }
-        let p = if let Some(mask) = self.quad_mask
+        let (p, _pin) = if let Some(mask) = self.quad_mask
             && matches!(Self::quad_class_of(mask, p), Quad::Pixels(..))
-            && let Some(v) = crate::pipeline::quad_pipeline(self.pipeline as This)
+            && let Some((v, pin)) = crate::pipeline::quad_pipeline(self.pipeline as This)
             && v.rects == p.rects
             && v.mesh == p.mesh
         {
-            v
+            (v, pin)
         } else {
-            p
+            base
         };
         let Some(pso_raw) = p.pso.raw_ptr() else {
             return false;
