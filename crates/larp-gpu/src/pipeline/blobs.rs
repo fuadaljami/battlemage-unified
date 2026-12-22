@@ -791,8 +791,21 @@ fn intel_igc_limit() -> usize {
     })
 }
 
-fn igc_memory_short() -> bool {
-    crate::host::available_physical_ram().is_some_and(|avail| avail < IGC_MIN_FREE_BYTES)
+fn igc_policy(limit: usize, offline: bool) -> (usize, u64) {
+    if offline && limit != 0 {
+        (usize::MAX, 1536 << 20)
+    } else {
+        (limit, IGC_MIN_FREE_BYTES)
+    }
+}
+
+#[test]
+fn offline_workers_only_back_off_under_pressure() {
+    for limit in [3, 4, 6] {
+        assert_eq!(igc_policy(limit, false), (limit, IGC_MIN_FREE_BYTES));
+        assert_eq!(igc_policy(limit, true), (usize::MAX, 1536 << 20));
+    }
+    assert_eq!(igc_policy(0, true).0, 0);
 }
 
 /// RAII permit acquired around `Create*PipelineState` on Intel GPUs.
@@ -803,7 +816,12 @@ struct IgcPermit(bool);
 
 impl IgcPermit {
     fn acquire() -> Self {
-        Self::acquire_with(intel_igc_limit(), in_play_now(), igc_memory_short)
+        // Only offline warm uses unless_on_disk_any (WarmScope::All).
+        let offline = matches!(WARMING.get().0, WarmScope::All);
+        let (limit, minimum) = igc_policy(intel_igc_limit(), offline);
+        Self::acquire_with(limit, !offline && in_play_now(), || {
+            crate::host::available_physical_ram().is_some_and(|avail| avail < minimum)
+        })
     }
 
     fn acquire_with(limit: usize, foreground: bool, memory_short: impl Fn() -> bool) -> Self {
@@ -847,7 +865,7 @@ pub(crate) fn pipeline(
         kind,
         |cached| {
             let _igc = IgcPermit::acquire();
-            create(cached)
+            super::warm::driver_call(|| create(cached))
         },
         cached_blob,
     )

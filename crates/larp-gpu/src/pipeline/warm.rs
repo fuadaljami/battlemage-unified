@@ -61,6 +61,35 @@ fn recommended_warm_jobs(total_ram_mb: u64, logical_cores: usize) -> usize {
     ram_cap.clamp(1, core_cap)
 }
 
+// Detached offline workers own their context until thread exit. Only the
+// driver call publishes a timestamp, including on cached-blob retries.
+type Slots = Vec<Mutex<Option<(String, Instant)>>>;
+thread_local! {
+    static OFFLINE: std::cell::RefCell<Option<(Arc<Slots>, usize, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn driver_call<T>(create: impl FnOnce() -> T) -> T {
+    OFFLINE.with_borrow(|worker| {
+        let _guard = worker.as_ref().map(|(slots, i, key)| {
+            InFlightGuard::enter(&slots[*i], key.clone())
+        });
+        create()
+    })
+}
+
+#[test]
+fn gate_wait_is_never_quarantined() {
+    let slots = Arc::new(vec![Mutex::new(None)]);
+    OFFLINE.set(Some((slots.clone(), 0, "test".into())));
+    let scan = || scan_hung_pipelines(&slots, Instant::now() + PIPELINE_HANG_TIMEOUT,
+        PIPELINE_HANG_TIMEOUT, true, 1, &mut HashSet::new()).newly_quarantined.len();
+    assert_eq!(scan(), 0);
+    driver_call(|| assert_eq!(scan(), 1));
+    assert_eq!(scan(), 0);
+    OFFLINE.set(None);
+}
+
 /// RAII guard tracking one worker's active item for stall diagnostics.
 struct InFlightGuard<'a> {
     slot: &'a Mutex<Option<(String, Instant)>>,
@@ -695,7 +724,7 @@ fn warm_pipelines(
                 }
                 let idx = next.fetch_add(1, Ordering::Relaxed);
                 let Some(p) = pipelines.get(idx) else { break };
-                let _guard = InFlightGuard::enter(&in_flight[i], p.key().to_owned());
+                OFFLINE.set(Some((in_flight.clone(), i, p.key().to_owned())));
                 match warm_one_pipeline(p) {
                     PipelineOutcome::Cached => {
                         cached.fetch_add(1, Ordering::Relaxed);
