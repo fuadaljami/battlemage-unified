@@ -175,6 +175,12 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
+/// The title's render phase this thread records, by the name the report
+/// sums it under.
+pub(crate) fn phase() -> &'static str {
+    SCOPE.get().unwrap_or(OUTSIDE_PHASES)
+}
+
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,

@@ -5338,6 +5338,7 @@ impl State {
                 }
                 self.sent.forget(true, param);
             }
+            _ if crate::overlap::dispatch(list, [x, y, z]) => {}
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list().Dispatch(x, y, z) },
         }
@@ -8689,7 +8690,7 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.

@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, UI/input/overlay/present
 /// menu settings, and this switch itself.
-const RUNTIME_ONLY: [&str; 69] = [
+const RUNTIME_ONLY: [&str; 70] = [
     "LARP_RT",
     "LARP_SHADOW_RADIX",
     "LARP_ASIDE",
@@ -79,6 +79,7 @@ const RUNTIME_ONLY: [&str; 69] = [
     "LARP_BENCH_SHOTS_DIR",
     "LARP_BENCH_OUT",
     "LARP_CARD_COMPACT",
+    "LARP_DISPATCH_OVERLAP",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -1415,6 +1416,7 @@ mod tests {
             "LARP_ALIAS_SHARE",
             "LARP_ALLOCATOR_PER_LIST",
             "LARP_RT",
+            "LARP_DISPATCH_OVERLAP",
         ];
         for (i, var) in RUNTIME_ONLY.iter().enumerate() {
             assert!(

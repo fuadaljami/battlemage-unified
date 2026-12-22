@@ -1354,7 +1354,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// the card's time are grouped by the phase whose work they are. Call
 /// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_hle::cardzones::on() {
+    if !larp_hle::cardzones::on() && !larp_hle::overlap::wants_phases() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
