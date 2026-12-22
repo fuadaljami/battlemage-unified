@@ -1,7 +1,7 @@
 //! System Doctor, DXGI hardware detection, Windows Developer Mode (D2),
 //! NVIDIA shader heap helper, cache size walk, and closed-enum folder opener.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1627,26 +1627,186 @@ fn format_hex_lower_16(bytes: &[u8]) -> String {
     out
 }
 
-/// Safely parses `warm-manifest-v1.bin` inside `pipelines_dir`:
+/// Safely parses a `warm-manifest-v1.bin` file:
 /// verifies the 8-byte magic `VICMAN01`, skips the 32-byte identity, reads complete
-/// 32-byte records (`[title_key: 16B][blob_name: 16B]`, ignoring any torn trailing bytes),
-/// and returns the set of lowercase 32-char hex blob names.
-/// Returns `None` if missing, unreadable, invalid, or empty (fail-closed).
-pub fn parse_warm_manifest_blobs(pipelines_dir: &Path) -> Option<HashSet<String>> {
-    let path = pipelines_dir.join(WARM_MANIFEST_FILE);
-    let meta = fs::symlink_metadata(&path).ok()?;
+/// 32-byte records (`[title_key: 16B][blob_name: 16B]`, ignoring any torn trailing bytes)
+/// into a `title_key -> blob_name` map so later records overwrite earlier ones (matching
+/// `crates/larp-gpu/src/pipeline/manifest.rs`), and returns the unique set of lowercase
+/// 32-char hex blob names.
+/// Returns `None` if missing, reparse point, unreadable, invalid magic, or empty (fail-closed).
+fn parse_warm_manifest_file(path: &Path) -> Option<HashSet<String>> {
+    let meta = fs::symlink_metadata(path).ok()?;
     if is_reparse_point(&meta) || !meta.is_file() {
         return None;
     }
-    let bytes = fs::read(&path).ok()?;
+    let bytes = fs::read(path).ok()?;
     if bytes.len() < WARM_MANIFEST_HEADER || &bytes[..8] != WARM_MANIFEST_MAGIC {
         return None;
     }
-    let mut set = HashSet::new();
+    let mut entries: HashMap<[u8; 16], [u8; 16]> = HashMap::new();
     for rec in bytes[WARM_MANIFEST_HEADER..].chunks_exact(WARM_MANIFEST_RECORD) {
-        set.insert(format_hex_lower_16(&rec[16..32]));
+        let (key_slice, name_slice) = rec.split_at(16);
+        let (Ok(key), Ok(name)) = (key_slice.try_into(), name_slice.try_into()) else {
+            continue;
+        };
+        entries.insert(key, name);
     }
+    let set: HashSet<String> = entries
+        .into_values()
+        .map(|name| format_hex_lower_16(&name))
+        .collect();
     (!set.is_empty()).then_some(set)
+}
+
+/// Safely parses `warm-manifest-v1.bin` inside `dir`:
+/// returns `None` if missing, reparse point, unreadable, invalid magic, or empty (fail-closed).
+pub fn parse_warm_manifest_blobs(dir: &Path) -> Option<HashSet<String>> {
+    parse_warm_manifest_file(&dir.join(WARM_MANIFEST_FILE))
+}
+
+fn is_pix_blobs_dir(dir: &Path) -> bool {
+    let lower = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    lower.ends_with("-pix") || lower == "blobs-pix"
+}
+
+fn list_blobs_dirs(pipelines_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(pipelines_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_point(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if lower.starts_with("blobs") {
+            out.push(path);
+        }
+    }
+    out
+}
+
+struct ResolvedActiveBlobs {
+    active_dir: PathBuf,
+    other_dirs: Vec<PathBuf>,
+    manifest: HashSet<String>,
+}
+
+/// Resolves the active `blobs*` directory, stale sibling `blobs*` directories, and its
+/// parsed manifest.
+///
+/// Primary path (current `larp.exe` layout): checks each `blobs*` dir for its own regular
+/// non-reparse `warm-manifest-v1.bin`. When one or more contain a valid manifest with >= 1
+/// existing `<2hex>/<30hex>` blob on disk:
+/// - Prefers non-`-pix` dirs over `-pix` dirs.
+/// - Picks the unique newest manifest by `modified()` timestamp (tie-break: strictly larger
+///   entry count when mtime is equal; still tied or missing mtime -> fail-closed `None`).
+///
+/// Legacy fallback: ONLY if NO `blobs*` dir contains its own regular non-reparse
+/// `warm-manifest-v1.bin`, falls back to `pipelines_dir/warm-manifest-v1.bin` with
+/// ground-truth blob matching.
+fn resolve_active_blobs(pipelines_dir: &Path, full_scan: bool) -> Option<ResolvedActiveBlobs> {
+    let blobs_dirs = list_blobs_dirs(pipelines_dir);
+    if blobs_dirs.is_empty() {
+        return None;
+    }
+
+    struct Candidate {
+        dir: PathBuf,
+        manifest: HashSet<String>,
+        is_pix: bool,
+        mtime: Option<std::time::SystemTime>,
+    }
+
+    let mut any_in_dir_manifest = false;
+    let mut candidates = Vec::new();
+    for dir in &blobs_dirs {
+        let manifest_path = dir.join(WARM_MANIFEST_FILE);
+        let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
+            continue;
+        };
+        if is_reparse_point(&meta) || !meta.is_file() {
+            continue;
+        }
+        any_in_dir_manifest = true;
+        let Some(manifest) = parse_warm_manifest_file(&manifest_path) else {
+            continue;
+        };
+        if !manifest.iter().any(|name| manifest_blob_exists(dir, name)) {
+            continue;
+        }
+        candidates.push(Candidate {
+            dir: dir.clone(),
+            manifest,
+            is_pix: is_pix_blobs_dir(dir),
+            mtime: meta.modified().ok(),
+        });
+    }
+
+    if !candidates.is_empty() {
+        let has_plain = candidates.iter().any(|c| !c.is_pix);
+        let mut preferred: Vec<Candidate> = candidates
+            .into_iter()
+            .filter(|c| if has_plain { !c.is_pix } else { true })
+            .collect();
+
+        let winner = if preferred.len() == 1 {
+            preferred.pop()?
+        } else {
+            // Multiple preferred candidates: require valid mtimes for deterministic ordering.
+            if preferred.iter().any(|c| c.mtime.is_none()) {
+                return None;
+            }
+            let max_mtime = preferred.iter().filter_map(|c| c.mtime).max()?;
+            let mut newest: Vec<Candidate> = preferred
+                .into_iter()
+                .filter(|c| c.mtime == Some(max_mtime))
+                .collect();
+            if newest.len() == 1 {
+                newest.pop()?
+            } else {
+                let max_entries = newest.iter().map(|c| c.manifest.len()).max()?;
+                let mut largest: Vec<Candidate> = newest
+                    .into_iter()
+                    .filter(|c| c.manifest.len() == max_entries)
+                    .collect();
+                if largest.len() != 1 {
+                    return None;
+                }
+                largest.pop()?
+            }
+        };
+
+        let other_dirs = blobs_dirs
+            .into_iter()
+            .filter(|d| d != &winner.dir)
+            .collect();
+        return Some(ResolvedActiveBlobs {
+            active_dir: winner.dir,
+            other_dirs,
+            manifest: winner.manifest,
+        });
+    }
+
+    if any_in_dir_manifest {
+        return None;
+    }
+
+    // Legacy fallback: manifest at pipelines_dir root.
+    let manifest = parse_warm_manifest_blobs(pipelines_dir)?;
+    let (active_dir, other_dirs) = find_active_blobs_dir(pipelines_dir, &manifest, full_scan)?;
+    Some(ResolvedActiveBlobs {
+        active_dir,
+        other_dirs,
+        manifest,
+    })
 }
 
 fn is_hex_str(s: &str, expected_len: usize) -> bool {
@@ -1758,17 +1918,31 @@ fn dir_stats_no_reparse(dir: &Path) -> (u64, u64) {
     (stats.file_count, stats.total_bytes)
 }
 
-fn warm_bad_file_len(pipelines_dir: &Path) -> Option<(PathBuf, u64)> {
-    let path = pipelines_dir.join("warm-bad.txt");
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if is_reparse_point(&meta) || !meta.is_file() {
-        return None;
+fn warm_bad_files(pipelines_dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut out = Vec::new();
+    let legacy = pipelines_dir.join("warm-bad.txt");
+    if let Ok(meta) = fs::symlink_metadata(&legacy)
+        && !is_reparse_point(&meta)
+        && meta.is_file()
+    {
+        out.push((legacy, meta.len()));
     }
-    Some((path, meta.len()))
+    for dir in list_blobs_dirs(pipelines_dir) {
+        let path = dir.join("warm-bad.txt");
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !is_reparse_point(&meta)
+            && meta.is_file()
+        {
+            out.push((path, meta.len()));
+        }
+    }
+    out
 }
 
-/// Safely deletes `cache_dir/pipelines/warm-bad.txt` when it is a regular non-reparse file.
-/// Returns `true` if a file was removed; silently ignores `NotFound`, directories, and reparse points.
+/// Safely deletes regular non-reparse `warm-bad.txt` files at both legacy
+/// `cache_dir/pipelines/warm-bad.txt` and scoped `cache_dir/pipelines/blobs*/warm-bad.txt`.
+/// Returns `true` if at least one file was removed; silently ignores `NotFound`, directories,
+/// and reparse points.
 pub fn clear_warm_bad(cache_dir: Option<&Path>) -> bool {
     let Some(root) = cache_dir else {
         return false;
@@ -1786,16 +1960,19 @@ pub fn clear_warm_bad(cache_dir: Option<&Path>) -> bool {
     if is_reparse_point(&pipe_meta) || !pipe_meta.is_dir() {
         return false;
     }
-    let Some((path, _)) = warm_bad_file_len(&pipelines_dir) else {
-        return false;
-    };
-    matches!(fs::remove_file(&path), Ok(()))
+    let mut removed = false;
+    for (path, _) in warm_bad_files(&pipelines_dir) {
+        if fs::remove_file(&path).is_ok() {
+            removed = true;
+        }
+    }
+    removed
 }
 
 /// Scans `cache_dir/pipelines/` for safely prunable stale driver/blob cache files and
-/// quarantined `warm-bad.txt` entries.
+/// quarantined `warm-bad.txt` entries (both legacy root and scoped `blobs*/warm-bad.txt`).
 /// Fail-closed for blobs: returns zero blob counts whenever the active `blobs*` directory
-/// cannot be ground-truth confirmed from `warm-manifest-v1.bin`, while still reporting a
+/// cannot be confirmed from `warm-manifest-v1.bin`, while still reporting every
 /// regular non-reparse `warm-bad.txt`.
 pub fn scan_stale_cache(cache_dir: Option<&Path>) -> StaleCacheStats {
     let Some(root) = cache_dir else {
@@ -1807,15 +1984,29 @@ pub fn scan_stale_cache(cache_dir: Option<&Path>) -> StaleCacheStats {
     }
 
     let mut out = StaleCacheStats::default();
-    if let Some((_, len)) = warm_bad_file_len(&pipelines_dir) {
+    let resolved = resolve_active_blobs(&pipelines_dir, false);
+    let other_dirs = resolved
+        .as_ref()
+        .map(|r| r.other_dirs.as_slice())
+        .unwrap_or(&[]);
+
+    // Count warm-bad.txt files that won't already be counted inside `other_dirs`.
+    for (wb_path, len) in warm_bad_files(&pipelines_dir) {
+        if other_dirs
+            .iter()
+            .any(|d| wb_path.parent() == Some(d.as_path()))
+        {
+            continue;
+        }
         out.stale_files = out.stale_files.saturating_add(1);
         out.stale_bytes = out.stale_bytes.saturating_add(len);
     }
 
-    let Some(manifest) = parse_warm_manifest_blobs(&pipelines_dir) else {
-        return out;
-    };
-    let Some((active_dir, other_dirs)) = find_active_blobs_dir(&pipelines_dir, &manifest, false)
+    let Some(ResolvedActiveBlobs {
+        active_dir,
+        other_dirs,
+        manifest,
+    }) = resolved
     else {
         return out;
     };
@@ -1942,24 +2133,24 @@ fn prune_old_cache_inner(
     let mut removed_files = 0u64;
     let mut freed_bytes = 0u64;
 
-    if clear_quarantine && let Some((warm_bad_path, len)) = warm_bad_file_len(&pipelines_dir) {
-        match fs::remove_file(&warm_bad_path) {
-            Ok(()) => {
-                removed_files = removed_files.saturating_add(1);
-                freed_bytes = freed_bytes.saturating_add(len);
+    if clear_quarantine {
+        for (warm_bad_path, len) in warm_bad_files(&pipelines_dir) {
+            match fs::remove_file(&warm_bad_path) {
+                Ok(()) => {
+                    removed_files = removed_files.saturating_add(1);
+                    freed_bytes = freed_bytes.saturating_add(len);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Failed to remove {}: {e}", warm_bad_path.display())),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Failed to remove {}: {e}", warm_bad_path.display())),
         }
     }
 
-    let Some(manifest) = parse_warm_manifest_blobs(&pipelines_dir) else {
-        return Ok(CleanCacheResult {
-            removed_files,
-            freed_bytes,
-        });
-    };
-    let Some((active_dir, other_dirs)) = find_active_blobs_dir(&pipelines_dir, &manifest, true)
+    let Some(ResolvedActiveBlobs {
+        active_dir,
+        other_dirs,
+        manifest,
+    }) = resolve_active_blobs(&pipelines_dir, true)
     else {
         return Ok(CleanCacheResult {
             removed_files,
@@ -4175,6 +4366,176 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert!(parsed.contains(&format_hex_lower_16(&k1)));
         assert!(parsed.contains(&format_hex_lower_16(&k2)));
+
+        // Duplicate title_key -> later record overwrites earlier record (matching manifest.rs)
+        let old_blob = key_for_index(0x1111_0001);
+        let new_blob = key_for_index(0x2222_0002);
+        let keep_blob = key_for_index(0x3333_0003);
+        let mut dup = Vec::with_capacity(40 + 3 * 32);
+        dup.extend_from_slice(b"VICMAN01");
+        dup.extend_from_slice(&[0xABu8; 32]);
+        let title_a = 1u128.to_le_bytes();
+        let title_b = 2u128.to_le_bytes();
+        for (tk, bn) in [(title_a, old_blob), (title_b, keep_blob), (title_a, new_blob)] {
+            dup.extend_from_slice(&tk);
+            dup.extend_from_slice(&bn);
+        }
+        fs::write(base.join("warm-manifest-v1.bin"), &dup).unwrap();
+        let parsed_dup = parse_warm_manifest_blobs(&base).expect("dup manifest should parse");
+        assert_eq!(parsed_dup.len(), 2);
+        assert!(!parsed_dup.contains(&format_hex_lower_16(&old_blob)));
+        assert!(parsed_dup.contains(&format_hex_lower_16(&new_blob)));
+        assert!(parsed_dup.contains(&format_hex_lower_16(&keep_blob)));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn set_file_mtime(path: &Path, secs_from_epoch: u64) {
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs_from_epoch);
+        f.set_modified(ts).unwrap();
+    }
+
+    #[test]
+    fn scoped_blobs_dirs_manifest_and_warm_bad_scan_prune_and_tie_fail_closed() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-launcher-scoped-blobs-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        let pipes_dir = cache_dir.join("pipelines");
+        let old_drv = pipes_dir.join("blobs-windows-v1-aaaa-olddrv-plain");
+        let cur_pix = pipes_dir.join("blobs-windows-v1-aaaa-curdrv-pix");
+        let cur_plain = pipes_dir.join("blobs-windows-v1-aaaa-curdrv-plain");
+        fs::create_dir_all(&old_drv).unwrap();
+        fs::create_dir_all(&cur_pix).unwrap();
+        fs::create_dir_all(&cur_plain).unwrap();
+
+        // Discovery lists must always be preserved
+        fs::write(pipes_dir.join("created-shaders.bin"), b"cs").unwrap();
+        fs::write(pipes_dir.join("created-pipelines.bin"), b"cp").unwrap();
+        fs::write(pipes_dir.join("drawn-pipelines.txt"), b"dp").unwrap();
+
+        // Old driver dir with older manifest + blob + stale warm-bad.txt
+        let old_key = key_for_index(10);
+        let old_hex = format_hex_lower_16(&old_key);
+        write_sharded_blob(&old_drv, &old_hex, &vec![1u8; 110]);
+        let old_man_bytes = make_manifest_bytes(&[old_key], &[]);
+        let old_man = old_drv.join("warm-manifest-v1.bin");
+        fs::write(&old_man, &old_man_bytes).unwrap();
+        set_file_mtime(&old_man, 1_700_000_000);
+        fs::write(old_drv.join("warm-bad.txt"), b"oldbad\n").unwrap();
+
+        // Current -pix dir with even newer manifest than cur_plain (plain must still win!)
+        let pix_key = key_for_index(20);
+        let pix_hex = format_hex_lower_16(&pix_key);
+        write_sharded_blob(&cur_pix, &pix_hex, &vec![2u8; 220]);
+        let pix_man_bytes = make_manifest_bytes(&[pix_key], &[]);
+        let pix_man = cur_pix.join("warm-manifest-v1.bin");
+        fs::write(&pix_man, &pix_man_bytes).unwrap();
+        set_file_mtime(&pix_man, 1_700_000_900);
+
+        // Current -plain dir with >= 100 entries, duplicate title_key (later wins),
+        // an unreferenced blob, and a warm-bad.txt inside active dir.
+        let mut active_bytes = Vec::new();
+        active_bytes.extend_from_slice(b"VICMAN01");
+        active_bytes.extend_from_slice(&[0xCDu8; 32]);
+        let superseded_hex = format_hex_lower_16(&key_for_index(777));
+        let replacement_key = key_for_index(778);
+        let replacement_hex = format_hex_lower_16(&replacement_key);
+        for i in 0..105u32 {
+            let tk = (i as u128).to_le_bytes();
+            let bn = if i == 0 {
+                key_for_index(777)
+            } else {
+                key_for_index(1000 + i)
+            };
+            active_bytes.extend_from_slice(&tk);
+            active_bytes.extend_from_slice(&bn);
+        }
+        // Overwrite title_key 0 with replacement_key
+        active_bytes.extend_from_slice(&0u128.to_le_bytes());
+        active_bytes.extend_from_slice(&replacement_key);
+
+        let cur_man = cur_plain.join("warm-manifest-v1.bin");
+        fs::write(&cur_man, &active_bytes).unwrap();
+        set_file_mtime(&cur_man, 1_700_000_500);
+
+        let active_keep_hex = format_hex_lower_16(&key_for_index(1001));
+        let unref_hex = format_hex_lower_16(&key_for_index(9999));
+        write_sharded_blob(&cur_plain, &active_keep_hex, &vec![3u8; 50]);
+        write_sharded_blob(&cur_plain, &replacement_hex, &vec![3u8; 60]);
+        write_sharded_blob(&cur_plain, &superseded_hex, &vec![4u8; 70]);
+        write_sharded_blob(&cur_plain, &unref_hex, &vec![5u8; 80]);
+        let active_wb_bytes = b"activebad\n";
+        fs::write(cur_plain.join("warm-bad.txt"), active_wb_bytes).unwrap();
+
+        // Exact expected stale totals (no double counting of old_drv/warm-bad.txt):
+        // old_drv: blob (110) + manifest + warm-bad (7) = 3 files
+        // cur_pix: blob (220) + manifest = 2 files
+        // cur_plain: superseded (70) + unref (80) + warm-bad (10) = 3 files
+        let expected_files = 3 + 2 + 3;
+        let expected_bytes = 110
+            + old_man_bytes.len() as u64
+            + 7
+            + 220
+            + pix_man_bytes.len() as u64
+            + 70
+            + 80
+            + active_wb_bytes.len() as u64;
+
+        let scan = scan_stale_cache(Some(&cache_dir));
+        assert_eq!(scan.stale_dirs, 2);
+        assert_eq!(scan.stale_files, expected_files);
+        assert_eq!(scan.stale_bytes, expected_bytes);
+
+        // Post-warm variant preserves active_dir/warm-bad.txt while pruning stale dirs & blobs
+        let res_keep = prune_old_cache_keep_quarantine(Some(&cache_dir)).unwrap();
+        assert_eq!(res_keep.removed_files, expected_files - 1);
+        assert_eq!(res_keep.freed_bytes, expected_bytes - active_wb_bytes.len() as u64);
+        assert!(!old_drv.exists());
+        assert!(!cur_pix.exists());
+        assert!(cur_plain.join("warm-bad.txt").is_file());
+        assert!(cur_plain.join("warm-manifest-v1.bin").is_file());
+        assert!(cur_plain.join(&active_keep_hex[..2]).join(&active_keep_hex[2..]).is_file());
+        assert!(cur_plain.join(&replacement_hex[..2]).join(&replacement_hex[2..]).is_file());
+        assert!(!cur_plain.join(&superseded_hex[..2]).join(&superseded_hex[2..]).exists());
+        assert!(!cur_plain.join(&unref_hex[..2]).join(&unref_hex[2..]).exists());
+        assert_eq!(fs::read(pipes_dir.join("created-shaders.bin")).unwrap(), b"cs");
+        assert_eq!(fs::read(pipes_dir.join("created-pipelines.bin")).unwrap(), b"cp");
+        assert_eq!(fs::read(pipes_dir.join("drawn-pipelines.txt")).unwrap(), b"dp");
+
+        // Manual prune_old_cache removes active_dir/warm-bad.txt
+        let res_wb = prune_old_cache(Some(&cache_dir)).unwrap();
+        assert_eq!(res_wb.removed_files, 1);
+        assert_eq!(res_wb.freed_bytes, active_wb_bytes.len() as u64);
+        assert!(!cur_plain.join("warm-bad.txt").exists());
+
+        // clear_warm_bad removes blobs*/warm-bad.txt
+        fs::write(cur_plain.join("warm-bad.txt"), b"retry\n").unwrap();
+        assert!(clear_warm_bad(Some(&cache_dir)));
+        assert!(!cur_plain.join("warm-bad.txt").exists());
+        assert!(!clear_warm_bad(Some(&cache_dir)));
+
+        // Tie test: two -plain dirs with identical mtime AND identical entry count -> fail-closed
+        let tie_dir = pipes_dir.join("blobs-windows-v1-bbbb-tied-plain");
+        fs::create_dir_all(&tie_dir).unwrap();
+        let tie_key = key_for_index(1001);
+        write_sharded_blob(&tie_dir, &format_hex_lower_16(&tie_key), &vec![9u8; 40]);
+        let tie_man = tie_dir.join("warm-manifest-v1.bin");
+        fs::write(&tie_man, &active_bytes).unwrap();
+        set_file_mtime(&cur_man, 1_700_000_500);
+        set_file_mtime(&tie_man, 1_700_000_500);
+
+        let scan_tie = scan_stale_cache(Some(&cache_dir));
+        assert_eq!(scan_tie.stale_dirs, 0);
+        assert_eq!(scan_tie.stale_files, 0);
+        assert_eq!(scan_tie.stale_bytes, 0);
+        let res_tie = prune_old_cache(Some(&cache_dir)).unwrap();
+        assert_eq!(res_tie.removed_files, 0);
+        assert!(tie_dir.exists());
+        assert!(cur_plain.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

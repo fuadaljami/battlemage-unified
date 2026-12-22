@@ -311,13 +311,11 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
         && fs::symlink_metadata(cache_root).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m))
     {
         let pipelines = cache_root.join("pipelines");
-        if fs::symlink_metadata(&pipelines).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
-            let warm_bad = pipelines.join("warm-bad.txt");
-            if fs::symlink_metadata(&warm_bad).is_ok_and(|m| m.is_file() && !is_reparse_point(&m))
-                && let Ok(bytes) = doctor::read_file_or_tail(&warm_bad, 65536)
-            {
-                files.insert("logs/warm-bad.txt", text(&bytes));
-            }
+        if fs::symlink_metadata(&pipelines).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m))
+            && let Some(warm_bad) = find_warm_bad_for_report(&pipelines)
+            && let Ok(bytes) = doctor::read_file_or_tail(&warm_bad, 65536)
+        {
+            files.insert("logs/warm-bad.txt", text(&bytes));
         }
     }
     for (name, path) in [
@@ -647,6 +645,48 @@ fn report_bmp_fallback_case_insensitive_and_empty_incident_id() {
     fs::remove_dir_all(base).unwrap();
 }
 
+fn find_warm_bad_for_report(pipelines_dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<(PathBuf, bool, Option<std::time::SystemTime>)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(pipelines_dir) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if is_reparse_point(&dir_meta) || !dir_meta.is_dir() {
+                continue;
+            }
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !lower.starts_with("blobs") {
+                continue;
+            }
+            let wb = dir.join("warm-bad.txt");
+            let Ok(wb_meta) = fs::symlink_metadata(&wb) else {
+                continue;
+            };
+            if is_reparse_point(&wb_meta) || !wb_meta.is_file() {
+                continue;
+            }
+            let is_pix = lower.ends_with("-pix") || lower == "blobs-pix";
+            candidates.push((wb, is_pix, wb_meta.modified().ok()));
+        }
+    }
+    if !candidates.is_empty() {
+        let has_plain = candidates.iter().any(|(_, is_pix, _)| !*is_pix);
+        let mut preferred: Vec<(PathBuf, Option<std::time::SystemTime>)> = candidates
+            .into_iter()
+            .filter(|(_, is_pix, _)| if has_plain { !*is_pix } else { true })
+            .map(|(p, _, m)| (p, m))
+            .collect();
+        preferred.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        return preferred.into_iter().next().map(|(p, _)| p);
+    }
+    let legacy = pipelines_dir.join("warm-bad.txt");
+    fs::symlink_metadata(&legacy)
+        .is_ok_and(|m| m.is_file() && !is_reparse_point(&m))
+        .then_some(legacy)
+}
+
 #[test]
 fn report_bundles_warm_bad_when_present_and_omits_when_absent() {
     let base = std::env::temp_dir().join(format!("report-warm-bad-{}", std::process::id()));
@@ -722,6 +762,33 @@ fn report_bundles_warm_bad_when_present_and_omits_when_absent() {
         .unwrap();
     assert!(report_md.contains("logs/warm-bad.txt"));
     drop(zip_present);
+
+    // Scoped blobs* layout: prefers -plain over -pix (even if -pix is newer) and over legacy root.
+    let pix_dir = pipes.join("blobs-windows-v1-abcd-1234-pix");
+    let plain_dir = pipes.join("blobs-windows-v1-abcd-1234-plain");
+    fs::create_dir_all(&pix_dir).unwrap();
+    fs::create_dir_all(&plain_dir).unwrap();
+    let pix_wb = pix_dir.join("warm-bad.txt");
+    let plain_wb = plain_dir.join("warm-bad.txt");
+    fs::write(&pix_wb, "pix-marker\n").unwrap();
+    fs::write(&plain_wb, "plain-marker\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&pix_wb)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_900))
+        .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&plain_wb)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100))
+        .unwrap();
+
+    let rep_scoped = prepare(&r, &base, "Graphics look wrong", json!({}));
+    let scoped_wb = String::from_utf8(rep_scoped.files["logs/warm-bad.txt"].clone()).unwrap();
+    assert!(scoped_wb.contains("plain-marker"));
+    assert!(!scoped_wb.contains("pix-marker"));
 
     let _ = fs::remove_dir_all(&base);
 }

@@ -1495,7 +1495,7 @@ export default function PlayPage() {
                   title={
                     (ctx.cacheInfo?.staleBytes ?? 0) > 0
                       ? `Safely remove ${(ctx.cacheInfo?.staleFiles ?? 0).toLocaleString()} stale driver/blob files without re-warming`
-                      : "No stale old-driver cache detected"
+                      : "No old driver blobs or quarantined shaders found"
                   }
                   onClick={() => void handlePruneOldCache()}
                 >
