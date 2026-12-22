@@ -237,6 +237,7 @@ struct RunningWarm {
 #[derive(Clone, Default)]
 pub struct GameRunner {
     active: Arc<Mutex<Option<RunningSession>>>,
+    last_run: Arc<Mutex<Option<(u64, u32)>>>,
     warm: Arc<Mutex<Option<RunningWarm>>>,
     warm_progress: Arc<Mutex<WarmProgressPayload>>,
     bench_progress: Arc<Mutex<BenchProgressPayload>>,
@@ -244,6 +245,9 @@ pub struct GameRunner {
 }
 
 impl GameRunner {
+    pub fn last_run_meta(&self) -> Option<(u64, u32)> {
+        *self.last_run.lock().unwrap()
+    }
     pub fn is_tracked_running(&self) -> bool {
         self.active.lock().unwrap().is_some()
     }
@@ -421,6 +425,17 @@ impl GameRunner {
                 cmd.env("LARP_FSR_PATH", fsr);
             }
         }
+        let rt_env = match launch_prefs.lite_rt {
+            Some(true) => Some(("LARP_RT", "gi")),
+            Some(false) => None,
+            None => {
+                let hw = crate::doctor::detect_hardware();
+                rt_env_for_launch(&launch_prefs, &hw)
+            }
+        };
+        if let Some((key, val)) = rt_env {
+            cmd.env(key, val);
+        }
         match mode {
             LaunchMode::Normal => {}
             LaunchMode::CardTimes => {
@@ -519,6 +534,7 @@ impl GameRunner {
                 job,
                 watcher_stop: watcher_stop.clone(),
             });
+            *self.last_run.lock().unwrap() = Some((started_epoch, pid));
         }
         drop(_io);
 
@@ -2039,4 +2055,64 @@ mod tests {
         assert_eq!(parse_last_fps_from_log(&path), Some(61.2));
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn rt_env_for_launch_sets_larp_rt_gi_for_alchemist_8gb_and_explicit_toggle() {
+        use crate::doctor::{GpuVendor, HardwareInfo};
+        use crate::state::LaunchPrefs;
+
+        let make_hw = |vendor_id: u32, device_id: u32, vram_mb: u64, is_uma: bool| HardwareInfo {
+            gpu_name: None,
+            vendor: GpuVendor::from_pci_id(vendor_id),
+            vendor_id,
+            device_id,
+            vram_mb,
+            is_uma,
+            local_budget_mb: vram_mb,
+            driver_version: "32.0.101.9175".to_owned(),
+            rebar_status: "Enabled".to_owned(),
+            logical_cores: 16,
+            total_ram_mb: 32_768,
+            commit_limit_mb: 40_960,
+            os_version: "Windows 11".to_owned(),
+        };
+
+        let a750 = make_hw(0x8086, 0x56a1, 8192, false);
+        let a770_16 = make_hw(0x8086, 0x56a0, 16_384, false);
+        let b580 = make_hw(0x8086, 0xe20b, 12_288, false);
+        let lnl = make_hw(0x8086, 0x64a0, 128, true);
+        let rtx5060 = make_hw(0x10de, 0x2d05, 8192, false);
+        let rx7600 = make_hw(0x1002, 0x7480, 8192, false);
+
+        let default_prefs = LaunchPrefs::default();
+        assert_eq!(rt_env_for_launch(&default_prefs, &a750), Some(("LARP_RT", "gi")));
+        assert_eq!(rt_env_for_launch(&default_prefs, &a770_16), None);
+        assert_eq!(rt_env_for_launch(&default_prefs, &b580), None);
+        assert_eq!(rt_env_for_launch(&default_prefs, &lnl), None);
+        assert_eq!(rt_env_for_launch(&default_prefs, &rtx5060), None);
+        assert_eq!(rt_env_for_launch(&default_prefs, &rx7600), None);
+
+        let force_on = LaunchPrefs { lite_rt: Some(true), ..LaunchPrefs::default() };
+        assert_eq!(rt_env_for_launch(&force_on, &b580), Some(("LARP_RT", "gi")));
+        assert_eq!(rt_env_for_launch(&force_on, &rtx5060), Some(("LARP_RT", "gi")));
+
+        let force_off = LaunchPrefs { lite_rt: Some(false), ..LaunchPrefs::default() };
+        assert_eq!(rt_env_for_launch(&force_off, &a750), None);
+    }
+}
+
+/// Returns `Some(("LARP_RT", "gi"))` when Lite RT is enabled via `launch_prefs.lite_rt`
+/// (or by default on discrete 8 GB Intel Arc Alchemist), else `None` (Full RT default).
+pub fn rt_env_for_launch(
+    launch_prefs: &crate::state::LaunchPrefs,
+    hw: &crate::doctor::HardwareInfo,
+) -> Option<(&'static str, &'static str)> {
+    crate::state::effective_lite_rt(
+        launch_prefs.lite_rt,
+        hw.vendor_id,
+        hw.device_id,
+        hw.vram_mb,
+        hw.is_uma,
+    )
+    .then_some(("LARP_RT", "gi"))
 }

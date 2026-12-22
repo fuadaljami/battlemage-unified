@@ -202,7 +202,16 @@ pub fn finish(
     };
     let log = doctor::decode_log_bytes(&bytes);
     let crash = crashes(logs, r);
-    let diagnosis = doctor::diagnose_crash_logs(&log, &doctor::decode_log_bytes(&crash), code);
+    let started = m["started"].as_u64();
+    let pid = m["pid"].as_u64().and_then(|v| u32::try_from(v).ok());
+    let diagnosis = doctor::diagnose_crash_logs_for_run(
+        "",
+        &log,
+        &doctor::decode_log_bytes(&crash),
+        code,
+        started,
+        pid,
+    );
     for line in log.lines().take(128) {
         if parse_header(&mut m, line) {
             break;

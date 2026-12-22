@@ -158,7 +158,7 @@ export function installDevPreviewIfNeeded(): void {
       presentmonExe: null,
     },
     ui: { theme: "auto", font: "jakarta", uiScale: 1.0, locale: "en" },
-    launch: { skipToIis: false, consoleOverride: null, streamBudgetOverride: null, cardBudgetOverride: null },
+    launch: { skipToIis: false, consoleOverride: null, streamBudgetOverride: null, cardBudgetOverride: null, liteRt: null },
     activeProfile: "default",
     telemetry: { launches: 12, totalPlaySecs: 18400, lastPlayedEpoch: 1797600000, lastExitCode: 0, lastError: null, lastSessionFps: 28.4 },
     firstRunCompleted: true,

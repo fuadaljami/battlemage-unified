@@ -267,6 +267,7 @@ export interface LaunchPrefs {
   consoleOverride: string | null;
   streamBudgetOverride: number | null;
   cardBudgetOverride: number | null;
+  liteRt?: boolean | null;
 }
 
 export interface SessionTelemetry {

@@ -103,6 +103,31 @@ pub struct LaunchPrefs {
     pub console_override: Option<String>,
     pub stream_budget_override: Option<u64>,
     pub card_budget_override: Option<u64>,
+    pub lite_rt: Option<bool>,
+}
+
+/// Discrete 8 GB Intel Arc Alchemist (`Xe-HPG`, `0x56xx`, `<= 9216 MiB` VRAM, non-UMA)
+/// defaults to Lite RT (`LARP_RT=gi`) when `LaunchPrefs::lite_rt` is unset (`None`).
+/// Battlemage (B580/B570), Lunar Lake (UMA), A770 16 GB, NVIDIA, and AMD default to Full RT.
+pub fn default_lite_rt_for_hardware(
+    vendor_id: u32,
+    device_id: u32,
+    vram_mb: u64,
+    is_uma: bool,
+) -> bool {
+    let is_alchemist = vendor_id == 0x8086 && (device_id & 0xff00) == 0x5600;
+    is_alchemist && !is_uma && vram_mb > 0 && vram_mb <= 9216
+}
+
+/// Resolves whether Lite RT (`LARP_RT=gi`) is enabled for a launch given user preference and GPU.
+pub fn effective_lite_rt(
+    pref: Option<bool>,
+    vendor_id: u32,
+    device_id: u32,
+    vram_mb: u64,
+    is_uma: bool,
+) -> bool {
+    pref.unwrap_or_else(|| default_lite_rt_for_hardware(vendor_id, device_id, vram_mb, is_uma))
 }
 
 impl LaunchPrefs {
@@ -424,6 +449,7 @@ mod tests {
             console_override: Some("series-x".to_owned()),
             stream_budget_override: Some(2048),
             card_budget_override: Some(4096),
+            lite_rt: None,
         };
 
         assert!(!prefs.clear_overrides_for_keys(&["resolution", "upscaler"]));
@@ -449,6 +475,7 @@ mod tests {
             console_override: Some("series-s".to_owned()),
             stream_budget_override: Some(3400),
             card_budget_override: Some(8192),
+            lite_rt: None,
         };
         assert!(budgets.clear_budget_overrides());
         assert_eq!(budgets.stream_budget_override, None);
@@ -524,5 +551,34 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lite_rt_defaults_only_for_discrete_8gb_alchemist_and_preserves_legacy_state_json() {
+        // Legacy state JSON without `liteRt` deserializes cleanly to `None` (no schema bump).
+        let legacy: LaunchPrefs =
+            serde_json::from_str(r#"{"skipToIis":true,"consoleOverride":"series-s"}"#).unwrap();
+        assert_eq!(legacy.lite_rt, None);
+        assert!(legacy.skip_to_iis);
+
+        // Discrete 8 GB Intel Arc Alchemist (A580 / A750 / A770 8 GB) defaults to Lite RT.
+        assert!(default_lite_rt_for_hardware(0x8086, 0x56a1, 8192, false));
+        assert!(default_lite_rt_for_hardware(0x8086, 0x56a2, 8192, false));
+        assert!(default_lite_rt_for_hardware(0x8086, 0x56a0, 9216, false));
+
+        // A770 16 GB, B580 12 GB, B570 10 GB, Lunar Lake UMA, NVIDIA 8 GB, AMD 8 GB stay Full RT.
+        assert!(!default_lite_rt_for_hardware(0x8086, 0x56a0, 16_384, false));
+        assert!(!default_lite_rt_for_hardware(0x8086, 0xe20b, 12_288, false));
+        assert!(!default_lite_rt_for_hardware(0x8086, 0xe20c, 10_240, false));
+        assert!(!default_lite_rt_for_hardware(0x8086, 0x64a0, 128, true));
+        assert!(!default_lite_rt_for_hardware(0x8086, 0x56a1, 8192, true));
+        assert!(!default_lite_rt_for_hardware(0x10de, 0x2d05, 8192, false));
+        assert!(!default_lite_rt_for_hardware(0x1002, 0x7480, 8192, false));
+
+        // Explicit user overrides take precedence over hardware defaults.
+        assert!(!effective_lite_rt(Some(false), 0x8086, 0x56a1, 8192, false));
+        assert!(effective_lite_rt(Some(true), 0x8086, 0xe20b, 12_288, false));
+        assert!(effective_lite_rt(None, 0x8086, 0x56a1, 8192, false));
+        assert!(!effective_lite_rt(None, 0x8086, 0xe20b, 12_288, false));
     }
 }

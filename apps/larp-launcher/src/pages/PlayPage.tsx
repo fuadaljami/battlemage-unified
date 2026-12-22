@@ -23,6 +23,7 @@ import {
 import { useLauncher } from "../context";
 import { ipc, type ConfiguredPaths, type PathValidationKind, type PresetId } from "../ipc-contract";
 import { errText, fmtBytes, fmtEpoch } from "../lib/format";
+import { effectiveLiteRt } from "../lib/launchPrefs";
 import { formatGb } from "../lib/vram";
 import { isShadersReady } from "../lib/warm";
 import { isLowRamForMaxWarm, resolveWarmJobs, type WarmSpeedId } from "../components/WarmSpeedSelect";
@@ -83,6 +84,7 @@ export default function PlayPage() {
   const ctx = useLauncher();
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
   const [savingSkipIntro, setSavingSkipIntro] = useState(false);
+  const [savingLiteRt, setSavingLiteRt] = useState(false);
   const [savingConsole, setSavingConsole] = useState(false);
   const [clearingBudgetOverrides, setClearingBudgetOverrides] = useState(false);
   const [doctorAlertDismissed, setDoctorAlertDismissed] = useState(false);
@@ -122,6 +124,29 @@ export default function PlayPage() {
   }, [ctx.state, ctx.resolved]);
 
   const skipToIis = Boolean(ctx.state?.launch?.skipToIis);
+  const liteRtAuto = ctx.state?.launch?.liteRt == null;
+  const liteRtEnabled = effectiveLiteRt(ctx.state?.launch, ctx.hardware);
+  const toggleLiteRt = async () => {
+    if (savingLiteRt) return;
+    const base = ctx.state?.launch ?? {
+      skipToIis: false,
+      consoleOverride: null,
+      streamBudgetOverride: null,
+      cardBudgetOverride: null,
+      liteRt: null,
+    };
+    const next = !liteRtEnabled;
+    setSavingLiteRt(true);
+    try {
+      await ipc.saveLaunchPrefs({ ...base, liteRt: next });
+      await ctx.refreshBootstrap();
+      ctx.notify(`Ray Tracing Mode: ${next ? "Lite RT (GI only)" : "Full RT"}`);
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setSavingLiteRt(false);
+    }
+  };
   const toggleSkipIntro = async () => {
     if (savingSkipIntro) return;
     const base = ctx.state?.launch ?? {
@@ -714,6 +739,38 @@ export default function PlayPage() {
                         }}
                       >
                         {skipToIis ? "ON" : "OFF"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={liteRtEnabled}
+                      disabled={savingLiteRt}
+                      title="Lite RT (LARP_RT=gi): keeps hardware RT GI & local shadows while using fast ambient specular reflections to save VRAM on 8 GB Arc Alchemist."
+                      className="text-left px-3 py-2 rounded-md text-[12.5px] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-60 flex items-center justify-between gap-2"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void toggleLiteRt();
+                      }}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={liteRtEnabled}
+                          readOnly
+                          tabIndex={-1}
+                          className="pointer-events-none"
+                        />
+                        <span className="truncate">Lite RT (GI Only)</span>
+                      </span>
+                      <span
+                        className="mono-sm text-[10px] font-semibold px-1.5 py-0.5 rounded flex-none"
+                        style={{
+                          background: liteRtEnabled ? "var(--accent-soft)" : "var(--bg-high)",
+                          color: liteRtEnabled ? "var(--accent-2)" : "var(--text-faint)",
+                        }}
+                      >
+                        {liteRtEnabled ? (liteRtAuto ? "AUTO · ON" : "ON") : "OFF"}
                       </span>
                     </button>
                   </div>

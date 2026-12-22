@@ -2388,6 +2388,60 @@ fn final_crash_block<'a, 'b>(crash_lines: &'b [&'a str]) -> &'b [&'a str] {
     }
 }
 
+/// Parses `unix time <ts>, process <pid>` (or `unix time <ts>`) from the first line of a
+/// `crashes.log` block.
+fn parse_crash_block_header(block: &[&str]) -> (Option<u64>, Option<u32>) {
+    let Some(first) = block.first() else {
+        return (None, None);
+    };
+    let lower = first.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("unix time ") else {
+        return (None, None);
+    };
+    let ts = rest
+        .trim_start()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok());
+    let pid = rest
+        .split_once("process ")
+        .and_then(|(_, after)| {
+            after
+                .trim_start()
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u32>().ok())
+        });
+    (ts, pid)
+}
+
+/// Returns `true` if `block` from append-only `crashes.log` could belong to the run described by
+/// `(started_epoch, pid)`. Rejects blocks whose `unix time` precedes `started_epoch - 5` or whose
+/// `process <pid>` disagrees with the finished run's `pid`.
+fn crash_block_matches_run(block: &[&str], started_epoch: Option<u64>, pid: Option<u32>) -> bool {
+    if block.is_empty() {
+        return false;
+    }
+    let (block_ts, block_pid) = parse_crash_block_header(block);
+    if let (Some(ts), Some(started)) = (block_ts, started_epoch)
+        && ts < started.saturating_sub(5)
+    {
+        return false;
+    }
+    if let (Some(bpid), Some(rpid)) = (block_pid, pid)
+        && bpid != rpid
+    {
+        return false;
+    }
+    true
+}
+
+/// Windows `STATUS_APPLICATION_HANG` (`0xCFFFFFFF`, signed `-805306369`), returned when Windows
+/// closes an unresponsive application window.
+const EXIT_STATUS_APPLICATION_HANG: i32 = -805_306_369;
+
 fn extract_dred_hanging_shader(lines: &[&str]) -> Option<String> {
     let extract_tag = |text: &str| -> Option<String> {
         let low = text.to_ascii_lowercase();
@@ -2821,7 +2875,7 @@ pub fn diagnose_crash_logs(
     crashes_log_tail: &str,
     exit_code: Option<i32>,
 ) -> Option<CrashDiagnosis> {
-    diagnose_crash_logs_with_head("", play_log_tail, crashes_log_tail, exit_code)
+    diagnose_crash_logs_for_run("", play_log_tail, crashes_log_tail, exit_code, None, None)
 }
 
 fn diagnose_crash_logs_with_head(
@@ -2829,6 +2883,26 @@ fn diagnose_crash_logs_with_head(
     play_log_tail: &str,
     crashes_log_tail: &str,
     exit_code: Option<i32>,
+) -> Option<CrashDiagnosis> {
+    diagnose_crash_logs_for_run(
+        play_log_head,
+        play_log_tail,
+        crashes_log_tail,
+        exit_code,
+        None,
+        None,
+    )
+}
+
+/// Pure parser like [`diagnose_crash_logs`] that additionally guards append-only `crashes.log`
+/// against stale blocks from earlier runs when `started_epoch` and/or `pid` are known.
+pub fn diagnose_crash_logs_for_run(
+    play_log_head: &str,
+    play_log_tail: &str,
+    crashes_log_tail: &str,
+    exit_code: Option<i32>,
+    started_epoch: Option<u64>,
+    pid: Option<u32>,
 ) -> Option<CrashDiagnosis> {
     let non_zero_exit = exit_code.is_some_and(|c| c != 0);
     let head_lines: Vec<&str> = play_log_head.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -2840,11 +2914,15 @@ fn diagnose_crash_logs_with_head(
     }
 
     // Always diagnose the current run's `play.log` before append-only `crashes.log`, so stale
-    // entries from earlier sessions cannot shadow a newer crash. The one exception is when
-    // `play.log` only reports post-TDR `"no upload buffer"` spam and `crashes.log`'s final block
-    // carries a higher-priority root cause (`device_removed` / `known_cause` / `out_of_memory`).
+    // entries from earlier sessions cannot shadow a newer crash. When `started_epoch` or `pid`
+    // is known, ignore `crashes.log`'s final block if its `unix time` / `process` disagrees.
     let play_dred = has_dred_markers(&play_lines);
-    let last_crash_block = final_crash_block(&crash_lines);
+    let raw_crash_block = final_crash_block(&crash_lines);
+    let last_crash_block: &[&str] = if crash_block_matches_run(raw_crash_block, started_epoch, pid) {
+        raw_crash_block
+    } else {
+        &[]
+    };
     let fallback_dred = play_dred || has_dred_markers(last_crash_block);
     if let Some(diag) = classify_crash_lines(&play_lines, &head_lines, exit_code, play_dred) {
         let only_no_upload_buffer = diag.kind == "vram_exhausted"
@@ -2873,9 +2951,32 @@ fn diagnose_crash_logs_with_head(
         return Some(diag);
     }
 
-    // Fall back only to the final `unix time` block of `crashes.log`.
+    // Fall back only to a fresh final `unix time` block of `crashes.log`.
     if let Some(diag) = classify_crash_lines(last_crash_block, &head_lines, exit_code, fallback_dred) {
         return Some(diag);
+    }
+
+    // 4b. Windows STATUS_APPLICATION_HANG (0xCFFFFFFF / -805306369): window closed while hung.
+    if exit_code == Some(EXIT_STATUS_APPLICATION_HANG) {
+        let facts = extract_crash_facts(&play_lines, &head_lines);
+        return Some(attach_facts(
+            CrashDiagnosis {
+                kind: "app_hang".to_owned(),
+                title: "Window Not Responding (Closed)".to_owned(),
+                cause: "The game window stopped responding and was closed by Windows (0xCFFFFFFF / STATUS_APPLICATION_HANG).".to_owned(),
+                fix: "If this happened during heavy shader or world loading, wait longer or run Warm Shaders first; otherwise save the Crash & Log ZIP and attach it to your bug report.".to_owned(),
+                exit_code,
+                evidence_line: None,
+                dred_enabled: fallback_dred,
+                actions: vec!["save_zip".to_owned(), "open_doctor".to_owned()],
+                reason_code: Some("0xCFFFFFFF".to_owned()),
+                build_commit: None,
+                vram_summary: None,
+                in_flight_summary: None,
+                hanging_shader: None,
+            },
+            &facts,
+        ));
     }
 
     // 5. Generic non-zero crash fallback (`play.log` first, then final `crashes.log` block).
@@ -2925,6 +3026,8 @@ pub fn diagnose_last_crash(
     resolved: &ResolvedPaths,
     logs_dir: &Path,
     exit_code: Option<i32>,
+    started_epoch: Option<u64>,
+    pid: Option<u32>,
 ) -> Option<CrashDiagnosis> {
     let larp_root = resolved.larp_root.as_deref().map(Path::new);
     let settings_parent = resolved
@@ -2963,7 +3066,14 @@ pub fn diagnose_last_crash(
         .map(|b| decode_log_bytes(&b))
         .unwrap_or_default();
 
-    diagnose_crash_logs_with_head(&play_head, &play_tail, &crashes_tail, exit_code)
+    diagnose_crash_logs_for_run(
+        &play_head,
+        &play_tail,
+        &crashes_tail,
+        exit_code,
+        started_epoch,
+        pid,
+    )
 }
 
 #[cfg(test)]
@@ -3772,5 +3882,72 @@ ERROR device removal: the submitting thread was waiting for the card to run a su
         let d_real = diagnose_crash_logs_with_head(play_head, &real_vram, crashes_tail, Some(1))
             .expect("real vram exhaustion should diagnose");
         assert_eq!(d_real.kind, "vram_exhausted");
+    }
+
+    #[test]
+    fn stale_crashes_log_block_is_ignored_matching_block_used_and_app_hang_classified() {
+        let clean_play = "INFO startup ok\nINFO running\n";
+        let old_crashes = "\
+unix time 1700000100, process 4242
+ERROR host GPU device removed: 0x887A0006 DXGI_ERROR_DEVICE_HUNG
+";
+        assert_eq!(
+            parse_crash_block_header(&["unix time 1700000100, process 4242"]),
+            (Some(1_700_000_100), Some(4242))
+        );
+
+        // (a) Stale crashes.log (unix time earlier than started - 5) is ignored even on non-zero exit.
+        let stale_ts = diagnose_crash_logs_for_run(
+            "",
+            clean_play,
+            old_crashes,
+            Some(1),
+            Some(1_700_003_600),
+            None,
+        )
+        .expect("generic crash fallback");
+        assert_eq!(stale_ts.kind, "generic_crash");
+        assert!(!stale_ts.cause.contains("0x887A0006"));
+
+        // Mismatched PID also ignores crashes.log even if timestamps are close.
+        let wrong_pid = diagnose_crash_logs_for_run(
+            "",
+            clean_play,
+            old_crashes,
+            Some(1),
+            Some(1_700_000_098),
+            Some(9999),
+        )
+        .expect("generic crash fallback");
+        assert_eq!(wrong_pid.kind, "generic_crash");
+
+        // (b) Matching crashes.log block (within started - 5s and matching pid) is still used.
+        let matched = diagnose_crash_logs_for_run(
+            "",
+            clean_play,
+            old_crashes,
+            Some(1),
+            Some(1_700_000_090),
+            Some(4242),
+        )
+        .expect("matching crash block diagnosed");
+        assert_eq!(matched.kind, "device_removed");
+        assert_eq!(matched.reason_code.as_deref(), Some("0x887A0006"));
+
+        // (c) Exit code -805306369 (0xCFFFFFFF / STATUS_APPLICATION_HANG) classifies cleanly as
+        // app_hang ("Window Not Responding (Closed)") instead of blaming a stale crashes.log block.
+        let hang = diagnose_crash_logs_for_run(
+            "",
+            clean_play,
+            old_crashes,
+            Some(-805_306_369),
+            Some(1_700_003_600),
+            Some(7777),
+        )
+        .expect("app hang diagnosed");
+        assert_eq!(hang.kind, "app_hang");
+        assert_eq!(hang.title, "Window Not Responding (Closed)");
+        assert_eq!(hang.reason_code.as_deref(), Some("0xCFFFFFFF"));
+        assert_eq!(hang.exit_code, Some(-805_306_369));
     }
 }

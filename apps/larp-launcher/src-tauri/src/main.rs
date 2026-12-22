@@ -1321,7 +1321,17 @@ async fn diagnose_last_crash(
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| st.data_dir.join("logs"));
-        Ok(doctor::diagnose_last_crash(&resolved, &logs, exit_code))
+        let (started_epoch, pid) = match st.runner.last_run_meta() {
+            Some((started, pid)) => (Some(started), Some(pid)),
+            None => (st.snapshot_state().telemetry.last_played_epoch, None),
+        };
+        Ok(doctor::diagnose_last_crash(
+            &resolved,
+            &logs,
+            exit_code,
+            started_epoch,
+            pid,
+        ))
     })
     .await
 }
