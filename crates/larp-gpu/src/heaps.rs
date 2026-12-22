@@ -124,9 +124,16 @@ fn spare_heaps_for(compact: bool) -> usize {
     if compact { COMPACT_SPARE } else { DEFAULT_SPARE }
 }
 
-fn spare_for_put_back(base_spare: usize, small_card: bool, over_target: bool, kind: Kind) -> usize {
+fn spare_for_put_back(
+    base_spare: usize,
+    small_card: bool,
+    is_xe_hpg: bool,
+    over_target: bool,
+    kind: Kind,
+) -> usize {
     match kind {
         Kind::CardTilesFixed => if small_card { 0 } else { 1 },
+        Kind::Shared if small_card && is_xe_hpg => if over_target { 4 } else { 8 },
         Kind::ReadBack | Kind::Shared if small_card && over_target => 0,
         _ => base_spare,
     }
@@ -539,9 +546,15 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let base_spare = spare_heaps();
         let small = crate::cardmem::small_card();
         let spare = match Kind::from_index(kind) {
-            Some(k @ Kind::CardTilesFixed) => spare_for_put_back(base_spare, small, false, k),
+            Some(k @ Kind::CardTilesFixed) => spare_for_put_back(base_spare, small, false, false, k),
             Some(k) if small && matches!(k, Kind::ReadBack | Kind::Shared) => {
-                spare_for_put_back(base_spare, true, crate::cardmem::over_target(), k)
+                spare_for_put_back(
+                    base_spare,
+                    true,
+                    crate::host::is_intel_xe_hpg(),
+                    crate::cardmem::over_target(),
+                    k,
+                )
             }
             _ => base_spare,
         };
@@ -1012,14 +1025,22 @@ mod tests {
         assert_eq!(piece_cap_for(false, true, Kind::Shared), HEAP_PC_SMALL_CARD);
         assert_eq!(piece_len_for(HEAP_PC_SMALL_CARD + STEP, false, true, Kind::Shared), None);
 
-        // Spare drops to 0 ONLY on small_card && over_target && (ReadBack | Shared).
-        assert_eq!(spare_for_put_back(1, true, true, Kind::ReadBack), 0);
-        assert_eq!(spare_for_put_back(1, true, true, Kind::Shared), 0);
-        assert_eq!(spare_for_put_back(1, true, true, Kind::Card), 1);
-        assert_eq!(spare_for_put_back(1, true, true, Kind::Upload), 1);
-        assert_eq!(spare_for_put_back(1, true, false, Kind::ReadBack), 1);
-        assert_eq!(spare_for_put_back(1, false, true, Kind::ReadBack), 1);
-        assert_eq!(spare_for_put_back(1, false, true, Kind::Shared), 1);
+        // Spare drops to 0 ONLY on non-Alchemist small_card && over_target && (ReadBack | Shared).
+        assert_eq!(spare_for_put_back(1, true, false, true, Kind::ReadBack), 0);
+        assert_eq!(spare_for_put_back(1, true, false, true, Kind::Shared), 0);
+        assert_eq!(spare_for_put_back(1, true, false, true, Kind::Card), 1);
+        assert_eq!(spare_for_put_back(1, true, false, true, Kind::Upload), 1);
+        assert_eq!(spare_for_put_back(1, true, false, false, Kind::ReadBack), 1);
+        assert_eq!(spare_for_put_back(1, true, false, false, Kind::Shared), 1);
+        assert_eq!(spare_for_put_back(1, false, false, true, Kind::ReadBack), 1);
+        assert_eq!(spare_for_put_back(1, false, false, true, Kind::Shared), 1);
+        // Alchemist 8 GB retains shared spare heaps (8 normally, 4 over target) for geometry tiles;
+        // A770 16 GB (small_card=false) and other kinds remain unchanged.
+        assert_eq!(spare_for_put_back(1, true, true, false, Kind::Shared), 8);
+        assert_eq!(spare_for_put_back(1, true, true, true, Kind::Shared), 4);
+        assert_eq!(spare_for_put_back(1, true, true, true, Kind::ReadBack), 0);
+        assert_eq!(spare_for_put_back(1, false, true, false, Kind::Shared), 1);
+        assert_eq!(spare_for_put_back(1, false, true, true, Kind::Shared), 1);
     }
 
     #[test]
@@ -1048,10 +1069,10 @@ mod tests {
         assert_eq!(tiles_kind_for(Kind::Upload, MemPool::RayTracing, 1 << 20), Kind::Upload);
 
         // Spare cap: 0 on small_card, 1 on large cards (B580), regardless of compact base_spare.
-        assert_eq!(spare_for_put_back(1, true, false, Kind::CardTilesFixed), 0);
-        assert_eq!(spare_for_put_back(3, true, true, Kind::CardTilesFixed), 0);
-        assert_eq!(spare_for_put_back(1, false, false, Kind::CardTilesFixed), 1);
-        assert_eq!(spare_for_put_back(3, false, true, Kind::CardTilesFixed), 1);
+        assert_eq!(spare_for_put_back(1, true, false, false, Kind::CardTilesFixed), 0);
+        assert_eq!(spare_for_put_back(3, true, true, true, Kind::CardTilesFixed), 0);
+        assert_eq!(spare_for_put_back(1, false, false, false, Kind::CardTilesFixed), 1);
+        assert_eq!(spare_for_put_back(3, false, true, true, Kind::CardTilesFixed), 1);
     }
 
     #[test]

@@ -367,7 +367,12 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            let kind = if self.class == Class::Geometry {
+                geometry_tile_heap_kind(crate::host::is_intel_xe_hpg(), crate::cardmem::small_card())
+            } else {
+                crate::heaps::Kind::Card
+            };
+            match crate::heaps::tiles(&host.device, kind, self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
@@ -702,5 +707,23 @@ mod tests {
         assert_eq!(super::idle_us_for(true, false, true), 2_000_000);
         assert_eq!(super::idle_us_for(true, true, false), 2_000_000);
         assert_eq!(super::idle_us_for(true, true, true), 500_000);
+    }
+
+    #[test]
+    fn geometry_tile_heap_kind_uses_shared_only_on_alchemist_small_card() {
+        use crate::heaps::Kind;
+
+        assert_eq!(super::geometry_tile_heap_kind(true, true), Kind::Shared);
+        assert_eq!(super::geometry_tile_heap_kind(true, false), Kind::Card); // A770 16 GB
+        assert_eq!(super::geometry_tile_heap_kind(false, false), Kind::Card); // B580 12 GB / NV / AMD
+        assert_eq!(super::geometry_tile_heap_kind(false, true), Kind::Card); // Non-Alchemist 8 GB
+    }
+}
+
+fn geometry_tile_heap_kind(is_xe_hpg: bool, small_card: bool) -> crate::heaps::Kind {
+    if is_xe_hpg && small_card {
+        crate::heaps::Kind::Shared
+    } else {
+        crate::heaps::Kind::Card
     }
 }

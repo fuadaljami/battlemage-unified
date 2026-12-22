@@ -5309,7 +5309,19 @@ impl State {
         if let Some(role) = shadow_role {
             crate::shadow_atlas::restore_before_trace(list, self, role);
         }
-        match group_base(p) {
+        let base = group_base(p);
+        let ([x, y, z], clamped) = clamp_direct_dispatch([x, y, z], base.is_some());
+        if clamped {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    asked = ?asked,
+                    clamped = ?[x, y, z],
+                    "a compute dispatch over 65,535 groups is cut to 65,535"
+                );
+            });
+        }
+        match base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -10076,5 +10088,29 @@ mod writable_table_tests {
         assert_eq!(next_slot, 2);
         drop(guard);
         assert!(crate::bufobj::at(start).is_none());
+    }
+}
+
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let limit = crate::indirect::PART;
+    let [x, y, z] = groups;
+    let out = [if has_group_base { x } else { x.min(limit) }, y.min(limit), z.min(limit)];
+    (out, out != groups)
+}
+
+#[test]
+fn clamp_direct_dispatch_bounds_every_axis() {
+    const MAX: u32 = u32::MAX;
+    for split in [false, true] {
+        for groups in [[0; 3], [65_535; 3], [0, 65_535, 1]] {
+            assert_eq!(clamp_direct_dispatch(groups, split), (groups, false));
+        }
+        for x in [65_536, 131_072, MAX] {
+            let kept = if split { x } else { 65_535 };
+            assert_eq!(clamp_direct_dispatch([x, 1, 1], split), ([kept, 1, 1], !split));
+            assert_eq!(clamp_direct_dispatch([x, 65_536, 2], split), ([kept, 65_535, 2], true));
+            assert_eq!(clamp_direct_dispatch([x, 0, MAX], split), ([kept, 0, 65_535], true));
+            assert_eq!(clamp_direct_dispatch([x, MAX, MAX], split), ([kept, 65_535, 65_535], true));
+        }
     }
 }
