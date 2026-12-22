@@ -123,15 +123,101 @@ unsafe impl Sync for DecodedPage {}
 static DECODE_POOL: Mutex<Vec<Arc<decode_pool::Page<DecodedPage>>>> = Mutex::new(Vec::new());
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
-/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
-/// says the pool's most used.
+/// default [`POOL_MB`] (or `16 MiB` under `Mode::LiteGi`). The triangles alive are not known
+/// before a run counts them; the report says the pool's most used.
 fn pool_bytes() -> u64 {
+    let default_mb = default_pool_mb(mode());
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
+        .unwrap_or(default_mb);
     mb << 20
+}
+
+const fn default_pool_mb(mode: Mode) -> u64 {
+    match mode {
+        Mode::LiteGi => 16,
+        Mode::Hardware => POOL_MB,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Hardware,
+    LiteGi,
+}
+
+fn parse_mode(value: &str) -> Mode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "gi" | "lite" | "lite-rt" | "lite_rt" => Mode::LiteGi,
+        _ => Mode::Hardware,
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(&std::env::var("LARP_RT").unwrap_or_default()))
+}
+
+/// Whether `LARP_RT=gi` (`Mode::LiteGi`) is selected (used by `pager` and `ambient`).
+pub(crate) fn is_lite_gi() -> bool {
+    mode() == Mode::LiteGi
+}
+
+/// Whether hardware RT reflections (`RaytraceVBuffer_*`) are active (`false` in `Mode::LiteGi`).
+pub(crate) fn reflections_active() -> bool {
+    mode() == Mode::Hardware && made().is_some()
+}
+
+// Heavy RT reflection tracers (`RaytraceVBuffer_*`, `PPR_Raytrace`) dropped under `LARP_RT=gi`
+// (`Mode::LiteGi`). Skipping these eliminates the 512 MiB triangle-position copy pool and per-BLAS
+// copy dispatches while `ambient::Role::Miss` supplies sky/ambient specular reflections.
+fn is_lite_gi_dropped_reflection(hash: &str) -> bool {
+    matches!(
+        hash,
+        "08e50a381bf0a55d"
+            | "0fa0a1fcb90a8d21"
+            | "381ef16494cc782d"
+            | "41d9434155880e8a"
+            | "6d7fe7745ab9c6d8"
+            | "8e5d070d8d4793ea"
+            | "be59cd593738e557"
+    )
+}
+
+// Directional sun / distant RT shadow shaders bound to the 256-byte empty TLAS under `Mode::LiteGi`
+// (instead of dropping their dispatches, which leaves temporal shadow & tile-flag UAVs unwritten/stale).
+// Rays miss immediately in <0.05 ms and cleanly write unshadowed `1.0` + `fully lit` tile flags.
+fn is_lite_gi_empty_shadow(hash: &str) -> bool {
+    matches!(
+        hash,
+        "0873f80dd84a3c5c"
+            | "51ada146938b49a2"
+            | "1250dc0656b3c091"
+            | "221925bf9ed4e06e"
+            | "22f3f0f74693bff9"
+            | "43ce3255529b200a"
+            | "534b3645dd344ab2"
+            | "693d1d787d4a22eb"
+            | "7ec122fc9eedf367"
+            | "813783478ebb80e6"
+            | "881646f629ed5b13"
+            | "9701445db7a7e2f9"
+            | "9ad3577822ed8af2"
+            | "a41f0b553a07e79d"
+            | "a96bb7e19625fc8d"
+            | "b1e1f8b58b12a8bb"
+            | "c2d3fdeffa839418"
+            | "d50c03da6d935d87"
+            | "e9c39e7efe3c508d"
+            | "fb515ca95d694c18"
+            | "ffd9788ba9fec033"
+            | "17829ac71aab4e8d"
+            | "a1b20bc47e3c9597"
+            | "afeea48bbb9913ad"
+            | "e8c962358d862e3f"
+    )
 }
 
 /// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
@@ -254,7 +340,14 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    if mode() == Mode::LiteGi {
+        tracing::info!(
+            mb = size >> 20,
+            "host ray tracing: LiteGi (LARP_RT=gi) active — GI + local shadows on hardware BVH, triangle copies & RT reflections/sun shadows skipped"
+        );
+    } else {
+        tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    }
     #[cfg(feature = "diagnostics")]
     let (counts, counts_data) = match counts_heap_for(true) {
         CountsHeap::CpuShared => {
@@ -1502,6 +1595,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
+    if mode() == Mode::LiteGi && is_lite_gi_dropped_reflection(hash) {
+        count(hash, P_DROPPED);
+        return None;
+    }
     let ready = made();
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
@@ -1515,6 +1612,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     let pool = ready.copies.gpu;
+    if mode() == Mode::LiteGi && is_lite_gi_empty_shadow(hash) {
+        list.keep(&ready.empty);
+        list.note_rt_read();
+        count(hash, P_BOUND_EMPTY);
+        return Some((ready.empty_gpu, pool));
+    }
     let map = map_read();
     let mapped = title.and_then(|title| map.as_ref()?.get(&title)).filter(|s| s.top);
     // The version of it this list may see: its own, or one submitted (#3295).
@@ -3857,6 +3960,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // build: positions of before, bounded by that copy's own counts.
             let range = if job.top {
                 job.array.clone()
+            } else if mode() == Mode::LiteGi {
+                // `Mode::LiteGi` drops all `RaytraceVBuffer_*` shaders that read copied triangle
+                // positions: skip BLAS position-copy allocations and `TRIANGLES` compute passes.
+                None
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
                 let own = m
@@ -6669,4 +6776,73 @@ fn replaced_structure_releases_after_map_unlock() {
     }
     let lock = std::sync::RwLock::new(());
     release_after_unlock(lock.write().unwrap(), Some(Probe(&lock)));
+}
+
+#[cfg(test)]
+mod lite_gi_tests {
+    use super::{
+        Mode, POOL_MB, default_pool_mb, is_lite_gi_dropped_reflection, is_lite_gi_empty_shadow, parse_mode,
+    };
+
+    #[test]
+    fn parse_mode_selects_lite_gi_only_for_known_tokens() {
+        for token in ["gi", "GI", " lite ", "lite-rt", "lite_rt", "LITE-RT", "Lite_Rt"] {
+            assert_eq!(parse_mode(token), Mode::LiteGi, "{token:?}");
+        }
+        for token in ["", " ", "1", "0", "off", "false", "hardware", "full", "drop"] {
+            assert_eq!(parse_mode(token), Mode::Hardware, "{token:?}");
+        }
+        assert_eq!(default_pool_mb(Mode::LiteGi), 16);
+        assert_eq!(default_pool_mb(Mode::Hardware), POOL_MB);
+    }
+
+    #[test]
+    fn lite_gi_reflection_and_shadow_shader_sets_are_exact_and_disjoint() {
+        let dropped = [
+            "08e50a381bf0a55d",
+            "0fa0a1fcb90a8d21",
+            "381ef16494cc782d",
+            "41d9434155880e8a",
+            "6d7fe7745ab9c6d8",
+            "8e5d070d8d4793ea",
+            "be59cd593738e557",
+        ];
+        let empty_shadows = [
+            "0873f80dd84a3c5c",
+            "51ada146938b49a2",
+            "1250dc0656b3c091",
+            "221925bf9ed4e06e",
+            "22f3f0f74693bff9",
+            "43ce3255529b200a",
+            "534b3645dd344ab2",
+            "693d1d787d4a22eb",
+            "7ec122fc9eedf367",
+            "813783478ebb80e6",
+            "881646f629ed5b13",
+            "9701445db7a7e2f9",
+            "9ad3577822ed8af2",
+            "a41f0b553a07e79d",
+            "a96bb7e19625fc8d",
+            "b1e1f8b58b12a8bb",
+            "c2d3fdeffa839418",
+            "d50c03da6d935d87",
+            "e9c39e7efe3c508d",
+            "fb515ca95d694c18",
+            "ffd9788ba9fec033",
+            "17829ac71aab4e8d",
+            "a1b20bc47e3c9597",
+            "afeea48bbb9913ad",
+            "e8c962358d862e3f",
+        ];
+        for h in dropped {
+            assert!(is_lite_gi_dropped_reflection(h), "{h}");
+            assert!(!is_lite_gi_empty_shadow(h), "{h}");
+        }
+        for h in empty_shadows {
+            assert!(is_lite_gi_empty_shadow(h), "{h}");
+            assert!(!is_lite_gi_dropped_reflection(h), "{h}");
+        }
+        assert!(!is_lite_gi_dropped_reflection("0000000000000000"));
+        assert!(!is_lite_gi_empty_shadow("0000000000000000"));
+    }
 }

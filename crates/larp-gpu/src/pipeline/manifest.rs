@@ -51,7 +51,8 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, UI/input/overlay/present
 /// menu settings, and this switch itself.
-const RUNTIME_ONLY: [&str; 68] = [
+const RUNTIME_ONLY: [&str; 69] = [
+    "LARP_RT",
     "LARP_SHADOW_RADIX",
     "LARP_ASIDE",
     "LARP_MIP_BIAS",
@@ -1413,6 +1414,7 @@ mod tests {
             "LARP_LIST_CUT_MESH_KEPT",
             "LARP_ALIAS_SHARE",
             "LARP_ALLOCATOR_PER_LIST",
+            "LARP_RT",
         ];
         for (i, var) in RUNTIME_ONLY.iter().enumerate() {
             assert!(
@@ -1432,6 +1434,13 @@ mod tests {
         ));
         let entries = decode(&bytes, &tuned.identity())
             .expect("v0.7-frontier runtime-only switch invalidated the manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        let mut rt_env = base.clone();
+        rt_env.env.extend(blob_env(
+            [(OsString::from("LARP_RT"), OsString::from("gi"))].into_iter(),
+        ));
+        let entries = decode(&bytes, &rt_env.identity())
+            .expect("LARP_RT=gi invalidated the manifest");
         assert_eq!(entries.get(&name(1)), Some(&name(2)));
         for cut in ["192", "256"] {
             let mut cut_env = base.clone();

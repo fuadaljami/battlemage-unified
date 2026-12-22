@@ -376,8 +376,7 @@ fn lower_budget() {
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let is_uma = crate::host::is_uma_if_ready();
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    // `larp-amd` does not yet expose `LARP_RT=gi` (`LiteGi`); keep `lite_gi = false` here until wired.
-    let lite_gi = false;
+    let lite_gi = crate::rt::is_lite_gi();
     let frame_gen = crate::dlssfg::asked_count() > 0;
     let asked = auto_stream_budget_for_mode(raw_asked, process, physical, is_uma, lite_gi, frame_gen);
     let treat_as_uma =
