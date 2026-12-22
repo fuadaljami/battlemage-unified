@@ -401,9 +401,13 @@ export function installDevPreviewIfNeeded(): void {
             cache: { path: "D:\\Runners\\larp-v03-m0-test\\cache", exists: true, totalBytes: 13_958_643_712, fileCount: 99201 },
             pipelineCache: { path: "D:\\Runners\\larp-v03-m0-test\\cache\\pipelines", exists: true, totalBytes: 420_000_000, fileCount: 14 },
             totalBytes: 14_378_643_712,
+            staleFiles: 412,
+            staleBytes: 1_288_490_188,
           };
         case "clean_compiled_cache":
           return { removedFiles: 12450, freedBytes: 8_589_934_592 };
+        case "prune_old_cache":
+          return { removedFiles: 412, freedBytes: 1_288_490_188 };
         case "list_bench_reports":
           return benchReports;
         case "discover_bench_route":

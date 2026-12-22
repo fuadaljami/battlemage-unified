@@ -17,6 +17,7 @@ import {
   MonitorDown,
   Play,
   RotateCcw,
+  Sparkles,
   Square,
   Trash2,
   X,
@@ -98,6 +99,7 @@ export default function PlayPage() {
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [confirmCleanCache, setConfirmCleanCache] = useState(false);
   const [cleaningCache, setCleaningCache] = useState(false);
+  const [pruningCache, setPruningCache] = useState(false);
   const playMenuRef = useRef<HTMLDivElement>(null);
   const [warmMenuOpen, setWarmMenuOpen] = useState(false);
   const warmMenuRef = useRef<HTMLDivElement>(null);
@@ -234,8 +236,28 @@ export default function PlayPage() {
     }
   };
 
+  const handlePruneOldCache = async () => {
+    if (pruningCache || cleaningCache || ctx.running || ctx.warming || ctx.benching || ctx.starting) return;
+    setPruningCache(true);
+    try {
+      const res = await ipc.pruneOldCache();
+      await ctx.refreshCache();
+      if (res.removedFiles === 0) {
+        ctx.notify("No stale driver cache entries to prune.");
+      } else {
+        ctx.notify(
+          `Pruned ${fmtBytes(res.freedBytes)} (${res.removedFiles.toLocaleString()} stale files). Active cache kept — no re-warm needed.`,
+        );
+      }
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setPruningCache(false);
+    }
+  };
+
   const handleCleanCache = async () => {
-    if (cleaningCache || ctx.running || ctx.warming || ctx.benching || ctx.starting) return;
+    if (cleaningCache || pruningCache || ctx.running || ctx.warming || ctx.benching || ctx.starting) return;
     setCleaningCache(true);
     try {
       const res = await ipc.cleanCompiledCache();
@@ -1401,29 +1423,45 @@ export default function PlayPage() {
           label="Shader Cache"
           value={ctx.cacheInfo ? fmtBytes(cacheBytes) : ctx.extrasStatus.cache === "loading" ? "Scanning…" : "—"}
           sub={
-            ctx.cacheInfo
-              ? `${cacheFiles.toLocaleString()} cached files · ${shadersReady ? "Ready" : "Empty"}`
-              : "Awaiting cache scan"
+            ctx.cacheInfo ? (
+              <span className="inline-flex items-center gap-1.5 flex-wrap">
+                <span>{`${cacheFiles.toLocaleString()} cached files · ${shadersReady ? "Ready" : "Empty"}`}</span>
+                {(ctx.cacheInfo.staleBytes ?? 0) > 0 && (
+                  <span
+                    className="inline-flex items-center rounded px-1.5 py-0.5 text-[10.5px] font-semibold tnum"
+                    style={{
+                      color: "var(--warn)",
+                      border: "1px solid var(--warn-line, var(--warn))",
+                      background: "color-mix(in srgb, var(--warn) 12%, transparent)",
+                    }}
+                  >
+                    {fmtBytes(ctx.cacheInfo.staleBytes ?? 0)} old cache
+                  </span>
+                )}
+              </span>
+            ) : (
+              "Awaiting cache scan"
+            )
           }
           footer={
             confirmCleanCache ? (
-              <div className="mt-1.5 flex flex-col gap-1.5 pt-1.5" style={{ borderTop: "1px solid var(--border-subtle)" }}>
+              <div className="mt-2 flex flex-col gap-1.5 pt-2" style={{ borderTop: "1px solid var(--border-subtle)" }}>
                 <span className="text-[11px] leading-snug" style={{ color: "var(--warn)" }}>
-                  Deletes old compiled shaders/blobs &amp; warm-bad.txt; keeps saves and discovery lists
+                  Deletes compiled shaders/blobs &amp; warm-bad.txt; keeps saves and discovery lists
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    className="l-btn !min-h-[24px] !px-2 !py-0 text-[11px]"
+                    className="l-btn !min-h-[28px] !px-2.5 text-[12px] font-medium"
                     style={{ borderColor: "var(--danger-line)", color: "var(--danger)" }}
-                    disabled={cleaningCache || ctx.running || ctx.warming || ctx.benching || ctx.starting}
+                    disabled={cleaningCache || pruningCache || ctx.running || ctx.warming || ctx.benching || ctx.starting}
                     onClick={() => void handleCleanCache()}
                   >
                     {cleaningCache ? "Cleaning…" : "Confirm Clean"}
                   </button>
                   <button
                     type="button"
-                    className="l-btn l-btn-ghost !min-h-[24px] !px-2 !py-0 text-[11px]"
+                    className="l-btn !min-h-[28px] !px-2.5 text-[12px]"
                     disabled={cleaningCache}
                     onClick={() => setConfirmCleanCache(false)}
                   >
@@ -1432,12 +1470,53 @@ export default function PlayPage() {
                 </div>
               </div>
             ) : (
-              <div className="mt-1 flex items-center">
+              <div className="mt-2 flex items-center gap-1.5 flex-wrap">
                 <button
                   type="button"
-                  className="l-btn l-btn-ghost !min-h-[22px] !px-1.5 !py-0 text-[11px]"
+                  className="l-btn !min-h-[28px] !px-2.5 text-[12px] font-medium"
+                  style={
+                    (ctx.cacheInfo?.staleBytes ?? 0) > 0
+                      ? {
+                          borderColor: "var(--warn-line, var(--warn))",
+                          color: "var(--warn)",
+                          background: "color-mix(in srgb, var(--warn) 10%, transparent)",
+                        }
+                      : undefined
+                  }
+                  disabled={
+                    pruningCache ||
+                    cleaningCache ||
+                    ctx.running ||
+                    ctx.warming ||
+                    ctx.benching ||
+                    ctx.starting ||
+                    (ctx.cacheInfo?.staleBytes ?? 0) === 0
+                  }
+                  title={
+                    (ctx.cacheInfo?.staleBytes ?? 0) > 0
+                      ? `Safely remove ${(ctx.cacheInfo?.staleFiles ?? 0).toLocaleString()} stale driver/blob files without re-warming`
+                      : "No stale old-driver cache detected"
+                  }
+                  onClick={() => void handlePruneOldCache()}
+                >
+                  <Sparkles size={13} />{" "}
+                  {pruningCache
+                    ? "Pruning…"
+                    : (ctx.cacheInfo?.staleBytes ?? 0) > 0
+                      ? `Prune Old (${fmtBytes(ctx.cacheInfo?.staleBytes ?? 0)})`
+                      : "Prune Old"}
+                </button>
+                <button
+                  type="button"
+                  className="l-btn !min-h-[28px] !px-2.5 text-[12px] font-medium"
+                  style={{
+                    borderColor: "var(--danger-line, var(--warn))",
+                    color: "var(--danger)",
+                    background: "color-mix(in srgb, var(--danger) 8%, transparent)",
+                  }}
                   disabled={
                     cleaningCache ||
+                    pruningCache ||
                     ctx.running ||
                     ctx.warming ||
                     ctx.benching ||
@@ -1446,7 +1525,7 @@ export default function PlayPage() {
                   }
                   onClick={() => setConfirmCleanCache(true)}
                 >
-                  <Trash2 size={11} /> Clean Cache
+                  <Trash2 size={13} /> Clean All
                 </button>
               </div>
             )
@@ -1663,7 +1742,7 @@ function TelemetryCard({
 }: {
   label: string;
   value: string;
-  sub: string;
+  sub: React.ReactNode;
   tone?: "ok" | "warn" | "danger";
   footer?: React.ReactNode;
 }) {
@@ -1683,7 +1762,7 @@ function TelemetryCard({
       <div className="mono-lg truncate" style={{ color: accentColor }}>
         {value}
       </div>
-      <div className="text-[11.5px] truncate" style={{ color: "var(--text-muted)" }}>
+      <div className="text-[11.5px] leading-snug" style={{ color: "var(--text-muted)" }}>
         {sub}
       </div>
       {footer}

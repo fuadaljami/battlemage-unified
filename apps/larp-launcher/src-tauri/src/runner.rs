@@ -714,7 +714,9 @@ impl GameRunner {
                 hw.logical_cores.min(u32::MAX as usize) as u32,
             ))
         });
-        let args = build_larp_warm_args(shaders_only.unwrap_or(false), effective_jobs);
+        let shaders_only_flag = shaders_only.unwrap_or(false);
+        let cache_dir = resolved.cache_dir.as_deref().map(PathBuf::from);
+        let args = build_larp_warm_args(shaders_only_flag, effective_jobs);
         let mut cmd = Command::new(&larp_exe);
         if let Some(root) = resolved.larp_root.as_deref() {
             cmd.current_dir(root);
@@ -811,6 +813,8 @@ impl GameRunner {
                 cancel_requested,
                 stdout_handle,
                 stderr_handle,
+                cache_dir,
+                shaders_only_flag,
             );
         });
 
@@ -1168,6 +1172,8 @@ fn wait_for_warm_end(
     cancel_requested: Arc<AtomicBool>,
     stdout_handle: Option<thread::JoinHandle<WarmStdoutSummary>>,
     stderr_handle: Option<thread::JoinHandle<Option<String>>>,
+    cache_dir: Option<PathBuf>,
+    shaders_only: bool,
 ) {
     let wait_res = child.wait();
     let stdout_summary = stdout_handle
@@ -1191,7 +1197,13 @@ fn wait_for_warm_end(
     let (last_done, last_total, last_cached, last_built, last_failed) =
         stdout_summary.last_stage.unwrap_or((0, 0, 0, 0, 0));
 
-    let final_payload = if was_cancelled {
+    let should_prune = !shaders_only
+        && !was_cancelled
+        && wait_err.is_none()
+        && exit_code == Some(0)
+        && stdout_summary.no_catalog.is_none();
+
+    let mut final_payload = if was_cancelled {
         WarmProgressPayload {
             running: false,
             stage: WarmStageKind::Cancelled,
@@ -1268,6 +1280,32 @@ fn wait_for_warm_end(
             ),
         }
     };
+
+    if should_prune {
+        match crate::doctor::prune_old_cache(cache_dir.as_deref()) {
+            Ok(res) if res.freed_bytes > 0 => {
+                let mb = (res.freed_bytes as f64) / (1024.0 * 1024.0);
+                let label = if mb >= 10.0 {
+                    format!("{mb:.0} MB")
+                } else {
+                    format!("{mb:.1} MB")
+                };
+                final_payload
+                    .message
+                    .push_str(&format!(" · Auto-pruned {label} old driver cache"));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = app.emit(
+                    EVENT_LOG,
+                    LogLinePayload {
+                        stream: "launcher".to_owned(),
+                        text: format!("Warning: old cache auto-prune skipped: {e}"),
+                    },
+                );
+            }
+        }
+    }
 
     *runner.warm_progress.lock().unwrap() = final_payload.clone();
     let _ = app.emit(EVENT_WARM_PROGRESS, &final_payload);

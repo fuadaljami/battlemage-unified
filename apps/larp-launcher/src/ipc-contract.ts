@@ -536,6 +536,8 @@ export interface CacheInfo {
   cache: CacheDirStats | null;
   pipelineCache: CacheDirStats | null;
   totalBytes: number;
+  staleFiles?: number;
+  staleBytes?: number;
 }
 
 export interface CleanCacheResult {
@@ -703,6 +705,7 @@ export const ipc = {
     invoke<NvProfileResult>("fix_nv_profile", { mb }),
   cacheInfo: () => invoke<CacheInfo>("cache_info"),
   cleanCompiledCache: () => invoke<CleanCacheResult>("clean_compiled_cache"),
+  pruneOldCache: () => invoke<CleanCacheResult>("prune_old_cache"),
   openFolder: (kind: OpenFolderKind) => invoke<string>("open_folder", { kind }),
   sdkScan: () => invoke<SdkScanResult>("sdk_scan"),
   sdkImportFolder: (vendor: SdkVendor, sourceDir: string) =>

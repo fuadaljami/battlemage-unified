@@ -877,8 +877,14 @@ async fn export_saves_zip(app: State<'_, AppState>, dest_zip: String) -> Reply<E
 }
 
 #[tauri::command]
-async fn hardware_info() -> Reply<HardwareInfo> {
-    blocking(|| Ok(doctor::detect_hardware())).await
+async fn hardware_info(app: State<'_, AppState>) -> Reply<HardwareInfo> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let resolved = st.resolved_paths();
+        let agility_dir = doctor::resolve_agility_dir(resolved.larp_exe.as_deref().map(Path::new));
+        Ok(doctor::detect_hardware_with_agility(agility_dir.as_deref()))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -955,6 +961,22 @@ async fn clean_compiled_cache(app: State<'_, AppState>) -> Reply<CleanCacheResul
         }
         let resolved = st.resolved_paths();
         doctor::clean_compiled_cache(resolved.cache_dir.as_deref().map(Path::new))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn prune_old_cache(app: State<'_, AppState>) -> Reply<CleanCacheResult> {
+    let st = app.inner().clone();
+    blocking(move || {
+        if st.runner.is_busy() || st.runner.is_hard_locked() {
+            return Err(
+                "Cannot prune cache while the game, shader warm, or benchmark is running."
+                    .to_owned(),
+            );
+        }
+        let resolved = st.resolved_paths();
+        doctor::prune_old_cache(resolved.cache_dir.as_deref().map(Path::new))
     })
     .await
 }
@@ -1472,6 +1494,7 @@ fn main() {
             fix_nv_profile,
             cache_info,
             clean_compiled_cache,
+            prune_old_cache,
             open_folder,
             sdk_scan,
             sdk_import_folder,

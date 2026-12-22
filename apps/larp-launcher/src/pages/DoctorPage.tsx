@@ -16,13 +16,15 @@ import {
   Package,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
+  Trash2,
   Wrench,
   XCircle,
   Zap,
 } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type DoctorReport } from "../ipc-contract";
-import { errText, fmtMib } from "../lib/format";
+import { errText, fmtBytes, fmtMib } from "../lib/format";
 import type { UiTranslateFn } from "../lib/i18n";
 import { Card } from "../components/ui";
 
@@ -85,6 +87,9 @@ export default function DoctorPage() {
   const [busy, setBusy] = useState(false);
   const [diagOut, setDiagOut] = useState<string | null>(null);
   const [advOpen, setAdvOpen] = useState(false);
+  const [confirmCleanCache, setConfirmCleanCache] = useState(false);
+  const [cleaningCache, setCleaningCache] = useState(false);
+  const [pruningCache, setPruningCache] = useState(false);
 
   const run = useCallback(async () => {
     setBusy(true);
@@ -163,8 +168,50 @@ export default function DoctorPage() {
     }
   };
 
+  const handlePruneOldCache = async () => {
+    if (pruningCache || cleaningCache || ctx.running || ctx.warming || ctx.benching || ctx.starting) return;
+    setPruningCache(true);
+    try {
+      const res = await ipc.pruneOldCache();
+      await ctx.refreshCache();
+      const msg =
+        res.removedFiles === 0
+          ? "No stale driver cache entries to prune."
+          : `Pruned ${fmtBytes(res.freedBytes)} (${res.removedFiles.toLocaleString()} stale files). Active cache kept — no re-warm needed.`;
+      setDiagOut(msg);
+      ctx.notify(msg);
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setPruningCache(false);
+    }
+  };
+
+  const handleCleanCache = async () => {
+    if (cleaningCache || pruningCache || ctx.running || ctx.warming || ctx.benching || ctx.starting) return;
+    setCleaningCache(true);
+    try {
+      const res = await ipc.cleanCompiledCache();
+      setConfirmCleanCache(false);
+      await ctx.refreshCache();
+      const msg =
+        res.removedFiles === 0
+          ? "Cache is already clean. Discovery lists kept."
+          : `Freed ${fmtBytes(res.freedBytes)} (${res.removedFiles.toLocaleString()} files). Discovery lists kept — click Warm Shaders to rebuild cleanly.`;
+      setDiagOut(msg);
+      ctx.notify(msg);
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setCleaningCache(false);
+    }
+  };
+
   const hw = report?.hardware ?? ctx.hardware;
   const hwLoading = !hw && (busy || ctx.extrasStatus.hardware === "loading");
+  const staleBytes = ctx.cacheInfo?.staleBytes ?? 0;
+  const staleFiles = ctx.cacheInfo?.staleFiles ?? 0;
+  const cacheLocked = ctx.running || ctx.warming || ctx.benching || ctx.starting;
 
   return (
     <div className="flex flex-col gap-4">
@@ -196,6 +243,47 @@ export default function DoctorPage() {
           <button
             type="button"
             className="l-btn"
+            style={
+              staleBytes > 0
+                ? {
+                    borderColor: "var(--warn-line, var(--warn))",
+                    color: "var(--warn)",
+                    background: "color-mix(in srgb, var(--warn) 10%, transparent)",
+                  }
+                : undefined
+            }
+            disabled={pruningCache || cleaningCache || cacheLocked || staleBytes === 0}
+            title={
+              staleBytes > 0
+                ? `Safely remove ${staleFiles.toLocaleString()} stale old-driver cache files (${fmtBytes(staleBytes)}) without re-warming`
+                : "No stale old-driver cache detected"
+            }
+            onClick={() => void handlePruneOldCache()}
+          >
+            <Sparkles size={14} />{" "}
+            {pruningCache
+              ? "Pruning…"
+              : staleBytes > 0
+                ? `Prune Old Cache (${fmtBytes(staleBytes)})`
+                : "Prune Old Cache"}
+          </button>
+          <button
+            type="button"
+            className="l-btn"
+            style={{
+              borderColor: "var(--danger-line, var(--warn))",
+              color: "var(--danger)",
+              background: "color-mix(in srgb, var(--danger) 8%, transparent)",
+            }}
+            disabled={cleaningCache || pruningCache || cacheLocked || !ctx.cacheInfo?.cache?.exists}
+            title="Delete compiled shaders/blobs and warm-bad.txt while keeping saves and discovery lists"
+            onClick={() => setConfirmCleanCache(true)}
+          >
+            <Trash2 size={14} /> Clean Cache
+          </button>
+          <button
+            type="button"
+            className="l-btn"
             onClick={() => void copyTesterReport()}
           >
             <Copy size={14} /> {uiT("doctor.copyTesterReport")}
@@ -205,6 +293,36 @@ export default function DoctorPage() {
           </button>
         </div>
       </div>
+
+      {confirmCleanCache && (
+        <div
+          className="l-card-2 px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap"
+          style={{ borderColor: "var(--danger-line, var(--warn))" }}
+        >
+          <span className="text-[12px] leading-snug" style={{ color: "var(--warn)" }}>
+            Clean Cache deletes compiled shaders, pipeline blobs, and warm-bad.txt. Saves and discovery lists are kept.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="l-btn !min-h-[28px] !px-2.5 text-[12px] font-medium"
+              style={{ borderColor: "var(--danger-line)", color: "var(--danger)" }}
+              disabled={cleaningCache || pruningCache || cacheLocked}
+              onClick={() => void handleCleanCache()}
+            >
+              {cleaningCache ? "Cleaning…" : "Confirm Clean"}
+            </button>
+            <button
+              type="button"
+              className="l-btn !min-h-[28px] !px-2.5 text-[12px]"
+              disabled={cleaningCache}
+              onClick={() => setConfirmCleanCache(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       {!advOpen && diagOut && (
         <pre

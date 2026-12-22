@@ -1,6 +1,7 @@
 //! System Doctor, DXGI hardware detection, Windows Developer Mode (D2),
 //! NVIDIA shader heap helper, cache size walk, and closed-enum folder opener.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -105,12 +106,24 @@ pub struct CacheDirStats {
     pub file_count: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleCacheStats {
+    pub stale_files: u64,
+    pub stale_bytes: u64,
+    pub stale_dirs: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheInfo {
     pub cache: Option<CacheDirStats>,
     pub pipeline_cache: Option<CacheDirStats>,
     pub total_bytes: u64,
+    #[serde(default)]
+    pub stale_files: u64,
+    #[serde(default)]
+    pub stale_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,8 +158,110 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
+/// Resolves the D3D12 Agility SDK directory containing `D3D12Core.dll` beside `larp.exe`
+/// (or beside the launcher executable as fallback).
+pub fn resolve_agility_dir(larp_exe: Option<&Path>) -> Option<PathBuf> {
+    let candidates_for = |base: &Path| [base.join("D3D12"), base.join("bin").join("D3D12")];
+    if let Some(exe) = larp_exe
+        && let Some(parent) = exe.parent()
+    {
+        for dir in candidates_for(parent) {
+            if dir.join("D3D12Core.dll").is_file() {
+                return Some(dir);
+            }
+        }
+    }
+    if let Ok(self_exe) = std::env::current_exe()
+        && let Some(parent) = self_exe.parent()
+    {
+        for dir in [parent.join("bin").join("D3D12"), parent.join("D3D12")] {
+            if dir.join("D3D12Core.dll").is_file() {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
+/// Parses the exported `D3D12SDKVersion` data symbol from a PE32+ `D3D12Core.dll`
+/// (matching `apps/larp/src/agility.rs`), with a safe `VS_FIXEDFILEINFO` fallback.
+pub fn parse_d3d12_sdk_version(dll: &[u8]) -> Option<u32> {
+    exported_d3d12_sdk_version(dll)
+        .filter(|v| (4..10_000).contains(v))
+        .or_else(|| agility_file_sdk_version(dll))
+}
+
+fn agility_file_sdk_version(dll: &[u8]) -> Option<u32> {
+    let signature = 0xFEEF_04BD_u32.to_le_bytes();
+    let at = dll.windows(4).position(|w| w == signature)?;
+    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+    let (major, minor) = (most >> 16, most & 0xffff);
+    (major == 1 && (600..10_000).contains(&minor)).then_some(minor)
+}
+
+fn exported_d3d12_sdk_version(dll: &[u8]) -> Option<u32> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
+    let pe = u32_at(0x3c)? as usize;
+    (dll.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
+    let sections = usize::from(u16_at(pe + 6)?);
+    let optional = pe + 24;
+    (u16_at(optional)? == 0x20b).then_some(())?;
+    let header = usize::from(u16_at(pe + 20)?);
+    let table = optional.checked_add(header)?;
+    (header >= 120).then_some(())?;
+    (u32_at(optional + 108)? >= 1).then_some(())?;
+    let (exports_rva, exports_size) = (u32_at(optional + 112)?, u32_at(optional + 116)?);
+    (exports_rva != 0 && exports_size != 0).then_some(())?;
+    let offset = |rva: u32| -> Option<usize> {
+        (0..sections).find_map(|i| {
+            let s = table.checked_add(i.checked_mul(40)?)?;
+            let (size, va, raw_size, raw) = (
+                u32_at(s + 8)?,
+                u32_at(s + 12)?,
+                u32_at(s + 16)?,
+                u32_at(s + 20)?,
+            );
+            let end = va.checked_add(size.max(raw_size))?;
+            if va <= rva && rva < end {
+                return (rva - va).checked_add(raw).map(|off| off as usize);
+            }
+            None
+        })
+    };
+    let exports = offset(exports_rva)?;
+    let functions = u32_at(exports + 20)? as usize;
+    let count = u32_at(exports + 24)? as usize;
+    let functions_at = offset(u32_at(exports + 28)?)?;
+    let names_at = offset(u32_at(exports + 32)?)?;
+    let ordinals_at = offset(u32_at(exports + 36)?)?;
+    let forwarders = exports_rva.checked_add(exports_size)?;
+    let forwarded = |rva: u32| (exports_rva..forwarders).contains(&rva);
+    (0..count).find_map(|i| {
+        let name = offset(u32_at(names_at.checked_add(4 * i)?)?)?;
+        if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
+            return None;
+        }
+        let ordinal = usize::from(u16_at(ordinals_at.checked_add(2 * i)?)?);
+        if ordinal >= functions {
+            return None;
+        }
+        let target = u32_at(functions_at.checked_add(4 * ordinal)?)?;
+        if forwarded(target) {
+            return None;
+        }
+        u32_at(offset(target)?)
+    })
+}
+
 #[cfg(windows)]
 pub fn detect_hardware() -> HardwareInfo {
+    let agility = resolve_agility_dir(None);
+    detect_hardware_with_agility(agility.as_deref())
+}
+
+#[cfg(windows)]
+pub fn detect_hardware_with_agility(agility_dir: Option<&Path>) -> HardwareInfo {
     use windows::Wdk::System::SystemServices::RtlGetVersion;
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
@@ -200,7 +315,7 @@ pub fn detect_hardware() -> HardwareInfo {
 
     let (rebar_status, is_uma) = primary_adapter.as_ref().map_or_else(
         || ("Unknown".to_owned(), false),
-        |(adapter, _)| probe_d3d12_adapter_caps(adapter),
+        |(adapter, _)| probe_d3d12_adapter_caps(adapter, agility_dir),
     );
 
     let local_budget_mb = primary_adapter
@@ -272,13 +387,21 @@ pub fn detect_hardware() -> HardwareInfo {
 /// Probes GPU Upload Heap support (`D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported`) and UMA
 /// (`D3D12_FEATURE_ARCHITECTURE1::UMA`) on the given DXGI adapter using raw `D3D12CreateDevice`
 /// + COM vtable calls so no extra `windows` crate features are required.
+///
+/// On Windows 10, the inbox `d3d12.dll` does not support `D3D12_FEATURE_D3D12_OPTIONS16` (45).
+/// When `opt_hr < 0` (or device creation fails) and an Agility SDK directory containing
+/// `D3D12Core.dll` is provided, falls back to `D3D12GetInterface(CLSID_D3D12SDKConfiguration)` ->
+/// `ID3D12SDKConfiguration1::CreateDeviceFactory` -> `ID3D12DeviceFactory::CreateDevice`.
 #[cfg(windows)]
-fn probe_d3d12_adapter_caps(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> (String, bool) {
-    use std::ffi::c_void;
+fn probe_d3d12_adapter_caps(
+    adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+    agility_dir: Option<&Path>,
+) -> (String, bool) {
+    use std::ffi::{CString, c_void};
     use windows::core::{GUID, Interface};
 
     const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
-    // Verified against Windows SDK `um/d3d12.h`:
+    // Verified against Windows SDK `10.0.26100.0/um/d3d12.idl`:
     // `D3D12_FEATURE_ARCHITECTURE1 = 16`, `D3D12_FEATURE_D3D12_OPTIONS16 = 45`.
     const D3D12_FEATURE_ARCHITECTURE1: u32 = 16;
     const D3D12_FEATURE_D3D12_OPTIONS16: u32 = 45;
@@ -288,14 +411,32 @@ fn probe_d3d12_adapter_caps(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapt
         0x4b57,
         [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
     );
-    // `ID3D12DeviceVtbl` slots (verified against Windows SDK `um/d3d12.h`):
+    const CLSID_D3D12_SDK_CONFIGURATION: GUID = GUID::from_values(
+        0x7cda_6aca,
+        0xa03e,
+        0x49c8,
+        [0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce],
+    );
+    const IID_ID3D12_SDK_CONFIGURATION1: GUID = GUID::from_values(
+        0x8aaf_9303,
+        0xad25,
+        0x48b9,
+        [0x9a, 0x57, 0xd9, 0xc3, 0x7e, 0x00, 0x9d, 0x9f],
+    );
+    const IID_ID3D12_DEVICE_FACTORY: GUID = GUID::from_values(
+        0x61f3_07d3,
+        0xd34e,
+        0x4e7c,
+        [0x83, 0x74, 0x3b, 0xa4, 0xde, 0x23, 0xcc, 0xcb],
+    );
     // IUnknown: 0 QueryInterface, 1 AddRef, 2 Release
-    // ID3D12Object: 3 GetPrivateData, 4 SetPrivateData, 5 SetPrivateDataInterface, 6 SetName
-    // ID3D12Device: 7 GetNodeCount, 8 CreateCommandQueue, 9 CreateCommandAllocator,
-    //               10 CreateGraphicsPipelineState, 11 CreateComputePipelineState,
-    //               12 CreateCommandList, 13 CheckFeatureSupport
     const VTABLE_RELEASE: usize = 2;
+    // ID3D12Device: 13 CheckFeatureSupport
     const VTABLE_CHECK_FEATURE_SUPPORT: usize = 13;
+    // ID3D12SDKConfiguration1: 3 SetSDKVersion, 4 CreateDeviceFactory
+    const VTABLE_CREATE_DEVICE_FACTORY: usize = 4;
+    // ID3D12DeviceFactory: 9 CreateDevice
+    const VTABLE_FACTORY_CREATE_DEVICE: usize = 9;
 
     #[repr(C)]
     #[derive(Default)]
@@ -322,6 +463,11 @@ fn probe_d3d12_adapter_caps(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapt
             riid: *const GUID,
             pp_device: *mut *mut c_void,
         ) -> i32;
+        fn D3D12GetInterface(
+            rclsid: *const GUID,
+            riid: *const GUID,
+            ppv_debug: *mut *mut c_void,
+        ) -> i32;
     }
 
     type ReleaseFn = unsafe extern "system" fn(this: *mut c_void) -> u32;
@@ -331,6 +477,60 @@ fn probe_d3d12_adapter_caps(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapt
         feature_support_data: *mut c_void,
         feature_support_data_size: u32,
     ) -> i32;
+    type CreateDeviceFactoryFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        sdk_version: u32,
+        sdk_path: *const std::ffi::c_char,
+        riid: *const GUID,
+        ppv_factory: *mut *mut c_void,
+    ) -> i32;
+    type FactoryCreateDeviceFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        adapter: *mut c_void,
+        feature_level: u32,
+        riid: *const GUID,
+        ppv_device: *mut *mut c_void,
+    ) -> i32;
+
+    unsafe fn release_com(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            unsafe {
+                let vtable = *(ptr as *const *const *const c_void);
+                let release_fn: ReleaseFn = std::mem::transmute(*vtable.add(VTABLE_RELEASE));
+                release_fn(ptr);
+            }
+        }
+    }
+
+    unsafe fn query_device_caps_and_release(device: *mut c_void) -> (i32, i32, bool, bool) {
+        let mut arch = D3D12FeatureDataArchitecture1::default();
+        let mut options = D3D12FeatureDataOptions16::default();
+        let (arch_hr, opt_hr) = unsafe {
+            let vtable = *(device as *const *const *const c_void);
+            let check_fn: CheckFeatureSupportFn =
+                std::mem::transmute(*vtable.add(VTABLE_CHECK_FEATURE_SUPPORT));
+            let a_res = check_fn(
+                device,
+                D3D12_FEATURE_ARCHITECTURE1,
+                std::ptr::from_mut(&mut arch).cast::<c_void>(),
+                std::mem::size_of::<D3D12FeatureDataArchitecture1>() as u32,
+            );
+            let o_res = check_fn(
+                device,
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                std::ptr::from_mut(&mut options).cast::<c_void>(),
+                std::mem::size_of::<D3D12FeatureDataOptions16>() as u32,
+            );
+            release_com(device);
+            (a_res, o_res)
+        };
+        (
+            arch_hr,
+            opt_hr,
+            arch.uma != 0,
+            options.gpu_upload_heap_supported != 0,
+        )
+    }
 
     let mut device: *mut c_void = std::ptr::null_mut();
     // SAFETY: `adapter.as_raw()` is a live `IDXGIAdapter1` COM pointer for the call duration,
@@ -344,45 +544,103 @@ fn probe_d3d12_adapter_caps(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapt
             &mut device,
         )
     };
-    if hr < 0 || device.is_null() {
-        return ("Unknown".to_owned(), false);
-    }
 
-    let mut arch = D3D12FeatureDataArchitecture1::default();
-    let mut options = D3D12FeatureDataOptions16::default();
-    // SAFETY: `device` is a non-null `ID3D12Device` COM pointer whose first word is its vtable.
-    // Slots 13 (`CheckFeatureSupport`) and 2 (`Release`) match `ID3D12DeviceVtbl` in `d3d12.h`,
-    // the buffers match their D3D12 feature structs, and `device` is always released before returning.
-    let (arch_hr, opt_hr) = unsafe {
-        let vtable = *(device as *const *const *const c_void);
-        let check_fn: CheckFeatureSupportFn =
-            std::mem::transmute(*vtable.add(VTABLE_CHECK_FEATURE_SUPPORT));
-        let a_res = check_fn(
-            device,
-            D3D12_FEATURE_ARCHITECTURE1,
-            std::ptr::from_mut(&mut arch).cast::<c_void>(),
-            std::mem::size_of::<D3D12FeatureDataArchitecture1>() as u32,
-        );
-        let o_res = check_fn(
-            device,
-            D3D12_FEATURE_D3D12_OPTIONS16,
-            std::ptr::from_mut(&mut options).cast::<c_void>(),
-            std::mem::size_of::<D3D12FeatureDataOptions16>() as u32,
-        );
-        let release_fn: ReleaseFn = std::mem::transmute(*vtable.add(VTABLE_RELEASE));
-        release_fn(device);
-        (a_res, o_res)
-    };
+    let (mut arch_hr, mut opt_hr, mut uma_flag, mut gpu_upload_flag) =
+        if hr >= 0 && !device.is_null() {
+            unsafe { query_device_caps_and_release(device) }
+        } else {
+            (-1, -1, false, false)
+        };
+
+    // Windows 10 inbox D3D12 fallback via Agility SDK `CreateDeviceFactory`.
+    if opt_hr < 0
+        && let Some(dir) = agility_dir
+    {
+        let core_dll = dir.join("D3D12Core.dll");
+        if let Ok(dll_bytes) = fs::read(&core_dll)
+            && let Some(sdk_ver) = parse_d3d12_sdk_version(&dll_bytes)
+        {
+            let mut path_str = dir.to_string_lossy().into_owned();
+            if let Some(stripped) = path_str.strip_prefix(r"\\?\") {
+                path_str = stripped.to_owned();
+            }
+            if !path_str.ends_with('\\') && !path_str.ends_with('/') {
+                path_str.push('\\');
+            }
+            if let Ok(sdk_path_c) = CString::new(path_str) {
+                let mut sdk_cfg: *mut c_void = std::ptr::null_mut();
+                // SAFETY: `CLSID_D3D12_SDK_CONFIGURATION` and `IID_ID3D12_SDK_CONFIGURATION1`
+                // are verified against Windows SDK `d3d12.idl`; all acquired COM pointers are
+                // released on every exit path.
+                let cfg_hr = unsafe {
+                    D3D12GetInterface(
+                        &CLSID_D3D12_SDK_CONFIGURATION,
+                        &IID_ID3D12_SDK_CONFIGURATION1,
+                        &mut sdk_cfg,
+                    )
+                };
+                if cfg_hr >= 0 && !sdk_cfg.is_null() {
+                    let mut factory: *mut c_void = std::ptr::null_mut();
+                    let fac_hr = unsafe {
+                        let vtable = *(sdk_cfg as *const *const *const c_void);
+                        let create_fac: CreateDeviceFactoryFn =
+                            std::mem::transmute(*vtable.add(VTABLE_CREATE_DEVICE_FACTORY));
+                        create_fac(
+                            sdk_cfg,
+                            sdk_ver,
+                            sdk_path_c.as_ptr(),
+                            &IID_ID3D12_DEVICE_FACTORY,
+                            &mut factory,
+                        )
+                    };
+                    if fac_hr >= 0 && !factory.is_null() {
+                        let mut agility_device: *mut c_void = std::ptr::null_mut();
+                        let dev_hr = unsafe {
+                            let vtable = *(factory as *const *const *const c_void);
+                            let create_dev: FactoryCreateDeviceFn =
+                                std::mem::transmute(*vtable.add(VTABLE_FACTORY_CREATE_DEVICE));
+                            create_dev(
+                                factory,
+                                adapter.as_raw(),
+                                D3D_FEATURE_LEVEL_11_0,
+                                &IID_ID3D12_DEVICE,
+                                &mut agility_device,
+                            )
+                        };
+                        if dev_hr >= 0 && !agility_device.is_null() {
+                            let (a_hr, o_hr, a_uma, o_upload) =
+                                unsafe { query_device_caps_and_release(agility_device) };
+                            if o_hr >= 0 {
+                                opt_hr = o_hr;
+                                gpu_upload_flag = o_upload;
+                            }
+                            if arch_hr < 0 && a_hr >= 0 {
+                                arch_hr = a_hr;
+                                uma_flag = a_uma;
+                            }
+                        }
+                        unsafe { release_com(factory) };
+                    }
+                    unsafe { release_com(sdk_cfg) };
+                }
+            }
+        }
+    }
 
     let rebar = if opt_hr < 0 {
         "Unknown".to_owned()
-    } else if options.gpu_upload_heap_supported != 0 {
+    } else if gpu_upload_flag {
         "Enabled".to_owned()
     } else {
         "Disabled".to_owned()
     };
-    let is_uma = arch_hr >= 0 && arch.uma != 0;
+    let is_uma = arch_hr >= 0 && uma_flag;
     (rebar, is_uma)
+}
+
+#[cfg(not(windows))]
+pub fn detect_hardware_with_agility(_agility_dir: Option<&Path>) -> HardwareInfo {
+    detect_hardware()
 }
 
 #[cfg(not(windows))]
@@ -907,7 +1165,7 @@ pub fn rebar_check(rebar_status: &str, vendor: GpuVendor) -> DoctorCheck {
         ),
         _ => (
             DoctorSeverity::Warn,
-            "Could not determine GPU Upload Heap support via D3D12.".to_owned(),
+            "Could not determine GPU Upload Heap support via D3D12. On Windows 10, inbox D3D12 needs bin\\D3D12\\D3D12Core.dll (Agility SDK) to query GPU Upload Heap — BIOS ReBAR may still be enabled.".to_owned(),
         ),
     };
     DoctorCheck {
@@ -966,7 +1224,8 @@ pub fn d3d12_agility_check(larp_exe: Option<&str>) -> DoctorCheck {
 }
 
 pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
-    let hw = detect_hardware();
+    let agility_dir = resolve_agility_dir(resolved.larp_exe.as_deref().map(Path::new));
+    let hw = detect_hardware_with_agility(agility_dir.as_deref());
     let dev_mode = read_windows_dev_mode();
     let (power_plan_name, power_plan_guid) = query_power_plan();
     let proxy_dlls = detect_proxy_dlls(resolved.larp_exe.as_deref());
@@ -1279,10 +1538,14 @@ pub fn collect_cache_info_with_env(
         cache_bytes.saturating_add(pipe_bytes)
     };
 
+    let stale = scan_stale_cache(cache_dir);
+
     CacheInfo {
         cache,
         pipeline_cache,
         total_bytes,
+        stale_files: stale.stale_files,
+        stale_bytes: stale.stale_bytes,
     }
 }
 
@@ -1346,6 +1609,355 @@ fn remove_dir_tree_safe(dir: &Path) -> Result<(u64, u64), String> {
     let stats = remove_dir_contents_safe(dir)?;
     let _ = fs::remove_dir(dir);
     Ok(stats)
+}
+
+const WARM_MANIFEST_FILE: &str = "warm-manifest-v1.bin";
+const WARM_MANIFEST_MAGIC: &[u8; 8] = b"VICMAN01";
+const WARM_MANIFEST_HEADER: usize = 8 + 32;
+const WARM_MANIFEST_RECORD: usize = 32;
+const MIN_MANIFEST_FOR_IN_DIR_PRUNE: usize = 100;
+
+fn format_hex_lower_16(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Safely parses `warm-manifest-v1.bin` inside `pipelines_dir`:
+/// verifies the 8-byte magic `VICMAN01`, skips the 32-byte identity, reads complete
+/// 32-byte records (`[title_key: 16B][blob_name: 16B]`, ignoring any torn trailing bytes),
+/// and returns the set of lowercase 32-char hex blob names.
+/// Returns `None` if missing, unreadable, invalid, or empty (fail-closed).
+pub fn parse_warm_manifest_blobs(pipelines_dir: &Path) -> Option<HashSet<String>> {
+    let path = pipelines_dir.join(WARM_MANIFEST_FILE);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if is_reparse_point(&meta) || !meta.is_file() {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    if bytes.len() < WARM_MANIFEST_HEADER || &bytes[..8] != WARM_MANIFEST_MAGIC {
+        return None;
+    }
+    let mut set = HashSet::new();
+    for rec in bytes[WARM_MANIFEST_HEADER..].chunks_exact(WARM_MANIFEST_RECORD) {
+        set.insert(format_hex_lower_16(&rec[16..32]));
+    }
+    (!set.is_empty()).then_some(set)
+}
+
+fn is_hex_str(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn manifest_blob_exists(blobs_dir: &Path, hex_name: &str) -> bool {
+    if hex_name.len() != 32 {
+        return false;
+    }
+    let candidate = blobs_dir.join(&hex_name[..2]).join(&hex_name[2..]);
+    fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file() && !is_reparse_point(&m))
+}
+
+/// Finds the single active `blobs*` directory inside `pipelines_dir` by ground-truth
+/// matching against `manifest` blob files (`<dir>/<aa>/<rest>`).
+/// Returns `None` (fail-closed) if no `blobs*` directory matches at least 1 manifest
+/// entry or if multiple directories tie for the highest match count.
+fn find_active_blobs_dir(
+    pipelines_dir: &Path,
+    manifest: &HashSet<String>,
+    full_scan: bool,
+) -> Option<(PathBuf, Vec<PathBuf>)> {
+    if manifest.is_empty() {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(pipelines_dir) else {
+        return None;
+    };
+    let mut blobs_dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_point(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if lower.starts_with("blobs") {
+            blobs_dirs.push(path);
+        }
+    }
+    if blobs_dirs.is_empty() {
+        return None;
+    }
+
+    // Fast path for a single candidate during read-only scans: stop at first match.
+    if blobs_dirs.len() == 1 && !full_scan {
+        let dir = blobs_dirs.pop()?;
+        return manifest
+            .iter()
+            .any(|name| manifest_blob_exists(&dir, name))
+            .then_some((dir, Vec::new()));
+    }
+
+    let names: Vec<&str> = if full_scan || manifest.len() <= 2048 {
+        manifest.iter().map(String::as_str).collect()
+    } else {
+        let mut sorted: Vec<&str> = manifest.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let step = (sorted.len() / 2048).max(1);
+        sorted.into_iter().step_by(step).take(2048).collect()
+    };
+
+    let count_matches = |dir: &Path, probe_names: &[&str]| -> usize {
+        probe_names
+            .iter()
+            .filter(|name| manifest_blob_exists(dir, name))
+            .count()
+    };
+
+    let mut scores: Vec<(PathBuf, usize)> = blobs_dirs
+        .iter()
+        .map(|d| (d.clone(), count_matches(d, &names)))
+        .collect();
+
+    // If a sampled read-only scan found zero matches everywhere, verify with full manifest.
+    if !full_scan && names.len() < manifest.len() && scores.iter().all(|(_, c)| *c == 0) {
+        let all_names: Vec<&str> = manifest.iter().map(String::as_str).collect();
+        for (dir, score) in &mut scores {
+            *score = count_matches(dir, &all_names);
+        }
+    }
+
+    let best = scores.iter().map(|(_, c)| *c).max().unwrap_or(0);
+    if best == 0 {
+        return None;
+    }
+    let winners = scores.iter().filter(|(_, c)| *c == best).count();
+    if winners != 1 {
+        return None;
+    }
+
+    let mut active = None;
+    let mut others = Vec::new();
+    for (dir, score) in scores {
+        if score == best {
+            active = Some(dir);
+        } else {
+            others.push(dir);
+        }
+    }
+    active.map(|a| (a, others))
+}
+
+fn dir_stats_no_reparse(dir: &Path) -> (u64, u64) {
+    let stats = walk_dir_stats(dir);
+    (stats.file_count, stats.total_bytes)
+}
+
+/// Scans `cache_dir/pipelines/` for safely prunable stale driver/blob cache files.
+/// Fail-closed: returns zeroes whenever the active `blobs*` directory cannot be
+/// ground-truth confirmed from `warm-manifest-v1.bin`.
+pub fn scan_stale_cache(cache_dir: Option<&Path>) -> StaleCacheStats {
+    let Some(root) = cache_dir else {
+        return StaleCacheStats::default();
+    };
+    let pipelines_dir = root.join("pipelines");
+    if !fs::symlink_metadata(&pipelines_dir).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
+        return StaleCacheStats::default();
+    }
+    let Some(manifest) = parse_warm_manifest_blobs(&pipelines_dir) else {
+        return StaleCacheStats::default();
+    };
+    let Some((active_dir, other_dirs)) = find_active_blobs_dir(&pipelines_dir, &manifest, false)
+    else {
+        return StaleCacheStats::default();
+    };
+
+    let mut out = StaleCacheStats::default();
+    for other in other_dirs {
+        let (files, bytes) = dir_stats_no_reparse(&other);
+        out.stale_files = out.stale_files.saturating_add(files);
+        out.stale_bytes = out.stale_bytes.saturating_add(bytes);
+        out.stale_dirs = out.stale_dirs.saturating_add(1);
+    }
+
+    if manifest.len() >= MIN_MANIFEST_FOR_IN_DIR_PRUNE
+        && let Ok(shards) = fs::read_dir(&active_dir)
+    {
+        for shard_entry in shards.flatten() {
+            let shard_path = shard_entry.path();
+            let Ok(shard_meta) = fs::symlink_metadata(&shard_path) else {
+                continue;
+            };
+            if is_reparse_point(&shard_meta) || !shard_meta.is_dir() {
+                continue;
+            }
+            let shard_name = shard_entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !is_hex_str(&shard_name, 2) {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&shard_path) else {
+                continue;
+            };
+            for file_entry in files.flatten() {
+                let file_path = file_entry.path();
+                let Ok(file_meta) = fs::symlink_metadata(&file_path) else {
+                    continue;
+                };
+                if is_reparse_point(&file_meta) || !file_meta.is_file() {
+                    continue;
+                }
+                let rest = file_entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if !is_hex_str(&rest, 30) {
+                    continue;
+                }
+                let key = format!("{shard_name}{rest}");
+                if !manifest.contains(&key) {
+                    out.stale_files = out.stale_files.saturating_add(1);
+                    out.stale_bytes = out.stale_bytes.saturating_add(file_meta.len());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Safely prunes stale driver/blob cache entries inside `cache_dir/pipelines/` without
+/// requiring a re-warm:
+/// - Removes any OTHER `blobs*` directory (e.g. old GPU driver `blobs-windows-v1-*` dirs).
+/// - Inside the active `blobs*` dir (ONLY when `warm-manifest-v1.bin` has >= 100 unique
+///   valid blob entries), removes sharded `<2hex>/<30hex>` files not present in the manifest
+///   and cleans up empty 2-hex subdirs left behind.
+///
+/// Fail-closed: if `warm-manifest-v1.bin` is missing/invalid/empty or no unique active
+/// `blobs*` dir matches at least 1 manifest entry, prunes NOTHING.
+/// Strictly preserves active blobs, `warm-manifest-v1.bin`, `created-shaders.bin`,
+/// `created-pipelines.bin`, `drawn-pipelines.txt`, `shaders/`, and `data/`.
+pub fn prune_old_cache(cache_dir: Option<&Path>) -> Result<CleanCacheResult, String> {
+    let Some(root) = cache_dir else {
+        return Ok(CleanCacheResult {
+            removed_files: 0,
+            freed_bytes: 0,
+        });
+    };
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CleanCacheResult {
+                removed_files: 0,
+                freed_bytes: 0,
+            });
+        }
+        Err(e) => return Err(format!("Failed to inspect cache folder {}: {e}", root.display())),
+    };
+    if is_reparse_point(&root_meta) || !root_meta.is_dir() {
+        return Err(format!(
+            "Cache folder is not a regular directory: {}",
+            root.display()
+        ));
+    }
+
+    let pipelines_dir = root.join("pipelines");
+    let pipe_meta = match fs::symlink_metadata(&pipelines_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CleanCacheResult {
+                removed_files: 0,
+                freed_bytes: 0,
+            });
+        }
+        Err(e) => return Err(format!("Failed to inspect {}: {e}", pipelines_dir.display())),
+    };
+    if is_reparse_point(&pipe_meta) || !pipe_meta.is_dir() {
+        return Ok(CleanCacheResult {
+            removed_files: 0,
+            freed_bytes: 0,
+        });
+    }
+
+    let Some(manifest) = parse_warm_manifest_blobs(&pipelines_dir) else {
+        return Ok(CleanCacheResult {
+            removed_files: 0,
+            freed_bytes: 0,
+        });
+    };
+    let Some((active_dir, other_dirs)) = find_active_blobs_dir(&pipelines_dir, &manifest, true)
+    else {
+        return Ok(CleanCacheResult {
+            removed_files: 0,
+            freed_bytes: 0,
+        });
+    };
+
+    let mut removed_files = 0u64;
+    let mut freed_bytes = 0u64;
+
+    for other in other_dirs {
+        let (rf, fb) = remove_dir_tree_safe(&other)?;
+        removed_files = removed_files.saturating_add(rf);
+        freed_bytes = freed_bytes.saturating_add(fb);
+    }
+
+    if manifest.len() >= MIN_MANIFEST_FOR_IN_DIR_PRUNE {
+        let shards = fs::read_dir(&active_dir)
+            .map_err(|e| format!("Failed to read {}: {e}", active_dir.display()))?;
+        for shard_entry in shards {
+            let shard_entry = shard_entry
+                .map_err(|e| format!("Failed to read entry in {}: {e}", active_dir.display()))?;
+            let shard_path = shard_entry.path();
+            let shard_meta = match fs::symlink_metadata(&shard_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if is_reparse_point(&shard_meta) || !shard_meta.is_dir() {
+                continue;
+            }
+            let shard_name = shard_entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !is_hex_str(&shard_name, 2) {
+                continue;
+            }
+            let files = fs::read_dir(&shard_path)
+                .map_err(|e| format!("Failed to read {}: {e}", shard_path.display()))?;
+            for file_entry in files {
+                let file_entry = file_entry.map_err(|e| {
+                    format!("Failed to read entry in {}: {e}", shard_path.display())
+                })?;
+                let file_path = file_entry.path();
+                let file_meta = match fs::symlink_metadata(&file_path) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if is_reparse_point(&file_meta) || !file_meta.is_file() {
+                    continue;
+                }
+                let rest = file_entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if !is_hex_str(&rest, 30) {
+                    continue;
+                }
+                let key = format!("{shard_name}{rest}");
+                if !manifest.contains(&key) {
+                    let len = file_meta.len();
+                    fs::remove_file(&file_path)
+                        .map_err(|e| format!("Failed to remove {}: {e}", file_path.display()))?;
+                    removed_files = removed_files.saturating_add(1);
+                    freed_bytes = freed_bytes.saturating_add(len);
+                }
+            }
+            if fs::read_dir(&shard_path).is_ok_and(|mut it| it.next().is_none()) {
+                let _ = fs::remove_dir(&shard_path);
+            }
+        }
+    }
+
+    Ok(CleanCacheResult {
+        removed_files,
+        freed_bytes,
+    })
 }
 
 /// Removes ONLY compiled shader/pipeline cache artifacts inside `cache_dir`:
@@ -3425,7 +4037,237 @@ mod tests {
         for vendor in [GpuVendor::Intel, GpuVendor::Nvidia, GpuVendor::Unknown] {
             let unknown = rebar_check("Unknown", vendor);
             assert_eq!(unknown.severity, DoctorSeverity::Warn);
+            assert!(unknown.detail.contains("Windows 10"));
+            assert!(unknown.detail.contains(r"bin\D3D12\D3D12Core.dll"));
+            assert!(unknown.detail.contains("BIOS ReBAR"));
         }
+    }
+
+    fn make_manifest_bytes(blob_keys: &[[u8; 16]], trailing: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40 + blob_keys.len() * 32 + trailing.len());
+        out.extend_from_slice(b"VICMAN01");
+        out.extend_from_slice(&[0xABu8; 32]); // identity
+        for (i, key) in blob_keys.iter().enumerate() {
+            let mut rec = [0u8; 32];
+            rec[..16].copy_from_slice(&(i as u128).to_le_bytes()); // title_key
+            rec[16..32].copy_from_slice(key); // blob_name
+            out.extend_from_slice(&rec);
+        }
+        out.extend_from_slice(trailing);
+        out
+    }
+
+    fn key_for_index(idx: u32) -> [u8; 16] {
+        let mut k = [0u8; 16];
+        k[0..4].copy_from_slice(&idx.to_be_bytes());
+        k[12..16].copy_from_slice(&(!idx).to_be_bytes());
+        k
+    }
+
+    fn write_sharded_blob(blobs_dir: &Path, hex_name: &str, bytes: &[u8]) {
+        let p = blobs_dir.join(&hex_name[..2]).join(&hex_name[2..]);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, bytes).unwrap();
+    }
+
+    #[test]
+    fn parse_warm_manifest_blobs_valid_torn_and_bad_magic() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-launcher-manifest-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Missing file -> None
+        assert_eq!(parse_warm_manifest_blobs(&base), None);
+
+        // Bad magic -> None
+        let mut bad = make_manifest_bytes(&[key_for_index(1)], &[]);
+        bad[0] = b'X';
+        fs::write(base.join("warm-manifest-v1.bin"), &bad).unwrap();
+        assert_eq!(parse_warm_manifest_blobs(&base), None);
+
+        // Short header -> None
+        fs::write(base.join("warm-manifest-v1.bin"), b"VICMAN01short").unwrap();
+        assert_eq!(parse_warm_manifest_blobs(&base), None);
+
+        // Header only (empty records) -> None
+        fs::write(base.join("warm-manifest-v1.bin"), make_manifest_bytes(&[], &[])).unwrap();
+        assert_eq!(parse_warm_manifest_blobs(&base), None);
+
+        // Valid records + torn trailing 19 bytes -> decodes complete records only
+        let k1 = key_for_index(0x0102_0304);
+        let k2 = key_for_index(0xDEAD_BEEF);
+        let valid = make_manifest_bytes(&[k1, k2, k1], &[0xFF; 19]);
+        fs::write(base.join("warm-manifest-v1.bin"), &valid).unwrap();
+        let parsed = parse_warm_manifest_blobs(&base).expect("valid manifest should parse");
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains(&format_hex_lower_16(&k1)));
+        assert!(parsed.contains(&format_hex_lower_16(&k2)));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prune_old_cache_prunes_stale_dirs_and_unreferenced_blobs_and_fails_closed() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-launcher-prune-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        let shaders_dir = cache_dir.join("shaders");
+        let pipes_dir = cache_dir.join("pipelines");
+        let active_dir = pipes_dir.join("blobs-windows-v1-active-0001-plain");
+        let old_dir = pipes_dir.join("blobs-windows-v1-old-0000-plain");
+        let data_dir = base.join("data");
+
+        fs::create_dir_all(&shaders_dir).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Preserved non-blob files
+        fs::write(shaders_dir.join("s.dxil"), vec![1u8; 50]).unwrap();
+        fs::write(pipes_dir.join("created-shaders.bin"), b"cs").unwrap();
+        fs::write(pipes_dir.join("created-pipelines.bin"), b"cp").unwrap();
+        fs::write(pipes_dir.join("drawn-pipelines.txt"), b"dp").unwrap();
+        fs::write(data_dir.join("save.dat"), b"save").unwrap();
+
+        // 1. Fail-closed when manifest missing
+        let stale_hex = format_hex_lower_16(&key_for_index(999));
+        let active_hex0 = format_hex_lower_16(&key_for_index(0));
+        write_sharded_blob(&active_dir, &active_hex0, &vec![2u8; 100]);
+        write_sharded_blob(&old_dir, &stale_hex, &vec![3u8; 200]);
+        let r0 = prune_old_cache(Some(&cache_dir)).unwrap();
+        assert_eq!(r0.removed_files, 0);
+        assert_eq!(r0.freed_bytes, 0);
+        assert!(old_dir.exists());
+
+        // 2. Tiny manifest (10 entries, < 100): deletes stale other blobs* dir, keeps unreferenced in active dir
+        let tiny_keys: Vec<[u8; 16]> = (0..10).map(key_for_index).collect();
+        fs::write(
+            pipes_dir.join("warm-manifest-v1.bin"),
+            make_manifest_bytes(&tiny_keys, &[]),
+        )
+        .unwrap();
+        let unref_hex = format_hex_lower_16(&key_for_index(500));
+        let unref_empty_shard_hex = format_hex_lower_16(&key_for_index(0xEE00_0001));
+        write_sharded_blob(&active_dir, &unref_hex, &vec![4u8; 77]);
+        write_sharded_blob(&active_dir, &unref_empty_shard_hex, &vec![5u8; 33]);
+
+        let scan_tiny = scan_stale_cache(Some(&cache_dir));
+        assert_eq!(scan_tiny.stale_dirs, 1);
+        assert_eq!(scan_tiny.stale_files, 1);
+        assert_eq!(scan_tiny.stale_bytes, 200);
+
+        let r_tiny = prune_old_cache(Some(&cache_dir)).unwrap();
+        assert_eq!(r_tiny.removed_files, 1);
+        assert_eq!(r_tiny.freed_bytes, 200);
+        assert!(!old_dir.exists());
+        assert!(active_dir.join(&unref_hex[..2]).join(&unref_hex[2..]).is_file());
+
+        // 3. Full manifest (>= 100 entries): prunes unreferenced sharded blobs and removes empty 2-hex subdirs
+        let full_keys: Vec<[u8; 16]> = (0..120).map(key_for_index).collect();
+        fs::write(
+            pipes_dir.join("warm-manifest-v1.bin"),
+            make_manifest_bytes(&full_keys, &[]),
+        )
+        .unwrap();
+        // Recreate an old dir to verify both (a) and (b) together
+        fs::create_dir_all(&old_dir).unwrap();
+        write_sharded_blob(&old_dir, &stale_hex, &vec![6u8; 150]);
+
+        let scan_full = scan_stale_cache(Some(&cache_dir));
+        assert_eq!(scan_full.stale_dirs, 1);
+        assert_eq!(scan_full.stale_files, 3);
+        assert_eq!(scan_full.stale_bytes, 150 + 77 + 33);
+
+        let info = collect_cache_info(Some(&cache_dir), None);
+        assert_eq!(info.stale_files, 3);
+        assert_eq!(info.stale_bytes, 150 + 77 + 33);
+
+        let r_full = prune_old_cache(Some(&cache_dir)).unwrap();
+        assert_eq!(r_full.removed_files, 3);
+        assert_eq!(r_full.freed_bytes, 150 + 77 + 33);
+        assert!(!old_dir.exists());
+        assert!(!active_dir.join(&unref_hex[..2]).join(&unref_hex[2..]).exists());
+        assert!(!active_dir.join(&unref_empty_shard_hex[..2]).exists());
+
+        // Active blob, manifest, shaders, discovery lists, and saves untouched
+        assert!(active_dir.join(&active_hex0[..2]).join(&active_hex0[2..]).is_file());
+        assert!(pipes_dir.join("warm-manifest-v1.bin").is_file());
+        assert!(shaders_dir.join("s.dxil").is_file());
+        assert_eq!(fs::read(pipes_dir.join("created-shaders.bin")).unwrap(), b"cs");
+        assert_eq!(fs::read(pipes_dir.join("created-pipelines.bin")).unwrap(), b"cp");
+        assert_eq!(fs::read(pipes_dir.join("drawn-pipelines.txt")).unwrap(), b"dp");
+        assert_eq!(fs::read(data_dir.join("save.dat")).unwrap(), b"save");
+
+        // 4. Fail-closed when no blobs* dir matches any manifest entry
+        let unrelated_keys: Vec<[u8; 16]> = (1000..1120).map(key_for_index).collect();
+        fs::write(
+            pipes_dir.join("warm-manifest-v1.bin"),
+            make_manifest_bytes(&unrelated_keys, &[]),
+        )
+        .unwrap();
+        fs::create_dir_all(&old_dir).unwrap();
+        write_sharded_blob(&old_dir, &stale_hex, &vec![7u8; 99]);
+        let r_nomatch = prune_old_cache(Some(&cache_dir)).unwrap();
+        assert_eq!(r_nomatch.removed_files, 0);
+        assert_eq!(r_nomatch.freed_bytes, 0);
+        assert!(old_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_d3d12_sdk_version_handles_pe32_plus_export_forwarder_and_fallback() {
+        // Minimal synthetic PE32+ exporting `D3D12SDKVersion = 620`
+        let (pe, raw, va, size) = (0x80usize, 0x200usize, 0x1000u32, 0x100u32);
+        let optional = pe + 24;
+        let table = optional + 120;
+        let at = |rva: u32| raw + (rva - va) as usize;
+        let mut dll = vec![0u8; raw + size as usize];
+        dll[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        dll[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        dll[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
+        dll[pe + 20..pe + 22].copy_from_slice(&120u16.to_le_bytes());
+        dll[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        dll[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
+        dll[optional + 112..optional + 116].copy_from_slice(&va.to_le_bytes());
+        dll[optional + 116..optional + 120].copy_from_slice(&0x28u32.to_le_bytes());
+        dll[at(va + 20)..at(va + 24)].copy_from_slice(&1u32.to_le_bytes());
+        dll[at(va + 24)..at(va + 28)].copy_from_slice(&1u32.to_le_bytes());
+        dll[at(va + 28)..at(va + 32)].copy_from_slice(&(va + 0x28).to_le_bytes());
+        dll[at(va + 32)..at(va + 36)].copy_from_slice(&(va + 0x2c).to_le_bytes());
+        dll[at(va + 36)..at(va + 40)].copy_from_slice(&(va + 0x30).to_le_bytes());
+        dll[at(va + 0x28)..at(va + 0x2c)].copy_from_slice(&(va + 0x42).to_le_bytes());
+        dll[at(va + 0x2c)..at(va + 0x30)].copy_from_slice(&(va + 0x32).to_le_bytes());
+        dll[at(va + 0x30)..at(va + 0x32)].copy_from_slice(&0u16.to_le_bytes());
+        dll[at(va + 0x32)..at(va + 0x42)].copy_from_slice(b"D3D12SDKVersion\0");
+        dll[at(va + 0x42)..at(va + 0x46)].copy_from_slice(&620u32.to_le_bytes());
+        dll[table + 8..table + 12].copy_from_slice(&size.to_le_bytes());
+        dll[table + 12..table + 16].copy_from_slice(&va.to_le_bytes());
+        dll[table + 16..table + 20].copy_from_slice(&size.to_le_bytes());
+        dll[table + 20..table + 24].copy_from_slice(&(raw as u32).to_le_bytes());
+
+        assert_eq!(parse_d3d12_sdk_version(&dll), Some(620));
+
+        // Forwarded export (pointing inside export directory) is rejected
+        let mut forwarded = dll.clone();
+        forwarded[at(va + 0x28)..at(va + 0x2c)].copy_from_slice(&(va + 4).to_le_bytes());
+        assert_eq!(parse_d3d12_sdk_version(&forwarded), None);
+
+        // Corrupt/non-PE falls back to VS_FIXEDFILEINFO when present
+        let mut fixed = vec![0u8; 32];
+        fixed.extend_from_slice(&0xFEEF_04BD_u32.to_le_bytes());
+        fixed.extend_from_slice(&0x0001_0000_u32.to_le_bytes());
+        fixed.extend_from_slice(&((1u32 << 16) | 618u32).to_le_bytes());
+        assert_eq!(parse_d3d12_sdk_version(&fixed), Some(618));
+
+        // Garbage bytes -> None
+        assert_eq!(parse_d3d12_sdk_version(b"MZ"), None);
     }
 
     #[test]
@@ -3537,6 +4379,8 @@ mod tests {
                 file_count: 4,
             }),
             total_bytes: 5 * 1024 * 1024,
+            stale_files: 0,
+            stale_bytes: 0,
         };
 
         let md = build_tester_report(&TesterReportInput {
@@ -3729,6 +4573,8 @@ mod tests {
                 cache: None,
                 pipeline_cache: None,
                 total_bytes: 0,
+                stale_files: 0,
+                stale_bytes: 0,
             },
             xess_sr_installed: false,
             xess_fg_installed: false,
