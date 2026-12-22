@@ -425,15 +425,17 @@ impl GameRunner {
                 cmd.env("LARP_FSR_PATH", fsr);
             }
         }
+        let hw = crate::doctor::detect_hardware();
         let rt_env = match launch_prefs.lite_rt {
             Some(true) => Some(("LARP_RT", "gi")),
             Some(false) => None,
-            None => {
-                let hw = crate::doctor::detect_hardware();
-                rt_env_for_launch(&launch_prefs, &hw)
-            }
+            None => rt_env_for_launch(&launch_prefs, &hw),
         };
         if let Some((key, val)) = rt_env {
+            cmd.env(key, val);
+        }
+        let overlap_hw = (hw.vendor_id != 0).then_some(&hw);
+        if let Some((key, val)) = dispatch_overlap_env(&launch_prefs, overlap_hw) {
             cmd.env(key, val);
         }
         match mode {
@@ -2099,6 +2101,65 @@ mod tests {
         let force_off = LaunchPrefs { lite_rt: Some(false), ..LaunchPrefs::default() };
         assert_eq!(rt_env_for_launch(&force_off, &a750), None);
     }
+
+    #[test]
+    fn dispatch_overlap_env_gates_to_intel_and_never_guesses_without_hw() {
+        use crate::doctor::{GpuVendor, HardwareInfo};
+        use crate::state::LaunchPrefs;
+
+        let make_hw = |vendor_id: u32, device_id: u32, vram_mb: u64, is_uma: bool| HardwareInfo {
+            gpu_name: None,
+            vendor: GpuVendor::from_pci_id(vendor_id),
+            vendor_id,
+            device_id,
+            vram_mb,
+            is_uma,
+            local_budget_mb: vram_mb,
+            driver_version: "32.0.101.9175".to_owned(),
+            rebar_status: "Enabled".to_owned(),
+            logical_cores: 16,
+            total_ram_mb: 32_768,
+            commit_limit_mb: 40_960,
+            os_version: "Windows 11".to_owned(),
+        };
+
+        let b580 = make_hw(0x8086, 0xe20b, 12_288, false);
+        let b570 = make_hw(0x8086, 0xe20c, 10_240, false);
+        let a750 = make_hw(0x8086, 0x56a1, 8192, false);
+        let lnl = make_hw(0x8086, 0x64a0, 128, true);
+        let rtx5060 = make_hw(0x10de, 0x2d05, 8192, false);
+        let rx7600 = make_hw(0x1002, 0x7480, 8192, false);
+
+        let default_prefs = LaunchPrefs::default();
+        let pref_all = LaunchPrefs { dispatch_overlap: Some("all".into()), ..LaunchPrefs::default() };
+        let pref_skinning = LaunchPrefs { dispatch_overlap: Some("skinning".into()), ..LaunchPrefs::default() };
+        let pref_off = LaunchPrefs { dispatch_overlap: Some("off".into()), ..LaunchPrefs::default() };
+        let pref_invalid = LaunchPrefs { dispatch_overlap: Some("bogus".into()), ..LaunchPrefs::default() };
+
+        // Intel defaults to "all" -> LARP_DISPATCH_OVERLAP=1.
+        for hw in [&b580, &b570, &a750, &lnl] {
+            assert_eq!(dispatch_overlap_env(&default_prefs, Some(hw)), Some(("LARP_DISPATCH_OVERLAP", "1")));
+            assert_eq!(dispatch_overlap_env(&pref_all, Some(hw)), Some(("LARP_DISPATCH_OVERLAP", "1")));
+            assert_eq!(dispatch_overlap_env(&pref_skinning, Some(hw)), Some(("LARP_DISPATCH_OVERLAP", "skinning")));
+            assert_eq!(dispatch_overlap_env(&pref_off, Some(hw)), None);
+            assert_eq!(dispatch_overlap_env(&pref_invalid, Some(hw)), Some(("LARP_DISPATCH_OVERLAP", "1")));
+        }
+
+        // Non-Intel always omits LARP_DISPATCH_OVERLAP regardless of preference.
+        for hw in [&rtx5060, &rx7600] {
+            assert_eq!(dispatch_overlap_env(&default_prefs, Some(hw)), None);
+            assert_eq!(dispatch_overlap_env(&pref_all, Some(hw)), None);
+            assert_eq!(dispatch_overlap_env(&pref_skinning, Some(hw)), None);
+            assert_eq!(dispatch_overlap_env(&pref_off, Some(hw)), None);
+        }
+
+        // Unknown hardware (detection failed): only emit explicit "all" or "skinning".
+        assert_eq!(dispatch_overlap_env(&default_prefs, None), None);
+        assert_eq!(dispatch_overlap_env(&pref_off, None), None);
+        assert_eq!(dispatch_overlap_env(&pref_invalid, None), None);
+        assert_eq!(dispatch_overlap_env(&pref_skinning, None), Some(("LARP_DISPATCH_OVERLAP", "skinning")));
+        assert_eq!(dispatch_overlap_env(&pref_all, None), Some(("LARP_DISPATCH_OVERLAP", "1")));
+    }
 }
 
 /// Returns `Some(("LARP_RT", "gi"))` when Lite RT is enabled via `launch_prefs.lite_rt`
@@ -2115,4 +2176,31 @@ pub fn rt_env_for_launch(
         hw.is_uma,
     )
     .then_some(("LARP_RT", "gi"))
+}
+
+/// Returns the `LARP_DISPATCH_OVERLAP` env var pair for a launch:
+/// - `"all"` -> `Some(("LARP_DISPATCH_OVERLAP", "1"))`
+/// - `"skinning"` -> `Some(("LARP_DISPATCH_OVERLAP", "skinning"))`
+/// - `"off"` (or unknown/non-Intel) -> `None`
+///
+/// When `hw` is `None` (detection failed), only explicit `"all"` or `"skinning"` is emitted.
+pub fn dispatch_overlap_env(
+    launch_prefs: &crate::state::LaunchPrefs,
+    hw: Option<&crate::doctor::HardwareInfo>,
+) -> Option<(&'static str, &'static str)> {
+    let mode = match hw {
+        Some(info) => crate::state::effective_dispatch_overlap(
+            launch_prefs.dispatch_overlap.as_deref(),
+            info.vendor_id,
+        ),
+        None => crate::state::normalize_dispatch_overlap(
+            launch_prefs.dispatch_overlap.as_deref(),
+        )
+        .unwrap_or("off"),
+    };
+    match mode {
+        "all" => Some(("LARP_DISPATCH_OVERLAP", "1")),
+        "skinning" => Some(("LARP_DISPATCH_OVERLAP", "skinning")),
+        _ => None,
+    }
 }

@@ -313,9 +313,12 @@ async fn save_ui_prefs(app: State<'_, AppState>, mut ui: UiPrefs) -> Reply<Launc
 }
 
 #[tauri::command]
-async fn save_launch_prefs(app: State<'_, AppState>, launch: LaunchPrefs) -> Reply<LauncherState> {
+async fn save_launch_prefs(app: State<'_, AppState>, mut launch: LaunchPrefs) -> Reply<LauncherState> {
     let st = app.inner().clone();
     blocking(move || {
+        launch.dispatch_overlap =
+            state::normalize_dispatch_overlap(launch.dispatch_overlap.as_deref())
+                .map(str::to_owned);
         let mut guard = st.state.lock().unwrap();
         guard.launch = launch;
         save_state(&st.data_dir, &guard)?;

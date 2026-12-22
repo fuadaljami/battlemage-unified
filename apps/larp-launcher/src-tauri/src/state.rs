@@ -104,6 +104,38 @@ pub struct LaunchPrefs {
     pub stream_budget_override: Option<u64>,
     pub card_budget_override: Option<u64>,
     pub lite_rt: Option<bool>,
+    #[serde(default)]
+    pub dispatch_overlap: Option<String>,
+}
+
+/// Normalizes a user-supplied `dispatch_overlap` preference into `"off"`, `"skinning"`, or `"all"`.
+/// Returns `None` for unset or unrecognized values so callers can fall back to the hardware default.
+pub fn normalize_dispatch_overlap(pref: Option<&str>) -> Option<&'static str> {
+    match pref.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("off") => Some("off"),
+        Some("skinning") => Some("skinning"),
+        Some("all") => Some("all"),
+        _ => None,
+    }
+}
+
+/// Intel Arc GPUs (`vendor_id == 0x8086`: Battlemage, Alchemist, Lunar Lake/UMA) default to
+/// `"all"` for `LARP_DISPATCH_OVERLAP`; non-Intel GPUs always default to `"off"`.
+pub fn default_dispatch_overlap_for_hardware(vendor_id: u32) -> &'static str {
+    if vendor_id == 0x8086 {
+        "all"
+    } else {
+        "off"
+    }
+}
+
+/// Resolves the effective compute dispatch overlap mode (`"off"`, `"skinning"`, or `"all"`).
+/// Non-Intel GPUs (`vendor_id != 0x8086`) ALWAYS return `"off"`.
+pub fn effective_dispatch_overlap(pref: Option<&str>, vendor_id: u32) -> &'static str {
+    if vendor_id != 0x8086 {
+        return "off";
+    }
+    normalize_dispatch_overlap(pref).unwrap_or_else(|| default_dispatch_overlap_for_hardware(vendor_id))
 }
 
 /// Discrete 8 GB Intel Arc Alchemist (`Xe-HPG`, `0x56xx`, `<= 9216 MiB` VRAM, non-UMA)
@@ -450,6 +482,7 @@ mod tests {
             stream_budget_override: Some(2048),
             card_budget_override: Some(4096),
             lite_rt: None,
+            dispatch_overlap: None,
         };
 
         assert!(!prefs.clear_overrides_for_keys(&["resolution", "upscaler"]));
@@ -476,6 +509,7 @@ mod tests {
             stream_budget_override: Some(3400),
             card_budget_override: Some(8192),
             lite_rt: None,
+            dispatch_overlap: None,
         };
         assert!(budgets.clear_budget_overrides());
         assert_eq!(budgets.stream_budget_override, None);
@@ -580,5 +614,39 @@ mod tests {
         assert!(effective_lite_rt(Some(true), 0x8086, 0xe20b, 12_288, false));
         assert!(effective_lite_rt(None, 0x8086, 0x56a1, 8192, false));
         assert!(!effective_lite_rt(None, 0x8086, 0xe20b, 12_288, false));
+    }
+
+    #[test]
+    fn dispatch_overlap_defaults_and_gates_to_intel_and_preserves_legacy_state_json() {
+        // Legacy state JSON without `dispatchOverlap` deserializes cleanly to `None`.
+        let legacy: LaunchPrefs =
+            serde_json::from_str(r#"{"skipToIis":true,"consoleOverride":"series-x"}"#).unwrap();
+        assert_eq!(legacy.dispatch_overlap, None);
+        assert!(legacy.skip_to_iis);
+
+        // Hardware defaults: Intel Arc = "all", NVIDIA/AMD/unknown = "off".
+        assert_eq!(default_dispatch_overlap_for_hardware(0x8086), "all");
+        assert_eq!(default_dispatch_overlap_for_hardware(0x10de), "off");
+        assert_eq!(default_dispatch_overlap_for_hardware(0x1002), "off");
+        assert_eq!(default_dispatch_overlap_for_hardware(0), "off");
+
+        // Intel honors explicit values (case-insensitive, trimmed) and falls back on invalid/unset.
+        assert_eq!(effective_dispatch_overlap(None, 0x8086), "all");
+        assert_eq!(effective_dispatch_overlap(Some("off"), 0x8086), "off");
+        assert_eq!(effective_dispatch_overlap(Some(" OFF "), 0x8086), "off");
+        assert_eq!(effective_dispatch_overlap(Some("skinning"), 0x8086), "skinning");
+        assert_eq!(effective_dispatch_overlap(Some(" Skinning "), 0x8086), "skinning");
+        assert_eq!(effective_dispatch_overlap(Some("all"), 0x8086), "all");
+        assert_eq!(effective_dispatch_overlap(Some("ALL"), 0x8086), "all");
+        assert_eq!(effective_dispatch_overlap(Some("invalid"), 0x8086), "all");
+        assert_eq!(effective_dispatch_overlap(Some(""), 0x8086), "all");
+
+        // Non-Intel ALWAYS resolves to "off" even when pref is explicitly "all" or "skinning".
+        for vendor_id in [0x10de_u32, 0x1002_u32, 0_u32] {
+            assert_eq!(effective_dispatch_overlap(None, vendor_id), "off");
+            assert_eq!(effective_dispatch_overlap(Some("off"), vendor_id), "off");
+            assert_eq!(effective_dispatch_overlap(Some("skinning"), vendor_id), "off");
+            assert_eq!(effective_dispatch_overlap(Some("all"), vendor_id), "off");
+        }
     }
 }

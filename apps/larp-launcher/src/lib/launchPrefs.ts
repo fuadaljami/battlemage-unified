@@ -20,3 +20,43 @@ export function effectiveLiteRt(
   }
   return defaultLiteRtForHardware(hw);
 }
+
+export type DispatchOverlapMode = "off" | "skinning" | "all";
+
+export function normalizeDispatchOverlap(
+  pref: string | null | undefined,
+): DispatchOverlapMode | null {
+  switch (pref?.trim().toLowerCase()) {
+    case "off":
+      return "off";
+    case "skinning":
+      return "skinning";
+    case "all":
+      return "all";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Intel Arc GPUs (`vendorId === 0x8086`: Battlemage, Alchemist, Lunar Lake/UMA) default to
+ * `"all"` for `LARP_DISPATCH_OVERLAP`; non-Intel GPUs always default to `"off"`.
+ */
+export function defaultDispatchOverlapForHardware(
+  hw: HardwareInfo | null | undefined,
+): DispatchOverlapMode {
+  return hw?.vendorId === 0x8086 ? "all" : "off";
+}
+
+export function effectiveDispatchOverlap(
+  launch: Pick<LaunchPrefs, "dispatchOverlap"> | null | undefined,
+  hw: HardwareInfo | null | undefined,
+): DispatchOverlapMode {
+  if (hw?.vendorId !== 0x8086) {
+    return "off";
+  }
+  return (
+    normalizeDispatchOverlap(launch?.dispatchOverlap) ??
+    defaultDispatchOverlapForHardware(hw)
+  );
+}

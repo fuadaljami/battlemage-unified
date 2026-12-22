@@ -23,7 +23,12 @@ import {
 import { useLauncher } from "../context";
 import { ipc, type ConfiguredPaths, type PathValidationKind, type PresetId } from "../ipc-contract";
 import { errText, fmtBytes, fmtEpoch } from "../lib/format";
-import { effectiveLiteRt } from "../lib/launchPrefs";
+import {
+  effectiveDispatchOverlap,
+  effectiveLiteRt,
+  normalizeDispatchOverlap,
+  type DispatchOverlapMode,
+} from "../lib/launchPrefs";
 import { formatGb } from "../lib/vram";
 import { isShadersReady } from "../lib/warm";
 import { isLowRamForMaxWarm, resolveWarmJobs, type WarmSpeedId } from "../components/WarmSpeedSelect";
@@ -85,6 +90,7 @@ export default function PlayPage() {
   const [playMenuOpen, setPlayMenuOpen] = useState(false);
   const [savingSkipIntro, setSavingSkipIntro] = useState(false);
   const [savingLiteRt, setSavingLiteRt] = useState(false);
+  const [savingDispatchOverlap, setSavingDispatchOverlap] = useState(false);
   const [savingConsole, setSavingConsole] = useState(false);
   const [clearingBudgetOverrides, setClearingBudgetOverrides] = useState(false);
   const [doctorAlertDismissed, setDoctorAlertDismissed] = useState(false);
@@ -126,6 +132,40 @@ export default function PlayPage() {
   const skipToIis = Boolean(ctx.state?.launch?.skipToIis);
   const liteRtAuto = ctx.state?.launch?.liteRt == null;
   const liteRtEnabled = effectiveLiteRt(ctx.state?.launch, ctx.hardware);
+  const isIntelGpu = ctx.hardware?.vendorId === 0x8086;
+  const dispatchOverlapAuto = normalizeDispatchOverlap(ctx.state?.launch?.dispatchOverlap) == null;
+  const dispatchOverlapMode = effectiveDispatchOverlap(ctx.state?.launch, ctx.hardware);
+  const dispatchOverlapPill =
+    dispatchOverlapMode === "all"
+      ? dispatchOverlapAuto
+        ? "AUTO · ALL"
+        : "ALL"
+      : dispatchOverlapMode === "skinning"
+        ? "SKINNING"
+        : "OFF";
+  const setDispatchOverlap = async (next: DispatchOverlapMode) => {
+    if (savingDispatchOverlap) return;
+    const base = ctx.state?.launch ?? {
+      skipToIis: false,
+      consoleOverride: null,
+      streamBudgetOverride: null,
+      cardBudgetOverride: null,
+      liteRt: null,
+      dispatchOverlap: null,
+    };
+    setSavingDispatchOverlap(true);
+    try {
+      await ipc.saveLaunchPrefs({ ...base, dispatchOverlap: next });
+      await ctx.refreshBootstrap();
+      const label =
+        next === "all" ? "All (Fastest)" : next === "skinning" ? "Skinning (Safe)" : "Off";
+      ctx.notify(`Compute Overlap: ${label}`);
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setSavingDispatchOverlap(false);
+    }
+  };
   const toggleLiteRt = async () => {
     if (savingLiteRt) return;
     const base = ctx.state?.launch ?? {
@@ -134,6 +174,7 @@ export default function PlayPage() {
       streamBudgetOverride: null,
       cardBudgetOverride: null,
       liteRt: null,
+      dispatchOverlap: null,
     };
     const next = !liteRtEnabled;
     setSavingLiteRt(true);
@@ -632,7 +673,7 @@ export default function PlayPage() {
                 {playMenuOpen && (
                   <div
                     role="menu"
-                    className="absolute left-0 top-full mt-1.5 z-40 w-64 rounded-lg p-1 flex flex-col"
+                    className="absolute left-0 top-full mt-1.5 z-40 w-80 rounded-lg p-1 flex flex-col"
                     style={{
                       background: "var(--bg-panel)",
                       border: "var(--border-width) solid var(--border-default)",
@@ -773,6 +814,71 @@ export default function PlayPage() {
                         {liteRtEnabled ? (liteRtAuto ? "AUTO · ON" : "ON") : "OFF"}
                       </span>
                     </button>
+                    {isIntelGpu && (
+                      <div
+                        className="px-3 py-2 rounded-md flex flex-col gap-1.5"
+                        style={{
+                          borderTop: "var(--border-width) solid var(--border-subtle)",
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[12.5px]">
+                          <span className="truncate font-medium">Compute Overlap</span>
+                          <span
+                            className="mono-sm text-[10px] font-semibold px-1.5 py-0.5 rounded flex-none"
+                            style={{
+                              background:
+                                dispatchOverlapMode !== "off"
+                                  ? "var(--accent-soft)"
+                                  : "var(--bg-high)",
+                              color:
+                                dispatchOverlapMode !== "off"
+                                  ? "var(--accent-2)"
+                                  : "var(--text-faint)",
+                            }}
+                          >
+                            {dispatchOverlapPill}
+                          </span>
+                        </div>
+                        <p className="text-[11px] leading-snug text-[var(--text-muted)]">
+                          Runs independent Intel Arc compute jobs in parallel (+40–68% FPS, no re-warm). Switch to Skinning or Off if a scene flickers.
+                        </p>
+                        <div
+                          role="group"
+                          aria-label="Compute Overlap"
+                          className="grid grid-cols-[auto_1fr_1fr] gap-1 p-0.5 rounded-md"
+                          style={{ background: "var(--bg-high)" }}
+                        >
+                          {(
+                            [
+                              { id: "off", label: "Off" },
+                              { id: "skinning", label: "Skinning (Safe)" },
+                              { id: "all", label: "All (Fastest)" },
+                            ] as const
+                          ).map((opt) => {
+                            const active = dispatchOverlapMode === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                aria-pressed={active}
+                                disabled={savingDispatchOverlap}
+                                className="px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-60 transition-colors duration-100"
+                                style={{
+                                  background: active ? "var(--accent-soft)" : "transparent",
+                                  color: active ? "var(--accent-2)" : "var(--text-muted)",
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void setDispatchOverlap(opt.id);
+                                }}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
