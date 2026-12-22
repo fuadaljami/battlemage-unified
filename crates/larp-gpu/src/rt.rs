@@ -3628,7 +3628,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 cmd.SetComputeRootShaderResourceView(1, source);
                 cmd.SetComputeRootUnorderedAccessView(2, to);
                 l.note_own("layer: ray-tracing index decode before a build (compute)");
-                cmd.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                let groups = triangles.div_ceil(2).div_ceil(64).max(1);
+                if !crate::overlap::dispatch(l, [groups, 1, 1]) {
+                    cmd.Dispatch(groups, 1, 1);
+                }
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = to;
             }
             *at += decoded_indices(triangles);
@@ -3654,7 +3657,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     cmd.SetComputeRootShaderResourceView(1, source);
                     cmd.SetComputeRootUnorderedAccessView(2, *base + *at);
                     l.note_own("layer: ray-tracing position decode before a build (compute)");
-                    cmd.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                    let groups = vertices.div_ceil(64).max(1);
+                    if !crate::overlap::dispatch(l, [groups, 1, 1]) {
+                        cmd.Dispatch(groups, 1, 1);
+                    }
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = *base + *at;
                 }
                 *at += (u64::from(vertices) * 12).next_multiple_of(256);

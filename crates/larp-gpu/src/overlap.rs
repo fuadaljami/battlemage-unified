@@ -18,7 +18,9 @@
 //! as they may on the console; one that relied on the driver's order would
 //! show as wrong output, which is why this is a switch.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
+use windows::core::{Interface, InterfaceRef};
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandSignature, ID3D12Resource};
 
 use crate::host::HostList;
 
@@ -79,6 +81,36 @@ fn wanted(groups: [u32; 3], mode: Mode) -> bool {
     }
 }
 
+const PAGE: u64 = 64 << 10;
+const SLOT: u64 = 16;
+
+// Recording is single-writer, just like the underlying command list.
+// The scratch pool owns every page through retirement, including full pages.
+#[derive(Default)]
+pub(crate) struct Arena {
+    next: std::sync::atomic::AtomicU64,
+    base: std::sync::atomic::AtomicU64,
+    buffer: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
+    data: std::sync::atomic::AtomicPtr<u8>,
+}
+
+impl Arena {
+    pub(crate) fn reset(&self) {
+        self.next.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn reserve(&self, refill: impl FnOnce() -> Option<()>) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut at = self.next.load(Relaxed);
+        if at == 0 || at == PAGE {
+            refill()?;
+            at = 0;
+        }
+        self.next.store(at + SLOT, Relaxed);
+        Some(at)
+    }
+}
+
 /// Records a dispatch of `groups` into `list`, which has everything set, as
 /// an indirect one. False if it is not one to record so, or cannot be: then
 /// nothing was recorded.
@@ -87,18 +119,28 @@ pub(crate) fn dispatch(list: &HostList, groups: [u32; 3]) -> bool {
         return false;
     }
     const DISPATCH: u32 = windows::Win32::Graphics::Direct3D12::D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
-    let Some(signature) = crate::draw::host_signature(DISPATCH, size_of::<[u32; 3]>() as u32) else {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SIGNATURE: OnceLock<Option<ID3D12CommandSignature>> = OnceLock::new();
+    let Some(signature) = SIGNATURE.get_or_init(|| crate::draw::host_signature(DISPATCH, 12)) else {
         return false;
     };
-    let Some((buffer, at, _, to)) = list.scratch_view(size_of::<[u32; 3]>() as u64) else {
+    let arena = &list.dispatch_args;
+    let Some(at) = arena.reserve(|| {
+        let (buffer, base, _, data) = list.scratch_view(PAGE)?;
+        arena.buffer.store(buffer.as_raw(), Relaxed);
+        arena.base.store(base, Relaxed);
+        arena.data.store(data, Relaxed);
+        Some(())
+    }) else {
         return false;
     };
-    // SAFETY: 12 bytes of the list's scratch memory, on 256 bytes, which it
-    // holds until its reset; an open list with everything set, and a
-    // signature that changes no root argument.
+    // SAFETY: scratch_view lends these pointers until clear or landed handoff,
+    // both of which invalidate the cursor. One 12-byte record per aligned slot.
     unsafe {
-        to.cast::<[u32; 3]>().write(groups);
-        list.list().ExecuteIndirect(&signature, 1, &*buffer, at, None, 0);
+        let raw = std::ptr::NonNull::new_unchecked(arena.buffer.load(Relaxed));
+        let buffer = InterfaceRef::<ID3D12Resource>::from_raw(raw);
+        arena.data.load(Relaxed).add(at as usize).cast::<[u32; 3]>().write(groups);
+        list.list().ExecuteIndirect(signature, 1, &*buffer, arena.base.load(Relaxed) + at, None, 0);
     }
     true
 }
@@ -106,6 +148,19 @@ pub(crate) fn dispatch(list: &HostList, groups: [u32; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_refills_only_at_page_boundaries_and_reset() {
+        let arena = Arena::default();
+        for at in (0..PAGE).step_by(SLOT as usize) {
+            assert_eq!(arena.reserve(|| (at == 0).then_some(())), Some(at));
+        }
+        assert_eq!(arena.reserve(|| None), None);
+        assert_eq!(arena.reserve(|| Some(())), Some(0));
+        arena.reset();
+        assert_eq!(arena.reserve(|| None), None);
+        assert!(!wanted([1; 3], mode_for(Some("all"), false)));
+    }
 
     #[test]
     fn zero_groups_skip_indirect_dispatch() {

@@ -4667,6 +4667,7 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    pub(crate) dispatch_args: crate::overlap::Arena,
     /// The title textures the list names, by host copy: by a use of a
     /// command of the title's ([`HostList::uses`]) or by a barrier of the
     /// title's ([`HostList::stated`]). The list moves none of them itself
@@ -10865,6 +10866,7 @@ impl Host {
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
+                dispatch_args: Default::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
                 prior_entries: Mutex::default(),
@@ -16167,6 +16169,7 @@ impl HostList {
     fn give_back_landed(&self, overflow: &mut Overflow) {
         let chunks = {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            self.dispatch_args.reset();
             (scratch.current, scratch.used) = (0, 0);
             std::mem::take(&mut scratch.chunks)
         };
@@ -16282,6 +16285,7 @@ impl HostList {
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            self.dispatch_args.reset();
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
@@ -25060,6 +25064,7 @@ pub(crate) mod pix_test_support {
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
+            dispatch_args: Default::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
             prior_entries: Mutex::default(),
@@ -25904,6 +25909,7 @@ mod list7_tests {
             deferred: Mutex::default(),
             held_lately: Default::default(),
             scratch: Mutex::default(),
+            dispatch_args: Default::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
             prior_entries: Mutex::default(),
