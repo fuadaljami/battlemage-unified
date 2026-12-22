@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileArchive,
   Flame,
   FolderOpen,
   History,
@@ -95,6 +96,8 @@ export default function PlayPage() {
   const [clearingBudgetOverrides, setClearingBudgetOverrides] = useState(false);
   const [doctorAlertDismissed, setDoctorAlertDismissed] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
+  const [confirmCleanCache, setConfirmCleanCache] = useState(false);
+  const [cleaningCache, setCleaningCache] = useState(false);
   const playMenuRef = useRef<HTMLDivElement>(null);
   const [warmMenuOpen, setWarmMenuOpen] = useState(false);
   const warmMenuRef = useRef<HTMLDivElement>(null);
@@ -228,6 +231,27 @@ export default function PlayPage() {
       ctx.notify(errText(e));
     } finally {
       setSavingConsole(false);
+    }
+  };
+
+  const handleCleanCache = async () => {
+    if (cleaningCache || ctx.running || ctx.warming || ctx.benching || ctx.starting) return;
+    setCleaningCache(true);
+    try {
+      const res = await ipc.cleanCompiledCache();
+      setConfirmCleanCache(false);
+      await ctx.refreshCache();
+      if (res.removedFiles === 0) {
+        ctx.notify("Cache is already clean. Discovery lists kept.");
+      } else {
+        ctx.notify(
+          `Freed ${fmtBytes(res.freedBytes)} (${res.removedFiles.toLocaleString()} files). Discovery lists kept — click Warm Shaders to rebuild cleanly.`,
+        );
+      }
+    } catch (e) {
+      ctx.notify(errText(e));
+    } finally {
+      setCleaningCache(false);
     }
   };
 
@@ -1020,6 +1044,20 @@ export default function PlayPage() {
               <span>Quick Benchmark</span>
             </button>
 
+            <button
+              type="button"
+              className="l-btn h-12 px-4"
+              style={{
+                background: "rgba(29,31,39,0.92)",
+                color: "#e1e2ed",
+                borderColor: "rgba(225,226,237,0.16)",
+              }}
+              onClick={() => openIncident(Boolean(ctx.crashDiagnosis))}
+            >
+              <FileArchive size={15} style={{ color: "var(--accent-2)" }} />
+              <span>Export Logs ZIP</span>
+            </button>
+
             <div className="ml-auto flex items-center gap-1.5 flex-wrap">
               {QUICK_PROFILES.map((qp) => {
                 const active = activeProfileLabel === qp.id;
@@ -1367,6 +1405,52 @@ export default function PlayPage() {
               ? `${cacheFiles.toLocaleString()} cached files · ${shadersReady ? "Ready" : "Empty"}`
               : "Awaiting cache scan"
           }
+          footer={
+            confirmCleanCache ? (
+              <div className="mt-1.5 flex flex-col gap-1.5 pt-1.5" style={{ borderTop: "1px solid var(--border-subtle)" }}>
+                <span className="text-[11px] leading-snug" style={{ color: "var(--warn)" }}>
+                  Deletes old compiled shaders/blobs &amp; warm-bad.txt; keeps saves and discovery lists
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    className="l-btn !min-h-[24px] !px-2 !py-0 text-[11px]"
+                    style={{ borderColor: "var(--danger-line)", color: "var(--danger)" }}
+                    disabled={cleaningCache || ctx.running || ctx.warming || ctx.benching || ctx.starting}
+                    onClick={() => void handleCleanCache()}
+                  >
+                    {cleaningCache ? "Cleaning…" : "Confirm Clean"}
+                  </button>
+                  <button
+                    type="button"
+                    className="l-btn l-btn-ghost !min-h-[24px] !px-2 !py-0 text-[11px]"
+                    disabled={cleaningCache}
+                    onClick={() => setConfirmCleanCache(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-1 flex items-center">
+                <button
+                  type="button"
+                  className="l-btn l-btn-ghost !min-h-[22px] !px-1.5 !py-0 text-[11px]"
+                  disabled={
+                    cleaningCache ||
+                    ctx.running ||
+                    ctx.warming ||
+                    ctx.benching ||
+                    ctx.starting ||
+                    !ctx.cacheInfo?.cache?.exists
+                  }
+                  onClick={() => setConfirmCleanCache(true)}
+                >
+                  <Trash2 size={11} /> Clean Cache
+                </button>
+              </div>
+            )
+          }
         />
         <TelemetryCard
           label="Latest Benchmark"
@@ -1575,11 +1659,13 @@ function TelemetryCard({
   value,
   sub,
   tone,
+  footer,
 }: {
   label: string;
   value: string;
   sub: string;
   tone?: "ok" | "warn" | "danger";
+  footer?: React.ReactNode;
 }) {
   const accentColor =
     tone === "danger"
@@ -1600,6 +1686,7 @@ function TelemetryCard({
       <div className="text-[11.5px] truncate" style={{ color: "var(--text-muted)" }}>
         {sub}
       </div>
+      {footer}
     </div>
   );
 }

@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  FileArchive,
   HelpCircle,
   MonitorDown,
   Package,
@@ -184,6 +185,13 @@ export default function DoctorPage() {
             onClick={() => openIncident(Boolean(ctx.crashDiagnosis))}
           >
             <MonitorDown size={14} /> Fix or report a problem
+          </button>
+          <button
+            type="button"
+            className="l-btn"
+            onClick={() => openIncident(Boolean(ctx.crashDiagnosis))}
+          >
+            <FileArchive size={14} /> Export Logs ZIP
           </button>
           <button
             type="button"

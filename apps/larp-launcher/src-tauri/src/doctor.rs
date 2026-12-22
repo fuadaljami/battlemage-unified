@@ -113,6 +113,13 @@ pub struct CacheInfo {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanCacheResult {
+    pub removed_files: u64,
+    pub freed_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OpenFolderKind {
@@ -1285,6 +1292,141 @@ pub fn collect_cache_info(
 ) -> CacheInfo {
     let env_val = std::env::var("LARP_PIPELINE_CACHE_DIR").ok();
     collect_cache_info_with_env(cache_dir, pipeline_cache_dir, env_val.as_deref())
+}
+
+fn remove_dir_contents_safe(dir: &Path) -> Result<(u64, u64), String> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(format!("Failed to inspect {}: {e}", dir.display())),
+    };
+    if is_reparse_point(&meta) || !meta.is_dir() {
+        return Ok((0, 0));
+    }
+
+    let mut removed_files = 0u64;
+    let mut freed_bytes = 0u64;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let entry_meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if is_reparse_point(&entry_meta) {
+            continue;
+        }
+        if entry_meta.is_dir() {
+            let (rf, fb) = remove_dir_contents_safe(&path)?;
+            removed_files = removed_files.saturating_add(rf);
+            freed_bytes = freed_bytes.saturating_add(fb);
+            let _ = fs::remove_dir(&path);
+        } else if entry_meta.is_file() {
+            let len = entry_meta.len();
+            fs::remove_file(&path)
+                .map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
+            removed_files = removed_files.saturating_add(1);
+            freed_bytes = freed_bytes.saturating_add(len);
+        }
+    }
+    Ok((removed_files, freed_bytes))
+}
+
+fn remove_dir_tree_safe(dir: &Path) -> Result<(u64, u64), String> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(format!("Failed to inspect {}: {e}", dir.display())),
+    };
+    if is_reparse_point(&meta) || !meta.is_dir() {
+        return Ok((0, 0));
+    }
+    let stats = remove_dir_contents_safe(dir)?;
+    let _ = fs::remove_dir(dir);
+    Ok(stats)
+}
+
+/// Removes ONLY compiled shader/pipeline cache artifacts inside `cache_dir`:
+/// - `cache_dir/shaders/`
+/// - `cache_dir/pipelines/blobs*/`
+/// - `cache_dir/pipelines/warm-manifest*.bin`
+/// - `cache_dir/pipelines/warm-bad.txt`
+///
+/// Strictly preserves discovery lists (`created-shaders.bin`, `created-pipelines.bin`,
+/// `drawn-pipelines.txt`), unrelated files, and never touches `data_dir` or saves.
+pub fn clean_compiled_cache(cache_dir: Option<&Path>) -> Result<CleanCacheResult, String> {
+    let Some(root) = cache_dir else {
+        return Ok(CleanCacheResult {
+            removed_files: 0,
+            freed_bytes: 0,
+        });
+    };
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CleanCacheResult {
+                removed_files: 0,
+                freed_bytes: 0,
+            });
+        }
+        Err(e) => return Err(format!("Failed to inspect cache folder {}: {e}", root.display())),
+    };
+    if is_reparse_point(&root_meta) || !root_meta.is_dir() {
+        return Err(format!(
+            "Cache folder is not a regular directory: {}",
+            root.display()
+        ));
+    }
+
+    let mut removed_files = 0u64;
+    let mut freed_bytes = 0u64;
+
+    let (rf, fb) = remove_dir_tree_safe(&root.join("shaders"))?;
+    removed_files = removed_files.saturating_add(rf);
+    freed_bytes = freed_bytes.saturating_add(fb);
+
+    let pipelines_dir = root.join("pipelines");
+    if let Ok(pipe_meta) = fs::symlink_metadata(&pipelines_dir) {
+        if pipe_meta.is_dir() && !is_reparse_point(&pipe_meta) {
+            let entries = fs::read_dir(&pipelines_dir)
+                .map_err(|e| format!("Failed to read {}: {e}", pipelines_dir.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    format!("Failed to read entry in {}: {e}", pipelines_dir.display())
+                })?;
+                let path = entry.path();
+                let entry_meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if is_reparse_point(&entry_meta) {
+                    continue;
+                }
+                let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if entry_meta.is_dir() && lower.starts_with("blobs") {
+                    let (rf, fb) = remove_dir_tree_safe(&path)?;
+                    removed_files = removed_files.saturating_add(rf);
+                    freed_bytes = freed_bytes.saturating_add(fb);
+                } else if entry_meta.is_file()
+                    && ((lower.starts_with("warm-manifest") && lower.ends_with(".bin"))
+                        || lower == "warm-bad.txt")
+                {
+                    let len = entry_meta.len();
+                    fs::remove_file(&path)
+                        .map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
+                    removed_files = removed_files.saturating_add(1);
+                    freed_bytes = freed_bytes.saturating_add(len);
+                }
+            }
+        }
+    }
+
+    Ok(CleanCacheResult {
+        removed_files,
+        freed_bytes,
+    })
 }
 
 /// Opens a backend-validated folder using `explorer.exe` with an argument array.
@@ -3099,6 +3241,83 @@ mod tests {
             guid2.as_deref(),
             Some("381b4222-f694-41f0-9685-ff5bb260df2e")
         );
+    }
+
+    #[test]
+    fn clean_compiled_cache_removes_only_compiled_artifacts_and_preserves_discovery_lists() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-launcher-clean-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        let shaders_dir = cache_dir.join("shaders");
+        let shaders_sub = shaders_dir.join("nested");
+        let pipes_dir = cache_dir.join("pipelines");
+        let blobs_v1 = pipes_dir.join("blobs-v1");
+        let blobs_old = pipes_dir.join("blobs_8086_old");
+        let data_dir = base.join("data");
+
+        fs::create_dir_all(&shaders_sub).unwrap();
+        fs::create_dir_all(&blobs_v1).unwrap();
+        fs::create_dir_all(&blobs_old).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Files that MUST be removed
+        fs::write(shaders_dir.join("a.dxil"), vec![1u8; 100]).unwrap();
+        fs::write(shaders_sub.join("b.dxil"), vec![2u8; 200]).unwrap();
+        fs::write(blobs_v1.join("pso1.bin"), vec![3u8; 300]).unwrap();
+        fs::write(blobs_old.join("pso2.bin"), vec![4u8; 400]).unwrap();
+        fs::write(pipes_dir.join("warm-manifest-v1.bin"), vec![5u8; 50]).unwrap();
+        fs::write(pipes_dir.join("warm-manifest.bin"), vec![6u8; 25]).unwrap();
+        fs::write(pipes_dir.join("warm-bad.txt"), b"deadhash\n").unwrap();
+
+        // Files that MUST be strictly preserved
+        fs::write(pipes_dir.join("created-shaders.bin"), b"shaders-list").unwrap();
+        fs::write(pipes_dir.join("created-pipelines.bin"), b"pipelines-list").unwrap();
+        fs::write(pipes_dir.join("drawn-pipelines.txt"), b"drawn-list\n").unwrap();
+        fs::write(pipes_dir.join("notes.txt"), b"keep-me").unwrap();
+        fs::write(cache_dir.join("unrelated.bin"), b"keep-root").unwrap();
+        fs::write(data_dir.join("save.dat"), b"precious-save").unwrap();
+
+        let res = clean_compiled_cache(Some(&cache_dir)).expect("clean should succeed");
+        assert_eq!(res.removed_files, 7);
+        assert_eq!(res.freed_bytes, 100 + 200 + 300 + 400 + 50 + 25 + 9);
+
+        // Compiled artifacts removed
+        assert!(!shaders_dir.exists());
+        assert!(!blobs_v1.exists());
+        assert!(!blobs_old.exists());
+        assert!(!pipes_dir.join("warm-manifest-v1.bin").exists());
+        assert!(!pipes_dir.join("warm-manifest.bin").exists());
+        assert!(!pipes_dir.join("warm-bad.txt").exists());
+
+        // Discovery lists & unrelated files & data_dir preserved
+        assert_eq!(
+            fs::read(pipes_dir.join("created-shaders.bin")).unwrap(),
+            b"shaders-list"
+        );
+        assert_eq!(
+            fs::read(pipes_dir.join("created-pipelines.bin")).unwrap(),
+            b"pipelines-list"
+        );
+        assert_eq!(
+            fs::read(pipes_dir.join("drawn-pipelines.txt")).unwrap(),
+            b"drawn-list\n"
+        );
+        assert_eq!(fs::read(pipes_dir.join("notes.txt")).unwrap(), b"keep-me");
+        assert_eq!(
+            fs::read(cache_dir.join("unrelated.bin")).unwrap(),
+            b"keep-root"
+        );
+        assert_eq!(fs::read(data_dir.join("save.dat")).unwrap(), b"precious-save");
+
+        // Second run is a clean no-op
+        let res2 = clean_compiled_cache(Some(&cache_dir)).expect("second clean should succeed");
+        assert_eq!(res2.removed_files, 0);
+        assert_eq!(res2.freed_bytes, 0);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

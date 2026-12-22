@@ -24,8 +24,8 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, async_runtime};
 
 use bench::{BenchProgressPayload, BenchReportDto, BenchRouteInfo};
 use doctor::{
-    CacheInfo, CrashDiagnosis, DevModeResult, DoctorReport, HardwareInfo, NvProfileResult,
-    OpenFolderKind, TesterReportInput,
+    CacheInfo, CleanCacheResult, CrashDiagnosis, DevModeResult, DoctorReport, HardwareInfo,
+    NvProfileResult, OpenFolderKind, TesterReportInput,
 };
 use paths::{ResolvedPaths, SplashKind, resolve_paths, validate_data_dir, validate_larp_exe};
 use runner::{
@@ -944,6 +944,22 @@ async fn cache_info(app: State<'_, AppState>) -> Reply<CacheInfo> {
 }
 
 #[tauri::command]
+async fn clean_compiled_cache(app: State<'_, AppState>) -> Reply<CleanCacheResult> {
+    let st = app.inner().clone();
+    blocking(move || {
+        if st.runner.is_busy() || st.runner.is_hard_locked() {
+            return Err(
+                "Cannot clean cache while the game, shader warm, or benchmark is running."
+                    .to_owned(),
+            );
+        }
+        let resolved = st.resolved_paths();
+        doctor::clean_compiled_cache(resolved.cache_dir.as_deref().map(Path::new))
+    })
+    .await
+}
+
+#[tauri::command]
 async fn open_folder(app: State<'_, AppState>, kind: OpenFolderKind) -> Reply<String> {
     let st = app.inner().clone();
     blocking(move || {
@@ -1455,6 +1471,7 @@ fn main() {
             enable_dev_mode,
             fix_nv_profile,
             cache_info,
+            clean_compiled_cache,
             open_folder,
             sdk_scan,
             sdk_import_folder,

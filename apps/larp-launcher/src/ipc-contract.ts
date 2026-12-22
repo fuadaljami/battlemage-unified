@@ -538,6 +538,11 @@ export interface CacheInfo {
   totalBytes: number;
 }
 
+export interface CleanCacheResult {
+  removedFiles: number;
+  freedBytes: number;
+}
+
 export type OpenFolderKind =
   | "cache"
   | "data"
@@ -697,6 +702,7 @@ export const ipc = {
   fixNvProfile: (mb: 1024 | 2048) =>
     invoke<NvProfileResult>("fix_nv_profile", { mb }),
   cacheInfo: () => invoke<CacheInfo>("cache_info"),
+  cleanCompiledCache: () => invoke<CleanCacheResult>("clean_compiled_cache"),
   openFolder: (kind: OpenFolderKind) => invoke<string>("open_folder", { kind }),
   sdkScan: () => invoke<SdkScanResult>("sdk_scan"),
   sdkImportFolder: (vendor: SdkVendor, sourceDir: string) =>

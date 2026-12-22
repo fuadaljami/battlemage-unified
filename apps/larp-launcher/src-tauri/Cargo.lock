@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "larp-launcher"
-version = "0.7.0-test2"
+version = "0.7.0-test5"
 dependencies = [
  "serde",
  "serde_json",
