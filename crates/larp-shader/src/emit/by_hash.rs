@@ -467,10 +467,10 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    rule_for_host(h, super::host_nvidia(), super::intel_forms() != 0)
+    rule_for_host(h, super::host_nvidia(), super::intel_forms() != 0, super::host_intel_xe_hpg())
 }
 
-fn rule_for_host(h: u64, nvidia: bool, intel: bool) -> Option<Rule> {
+fn rule_for_host(h: u64, nvidia: bool, intel: bool, intel_xe_hpg: bool) -> Option<Rule> {
     // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
     // On NVIDIA keep both halves in that decision when targeting 32-lane waves.
     if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
@@ -478,6 +478,10 @@ fn rule_for_host(h: u64, nvidia: bool, intel: bool) -> Option<Rule> {
     }
     if intel {
         match h {
+            // Alchemist only: WaveWide stalls TV_Tiled_LocalLights and hangs IGC on
+            // both irradiance cache shade passes. Use the normal fallback sequence.
+            0x6f22_5b64_1c5b_0708 | 0xa53a_7977_fe76_2268 | 0xbe14_e72d_8636_2031
+                if intel_xe_hpg => return None,
             // Under-eye local shadows (8x8x1, bar=0; eb9a057a + its exact twins).
             0xeb9a_057a_81d1_8c42
             | 0x888a_f37a_584a_cf98
@@ -1256,7 +1260,7 @@ mod tests {
 
 #[cfg(test)]
 mod tiled_shadow_tests {
-    use super::{Rule, rule_for_host, stripped_gone_of};
+    use super::{Rule, WHOLE, rule_for_host, stripped_gone_of};
 
     /// Keep the stripped forms' marks even for programs that try lane pairs first.
     const SHADOWS: [u64; 9] = [
@@ -1274,12 +1278,35 @@ mod tiled_shadow_tests {
     #[test]
     fn cascades_alpha_pairs_on_nvidia_only() {
         let alpha = 0x922e_1d0e_e1e1_9a85;
-        assert_eq!(rule_for_host(alpha, true, false), Some(Rule::LanePairs));
-        assert_eq!(rule_for_host(alpha, false, false), None);
-        assert_eq!(rule_for_host(alpha, false, true), None);
+        assert_eq!(rule_for_host(alpha, true, false, false), Some(Rule::LanePairs));
+        assert_eq!(rule_for_host(alpha, false, false, false), None);
+        assert_eq!(rule_for_host(alpha, false, true, false), None);
         for h in SHADOWS.into_iter().filter(|&h| h != alpha) {
-            assert_eq!(rule_for_host(h, true, false), rule_for_host(h, false, false));
-            assert_eq!(rule_for_host(h, false, true), rule_for_host(h, false, false));
+            let default = rule_for_host(h, false, false, false);
+            assert_eq!(rule_for_host(h, true, false, false), default);
+            assert_eq!(rule_for_host(h, false, true, false), default);
+        }
+    }
+
+    #[test]
+    fn only_alchemist_bypasses_three_wave_wide_rules() {
+        let bypass = [0x6f22_5b64_1c5b_0708, 0xa53a_7977_fe76_2268, 0xbe14_e72d_8636_2031];
+        for h in bypass {
+            assert_eq!(rule_for_host(h, false, true, true), None, "{h:#018x}");
+            // Xe2, NVIDIA, AMD/Wine, and a stray Xe-HPG flag with no Intel forms.
+            for (nv, intel, hpg) in [
+                (false, true, false),
+                (true, false, false),
+                (false, false, false),
+                (false, false, true),
+            ] {
+                assert_eq!(rule_for_host(h, nv, intel, hpg), Some(Rule::WaveWide), "{h:#018x}");
+            }
+        }
+        for &(h, _) in WHOLE {
+            if !bypass.contains(&h) {
+                assert_eq!(rule_for_host(h, false, true, true), rule_for_host(h, false, true, false), "{h:#018x}");
+            }
         }
     }
 
@@ -1295,19 +1322,21 @@ mod tiled_shadow_tests {
             0xedb8_e662_37fc_38e6,
         ];
         for h in NEW_INTEL_WAVE_WIDE {
-            assert_eq!(rule_for_host(h, false, true), Some(Rule::WaveWide), "{h:#018x}");
-            assert_eq!(rule_for_host(h, true, true), Some(Rule::WaveWide), "{h:#018x}");
-            assert_eq!(rule_for_host(h, false, false), None, "{h:#018x}");
-            assert_eq!(rule_for_host(h, true, false), None, "{h:#018x}");
+            assert_eq!(rule_for_host(h, false, true, true), Some(Rule::WaveWide), "{h:#018x}");
+            assert_eq!(rule_for_host(h, false, true, false), Some(Rule::WaveWide), "{h:#018x}");
+            assert_eq!(rule_for_host(h, true, true, false), Some(Rule::WaveWide), "{h:#018x}");
+            assert_eq!(rule_for_host(h, false, false, false), None, "{h:#018x}");
+            assert_eq!(rule_for_host(h, true, false, false), None, "{h:#018x}");
         }
         // Under-eye shadow primary hash overrides WHOLE's LanePairs on Intel only.
         let primary = 0xeb9a_057a_81d1_8c42;
-        assert_eq!(rule_for_host(primary, false, true), Some(Rule::WaveWide));
-        assert_eq!(rule_for_host(primary, true, true), Some(Rule::WaveWide));
-        assert_eq!(rule_for_host(primary, false, false), Some(Rule::LanePairs));
-        assert_eq!(rule_for_host(primary, true, false), Some(Rule::LanePairs));
+        assert_eq!(rule_for_host(primary, false, true, true), Some(Rule::WaveWide));
+        assert_eq!(rule_for_host(primary, false, true, false), Some(Rule::WaveWide));
+        assert_eq!(rule_for_host(primary, true, true, false), Some(Rule::WaveWide));
+        assert_eq!(rule_for_host(primary, false, false, false), Some(Rule::LanePairs));
+        assert_eq!(rule_for_host(primary, true, false, false), Some(Rule::LanePairs));
         // Preserve NVIDIA's tiled-shadow override.
-        assert_eq!(rule_for_host(0x922e_1d0e_e1e1_9a85, true, false), Some(Rule::LanePairs));
+        assert_eq!(rule_for_host(0x922e_1d0e_e1e1_9a85, true, false, false), Some(Rule::LanePairs));
     }
 
     #[test]
