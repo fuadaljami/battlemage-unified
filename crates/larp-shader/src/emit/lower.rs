@@ -2858,8 +2858,9 @@ pub(super) fn xe2_forms(intel: bool, wine: bool, xe_hpg: bool, min_wave: u32) ->
     let mut forms = INTEL_SIZE_UNIFORM
         | INTEL_BARRIER_GROUP
         | INTEL_LEGACY_MUL_CONST
-        | INTEL_MESH_ALLOC_COUNTS
         | INTEL_ATOMIC_ADD_REDUCE;
+    // `INTEL_MESH_ALLOC_COUNTS` stays off by default: on an Arc B580 whole pieces of
+    // models (road sign panels) disappeared at some levels of detail with it.
     // Zero means the capability probe did not succeed.
     // `INTEL_WAVE16_EXTENDED` stays off by default after Virage regression testing.
     if !xe_hpg && (1..=16).contains(&min_wave) {
@@ -19901,7 +19902,6 @@ mod intel_form_tests {
         let base = INTEL_SIZE_UNIFORM
             | INTEL_BARRIER_GROUP
             | INTEL_LEGACY_MUL_CONST
-            | INTEL_MESH_ALLOC_COUNTS
             | INTEL_ATOMIC_ADD_REDUCE;
         assert_eq!(xe2_forms(true, false, true, 8), if cfg!(windows) { base } else { 0 });
         assert_eq!(xe2_forms(false, false, false, 16), 0);
