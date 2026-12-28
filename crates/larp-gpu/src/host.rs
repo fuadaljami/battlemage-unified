@@ -1345,6 +1345,7 @@ pub(crate) struct CopyUp {
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
 /// `ID3D12Resource` COM pointers per copy.
+#[derive(Clone, Copy)]
 pub(crate) struct CopyRef<'a> {
     pub(crate) class: CopyClass,
     pub(crate) to: &'a ID3D12Resource,
@@ -1352,6 +1353,52 @@ pub(crate) struct CopyRef<'a> {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+}
+
+#[inline]
+fn owned_send_copy_ref(send: &crate::shadow::OwnedSend) -> CopyRef<'_> {
+    CopyRef {
+        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+        to: &send.copy.buffer,
+        from: &send.upload,
+        offset: send.offset,
+        at: send.dst_offset,
+        len: send.len,
+    }
+}
+
+#[inline]
+fn copy_up_copy_ref(c: &CopyUp) -> CopyRef<'_> {
+    CopyRef {
+        class: c.class,
+        to: &c.to,
+        from: &c.from,
+        offset: c.offset,
+        at: c.at,
+        len: c.len,
+    }
+}
+
+#[inline]
+fn heap_copy_ref(taken: &crate::heapfeed::TakenFeed, i: usize) -> CopyRef<'_> {
+    let q = &taken.queued[i];
+    CopyRef {
+        class: CopyClass::Heap,
+        to: &taken.dest,
+        from: taken.source(q),
+        offset: q.offset,
+        at: q.at,
+        len: q.len,
+    }
+}
+
+#[inline]
+fn indexed_chain<T>(
+    first_len: usize,
+    first: impl Fn(usize) -> T,
+    second: impl Fn(usize) -> T,
+) -> impl Fn(usize) -> T {
+    move |i| if i < first_len { first(i) } else { second(i - first_len) }
 }
 
 #[derive(Default)]
@@ -1400,16 +1447,17 @@ pub(crate) use neutral::{make_neutral_texture, neutral_srv_desc};
 #[cfg(test)]
 pub(crate) use neutral::NEUTRAL_SHADER_READ;
 
-/// The copies `copies` in the order they were taken, as the copy
-/// queue's runs: indices into `copies`, in order. The same bytes are the
-/// same offsets of the same buffer (the destinations are buffers of their
-/// own: no two alias). A copy all of whose bytes later copies write is left
-/// out (those hold later bytes); a copy that writes a byte an earlier copy
-/// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
-    copy_runs_core(copies.len(), |i| {
-        let c = &copies[i];
-        (c.to.as_raw() as usize, c.at, c.len)
+/// Plans copy-queue runs over an indexed copy stream without materializing
+/// temporary `CopyRef` vectors.
+fn prepare_copy_stream_indexed(
+    n: usize,
+    info: impl Fn(usize) -> copy_stream::Info,
+) -> copy_stream::Runs {
+    copy_stream::prepare(n, &info, || {
+        copy_runs_core(n, |i| {
+            let (to, _, at, _, len, _) = info(i);
+            (to, at, len)
+        })
     })
 }
 
@@ -1875,6 +1923,249 @@ mod copy_runs_tests {
             let expected = copy_runs_ref(&case);
             let actual = copy_runs_core(case.len(), |i| case[i]);
             assert_eq!(actual, expected, "fuzz case failed: {case:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_stream_indexed_tests {
+    use super::{
+        COPY_CLASSES, CopyClass, copy_runs_core, copy_stream, indexed_chain,
+        prepare_copy_stream_indexed,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    struct MockUp {
+        uploaded: bool,
+        to: usize,
+        from: usize,
+        offset: u64,
+        at: u64,
+        len: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct MockPiece {
+        class: CopyClass,
+        to: usize,
+        from: usize,
+        offset: u64,
+        at: u64,
+        len: u64,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct MockHeap {
+        from: usize,
+        offset: u64,
+        at: u64,
+        len: u64,
+    }
+
+    fn up_info(send: &MockUp) -> copy_stream::Info {
+        let class = if send.uploaded { CopyClass::Object } else { CopyClass::Taken };
+        (send.to, send.from, send.at, send.offset, send.len, class as usize)
+    }
+
+    fn piece_info(c: &MockPiece) -> copy_stream::Info {
+        (c.to, c.from, c.at, c.offset, c.len, c.class as usize)
+    }
+
+    fn heap_info(dest: usize, q: &MockHeap) -> copy_stream::Info {
+        (dest, q.from, q.at, q.offset, q.len, CopyClass::Heap as usize)
+    }
+
+    fn emit_stream_indexed(
+        n: usize,
+        info: impl Fn(usize) -> copy_stream::Info,
+        opt: bool,
+    ) -> (Vec<Vec<copy_stream::Info>>, [u64; 2 * COPY_CLASSES]) {
+        let mut runs = prepare_copy_stream_indexed(n, &info);
+        let mut emitted = Vec::with_capacity(runs.len());
+        let mut counts = [0u64; 2 * COPY_CLASSES];
+        for k in 0..runs.len() {
+            let mut run_ops = Vec::new();
+            runs.emit(k, &info, opt, |i, copy_len| {
+                let (to, from, at, offset, _, class) = info(i);
+                run_ops.push((to, from, at, offset, copy_len, class));
+                counts[2 * class] += 1;
+                counts[2 * class + 1] += copy_len;
+            });
+            emitted.push(run_ops);
+        }
+        (emitted, counts)
+    }
+
+    fn emit_stream_materialized(
+        materialized: &[copy_stream::Info],
+        opt: bool,
+    ) -> (Vec<Vec<copy_stream::Info>>, [u64; 2 * COPY_CLASSES]) {
+        let info = |i: usize| materialized[i];
+        let mut runs = copy_stream::prepare(materialized.len(), info, || {
+            copy_runs_core(materialized.len(), |i| {
+                let (to, _, at, _, len, _) = materialized[i];
+                (to, at, len)
+            })
+        });
+        let mut emitted = Vec::with_capacity(runs.len());
+        let mut counts = [0u64; 2 * COPY_CLASSES];
+        for k in 0..runs.len() {
+            let mut run_ops = Vec::new();
+            runs.emit(k, info, opt, |i, copy_len| {
+                let (to, from, at, offset, _, class) = materialized[i];
+                run_ops.push((to, from, at, offset, copy_len, class));
+                counts[2 * class] += 1;
+                counts[2 * class + 1] += copy_len;
+            });
+            emitted.push(run_ops);
+        }
+        (emitted, counts)
+    }
+
+    fn assert_adapter_matches_vec(
+        label: &str,
+        n: usize,
+        indexed: impl Fn(usize) -> copy_stream::Info,
+        materialized: &[copy_stream::Info],
+    ) {
+        assert_eq!(n, materialized.len(), "{label}: length mismatch");
+        for i in 0..n {
+            assert_eq!(indexed(i), materialized[i], "{label}: item {i} mismatch");
+        }
+        for opt in [false, true] {
+            let got = emit_stream_indexed(n, &indexed, opt);
+            let want = emit_stream_materialized(materialized, opt);
+            assert_eq!(got, want, "{label}: opt={opt} stream mismatch");
+        }
+    }
+
+    #[test]
+    fn copy_send_indexed_matches_materialized_across_all_adapter_shapes() {
+        let up = vec![
+            MockUp { uploaded: true, to: 0x100, from: 0xA00, offset: 0, at: 0, len: 64 },
+            MockUp { uploaded: true, to: 0x100, from: 0xA00, offset: 64, at: 64, len: 64 },
+            MockUp { uploaded: false, to: 0x100, from: 0xB00, offset: 16, at: 32, len: 64 },
+            MockUp { uploaded: false, to: 0x200, from: 0xB00, offset: 80, at: 0, len: 32 },
+        ];
+        let pieces = vec![
+            MockPiece { class: CopyClass::Pieces, to: 0x300, from: 0xC00, offset: 0, at: 0, len: 128 },
+            MockPiece { class: CopyClass::Pieces, to: 0x300, from: 0xC00, offset: 128, at: 128, len: 128 },
+            MockPiece { class: CopyClass::Pieces, to: 0x300, from: 0xC00, offset: 256, at: 64, len: 64 },
+        ];
+        let heap_dest = 0x400usize;
+        let heap = vec![
+            MockHeap { from: 0xD00, offset: 0, at: 0, len: 256 },
+            MockHeap { from: 0xD00, offset: 256, at: 256, len: 256 },
+            MockHeap { from: 0xD00, offset: 512, at: 128, len: 128 },
+        ];
+
+        // 1. joined (`up` + `pieces`)
+        let joined_vec: Vec<_> = up.iter().map(up_info).chain(pieces.iter().map(piece_info)).collect();
+        assert_adapter_matches_vec(
+            "joined",
+            up.len() + pieces.len(),
+            indexed_chain(up.len(), |i| up_info(&up[i]), |i| piece_info(&pieces[i])),
+            &joined_vec,
+        );
+
+        // 2. up alone
+        let up_vec: Vec<_> = up.iter().map(up_info).collect();
+        assert_adapter_matches_vec("up", up.len(), |i| up_info(&up[i]), &up_vec);
+
+        // 3. heap alone
+        let heap_vec: Vec<_> = heap.iter().map(|q| heap_info(heap_dest, q)).collect();
+        assert_adapter_matches_vec("heap", heap.len(), |i| heap_info(heap_dest, &heap[i]), &heap_vec);
+
+        // 4. non_pieces (`up` + `heap`)
+        let non_pieces_vec: Vec<_> =
+            up.iter().map(up_info).chain(heap.iter().map(|q| heap_info(heap_dest, q))).collect();
+        assert_adapter_matches_vec(
+            "non_pieces",
+            up.len() + heap.len(),
+            indexed_chain(up.len(), |i| up_info(&up[i]), |i| heap_info(heap_dest, &heap[i])),
+            &non_pieces_vec,
+        );
+
+        // 5. pieces alone
+        let pieces_vec: Vec<_> = pieces.iter().map(piece_info).collect();
+        assert_adapter_matches_vec("pieces", pieces.len(), |i| piece_info(&pieces[i]), &pieces_vec);
+
+        // Empty, single, linear direct, zero-length, and multi-run edge cases.
+        let empty: Vec<MockUp> = Vec::new();
+        assert_adapter_matches_vec("empty", 0, |i| up_info(&empty[i]), &[]);
+
+        let single = vec![MockUp { uploaded: true, to: 0x10, from: 0x20, offset: 8, at: 16, len: 32 }];
+        let single_vec: Vec<_> = single.iter().map(up_info).collect();
+        assert_adapter_matches_vec("single", single.len(), |i| up_info(&single[i]), &single_vec);
+
+        let linear_up = vec![
+            MockUp { uploaded: true, to: 0x10, from: 0x20, offset: 0, at: 0, len: 16 },
+            MockUp { uploaded: true, to: 0x10, from: 0x20, offset: 16, at: 16, len: 16 },
+        ];
+        let linear_pieces = vec![
+            MockPiece { class: CopyClass::Pieces, to: 0x30, from: 0x40, offset: 0, at: 0, len: 32 },
+        ];
+        let linear_joined: Vec<_> =
+            linear_up.iter().map(up_info).chain(linear_pieces.iter().map(piece_info)).collect();
+        assert_adapter_matches_vec(
+            "linear_joined",
+            linear_up.len() + linear_pieces.len(),
+            indexed_chain(linear_up.len(), |i| up_info(&linear_up[i]), |i| piece_info(&linear_pieces[i])),
+            &linear_joined,
+        );
+
+        // Zero-length & overlapping multi-run cases.
+        let edge_up = vec![
+            MockUp { uploaded: true, to: 0x10, from: 0x20, offset: 0, at: 0, len: 0 },
+            MockUp { uploaded: false, to: 0x10, from: 0x20, offset: 0, at: 0, len: 16 },
+            MockUp { uploaded: false, to: 0x10, from: 0x20, offset: 16, at: 8, len: 16 },
+            MockUp { uploaded: true, to: 0x10, from: 0x20, offset: 32, at: 0, len: 24 },
+        ];
+        let edge_vec: Vec<_> = edge_up.iter().map(up_info).collect();
+        assert_adapter_matches_vec("edge_multi_run", edge_up.len(), |i| up_info(&edge_up[i]), &edge_vec);
+    }
+
+    #[test]
+    fn copy_send_indexed_differential_fuzz_across_chained_and_single_batches() {
+        let mut seed: u64 = 0x5EED_C0DE_4A01_9261;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case_idx in 0..256 {
+            let n_up = (next() % 12) as usize;
+            let n_tail = (next() % 12) as usize;
+            let mut up = Vec::with_capacity(n_up);
+            for _ in 0..n_up {
+                up.push(MockUp {
+                    uploaded: (next() & 1) != 0,
+                    to: 1 + (next() as usize % 4),
+                    from: 10 + (next() as usize % 3),
+                    offset: (next() % 16) * 8,
+                    at: (next() % 16) * 8,
+                    len: if next() % 15 == 0 { 0 } else { (1 + (next() % 4)) * 8 },
+                });
+            }
+            let mut pieces = Vec::with_capacity(n_tail);
+            for _ in 0..n_tail {
+                pieces.push(MockPiece {
+                    class: CopyClass::Pieces,
+                    to: 1 + (next() as usize % 4),
+                    from: 20 + (next() as usize % 3),
+                    offset: (next() % 16) * 8,
+                    at: (next() % 16) * 8,
+                    len: if next() % 15 == 0 { 0 } else { (1 + (next() % 4)) * 8 },
+                });
+            }
+            let joined_vec: Vec<_> = up.iter().map(up_info).chain(pieces.iter().map(piece_info)).collect();
+            assert_adapter_matches_vec(
+                &format!("fuzz_{case_idx}"),
+                up.len() + pieces.len(),
+                indexed_chain(up.len(), |i| up_info(&up[i]), |i| piece_info(&pieces[i])),
+                &joined_vec,
+            );
         }
     }
 }
@@ -3879,18 +4170,9 @@ impl Host {
             if crate::cardzones::times() {
                 record_scatter_diag(ScatterDiag::EarlyFeedSent, taken.queued.len());
             }
-            let copies: Vec<_> = taken.queued.iter().map(|q| CopyRef {
-                class: CopyClass::Heap,
-                to: &taken.dest,
-                from: taken.source(q),
-                offset: q.offset,
-                at: q.at,
-                len: q.len,
-            }).collect();
             self.copy_behind_scatter();
-            self.copy_send_refs(number, &copies);
+            self.copy_send_indexed(number, taken.queued.len(), |i| heap_copy_ref(&taken, i));
             self.note_heap_copy_sent();
-            drop(copies);
             let value = self.copy_sent.load(Ordering::Acquire);
             let mut held = vec![taken.dest];
             held.extend(taken.queued.into_iter().filter_map(|q| match q.buf {
@@ -13036,23 +13318,6 @@ impl Host {
                     }
                 }
 
-                fn push_up<'a>(out: &mut Vec<CopyRef<'a>>, up: &'a [crate::shadow::OwnedSend]) {
-                    for send in up {
-                        out.push(CopyRef {
-                            class: if send.copy.uploaded() {
-                                CopyClass::Object
-                            } else {
-                                CopyClass::Taken
-                            },
-                            to: &send.copy.buffer,
-                            from: &send.upload,
-                            offset: send.offset,
-                            at: send.dst_offset,
-                            len: send.len,
-                        });
-                    }
-                }
-
                 let mut pieces_consumed = false;
                 if heap.is_none()
                     && Self::can_join_up_and_pieces(
@@ -13066,63 +13331,39 @@ impl Host {
                         pieces.len(),
                     )
                 {
-                    let mut joined = Vec::with_capacity(up.len() + pieces.len());
-                    push_up(&mut joined, up);
-                    for c in pieces {
-                        joined.push(CopyRef {
-                            class: c.class,
-                            to: &c.to,
-                            from: &c.from,
-                            offset: c.offset,
-                            at: c.at,
-                            len: c.len,
-                        });
-                    }
-                    self.copy_send_refs(number, &joined);
+                    self.copy_send_indexed(
+                        number,
+                        up.len() + pieces.len(),
+                        indexed_chain(
+                            up.len(),
+                            |i| owned_send_copy_ref(&up[i]),
+                            |i| copy_up_copy_ref(&pieces[i]),
+                        ),
+                    );
                     crate::pieces::sent(pieces);
                     pieces_consumed = true;
                 } else if heap_scattered || heap.is_none() {
                     if !up.is_empty() {
-                        let mut up_refs = Vec::with_capacity(up.len());
-                        push_up(&mut up_refs, up);
-                        self.copy_send_refs(number, &up_refs);
+                        self.copy_send_indexed(number, up.len(), |i| owned_send_copy_ref(&up[i]));
                     }
                 } else if let Some(taken) = heap {
                     let queued = &taken.queued;
-                    let buffer = &taken.dest;
                     if !up.is_empty() && self.needs_copy_behind_scatter() {
-                        let mut up_refs = Vec::with_capacity(up.len());
-                        push_up(&mut up_refs, up);
-                        self.copy_send_refs(number, &up_refs);
+                        self.copy_send_indexed(number, up.len(), |i| owned_send_copy_ref(&up[i]));
                         self.copy_behind_scatter();
-                        let mut heap_refs = Vec::with_capacity(queued.len());
-                        for q in queued {
-                            heap_refs.push(CopyRef {
-                                class: CopyClass::Heap,
-                                to: buffer,
-                                from: taken.source(q),
-                                offset: q.offset,
-                                at: q.at,
-                                len: q.len,
-                            });
-                        }
-                        self.copy_send_refs(number, &heap_refs);
+                        self.copy_send_indexed(number, queued.len(), |i| heap_copy_ref(taken, i));
                         self.note_heap_copy_sent();
                     } else {
                         self.copy_behind_scatter();
-                        let mut non_pieces = Vec::with_capacity(up.len() + queued.len());
-                        push_up(&mut non_pieces, up);
-                        for q in queued {
-                            non_pieces.push(CopyRef {
-                                class: CopyClass::Heap,
-                                to: buffer,
-                                from: taken.source(q),
-                                offset: q.offset,
-                                at: q.at,
-                                len: q.len,
-                            });
-                        }
-                        self.copy_send_refs(number, &non_pieces);
+                        self.copy_send_indexed(
+                            number,
+                            up.len() + queued.len(),
+                            indexed_chain(
+                                up.len(),
+                                |i| owned_send_copy_ref(&up[i]),
+                                |i| heap_copy_ref(taken, i),
+                            ),
+                        );
                         self.note_heap_copy_sent();
                     }
                 }
@@ -13131,18 +13372,7 @@ impl Host {
             || self.signal_copies(),
             || self.copies_behind_tiles(),
             |pieces| {
-                let piece_refs: Vec<CopyRef<'_>> = pieces
-                    .iter()
-                    .map(|c| CopyRef {
-                        class: c.class,
-                        to: &c.to,
-                        from: &c.from,
-                        offset: c.offset,
-                        at: c.at,
-                        len: c.len,
-                    })
-                    .collect();
-                self.copy_send_refs(number, &piece_refs);
+                self.copy_send_indexed(number, pieces.len(), |i| copy_up_copy_ref(&pieces[i]));
                 crate::pieces::sent(pieces);
             },
         );
@@ -13238,18 +13468,7 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: send.dst_offset,
-                    len: send.len,
-                })
-                .collect();
-            self.copy_send(number, &copies);
+            self.copy_send_indexed(number, up.len(), |i| owned_send_copy_ref(&up[i]));
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -13447,38 +13666,31 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        let refs: Vec<CopyRef<'_>> = copies
-            .iter()
-            .map(|c| CopyRef {
-                class: c.class,
-                to: &c.to,
-                from: &c.from,
-                offset: c.offset,
-                at: c.at,
-                len: c.len,
-            })
-            .collect();
-        self.copy_send_refs(number, &refs);
+        self.copy_send_indexed(number, copies.len(), |i| copy_up_copy_ref(&copies[i]));
     }
 
-    pub(crate) fn copy_send_refs(&self, _number: u64, copies: &[CopyRef<'_>]) {
+    pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+        self.copy_send_indexed(number, copies.len(), |i| copies[i]);
+    }
+
+    pub(crate) fn copy_send_indexed<'a>(&self, _number: u64, n: usize, get: impl Fn(usize) -> CopyRef<'a>) {
         let _zone = larp_tracy::zone!("copy_send");
-        crate::record_stats::requested(copies.len());
-        if copies.is_empty() {
+        crate::record_stats::requested(n);
+        if n == 0 {
             return;
         }
         let card_diag = crate::cardzones::on();
         if card_diag {
             let mut q_heap = 0u64;
             let mut q_obj_taken = 0u64;
-            for c in copies {
-                match c.class {
+            for i in 0..n {
+                match get(i).class {
                     CopyClass::Heap => q_heap += 1,
                     CopyClass::Object | CopyClass::Taken => q_obj_taken += 1,
                     CopyClass::Pieces => {}
                 }
             }
-            COPY_STREAM_DIAG[0].fetch_add(copies.len() as u64, Ordering::Relaxed);
+            COPY_STREAM_DIAG[0].fetch_add(n as u64, Ordering::Relaxed);
             if q_heap != 0 {
                 COPY_STREAM_DIAG[1].fetch_add(q_heap, Ordering::Relaxed);
             }
@@ -13488,10 +13700,10 @@ impl Host {
         }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
-            let c = &copies[i];
+            let c = get(i);
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut runs = prepare_copy_stream_indexed(n, info);
         let count = runs.len();
         if count == 0 {
             return;
@@ -13500,13 +13712,13 @@ impl Host {
         // will signal behind all lists submitted before it.
         let copy_at = next_copy_fence(self.copy_sent.load(Ordering::Acquire));
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
-            runs.emit(k, info, opt, |i, len| {
-                let c = &copies[i];
+            runs.emit(k, info, opt, |i, copy_len| {
+                let c = get(i);
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
-                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, copy_len) };
                 local[2 * c.class as usize] += 1;
-                local[2 * c.class as usize + 1] += len;
+                local[2 * c.class as usize + 1] += copy_len;
             });
         };
         let mut first_list: Option<CopySmall> = None;
@@ -14428,14 +14640,14 @@ impl Host {
             |u| u.copies.len(),
             |u, ci| u.copies[ci].0,
         );
-        if !keep.iter().any(|u_keep| u_keep.iter().any(|&k| k)) {
+        if !keep.any_kept() {
             return;
         }
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| {
             uploads
                 .iter()
-                .zip(&keep)
-                .any(|(u, u_keep)| u_keep.iter().any(|&k| k) && t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)))
+                .enumerate()
+                .any(|(ui, u)| keep.upload_has_kept(ui) && t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)))
         });
         let diag_on = crate::cardzones::times();
         let mut diag_stats = diag_on.then(crate::barriers::CopyDestStats::default);
@@ -14443,8 +14655,8 @@ impl Host {
         let mut seen = std::collections::BTreeSet::new();
         let mut to_copy = Vec::new();
         let mut back = Vec::new();
-        for (u, u_keep) in uploads.iter().zip(&keep) {
-            if !u_keep.iter().any(|&k| k) {
+        for (ui, u) in uploads.iter().enumerate() {
+            if !keep.upload_has_kept(ui) {
                 continue;
             }
             if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
@@ -14466,9 +14678,12 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 crate::barriers::record_textures(&list, &to_copy);
-                for (u, u_keep) in uploads.iter().zip(&keep) {
-                    for (&(subresource, footprint), &kept) in u.copies.iter().zip(u_keep) {
-                        if !kept {
+                for (ui, u) in uploads.iter().enumerate() {
+                    if !keep.upload_has_kept(ui) {
+                        continue;
+                    }
+                    for (ci, &(subresource, footprint)) in u.copies.iter().enumerate() {
+                        if !keep.is_kept(ui, ci) {
                             continue;
                         }
                         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -14521,15 +14736,15 @@ impl Host {
             let mut dropped_bytes = 0u64;
             let mut source_uploads = [0u64; 4];
             let mut source_bytes = [0u64; 4];
-            for (u, u_keep) in uploads.iter().zip(&keep) {
+            for (ui, u) in uploads.iter().enumerate() {
                 let mut u_copies = 0u64;
                 let mut u_bytes = 0u64;
-                for (&(_, footprint), &kept) in u.copies.iter().zip(u_keep) {
+                for (ci, &(_, footprint)) in u.copies.iter().enumerate() {
                     let fp = footprint.Footprint;
                     let block = crate::resource::element(fp.Format.0 as u32).map_or(1, |(_, b)| b);
                     let rows = u64::from(fp.Height).div_ceil(block);
                     let b = u64::from(fp.RowPitch) * rows * u64::from(fp.Depth.max(1));
-                    if kept {
+                    if keep.is_kept(ui, ci) {
                         u_copies += 1;
                         u_bytes += b;
                     } else {
@@ -14628,8 +14843,8 @@ impl Host {
         // command list, so their upload buffers drop immediately; each surviving
         // texture is retired once.
         let mut retired_hosts = std::collections::HashSet::new();
-        for (u, u_keep) in uploads.into_iter().zip(&keep) {
-            if u_keep.iter().any(|&k| k) {
+        for (ui, u) in uploads.into_iter().enumerate() {
+            if keep.upload_has_kept(ui) {
                 retire(u.buffer);
                 if retired_hosts.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
                     retire(u.host);
@@ -29603,44 +29818,159 @@ fn object_send_mode() -> ObjectSendMode {
     object_send_mode_for(is_intel(), enhanced_barriers_supported())
 }
 
+/// Compact flat bitset mask of surviving copies across an `object_send` batch.
+///
+/// Uses one prefix-offset table (`uploads.len() + 1` entries) and one packed
+/// `u64` bitset (`total_copies.div_ceil(64)` words) instead of `Vec<Vec<bool>>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObjectUploadMask {
+    offsets: Vec<usize>,
+    bits: Vec<u64>,
+    kept_total: usize,
+}
+
+impl ObjectUploadMask {
+    #[inline]
+    fn any_kept(&self) -> bool {
+        self.kept_total != 0
+    }
+
+    #[inline]
+    fn upload_range(&self, ui: usize) -> Option<std::ops::Range<usize>> {
+        let start = *self.offsets.get(ui)?;
+        let end = *self.offsets.get(ui.checked_add(1)?)?;
+        (start <= end && end <= self.bits.len().saturating_mul(64)).then_some(start..end)
+    }
+
+    #[inline]
+    fn is_kept(&self, ui: usize, ci: usize) -> bool {
+        let Some(range) = self.upload_range(ui) else {
+            return false;
+        };
+        let Some(bit) = range.start.checked_add(ci) else {
+            return false;
+        };
+        if bit >= range.end {
+            return false;
+        }
+        self.bits.get(bit / 64).is_some_and(|&word| (word & (1u64 << (bit % 64))) != 0)
+    }
+
+    #[inline]
+    fn upload_has_kept(&self, ui: usize) -> bool {
+        let Some(range) = self.upload_range(ui) else {
+            return false;
+        };
+        if range.is_empty() {
+            return false;
+        }
+        let start_word = range.start / 64;
+        let end_word = (range.end - 1) / 64;
+        let start_shift = range.start % 64;
+        let end_bits = ((range.end - 1) % 64) + 1;
+        let end_mask = if end_bits == 64 { u64::MAX } else { (1u64 << end_bits) - 1 };
+        if start_word == end_word {
+            let mask = (!0u64 << start_shift) & end_mask;
+            return (self.bits[start_word] & mask) != 0;
+        }
+        if (self.bits[start_word] & (!0u64 << start_shift)) != 0 {
+            return true;
+        }
+        for &word in &self.bits[start_word + 1..end_word] {
+            if word != 0 {
+                return true;
+            }
+        }
+        (self.bits[end_word] & end_mask) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, bit: usize) {
+        let word = bit / 64;
+        let mask = 1u64 << (bit % 64);
+        if self.bits[word] & mask == 0 {
+            self.bits[word] |= mask;
+            self.kept_total += 1;
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.offsets.len() <= 1
+    }
+
+    #[cfg(test)]
+    fn to_vec_bool(&self) -> Vec<Vec<bool>> {
+        let n = self.offsets.len().saturating_sub(1);
+        (0..n)
+            .map(|ui| {
+                let len = self.offsets[ui + 1] - self.offsets[ui];
+                (0..len).map(|ci| self.is_kept(ui, ci)).collect()
+            })
+            .collect()
+    }
+}
+
 /// Marks surviving copies across a stretch of texture uploads.
 ///
 /// Every `CopyTextureRegion` in `Host::object_send` writes the entire destination
 /// subresource (`DstX/Y/Z = 0, pSrcBox = None`), so scanning uploads and their
 /// copies in reverse keeps only the final write to each `(host_ptr, subresource)`
-/// while preserving original forward order. Returns `keep[upload_idx][copy_idx]`.
+/// while preserving original forward order.
 fn coalesce_object_uploads<T>(
     uploads: &[T],
     host_ptr: impl Fn(&T) -> usize,
     copy_len: impl Fn(&T) -> usize,
     copy_subresource: impl Fn(&T, usize) -> u32,
-) -> Vec<Vec<bool>> {
-    let mut seen = std::collections::HashSet::new();
-    let mut keep: Vec<Vec<bool>> = uploads.iter().map(|u| vec![false; copy_len(u)]).collect();
+) -> ObjectUploadMask {
+    if uploads.is_empty() {
+        return ObjectUploadMask { offsets: Vec::new(), bits: Vec::new(), kept_total: 0 };
+    }
+    let mut offsets = Vec::with_capacity(uploads.len() + 1);
+    let mut total = 0usize;
+    offsets.push(0);
+    for u in uploads {
+        total = total.checked_add(copy_len(u)).expect("object upload copy count overflow");
+        offsets.push(total);
+    }
+    if total == 0 {
+        return ObjectUploadMask { offsets, bits: Vec::new(), kept_total: 0 };
+    }
+    let mut mask = ObjectUploadMask {
+        offsets,
+        bits: vec![0u64; total.div_ceil(64)],
+        kept_total: 0,
+    };
+    let mut seen = std::collections::HashSet::with_capacity(total.min(256));
     for (ui, u) in uploads.iter().enumerate().rev() {
         let ptr = host_ptr(u);
-        for ci in (0..copy_len(u)).rev() {
+        let base = mask.offsets[ui];
+        let count = mask.offsets[ui + 1] - base;
+        for ci in (0..count).rev() {
             if seen.insert((ptr, copy_subresource(u, ci))) {
-                keep[ui][ci] = true;
+                mask.set(base + ci);
             }
         }
     }
-    keep
+    mask
 }
 
 #[cfg(test)]
 mod object_send_coalesce_tests {
-    use super::{ObjectSendMode, coalesce_object_uploads, object_send_mode_for};
+    use super::{ObjectSendMode, ObjectUploadMask, coalesce_object_uploads, object_send_mode_for};
 
-    fn run_coalesce(uploads: &[(usize, Vec<u32>)]) -> Vec<Vec<bool>> {
+    fn run_coalesce(uploads: &[(usize, Vec<u32>)]) -> ObjectUploadMask {
         coalesce_object_uploads(uploads, |u| u.0, |u| u.1.len(), |u, ci| u.1[ci])
     }
 
-    fn surviving_sequence(uploads: &[(usize, Vec<u32>)], keep: &[Vec<bool>]) -> Vec<(usize, u32)> {
+    fn surviving_sequence(uploads: &[(usize, Vec<u32>)], keep: &ObjectUploadMask) -> Vec<(usize, u32)> {
         let mut out = Vec::new();
-        for (u, u_keep) in uploads.iter().zip(keep) {
-            for (&sub, &kept) in u.1.iter().zip(u_keep) {
-                if kept {
+        for (ui, u) in uploads.iter().enumerate() {
+            if !keep.upload_has_kept(ui) {
+                continue;
+            }
+            for (ci, &sub) in u.1.iter().enumerate() {
+                if keep.is_kept(ui, ci) {
                     out.push((u.0, sub));
                 }
             }
@@ -29680,7 +30010,7 @@ mod object_send_coalesce_tests {
             (0x1000, vec![0, 1, 2]),
         ];
         let keep = run_coalesce(&uploads);
-        assert_eq!(keep, vec![vec![false, false, false], vec![false, false, false], vec![true, true, true]]);
+        assert_eq!(keep.to_vec_bool(), vec![vec![false, false, false], vec![false, false, false], vec![true, true, true]]);
         assert_eq!(surviving_sequence(&uploads, &keep), vec![(0x1000, 0), (0x1000, 1), (0x1000, 2)]);
     }
 
@@ -29692,7 +30022,7 @@ mod object_send_coalesce_tests {
             (0x1000, vec![1, 3]),
         ];
         let keep = run_coalesce(&uploads);
-        assert_eq!(keep, vec![vec![true, false, true, false], vec![true], vec![true, true]]);
+        assert_eq!(keep.to_vec_bool(), vec![vec![true, false, true, false], vec![true], vec![true, true]]);
         assert_eq!(
             surviving_sequence(&uploads, &keep),
             vec![(0x1000, 0), (0x1000, 2), (0x2000, 0), (0x1000, 1), (0x1000, 3)]
@@ -29707,7 +30037,7 @@ mod object_send_coalesce_tests {
             (0x3000, vec![0, 1]),
         ];
         let keep = run_coalesce(&uploads);
-        assert_eq!(keep, vec![vec![true, true], vec![true, true], vec![true, true]]);
+        assert_eq!(keep.to_vec_bool(), vec![vec![true, true], vec![true, true], vec![true, true]]);
     }
 
     #[test]
@@ -29717,8 +30047,107 @@ mod object_send_coalesce_tests {
 
         let uploads = vec![(0x1000, vec![0, 1, 0]), (0x2000, vec![])];
         let keep = run_coalesce(&uploads);
-        assert_eq!(keep, vec![vec![false, true, true], vec![]]);
+        assert_eq!(keep.to_vec_bool(), vec![vec![false, true, true], vec![]]);
         assert_eq!(surviving_sequence(&uploads, &keep), vec![(0x1000, 1), (0x1000, 0)]);
+    }
+
+    fn reference_coalesce_vec_bool(uploads: &[(usize, Vec<u32>)]) -> Vec<Vec<bool>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut keep: Vec<Vec<bool>> = uploads.iter().map(|u| vec![false; u.1.len()]).collect();
+        for (ui, u) in uploads.iter().enumerate().rev() {
+            for ci in (0..u.1.len()).rev() {
+                if seen.insert((u.0, u.1[ci])) {
+                    keep[ui][ci] = true;
+                }
+            }
+        }
+        keep
+    }
+
+    fn assert_mask_matches_reference(uploads: &[(usize, Vec<u32>)]) {
+        let expected = reference_coalesce_vec_bool(uploads);
+        let actual = run_coalesce(uploads);
+        assert_eq!(actual.to_vec_bool(), expected);
+        let expected_any = expected.iter().any(|u| u.iter().any(|&k| k));
+        assert_eq!(actual.any_kept(), expected_any);
+        for (ui, u_expected) in expected.iter().enumerate() {
+            assert_eq!(actual.upload_has_kept(ui), u_expected.iter().any(|&k| k));
+            for (ci, &k) in u_expected.iter().enumerate() {
+                assert_eq!(actual.is_kept(ui, ci), k);
+            }
+            // Checked out-of-range copy index must return false.
+            assert!(!actual.is_kept(ui, u_expected.len()));
+            assert!(!actual.is_kept(ui, usize::MAX));
+        }
+        // Checked out-of-range upload index must return false.
+        assert!(!actual.upload_has_kept(uploads.len()));
+        assert!(!actual.is_kept(uploads.len(), 0));
+
+        let expected_seq: Vec<_> = uploads
+            .iter()
+            .zip(&expected)
+            .flat_map(|(u, u_keep)| {
+                u.1.iter()
+                    .zip(u_keep)
+                    .filter_map(|(&sub, &kept)| kept.then_some((u.0, sub)))
+            })
+            .collect();
+        assert_eq!(surviving_sequence(uploads, &actual), expected_seq);
+    }
+
+    #[test]
+    fn flat_bitset_differential_matches_reference_across_word_boundaries_and_fuzz() {
+        // Empty, all-empty-copies, and mixed empty uploads.
+        assert_mask_matches_reference(&[]);
+        assert_mask_matches_reference(&[(0x1000, vec![]), (0x2000, vec![])]);
+        assert_mask_matches_reference(&[(0x1000, vec![]), (0x1000, vec![0]), (0x2000, vec![])]);
+
+        // Exact 64-bit word boundary stress: 63, 64, 65, 127, 128, 129 copies across uploads.
+        let mut boundary_uploads = vec![
+            (0x1000, (0..63).collect::<Vec<u32>>()),
+            (0x2000, vec![0]),                          // bit 63 (end of word 0)
+            (0x3000, vec![0, 1]),                       // bits 64..66 (start of word 1)
+            (0x1000, (0..64).collect::<Vec<u32>>()),    // spans word 1 into word 2, shadows upload 0
+            (0x4000, (0..70).collect::<Vec<u32>>()),    // spans 2+ full words
+            (0x4000, vec![69]),                         // shadows only the last copy of upload 4
+        ];
+        assert_mask_matches_reference(&boundary_uploads);
+        // Shadowing upload 1 completely (bit 63 becomes 0 while adjacent bits stay 1).
+        boundary_uploads.push((0x2000, vec![0]));
+        assert_mask_matches_reference(&boundary_uploads);
+
+        // Randomized differential fuzz across repeated subresources, distinct hosts, and empty uploads.
+        let mut seed: u64 = 0x0B1E_C75E_1D4A_0001;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..300 {
+            let n_uploads = (next() % 18) as usize;
+            let mut uploads = Vec::with_capacity(n_uploads);
+            for _ in 0..n_uploads {
+                let host = 0x1000 * (1 + (next() as usize % 5));
+                let n_copies = if next() % 6 == 0 { 0 } else { (next() % 35) as usize };
+                let copies = (0..n_copies).map(|_| (next() % 24) as u32).collect();
+                uploads.push((host, copies));
+            }
+            assert_mask_matches_reference(&uploads);
+        }
+
+        // Preserve all four (is_intel, enhanced_barriers_supported) policy gates verbatim.
+        for (is_intel, eb, expected_coalesce, expected_narrow) in [
+            (false, false, false, false),
+            (false, true, false, false),
+            (true, false, true, false),
+            (true, true, true, true),
+        ] {
+            assert_eq!(
+                object_send_mode_for(is_intel, eb),
+                ObjectSendMode { coalesce: expected_coalesce, narrow_barriers: expected_narrow }
+            );
+        }
     }
 }
 

@@ -94,27 +94,38 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_DRAW: u32 = 0x2;
+const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
 pub(crate) const SYNC_PIXEL_SHADING: u32 = 0x10;
 pub(crate) const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
 pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
+const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
 const SYNC_RTAS_POSTBUILD: u32 =
     D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32;
+const SYNC_CLEAR_UAV: u32 = 0x8000;
 const SYNC_BUILD_RTAS: u32 =
     D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
 const SYNC_COPY_RTAS: u32 =
     D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+const SYNC_SPLIT: u32 = 0x8000_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_VERTEX_BUFFER: u32 = 0x1;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+const ACCESS_INDEX_BUFFER: u32 = 0x4;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+const ACCESS_STREAM_OUTPUT: u32 = 0x100;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
@@ -126,6 +137,66 @@ const ACCESS_RTAS_READ: u32 =
 const ACCESS_RTAS_WRITE: u32 =
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
 pub(crate) const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+
+/// Ordinary sync bits legal in a global barrier on a Direct queue (excludes `SYNC_NONE` and `SYNC_SPLIT`).
+const DIRECT_ORDINARY_SYNC_MASK: u32 = SYNC_ALL
+    | SYNC_DRAW
+    | SYNC_INDEX_INPUT
+    | SYNC_VERTEX_SHADING
+    | SYNC_PIXEL_SHADING
+    | SYNC_DEPTH_STENCIL
+    | SYNC_RENDER_TARGET
+    | SYNC_COMPUTE_SHADING
+    | SYNC_RAYTRACING
+    | SYNC_COPY
+    | SYNC_RESOLVE
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_ALL_SHADING
+    | SYNC_NON_PIXEL_SHADING
+    | SYNC_RTAS_POSTBUILD
+    | SYNC_CLEAR_UAV
+    | SYNC_BUILD_RTAS
+    | SYNC_COPY_RTAS;
+
+/// Ordinary sync bits legal in a global barrier on a Compute queue (excludes `SYNC_NONE`, `SYNC_SPLIT`, and graphics stages).
+const COMPUTE_ORDINARY_SYNC_MASK: u32 = SYNC_ALL
+    | SYNC_COMPUTE_SHADING
+    | SYNC_RAYTRACING
+    | SYNC_COPY
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_RTAS_POSTBUILD
+    | SYNC_CLEAR_UAV
+    | SYNC_BUILD_RTAS
+    | SYNC_COPY_RTAS;
+
+/// Ordinary access bits legal in a global barrier on a Direct queue (excludes `ACCESS_COMMON` and `ACCESS_NO_ACCESS`).
+const DIRECT_ORDINARY_ACCESS_MASK: u32 = ACCESS_VERTEX_BUFFER
+    | ACCESS_CONSTANT_BUFFER
+    | ACCESS_INDEX_BUFFER
+    | ACCESS_RENDER_TARGET
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_DEPTH_STENCIL_WRITE
+    | ACCESS_DEPTH_STENCIL_READ
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_STREAM_OUTPUT
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RESOLVE_DEST
+    | ACCESS_RESOLVE_SOURCE
+    | ACCESS_RTAS_READ
+    | ACCESS_RTAS_WRITE
+    | ACCESS_SHADING_RATE_SOURCE;
+
+/// Ordinary access bits legal in a global barrier on a Compute queue (excludes `ACCESS_COMMON`, `ACCESS_NO_ACCESS`, and graphics accesses).
+const COMPUTE_ORDINARY_ACCESS_MASK: u32 = ACCESS_CONSTANT_BUFFER
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RTAS_READ
+    | ACCESS_RTAS_WRITE;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -155,28 +226,47 @@ const _: () = {
     use windows::Win32::Graphics::Direct3D12::*;
     assert!(SYNC_NONE == D3D12_BARRIER_SYNC_NONE.0 as u32);
     assert!(SYNC_ALL == D3D12_BARRIER_SYNC_ALL.0 as u32);
+    assert!(SYNC_DRAW == D3D12_BARRIER_SYNC_DRAW.0 as u32);
+    assert!(SYNC_INDEX_INPUT == D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32);
+    assert!(SYNC_VERTEX_SHADING == D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32);
     assert!(SYNC_PIXEL_SHADING == D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32);
     assert!(SYNC_DEPTH_STENCIL == D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32);
     assert!(SYNC_RENDER_TARGET == D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32);
     assert!(SYNC_COMPUTE_SHADING == D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32);
+    assert!(SYNC_RAYTRACING == D3D12_BARRIER_SYNC_RAYTRACING.0 as u32);
     assert!(SYNC_COPY == D3D12_BARRIER_SYNC_COPY.0 as u32);
     assert!(SYNC_RESOLVE == D3D12_BARRIER_SYNC_RESOLVE.0 as u32);
     assert!(SYNC_EXECUTE_INDIRECT == D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32);
+    assert!(SYNC_EXECUTE_INDIRECT == D3D12_BARRIER_SYNC_PREDICATION.0 as u32);
     assert!(SYNC_ALL_SHADING == D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32);
+    assert!(SYNC_NON_PIXEL_SHADING == D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32);
+    assert!(SYNC_CLEAR_UAV == D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32);
+    assert!(SYNC_SPLIT == D3D12_BARRIER_SYNC_SPLIT.0 as u32);
 
     assert!(ACCESS_COMMON == D3D12_BARRIER_ACCESS_COMMON.0 as u32);
+    assert!(ACCESS_VERTEX_BUFFER == D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32);
+    assert!(ACCESS_CONSTANT_BUFFER == D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32);
+    assert!(ACCESS_INDEX_BUFFER == D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32);
     assert!(ACCESS_RENDER_TARGET == D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32);
     assert!(ACCESS_UNORDERED_ACCESS == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
     assert!(ACCESS_DEPTH_STENCIL_WRITE == D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32);
     assert!(ACCESS_DEPTH_STENCIL_READ == D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32);
     assert!(ACCESS_SHADER_RESOURCE == D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32);
+    assert!(ACCESS_STREAM_OUTPUT == D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32);
     assert!(ACCESS_INDIRECT_ARGUMENT == D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32);
+    assert!(ACCESS_INDIRECT_ARGUMENT == D3D12_BARRIER_ACCESS_PREDICATION.0 as u32);
     assert!(ACCESS_COPY_DEST == D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32);
     assert!(ACCESS_COPY_SOURCE == D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32);
     assert!(ACCESS_RESOLVE_DEST == D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32);
     assert!(ACCESS_RESOLVE_SOURCE == D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32);
     assert!(ACCESS_SHADING_RATE_SOURCE == D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32);
     assert!(ACCESS_NO_ACCESS == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32);
+    assert!(SYNC_IMAGE & !DIRECT_ORDINARY_SYNC_MASK == 0);
+    assert!(ACCESS_IMAGE & !DIRECT_ORDINARY_ACCESS_MASK == 0);
+    assert!(DIRECT_ORDINARY_SYNC_MASK & SYNC_SPLIT == 0);
+    assert!(COMPUTE_ORDINARY_SYNC_MASK & SYNC_SPLIT == 0);
+    assert!(DIRECT_ORDINARY_ACCESS_MASK & ACCESS_NO_ACCESS == 0);
+    assert!(COMPUTE_ORDINARY_ACCESS_MASK & ACCESS_NO_ACCESS == 0);
 
     assert!(LAYOUT_UNDEFINED == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32);
     assert!(LAYOUT_COMMON == D3D12_BARRIER_LAYOUT_COMMON.0 as u32);
@@ -1202,12 +1292,57 @@ impl Global {
     /// that `other` enforces when both appear in the same `Barrier` call (after
     /// [`Read::host_access`] has normalized access pairs).
     fn subsumes(self, other: Global) -> bool {
-        let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
-        let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
+        let sync_covers = |a: u32, b: u32| {
+            if (a | b) & SYNC_SPLIT != 0 {
+                return a == b;
+            }
+            if b == SYNC_NONE {
+                return a == SYNC_NONE;
+            }
+            if a == SYNC_NONE {
+                return false;
+            }
+            (a & SYNC_ALL != 0) || (b & !a) == 0
+        };
+        let access_covers = |a: u32, b: u32| {
+            if (a | b) & ACCESS_NO_ACCESS != 0 {
+                return a == b;
+            }
+            a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0)
+        };
         sync_covers(self.sync[0], other.sync[0])
             && sync_covers(self.sync[1], other.sync[1])
             && access_covers(self.access[0], other.access[0])
             && access_covers(self.access[1], other.access[1])
+    }
+
+    /// Whether `self` is a validated ordinary global barrier eligible for
+    /// same-call sync union on a Direct (`direct == true`) or Compute
+    /// (`direct == false`) command list.
+    ///
+    /// Strictly excludes `FULL`, `SYNC_NONE`, `SYNC_SPLIT`, `ACCESS_NO_ACCESS`,
+    /// `ACCESS_COMMON`, unknown or queue-incompatible bits, layout-incompatible
+    /// access pairs (`global_takes`), and sync/access mismatches.
+    fn valid_ordinary_for_union(self, direct: bool) -> bool {
+        if self == FULL {
+            return false;
+        }
+        let allowed_sync = if direct { DIRECT_ORDINARY_SYNC_MASK } else { COMPUTE_ORDINARY_SYNC_MASK };
+        let allowed_access = if direct { DIRECT_ORDINARY_ACCESS_MASK } else { COMPUTE_ORDINARY_ACCESS_MASK };
+        for side in 0..2 {
+            let s = self.sync[side];
+            let a = self.access[side];
+            if s == SYNC_NONE || (s & SYNC_SPLIT) != 0 || (s & !allowed_sync) != 0 {
+                return false;
+            }
+            if a == ACCESS_COMMON || (a & ACCESS_NO_ACCESS) != 0 || (a & !allowed_access) != 0 {
+                return false;
+            }
+            if !sync_supports_access(s, a) {
+                return false;
+            }
+        }
+        self.global_takes()
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1508,20 +1643,51 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
-    /// Removes duplicate and strictly subsumed global barriers within a single
-    /// `Barrier` call in place.
+    /// Removes duplicate, strictly subsumed, and same-call sync-unionable
+    /// validated ordinary global barriers within a single `Barrier` call in place.
     ///
     /// Title `GROUP_BUFFER` batches commonly carry many per-buffer barriers with
-    /// identical `(sync, access)` masks, all of which map to global barriers on
-    /// the host. Coalescing them after [`Self::widen`] and [`Self::host_access`]
-    /// sends only the minimal incomparable set to `ID3D12GraphicsCommandList7::Barrier`.
+    /// identical `(sync, access)` masks or shared producer/consumer scopes, all
+    /// of which map to global barriers on the host. Coalescing them after
+    /// [`Self::widen`] and [`Self::host_access`] preserves `orders_indirect`,
+    /// `FULL`, dropped `SYNC_NONE` accounting, and all texture barriers while
+    /// sending only validated reduced entries to `ID3D12GraphicsCommandList7::Barrier`.
     fn coalesce_globals(&mut self) {
         if self.kept.len() <= 1 {
             return;
         }
-        if self.kept.contains(&FULL) {
+        if self.kept.contains(&FULL) && self.kept.iter().all(|&g| FULL.subsumes(g)) {
             self.kept.clear();
             self.kept.push(FULL);
+            return;
+        }
+        self.subsume_globals();
+        if self.kept.len() <= 1 {
+            return;
+        }
+        let direct = self.direct;
+        loop {
+            let mut changed = false;
+            // Pass 1: same-producer union `(P -> C1) + (P -> C2) => (P -> C1 | C2)`.
+            if self.union_globals_on_side(direct, 0) {
+                changed = true;
+            }
+            // Pass 2: same-consumer union `(P1 -> C) + (P2 -> C) => (P1 | P2 -> C)`.
+            if self.union_globals_on_side(direct, 1) {
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+            self.subsume_globals();
+            if self.kept.len() <= 1 {
+                break;
+            }
+        }
+    }
+
+    fn subsume_globals(&mut self) {
+        if self.kept.len() <= 1 {
             return;
         }
         let mut write = 0usize;
@@ -1541,6 +1707,42 @@ impl Read {
             write = keep + 1;
         }
         self.kept.truncate(write);
+    }
+
+    fn union_globals_on_side(&mut self, direct: bool, fixed_side: usize) -> bool {
+        let mut changed = false;
+        let mut i = 0usize;
+        while i < self.kept.len() {
+            let a = self.kept[i];
+            if !a.valid_ordinary_for_union(direct) {
+                i += 1;
+                continue;
+            }
+            let fixed_a = canonical_ordinary_sync(a.sync[fixed_side]);
+            let mut acc = a;
+            let mut merged_any = false;
+            let mut j = i + 1;
+            while j < self.kept.len() {
+                let b = self.kept[j];
+                if b.access == acc.access
+                    && b.valid_ordinary_for_union(direct)
+                    && canonical_ordinary_sync(b.sync[fixed_side]) == fixed_a
+                    && let Some(merged) = try_union_ordinary_globals(acc, b, direct, fixed_side)
+                {
+                    acc = merged;
+                    merged_any = true;
+                    self.kept.remove(j);
+                    continue;
+                }
+                j += 1;
+            }
+            if merged_any {
+                self.kept[i] = acc;
+                changed = true;
+            }
+            i += 1;
+        }
+        changed
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -2062,6 +2264,167 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     }
 }
 
+fn sync_supported_accesses(sync: u32) -> u32 {
+    if sync & SYNC_ALL != 0 {
+        return DIRECT_ORDINARY_ACCESS_MASK;
+    }
+    let mut allowed = 0u32;
+    if sync & SYNC_DRAW != 0 {
+        allowed |= ACCESS_VERTEX_BUFFER
+            | ACCESS_CONSTANT_BUFFER
+            | ACCESS_INDEX_BUFFER
+            | ACCESS_RENDER_TARGET
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_DEPTH_STENCIL_WRITE
+            | ACCESS_DEPTH_STENCIL_READ
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_STREAM_OUTPUT
+            | ACCESS_RTAS_READ
+            | ACCESS_SHADING_RATE_SOURCE;
+    }
+    if sync & SYNC_INDEX_INPUT != 0 {
+        allowed |= ACCESS_INDEX_BUFFER;
+    }
+    if sync & SYNC_VERTEX_SHADING != 0 {
+        allowed |= ACCESS_VERTEX_BUFFER
+            | ACCESS_CONSTANT_BUFFER
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_STREAM_OUTPUT
+            | ACCESS_RTAS_READ;
+    }
+    if sync & SYNC_PIXEL_SHADING != 0 {
+        allowed |= ACCESS_CONSTANT_BUFFER
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_RTAS_READ
+            | ACCESS_SHADING_RATE_SOURCE;
+    }
+    if sync & SYNC_DEPTH_STENCIL != 0 {
+        allowed |= ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ;
+    }
+    if sync & SYNC_RENDER_TARGET != 0 {
+        allowed |= ACCESS_RENDER_TARGET;
+    }
+    if sync & SYNC_COMPUTE_SHADING != 0 {
+        allowed |= ACCESS_CONSTANT_BUFFER
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_RTAS_READ;
+    }
+    if sync & SYNC_RAYTRACING != 0 {
+        allowed |= ACCESS_CONSTANT_BUFFER
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_RTAS_READ;
+    }
+    if sync & SYNC_COPY != 0 {
+        allowed |= ACCESS_COPY_DEST | ACCESS_COPY_SOURCE;
+    }
+    if sync & SYNC_RESOLVE != 0 {
+        allowed |= ACCESS_RESOLVE_DEST | ACCESS_RESOLVE_SOURCE;
+    }
+    if sync & SYNC_EXECUTE_INDIRECT != 0 {
+        allowed |= ACCESS_INDIRECT_ARGUMENT;
+    }
+    if sync & SYNC_ALL_SHADING != 0 {
+        allowed |= ACCESS_VERTEX_BUFFER
+            | ACCESS_CONSTANT_BUFFER
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_STREAM_OUTPUT
+            | ACCESS_RTAS_READ
+            | ACCESS_SHADING_RATE_SOURCE;
+    }
+    if sync & SYNC_NON_PIXEL_SHADING != 0 {
+        allowed |= ACCESS_VERTEX_BUFFER
+            | ACCESS_CONSTANT_BUFFER
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_STREAM_OUTPUT
+            | ACCESS_RTAS_READ;
+    }
+    if sync & SYNC_RTAS_POSTBUILD != 0 {
+        allowed |= ACCESS_UNORDERED_ACCESS;
+    }
+    if sync & SYNC_CLEAR_UAV != 0 {
+        allowed |= ACCESS_UNORDERED_ACCESS;
+    }
+    if sync & SYNC_BUILD_RTAS != 0 {
+        allowed |= ACCESS_VERTEX_BUFFER
+            | ACCESS_INDEX_BUFFER
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_RTAS_READ
+            | ACCESS_RTAS_WRITE;
+    }
+    if sync & SYNC_COPY_RTAS != 0 {
+        allowed |= ACCESS_RTAS_READ | ACCESS_RTAS_WRITE;
+    }
+    allowed
+}
+
+fn sync_supports_access(sync: u32, access: u32) -> bool {
+    (access & !sync_supported_accesses(sync)) == 0
+}
+
+#[inline]
+fn canonical_ordinary_sync(sync: u32) -> u32 {
+    if sync & SYNC_ALL != 0 { SYNC_ALL } else { sync }
+}
+
+#[inline]
+fn union_ordinary_sync(a: u32, b: u32) -> Option<u32> {
+    if a == SYNC_NONE || b == SYNC_NONE || (a | b) & SYNC_SPLIT != 0 {
+        return None;
+    }
+    let s = a | b;
+    Some(if s & SYNC_ALL != 0 { SYNC_ALL } else { s })
+}
+
+/// Attempts a same-call sync union of two validated ordinary global barriers
+/// that share identical `access` and identical canonical sync on `fixed_side`.
+/// Rechecks full validity after merging and rejects if invalid.
+fn try_union_ordinary_globals(
+    a: Global,
+    b: Global,
+    direct: bool,
+    fixed_side: usize,
+) -> Option<Global> {
+    if a.access != b.access
+        || !a.valid_ordinary_for_union(direct)
+        || !b.valid_ordinary_for_union(direct)
+    {
+        return None;
+    }
+    let var_side = 1 - fixed_side;
+    let fixed = canonical_ordinary_sync(a.sync[fixed_side]);
+    if canonical_ordinary_sync(b.sync[fixed_side]) != fixed {
+        return None;
+    }
+    let combined = union_ordinary_sync(a.sync[var_side], b.sync[var_side])?;
+    let mut sync = [0u32; 2];
+    sync[fixed_side] = fixed;
+    sync[var_side] = combined;
+    let merged = Global { sync, access: a.access };
+    merged.valid_ordinary_for_union(direct).then_some(merged)
+}
+
+fn sanitize_compute_global(g: Global) -> Option<Global> {
+    if (g.sync[0] | g.sync[1]) & SYNC_SPLIT != 0 {
+        return None;
+    }
+    let s0 = sanitize_compute_sync(g.sync[0]);
+    let s1 = sanitize_compute_sync(g.sync[1]);
+    if s0 == SYNC_NONE && s1 == SYNC_NONE {
+        return None;
+    }
+    Some(Global {
+        sync: [s0, s1],
+        access: [sanitize_compute_access(s0, g.access[0]), sanitize_compute_access(s1, g.access[1])],
+    })
+}
+
 fn sanitize_compute_sync(sync: u32) -> u32 {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
@@ -2186,15 +2549,9 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     }
     let mut cg = Vec::with_capacity(globals.len());
     for &g in globals {
-        let s0 = sanitize_compute_sync(g.sync[0]);
-        let s1 = sanitize_compute_sync(g.sync[1]);
-        if s0 == SYNC_NONE && s1 == SYNC_NONE {
-            continue;
+        if let Some(sanitized) = sanitize_compute_global(g) {
+            cg.push(sanitized);
         }
-        cg.push(Global {
-            sync: [s0, s1],
-            access: [sanitize_compute_access(s0, g.access[0]), sanitize_compute_access(s1, g.access[1])],
-        });
     }
     let mut ct = Vec::with_capacity(textures.len());
     for &t in textures {
@@ -4120,6 +4477,471 @@ mod coalesce_tests {
         read.host_access();
         read.coalesce_globals();
         assert_eq!(read.kept, vec![pre_widened]);
+    }
+
+    fn expand_sync_atoms(sync: u32) -> Vec<u32> {
+        use super::{
+            SYNC_BUILD_RTAS, SYNC_CLEAR_UAV, SYNC_COPY_RTAS, SYNC_DEPTH_STENCIL, SYNC_DRAW,
+            SYNC_INDEX_INPUT, SYNC_NON_PIXEL_SHADING, SYNC_PIXEL_SHADING, SYNC_RAYTRACING,
+            SYNC_RENDER_TARGET, SYNC_RESOLVE, SYNC_RTAS_POSTBUILD, SYNC_VERTEX_SHADING,
+        };
+        const ATOMS: [u32; 14] = [
+            SYNC_INDEX_INPUT,
+            SYNC_VERTEX_SHADING,
+            SYNC_PIXEL_SHADING,
+            SYNC_DEPTH_STENCIL,
+            SYNC_RENDER_TARGET,
+            SYNC_COMPUTE_SHADING,
+            SYNC_RAYTRACING,
+            SYNC_COPY,
+            SYNC_RESOLVE,
+            SYNC_EXECUTE_INDIRECT,
+            SYNC_RTAS_POSTBUILD,
+            SYNC_CLEAR_UAV,
+            SYNC_BUILD_RTAS,
+            SYNC_COPY_RTAS,
+        ];
+        if sync & SYNC_ALL != 0 {
+            return ATOMS.to_vec();
+        }
+        let mut bits = sync;
+        if bits & SYNC_DRAW != 0 {
+            bits |= SYNC_INDEX_INPUT
+                | SYNC_VERTEX_SHADING
+                | SYNC_PIXEL_SHADING
+                | SYNC_DEPTH_STENCIL
+                | SYNC_RENDER_TARGET;
+        }
+        if bits & SYNC_ALL_SHADING != 0 {
+            bits |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+        }
+        if bits & SYNC_NON_PIXEL_SHADING != 0 {
+            bits |= SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+        }
+        ATOMS.into_iter().filter(|&a| (bits & a) != 0).collect()
+    }
+
+    fn expanded_coverage(globals: &[Global]) -> std::collections::BTreeSet<(u32, u32, u32, u32)> {
+        let mut set = std::collections::BTreeSet::new();
+        for &g in globals {
+            for p in expand_sync_atoms(g.sync[0]) {
+                for c in expand_sync_atoms(g.sync[1]) {
+                    set.insert((p, c, g.access[0], g.access[1]));
+                }
+            }
+        }
+        set
+    }
+
+    fn coalesce_on(direct: bool, input: &[Global]) -> Vec<Global> {
+        let mut read = Read { kept: input.to_vec(), direct, ..Default::default() };
+        read.coalesce_globals();
+        read.kept
+    }
+
+    fn sorted_globals(mut v: Vec<Global>) -> Vec<Global> {
+        v.sort_unstable_by_key(|g| (g.sync[0], g.sync[1], g.access[0], g.access[1]));
+        v
+    }
+
+    fn for_each_permutation<T: Clone>(items: &[T], mut f: impl FnMut(&[T])) {
+        fn recurse<T: Clone>(buf: &mut [T], start: usize, f: &mut impl FnMut(&[T])) {
+            if start == buf.len() {
+                f(buf);
+                return;
+            }
+            for i in start..buf.len() {
+                buf.swap(start, i);
+                recurse(buf, start + 1, f);
+                buf.swap(start, i);
+            }
+        }
+        let mut buf = items.to_vec();
+        recurse(&mut buf, 0, &mut f);
+    }
+
+    #[test]
+    fn legal_same_producer_and_same_consumer_unions_preserve_exact_coverage() {
+        use super::{
+            ACCESS_CONSTANT_BUFFER, ACCESS_VERTEX_BUFFER, SYNC_PIXEL_SHADING, SYNC_RAYTRACING,
+            SYNC_VERTEX_SHADING,
+        };
+        let cases: &[(bool, &[Global], &[Global])] = &[
+            // Direct queue: same producer -> union consumers.
+            (
+                true,
+                &[
+                    Global {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    },
+                    Global {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    },
+                    Global {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    },
+                ],
+                &[Global {
+                    sync: [
+                        SYNC_COMPUTE_SHADING,
+                        SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_VERTEX_SHADING,
+                    ],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                }],
+            ),
+            // Direct queue: same consumer -> union producers.
+            (
+                true,
+                &[
+                    Global {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    },
+                    Global {
+                        sync: [SYNC_PIXEL_SHADING, SYNC_PIXEL_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    },
+                ],
+                &[Global {
+                    sync: [SYNC_COMPUTE_SHADING | SYNC_PIXEL_SHADING, SYNC_PIXEL_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                }],
+            ),
+            // Direct queue: COPY -> multiple vertex/shading consumers with buffer-only accesses.
+            (
+                true,
+                &[
+                    Global {
+                        sync: [SYNC_COPY, SYNC_VERTEX_SHADING],
+                        access: [ACCESS_COPY_DEST, ACCESS_VERTEX_BUFFER],
+                    },
+                    Global {
+                        sync: [SYNC_COPY, SYNC_ALL_SHADING],
+                        access: [ACCESS_COPY_DEST, ACCESS_VERTEX_BUFFER],
+                    },
+                ],
+                &[Global {
+                    sync: [SYNC_COPY, SYNC_VERTEX_SHADING | SYNC_ALL_SHADING],
+                    access: [ACCESS_COPY_DEST, ACCESS_VERTEX_BUFFER],
+                }],
+            ),
+            // Compute queue: valid compute+raytracing same-producer union succeeds.
+            (
+                false,
+                &[
+                    Global {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_CONSTANT_BUFFER],
+                    },
+                    Global {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_RAYTRACING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_CONSTANT_BUFFER],
+                    },
+                ],
+                &[Global {
+                    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_RAYTRACING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_CONSTANT_BUFFER],
+                }],
+            ),
+            // Compute queue: valid compute+raytracing same-consumer union succeeds.
+            (
+                false,
+                &[
+                    Global {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    },
+                    Global {
+                        sync: [SYNC_RAYTRACING, SYNC_COMPUTE_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    },
+                ],
+                &[Global {
+                    sync: [SYNC_COMPUTE_SHADING | SYNC_RAYTRACING, SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                }],
+            ),
+        ];
+
+        for &(direct, input, expected) in cases {
+            let out = coalesce_on(direct, input);
+            assert_eq!(out, expected);
+            assert_eq!(expanded_coverage(&out), expanded_coverage(input));
+            assert!(out.len() <= input.len());
+            for g in &out {
+                assert!(g.valid_ordinary_for_union(direct));
+            }
+        }
+    }
+
+    #[test]
+    fn global_union_is_permutation_invariant_and_coverage_equivalent() {
+        use super::{SYNC_PIXEL_SHADING, SYNC_RAYTRACING, SYNC_VERTEX_SHADING};
+        let acc = [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE];
+        let b11 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], access: acc };
+        let b12 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: acc };
+        let b21 = Global { sync: [SYNC_PIXEL_SHADING, SYNC_PIXEL_SHADING], access: acc };
+        let b22 = Global { sync: [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING], access: acc };
+
+        // 1. 3-element L-shape: all 6 permutations produce identical set & exact coverage.
+        let l_shape = [b11, b12, b21];
+        let l_baseline = sorted_globals(coalesce_on(true, &l_shape));
+        let l_cov = expanded_coverage(&l_shape);
+        assert_eq!(l_baseline.len(), 2);
+        for_each_permutation(&l_shape, |perm| {
+            let out = coalesce_on(true, perm);
+            assert_eq!(sorted_globals(out.clone()), l_baseline);
+            assert_eq!(expanded_coverage(&out), l_cov);
+        });
+
+        // 2. 2x2 grid: all 24 permutations collapse to one barrier with exact coverage.
+        let grid = [b11, b12, b21, b22];
+        let grid_expected = vec![Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_PIXEL_SHADING, SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING],
+            access: acc,
+        }];
+        let grid_cov = expanded_coverage(&grid);
+        for_each_permutation(&grid, |perm| {
+            let out = coalesce_on(true, perm);
+            assert_eq!(out, grid_expected);
+            assert_eq!(expanded_coverage(&out), grid_cov);
+        });
+
+        // 3. Multi-pass chain: Pass 2 feeds Pass 1 across all 6 permutations.
+        let chain = [
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], access: acc },
+            Global { sync: [SYNC_RAYTRACING, SYNC_PIXEL_SHADING], access: acc },
+            Global { sync: [SYNC_COMPUTE_SHADING | SYNC_RAYTRACING, SYNC_VERTEX_SHADING], access: acc },
+        ];
+        let chain_expected = vec![Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_RAYTRACING, SYNC_PIXEL_SHADING | SYNC_VERTEX_SHADING],
+            access: acc,
+        }];
+        let chain_cov = expanded_coverage(&chain);
+        for_each_permutation(&chain, |perm| {
+            let out = coalesce_on(true, perm);
+            assert_eq!(out, chain_expected);
+            assert_eq!(expanded_coverage(&out), chain_cov);
+        });
+    }
+
+    #[test]
+    fn sync_all_canonicalizes_and_never_combines_with_split_or_specials() {
+        use super::{
+            ACCESS_NO_ACCESS, SYNC_NONE, SYNC_PIXEL_SHADING, SYNC_SPLIT,
+            sanitize_compute_global, try_union_ordinary_globals, union_ordinary_sync,
+        };
+        let acc = [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE];
+
+        // SYNC_ALL dominates ordinary sync bits and canonicalizes cleanly.
+        let a = Global { sync: [SYNC_ALL | SYNC_COPY, SYNC_PIXEL_SHADING], access: acc };
+        let b = Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: acc };
+        let out = coalesce_on(true, &[a, b]);
+        assert_eq!(
+            out,
+            vec![Global { sync: [SYNC_ALL, SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING], access: acc }]
+        );
+        assert_eq!(expanded_coverage(&out), expanded_coverage(&[a, b]));
+
+        // SYNC_ALL must NEVER combine with SYNC_SPLIT or SYNC_NONE.
+        assert_eq!(union_ordinary_sync(SYNC_ALL, SYNC_SPLIT), None);
+        assert_eq!(union_ordinary_sync(SYNC_ALL | SYNC_SPLIT, SYNC_COMPUTE_SHADING), None);
+        assert_eq!(union_ordinary_sync(SYNC_NONE, SYNC_COMPUTE_SHADING), None);
+
+        let split_a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: acc };
+        let split_all = Global { sync: [SYNC_ALL | SYNC_SPLIT, SYNC_COMPUTE_SHADING], access: acc };
+        let normal = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: acc };
+        assert_eq!(try_union_ordinary_globals(split_a, normal, true, 0), None);
+        assert_eq!(try_union_ordinary_globals(split_all, normal, true, 1), None);
+        assert_eq!(coalesce_on(true, &[split_a, normal]), vec![split_a, normal]);
+        assert_eq!(coalesce_on(true, &[FULL, split_a]), vec![FULL, split_a]);
+        assert_eq!(sanitize_compute_global(split_a), None);
+        assert_eq!(sanitize_compute_global(split_all), None);
+
+        // Read::take rejects SYNC_SPLIT from title input into FULL before normalization.
+        let mut r = Read { direct: true, ..Default::default() };
+        r.take(split_a);
+        assert_eq!(r.kept, vec![FULL]);
+
+        // SYNC_NONE and ACCESS_NO_ACCESS are excluded from union and subsumption.
+        let none_before = Global { sync: [SYNC_NONE, SYNC_COMPUTE_SHADING], access: acc };
+        let none_after = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_NONE], access: acc };
+        assert_eq!(coalesce_on(true, &[none_before, normal]), vec![none_before, normal]);
+        assert_eq!(coalesce_on(true, &[none_after, normal]), vec![none_after, normal]);
+
+        let no_acc_a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS],
+        };
+        let no_acc_b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS],
+        };
+        assert_eq!(coalesce_on(true, &[no_acc_a, no_acc_b]), vec![no_acc_a, no_acc_b]);
+        let mixed_no_acc = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS | ACCESS_SHADER_RESOURCE],
+        };
+        assert!(!mixed_no_acc.valid_ordinary_for_union(true));
+        assert_eq!(coalesce_on(true, &[mixed_no_acc, normal]), vec![mixed_no_acc, normal]);
+    }
+
+    #[test]
+    fn illegal_unions_access_common_access_union_and_queue_mismatches_stay_separate() {
+        use super::{
+            ACCESS_CONSTANT_BUFFER, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL,
+            SYNC_PIXEL_SHADING,
+        };
+
+        // 1. ACCESS_COMMON (both sides or either side) is strictly excluded from union.
+        let common_both_a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        let common_both_b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        assert_eq!(coalesce_on(true, &[common_both_a, common_both_b]), vec![common_both_a, common_both_b]);
+
+        let common_after_a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+        };
+        let common_after_b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+        };
+        assert_eq!(
+            coalesce_on(true, &[common_after_a, common_after_b]),
+            vec![common_after_a, common_after_b]
+        );
+
+        // 2. Access-union (same sync, differing accesses) is explicitly left OUT.
+        let diff_acc_a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let diff_acc_b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_CONSTANT_BUFFER],
+        };
+        assert_eq!(coalesce_on(true, &[diff_acc_a, diff_acc_b]), vec![diff_acc_a, diff_acc_b]);
+
+        // 3. Sync/access incompatibility rejects union and leaves inputs separate.
+        let bad_sync_access = Global {
+            sync: [SYNC_COPY, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let valid_peer = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(!bad_sync_access.valid_ordinary_for_union(true));
+        assert_eq!(coalesce_on(true, &[bad_sync_access, valid_peer]), vec![bad_sync_access, valid_peer]);
+
+        // 4. Layout-incompatible access pair (failing global_takes) is rejected from union.
+        let bad_layout_a = Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_PIXEL_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        };
+        let bad_layout_b = Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(!bad_layout_a.valid_ordinary_for_union(true));
+        assert_eq!(coalesce_on(true, &[bad_layout_a, bad_layout_b]), vec![bad_layout_a, bad_layout_b]);
+
+        // 5. Unknown sync or access bits are rejected from union.
+        let unknown_sync = Global {
+            sync: [SYNC_COMPUTE_SHADING, 1 << 30],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let unknown_acc = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, 1 << 29],
+        };
+        assert!(!unknown_sync.valid_ordinary_for_union(true));
+        assert!(!unknown_acc.valid_ordinary_for_union(true));
+        assert_eq!(coalesce_on(true, &[unknown_sync, valid_peer]), vec![unknown_sync, valid_peer]);
+        assert_eq!(coalesce_on(true, &[unknown_acc, valid_peer]), vec![unknown_acc, valid_peer]);
+
+        // 6. Compute queue (direct == false) rejects graphics-only syncs from union.
+        let compute_ok = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let gfx_only = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        assert_eq!(coalesce_on(false, &[compute_ok, gfx_only]), vec![compute_ok, gfx_only]);
+        // Same pair IS legal on a Direct queue.
+        assert_eq!(
+            coalesce_on(true, &[compute_ok, gfx_only]),
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_PIXEL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            }]
+        );
+    }
+
+    #[test]
+    fn prepare_preserves_widen_orders_indirect_dropped_none_and_host_commands_after_union() {
+        use super::{ACCESS_NO_ACCESS, BufferRecord, GROUP_BUFFER, Group, SYNC_NONE, SYNC_PIXEL_SHADING};
+        let records = [
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+                resource: 1,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BufferRecord {
+                sync: [SYNC_PIXEL_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+                resource: 2,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BufferRecord {
+                sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 3,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_NONE],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS],
+                resource: 4,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ];
+        let group = Group { kind: GROUP_BUFFER, count: records.len() as u32, records: records.as_ptr().cast() };
+        let mut read = Read { direct: true, ..Default::default() };
+        read.prepare(1, std::ptr::from_ref(&group).cast());
+
+        assert!(read.orders_indirect);
+        assert_eq!(read.dropped, [1, 1]);
+        assert_eq!(read.host_commands(), 1);
+        assert_eq!(
+            read.kept,
+            vec![Global {
+                sync: [
+                    SYNC_COMPUTE_SHADING | SYNC_PIXEL_SHADING,
+                    SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING,
+                ],
+                access: [
+                    ACCESS_UNORDERED_ACCESS,
+                    ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE,
+                ],
+            }]
+        );
     }
 }
 
