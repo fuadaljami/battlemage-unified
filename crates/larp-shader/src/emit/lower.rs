@@ -878,6 +878,9 @@ struct Lower<'a> {
     cur_inst: usize,
     /// With `exchange` and [`with_made`]: the values made of scalars alone and the first-lane
     /// reads they serve ([`super::made`]).
+    /// Native Windows Intel Arc Stage 16: proved cross-group finalizer (`lds_meeting` uses
+    /// mode `11 = 1 | 2 | 8` so both pre-atomic and post-atomic meetings fence UAVs).
+    between_groups: bool,
     scalars: super::made::Made,
     /// For the values of `scalars`: what the scalars make, computed by every thread whether or
     /// not its lane is in EXEC (the instruction's result before its guard picks between it
@@ -2222,6 +2225,18 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     pass(&mut kind, &mut firsts, true)
 }
 
+/// The most primitives a mesh program of `threads` lanes asks the host for. Lane n writes
+/// primitive n alone, so those past the lanes only ever reach the host culled; where outputs are
+/// written once ([`super::mesh_outputs_once`]) they are not asked for, since culling them takes a
+/// write at another lane's index.
+fn mesh_primitives(mesh: super::shader::Mesh, threads: u32) -> u32 {
+    if super::mesh_outputs_once() {
+        mesh.max_primitives.min(threads)
+    } else {
+        mesh.max_primitives
+    }
+}
+
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
@@ -2793,6 +2808,136 @@ fn has_unbarriered_lds_rw(p: &Program, st: &Structured, no_barrier: &HashSet<usi
     false
 }
 
+fn is_uav_atomic_inst(i: &Inst) -> bool {
+    matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
+        && i.name().contains("atomic")
+}
+
+fn is_uav_store_inst(i: &Inst) -> bool {
+    match i.fields {
+        Fields::Image { .. } | Fields::Buffer { .. } => i.name().contains("store"),
+        Fields::Flat { .. } => i.name().starts_with("global_store"),
+        _ => false,
+    }
+}
+
+fn is_uav_write_inst(i: &Inst) -> bool {
+    is_uav_store_inst(i) || is_uav_atomic_inst(i)
+}
+
+/// Proves the cross-group finalizer pattern (`ASTRA_NEEDS_REVIEW_VERDICTS.md` §3):
+/// a divergent region (`!all`) contains both a UAV atomic and an LDS write, contains NO
+/// non-atomic UAV store (refusing write+decrement inside the same divergent region), is
+/// entered from an all-lane block `b` with `meet[b].exit == true` reachable from a prior
+/// UAV write outside that region, and every exit to an all-lane block `t` has `meet[t].start`.
+fn has_proved_finalizer_region(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    meet: &[Meetings],
+) -> bool {
+    let n = st.exits.len().min(p.blocks.len()).min(all.len()).min(meet.len());
+    if n == 0 {
+        return false;
+    }
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut region: Vec<usize> = (0..n).collect();
+    fn find(region: &mut [usize], mut b: usize) -> usize {
+        while region[b] != b {
+            region[b] = region[region[b]];
+            b = region[b];
+        }
+        b
+    }
+    for b in 0..n {
+        for t in succ(b) {
+            if t < n && !all[b] && !all[t] {
+                let (x, y) = (find(&mut region, b), find(&mut region, t));
+                region[x] = y;
+            }
+        }
+    }
+    let mut r_lds_write = vec![false; n];
+    let mut r_uav_atomic = vec![false; n];
+    let mut r_uav_store = vec![false; n];
+    let mut blk_writes_uav = vec![false; n];
+    for (b, blk) in p.blocks.iter().enumerate().take(n) {
+        for inst in &blk.insts {
+            if is_uav_write_inst(inst) {
+                blk_writes_uav[b] = true;
+            }
+            if !all[b] {
+                let r = find(&mut region, b);
+                if lds_use(inst) == LdsUse::Write {
+                    r_lds_write[r] = true;
+                }
+                if is_uav_atomic_inst(inst) {
+                    r_uav_atomic[r] = true;
+                }
+                if is_uav_store_inst(inst) {
+                    r_uav_store[r] = true;
+                }
+            }
+        }
+    }
+    let mut uav_before_exit = vec![false; n];
+    let mut uav_in = vec![false; n];
+    let mut work: Vec<usize> = vec![0];
+    let mut seen = vec![false; n];
+    seen[0] = true;
+    while let Some(b) = work.pop() {
+        let out = uav_in[b] || blk_writes_uav[b];
+        uav_before_exit[b] |= out;
+        for t in succ(b) {
+            if t < n {
+                let prev_in = uav_in[t];
+                uav_in[t] |= out;
+                if !seen[t] || uav_in[t] != prev_in {
+                    seen[t] = true;
+                    work.push(t);
+                }
+            }
+        }
+    }
+    for r in 0..n {
+        if !(r_lds_write[r] && r_uav_atomic[r] && !r_uav_store[r]) {
+            continue;
+        }
+        let mut has_pre_edge = false;
+        let mut all_exits_meet = true;
+        let mut has_post_edge = false;
+        for b in 0..n {
+            for t in succ(b) {
+                if t >= n {
+                    continue;
+                }
+                if all[b] && !all[t] && find(&mut region, t) == r {
+                    if meet[b].exit && uav_before_exit[b] {
+                        has_pre_edge = true;
+                    } else {
+                        all_exits_meet = false;
+                    }
+                } else if !all[b] && all[t] && find(&mut region, b) == r {
+                    has_post_edge = true;
+                    if !meet[t].start {
+                        all_exits_meet = false;
+                    }
+                }
+            }
+        }
+        if has_pre_edge && has_post_edge && all_exits_meet {
+            return true;
+        }
+    }
+    false
+}
+
 /// The LDS meetings of a split program left out:
 /// a meeting not before a write, where no LDS write lies after the last meeting kept on any way
 /// from the program's entry. The two host waves met there, or since the entry neither wrote; no
@@ -2804,7 +2949,13 @@ fn has_unbarriered_lds_rw(p: &Program, st: &Structured, no_barrier: &HashSet<usi
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
 /// own dwords (`group_sync`) do not count.
-fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
+fn lds_left_out(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    meet: Option<&[Meetings]>,
+    keep_region_meetings: bool,
+) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
@@ -2829,7 +2980,7 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
     let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
         let m = meet_at(b);
         if m.start {
-            if !dirty && let Some(l) = left.as_deref_mut() {
+            if !dirty && !keep_region_meetings && let Some(l) = left.as_deref_mut() {
                 l.start[b] = true;
             }
             dirty = false;
@@ -2849,7 +3000,7 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             }
         }
         if m.exit {
-            if !dirty && !m.exit_writes && let Some(l) = left.as_deref_mut() {
+            if !dirty && !m.exit_writes && !keep_region_meetings && let Some(l) = left.as_deref_mut() {
                 l.exit[b] = true;
             }
             dirty = false;
@@ -3823,14 +3974,17 @@ pub fn table_atomics() -> bool {
 /// not, and pays for globally coherent UAVs for nothing). The variable is
 /// read once; the host is asked at each call (it is told when the device
 /// is made).
-pub fn coherent_views_enabled() -> bool {
+fn coherent_views_override() -> Option<bool> {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
+    *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
         Ok("0") => Some(false),
         Ok("1") => Some(true),
         _ => None,
-    });
-    asked.unwrap_or_else(host_is_amd)
+    })
+}
+
+pub fn coherent_views_enabled() -> bool {
+    coherent_views_override().unwrap_or_else(host_is_amd)
 }
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
@@ -4598,6 +4752,7 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        let mut between_groups = false;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
@@ -4614,6 +4769,9 @@ impl<'a> Lower<'a> {
             if dead_lds {
                 s.lds_dwords = 0;
             }
+            // Computed after valid dead-LDS erasure and before generated scratch (Stage 15).
+            let unbarriered_lds_raw =
+                s.lds_dwords > 0 && has_unbarriered_lds_rw(p, x.st, &HashSet::new());
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -4655,7 +4813,10 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
+            if wave == 64
+                && host_uses_wave32()
+                && (console_lanes || (one_wave && s.lds_dwords > 0) || unbarriered_lds_raw)
+            {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -4747,7 +4908,12 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet);
+                                between_groups = host_intel_windows()
+                                    && fixed.writes_uavs
+                                    && meet.is_some_and(|m| {
+                                        has_proved_finalizer_region(p, x.st, blocks, m)
+                                    });
+                                lds_left = lds_left_out(p, x.st, blocks, meet, between_groups);
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -4787,8 +4953,31 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if console_lanes
+                || (one_wave && s.lds_dwords > 0)
+                || (host_uses_wave32() && (unbarriered_lds_raw || split_lds))
+            {
                 s.wave_size = Some(wave);
+            } else if gone_slot.is_some() && host_uses_wave32() && wave == 32 {
+                // `gone()` indexes `group.div_ceil(32)` LDS slots by `console_thread() >> 5`,
+                // requiring exact 32-lane host waves so SIMD8/16 hosts do not collide on slots.
+                s.wave_size = Some(32);
+            }
+            // Native Windows Intel Stage 16: narrow globallyCoherent UAV predicate for compute
+            // cross-group atomic producers/consumers (preserves AMD, NVIDIA, Wine, and explicit
+            // `LARP_COHERENT_VIEWS=0` overrides).
+            if !s.coherent_views
+                && host_intel_windows()
+                && coherent_views_override() != Some(false)
+                && fixed.writes_uavs
+                && insts().any(is_uav_atomic_inst)
+                && insts().any(|i| {
+                    matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
+                        && i.name().contains("load")
+                })
+                && (insts().any(|i| i.name() == "s_barrier") || between_groups)
+            {
+                s.coherent_views = true;
             }
             if ext_wave16
                 && !console_lanes
@@ -5035,6 +5224,7 @@ impl<'a> Lower<'a> {
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
+            between_groups,
             own_bits,
             exchange,
             clane: None,
@@ -9087,7 +9277,7 @@ impl<'a> Lower<'a> {
         }
         let site = self.left[k].block;
         let around = self.gone(site)?;
-        let at = self.tail[site].ok_or("a branch left out that is lowered after its region")?;
+        let mut at = self.tail[site].ok_or("a branch left out that is lowered after its region")?;
         let &left = self.x.st.left.get(&site).ok_or("a branch left out without its lane mask")?;
         let mut leaves = self.boolean(left, at)?;
         if let Some(around) = around {
@@ -9138,7 +9328,18 @@ impl<'a> Lower<'a> {
             let lds = self.s.lds();
             let mine = self.s.m.cast(at, Cast::ZExt, some, i32t);
             let ptr = self.s.m.element(at, lds, own);
-            self.s.m.store(at, ptr, mine);
+            if host_uses_wave32() {
+                // Elect a single writer per exact 32-lane wave so lanes never race on `lds[own]`.
+                let first = self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+                let cont = self.s.m.split_block_for_guarded_store(at, first, ptr, mine);
+                if self.cur == at {
+                    self.cur = cont;
+                }
+                self.tail[site] = Some(cont);
+                at = cont;
+            } else {
+                self.s.m.store(at, ptr, mine);
+            }
             self.group_sync(at);
             let mut all = self.s.m.i32(0);
             if console {
@@ -9820,12 +10021,10 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
-        let (v, p) = (
-            self.s.m.i32(mesh.max_vertices),
-            self.s.m.i32(mesh.max_primitives),
-        );
+        let primitives = mesh_primitives(mesh, threads);
+        let (v, p) = (self.s.m.i32(mesh.max_vertices), self.s.m.i32(primitives));
         self.s.op(self.s.entry, "setMeshOutputCounts", Attr::NoUnwind, self.s.t.void, 168, &[v, p]);
-        self.init_primitives(mesh.max_primitives, p);
+        self.init_primitives(primitives, p);
         Ok(())
     }
 
@@ -11378,10 +11577,12 @@ impl<'a> Lower<'a> {
     }
 
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
-    /// fence): LDS writes before are seen by reads after.
+    /// fence): LDS writes before are seen by reads after. Upgrades to mode `11` (`1 | 2 | 8`)
+    /// for proved native Windows Intel cross-group finalizers (Arc Stage 16).
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
-        let mode = self.s.m.i32(MEETING_MODE);
+        let uav = if self.between_groups { 2 } else { 0 };
+        let mode = self.s.m.i32(MEETING_MODE | uav);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
@@ -11797,14 +11998,28 @@ impl<'a> Lower<'a> {
                 let carry = if name == "s_add_u32" {
                     Some(self.s.m.cmp(c, pred::IULT, r, a))
                 } else {
-                    None
+                    // Signed overflow: ((a ^ r) & (b ^ r)) < 0
+                    let x = self.s.m.bin(c, Bin::Xor, a, r);
+                    let y = self.s.m.bin(c, Bin::Xor, b, r);
+                    let o = self.s.m.bin(c, Bin::And, x, y);
+                    let z = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, o, z))
                 };
                 (r, carry)
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
+                let carry = if name == "s_sub_u32" {
+                    Some(self.s.m.cmp(c, pred::IULT, a, b))
+                } else {
+                    // Signed overflow: ((a ^ b) & (a ^ r)) < 0
+                    let x = self.s.m.bin(c, Bin::Xor, a, b);
+                    let y = self.s.m.bin(c, Bin::Xor, a, r);
+                    let o = self.s.m.bin(c, Bin::And, x, y);
+                    let z = self.s.m.i32(0);
+                    Some(self.s.m.cmp(c, pred::SLT, o, z))
+                };
                 (r, carry)
             }
             "s_addc_u32" | "s_subb_u32" => {
@@ -18346,23 +18561,63 @@ impl<'a> Lower<'a> {
                         // two texels beside the first one's place, so a
                         // meshlet three or four texels wide was tested
                         // against a quarter of what it covers.
-                        // shortcut: the level is rounded to a whole one and
-                        // coordinates past the edge are clamped, whatever
-                        // the sampler says.
+                        // A sampler known here (its words constant) gives the
+                        // level its bias and its least and greatest levels,
+                        // and on an axis of border addressing a texel past the
+                        // edge reads the border colour, as the console's
+                        // gather does: clamped, an occluder at the screen's
+                        // edge was read again past it. The level is then
+                        // rounded to a whole one, within the view's levels;
+                        // on any other axis, and with no sampler known,
+                        // coordinates past the edge are clamped.
+                        let sampler = match ss {
+                            Source::Constant(w) if w.len() >= 4 => {
+                                Some(super::StaticSampler::from_words([w[0], w[1], w[2], w[3]]))
+                            }
+                            _ => None,
+                        };
+                        let ch = dmask.trailing_zeros();
                         let lod = addr_packed(self, coord_base, coords)?;
-                        let lod = to_float(self, lod);
+                        let mut lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                         let zero = self.s.m.f32(0);
+                        if let Some(s) = sampler {
+                            if s.mip_lod_bias != 0.0 {
+                                let bias = self.s.m.f32(s.mip_lod_bias.to_bits());
+                                lod = self.s.m.bin(c, Bin::Add, lod, bias);
+                            }
+                            let (least, most) = (
+                                self.s.m.f32(s.min_lod.to_bits()),
+                                self.s.m.f32(s.max_lod.to_bits()),
+                            );
+                            lod = self.binary(36, lod, most); // minimum
+                            lod = self.binary(35, lod, least); // maximum
+                        }
                         let lod = self.binary(35, lod, zero); // maximum
+                        // Below 2^32 before the conversion, which has no result past it.
+                        let top = self.s.m.f32(31.0f32.to_bits());
+                        let lod = self.binary(36, lod, top); // minimum
                         let lod = self.unary(26, lod); // round to nearest
-                        let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                        let named = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        // Within the view's levels: a level past the last reads nothing.
+                        let (zero_i, one_i) = (self.s.m.i32(0), self.s.m.i32(1));
+                        let base = self
+                            .s
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero_i]);
+                        let levels = self.s.m.extract(c, base, 3);
+                        let levels = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[levels, one_i]); // umax
+                        let last_level = self.s.m.bin(c, Bin::Sub, levels, one_i);
+                        let mip = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[named, last_level]); // umin
                         let d = self
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
+                        // Border addressing (D3D's 4) on u and v.
+                        let border = [0, 1].map(|k| sampler.is_some_and(|s| s.address[k] == 4));
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
+                        let (mut lo_in, mut hi_in) = ([None; 2], [None; 2]);
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
                             let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
@@ -18374,16 +18629,33 @@ impl<'a> Lower<'a> {
                             let by = self.s.m.cast(c, Cast::SiToFp, os[k], f32t);
                             let first = self.s.m.bin(c, Bin::Add, first, by);
                             let next = self.s.m.bin(c, Bin::Add, first, one);
-                            for (slot, x) in [(&mut lo[k], first), (&mut hi[k], next)] {
+                            for (slot, inside, x) in
+                                [(&mut lo[k], &mut lo_in[k], first), (&mut hi[k], &mut hi_in[k], next)]
+                            {
+                                if border[k] {
+                                    let from_start = self.s.m.cmp(c, pred::OGE, x, zero);
+                                    let before_end = self.s.m.cmp(c, pred::OLT, x, n);
+                                    *inside = Some(self.s.m.bin(c, Bin::And, from_start, before_end));
+                                }
                                 let x = self.binary(35, x, zero); // maximum
                                 let x = self.binary(36, x, last); // minimum
                                 *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
                             }
                         }
-                        let ch = dmask.trailing_zeros();
+                        // The border colour's channel: transparent black 0, opaque
+                        // black 0 but for alpha, opaque white 1.
+                        let border_colour = match sampler {
+                            Some(s) if s.border == 2 || s.border == 1 && ch == 3 => one,
+                            _ => zero,
+                        };
                         let mut g = [fu; 4];
-                        let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
-                        for (slot, (x, y)) in g.iter_mut().zip(texels) {
+                        let texels = [
+                            (lo[0], hi[1], lo_in[0], hi_in[1]),
+                            (hi[0], hi[1], hi_in[0], hi_in[1]),
+                            (hi[0], lo[1], hi_in[0], lo_in[1]),
+                            (lo[0], lo[1], lo_in[0], lo_in[1]),
+                        ];
+                        for (slot, (x, y, x_in, y_in)) in g.iter_mut().zip(texels) {
                             let r = self.s.op(
                                 c,
                                 "textureLoad.f32",
@@ -18392,7 +18664,15 @@ impl<'a> Lower<'a> {
                                 66,
                                 &[h, mip, x, y, iu, iu, iu, iu],
                             );
-                            *slot = self.s.m.extract(c, r, ch);
+                            let texel = self.s.m.extract(c, r, ch);
+                            let inside = match (x_in, y_in) {
+                                (Some(a), Some(b)) => Some(self.s.m.bin(c, Bin::And, a, b)),
+                                (a, b) => a.or(b),
+                            };
+                            *slot = match inside {
+                                Some(inside) => self.s.m.select(c, inside, texel, border_colour),
+                                None => texel,
+                            };
                         }
                         gathered = Some(g);
                         None
@@ -18790,11 +19070,17 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
-        let scalar_uint = typed && !d16 && used.is_some_and(|u| {
-            u.kind == ResourceType::Uav
-                && super::by_hash::current_lowering().uint_buffer == Some((u.user_data, u.table_offset_dwords))
-                && self.table_place(src).is_some_and(|(_, dword)| dword == u.table_offset_dwords)
-        });
+        let scalar_uint = typed
+            && !d16
+            && (super::by_hash::current_lowering().all_uint_buffers
+                || used.is_some_and(|u| {
+                    u.kind == ResourceType::Uav
+                        && super::by_hash::current_lowering().uint_buffer
+                            == Some((u.user_data, u.table_offset_dwords))
+                        && self
+                            .table_place(src)
+                            .is_some_and(|(_, dword)| dword == u.table_offset_dwords)
+                }));
         // Sixteen bits a channel through a view loaded from a fixed place of
         // a table, where every access through that place moves halves: the
         // bits go as they are, as unsigned integers through an unsigned
@@ -25260,6 +25546,105 @@ mod gate6_xe2_idiom_tests {
         assert_eq!(sfi0_flags(&dead_dxil) & 0x8000, 0);
     }
 
+    #[test]
+    fn mul_hi_astra_boundary_matrix_and_split_oracle() {
+        // Exact 4-part split formula from `ASTRA_V09_PHASE2_SHADER_GATE.md` §3.
+        fn split_mul_hi(a: u32, b: u32, signed: bool) -> u32 {
+            let x = a & 0xFFFF;
+            let y = a >> 16;
+            let z = b & 0xFFFF;
+            let w = b >> 16;
+            let t = ((x * z) >> 16) + y * z;
+            let u = (t & 0xFFFF) + x * w;
+            let mut h = y * w + (t >> 16) + (u >> 16);
+            if signed {
+                if (a as i32) < 0 {
+                    h = h.wrapping_sub(b);
+                }
+                if (b as i32) < 0 {
+                    h = h.wrapping_sub(a);
+                }
+            }
+            h
+        }
+
+        const MAT_IN: [u32; 5] = [0, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF];
+        const WANT_U: [[u32; 5]; 5] = [
+            [0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000],
+            [0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000],
+            [0x0000_0000, 0x0000_0000, 0x3FFF_FFFF, 0x3FFF_FFFF, 0x7FFF_FFFE],
+            [0x0000_0000, 0x0000_0000, 0x3FFF_FFFF, 0x4000_0000, 0x7FFF_FFFF],
+            [0x0000_0000, 0x0000_0000, 0x7FFF_FFFE, 0x7FFF_FFFF, 0xFFFF_FFFE],
+        ];
+        const WANT_S: [[u32; 5]; 5] = [
+            [0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000],
+            [0x0000_0000, 0x0000_0000, 0x0000_0000, 0xFFFF_FFFF, 0xFFFF_FFFF],
+            [0x0000_0000, 0x0000_0000, 0x3FFF_FFFF, 0xC000_0000, 0xFFFF_FFFF],
+            [0x0000_0000, 0xFFFF_FFFF, 0xC000_0000, 0x4000_0000, 0x0000_0000],
+            [0x0000_0000, 0xFFFF_FFFF, 0xFFFF_FFFF, 0x0000_0000, 0x0000_0000],
+        ];
+
+        for (i, &a) in MAT_IN.iter().enumerate() {
+            for (j, &b) in MAT_IN.iter().enumerate() {
+                assert_eq!(split_mul_hi(a, b, false), WANT_U[i][j], "u {a:#x}*{b:#x}");
+                assert_eq!(
+                    ((u64::from(a) * u64::from(b)) >> 32) as u32,
+                    WANT_U[i][j],
+                    "u64 {a:#x}*{b:#x}"
+                );
+                assert_eq!(split_mul_hi(a, b, true), WANT_S[i][j], "s {a:#x}*{b:#x}");
+                assert_eq!(
+                    ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32,
+                    WANT_S[i][j],
+                    "i64 {a:#x}*{b:#x}"
+                );
+            }
+        }
+
+        // 100,000 randomized pairs per mode (exact Astra Gate §3 LCG parameters).
+        let mut seed = 0x1234_5678u32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        for _ in 0..100_000 {
+            let a = next_u32();
+            let b = next_u32();
+            assert_eq!(
+                split_mul_hi(a, b, false),
+                ((u64::from(a) * u64::from(b)) >> 32) as u32
+            );
+            assert_eq!(
+                split_mul_hi(a, b, true),
+                ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32
+            );
+        }
+
+        // Verify admitted Xe2 DXIL against the 5x5 matrix and an inactive-lane EXEC guard.
+        let mut v_u32 = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 1)];
+        v_u32.extend_from_slice(&vop3(0x16A, 0, 256 + 1, 256 + 2, 0));
+        let mut v_i32 = vec![vop1(0x01, 1, 0), vop1(0x01, 2, 1)];
+        v_i32.extend_from_slice(&vop3(0x16C, 0, 256 + 1, 256 + 2, 0));
+        let xe2_u = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_cs(&v_u32)
+        };
+        let xe2_s = {
+            let _g = HostGuard::set(
+                false, false, true, false, 16, true, INTEL_WAVE16_AGNOSTIC, Some(opt::ALL),
+            );
+            lower_cs(&v_i32)
+        };
+        for (i, &a) in MAT_IN.iter().enumerate() {
+            for (j, &b) in MAT_IN.iter().enumerate() {
+                assert_eq!(eval_dxil_single_block(&xe2_u, [a, b, 0, 0], false), WANT_U[i][j]);
+                assert_eq!(eval_dxil_single_block(&xe2_s, [a, b, 0, 0], false), WANT_S[i][j]);
+            }
+        }
+    }
+
     /// Exact old-shift oracle for `Lower::bfe(a, off, width, signed)`.
     fn bfe_oracle(a: u32, off: u32, width: u32, signed: bool) -> u32 {
         let o = off & 31;
@@ -29200,6 +29585,44 @@ mod gate6_xe2_idiom_tests {
                     "{label}: real f41a must have 0-byte DXIL diff vs baseline"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn phase2a_root_uav_coherence_and_mesh_outputs_once_gating() {
+        // 1. Root UAV handle emits 0x4000 globally-coherent annotation only when `coherent_views` is true.
+        let make_root_uav = |coherent: bool| {
+            let mut s = super::super::shader::Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.coherent_views = coherent;
+            let h = s.root_uav_handle(0);
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let four = s.m.i32(4);
+            let void = s.t.void;
+            s.op(s.entry, "rawBufferStore.i32", super::super::bitcode::Attr::NoUnwind, void, 140, &[h, zero, undef, zero, undef, undef, undef, mask, four]);
+            s.m.terminate(s.entry, super::super::bitcode::Term::Ret);
+            s.finish()
+        };
+        let (dxil_off, ops_off) = super::super::shader::recording(|| make_root_uav(false));
+        let (dxil_on, ops_on) = super::super::shader::recording(|| make_root_uav(true));
+        assert!(ops_off.iter().any(|o| o == "handle 0x100b 0x0"), "{ops_off:?}");
+        assert!(ops_on.iter().any(|o| o == "handle 0x500b 0x0"), "{ops_on:?}");
+        assert_ne!(dxil_off, dxil_on);
+
+        // 2. mesh_outputs_once defaults to AMD-only (false on Intel/NVIDIA/Wine).
+        {
+            let _g = HostGuard::set(false, false, true, false, 16, true, 0, None);
+            assert!(!super::super::mesh_outputs_once());
+        }
+        {
+            let _g = HostGuard::set(false, false, false, false, 32, true, 0, None);
+            assert!(!super::super::mesh_outputs_once());
+        }
+        {
+            let _g = HostGuard::set(true, true, false, false, 32, false, 0, None);
+            assert!(super::super::mesh_outputs_once());
         }
     }
 }

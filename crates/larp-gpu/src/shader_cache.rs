@@ -183,6 +183,9 @@ fn build_for_host(
     if host_amd {
         hash.update(b"HOST_AMD=1\0");
     }
+    if larp_shader::emit::mesh_outputs_once() {
+        hash.update(b"MESH_OUTPUTS_ONCE=1\0");
+    }
     // Native Windows AMD RDNA 2 gate (Track B `nonuniform` for `3e28ebd6128bd351`):
     // omit completely when false so Intel, NVIDIA, RDNA 3/4, and Wine/Proton
     // cache keys stay byte-identical.

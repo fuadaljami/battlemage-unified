@@ -12,6 +12,11 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// For tests: leave the group waits in the ways of a branch as the lowering made them
+    /// ([`Module::even_meetings`]).
+    pub(crate) static TEST_UNEVEN_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`Module::waits_apart`] of the last module finished on this thread.
+    pub(crate) static WAITS_APART: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -660,7 +665,8 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        let gc = if self.coherent_views { 0x4000 } else { 0 };
+        let h = self.annotate(block, h, 11 | 0x1000 | gc, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
         h
@@ -864,6 +870,13 @@ impl Shader {
     ) -> Option<Vec<u8>> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Ahead of the clean-up, which then sees the ways the writes leave empty (#1447).
+        if self.mesh.is_some()
+            && super::mesh_outputs_once()
+            && let Some([threads, ..]) = self.threads
+        {
+            self.m.write_mesh_outputs_once(threads);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -881,9 +894,21 @@ impl Shader {
             if cfg!(windows) && super::intel_forms() & super::INTEL_BOUNDED_BIAS != 0 {
                 passes |= super::bitcode::opt::UMIN_FOLD;
             }
+            if super::intel_forms() & super::INTEL_BARRIER_GROUP != 0 {
+                passes |= super::bitcode::opt::IDLE_FENCES;
+            }
             passes |= self.table_passes(super::intel_forms());
             self.m.optimise(passes);
         }
+        // Group waits a wave can jump over (#1445): one console wave takes every branch as a whole.
+        let several = self.host_threads().is_some_and(|t| t.iter().product::<u32>() > 64);
+        #[cfg(test)]
+        let several = several && !TEST_UNEVEN_MEETINGS.get();
+        if several && self.mesh.is_none() && self.wave_size.is_some_and(|lanes| lanes < 64) {
+            self.m.even_meetings();
+        }
+        #[cfg(test)]
+        WAITS_APART.set(self.m.waits_apart());
         if let Some((count, allow_uniform_first_read)) = wide_votes {
             self.m.prove_wide_skips(count, allow_uniform_first_read)?;
         }
@@ -1039,6 +1064,12 @@ impl Shader {
                 let u = self.m.undef(p);
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
+                let gc = if self.coherent_views {
+                    let yes = self.m.bool(true);
+                    self.m.md_value(yes)
+                } else {
+                    no
+                };
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
                     // Id, variable, name, space, lower bound, range size,
@@ -1052,7 +1083,7 @@ impl Shader {
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(no),
+                        Some(gc),
                         Some(no),
                         Some(no),
                         None,

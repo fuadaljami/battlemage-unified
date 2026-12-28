@@ -50,7 +50,9 @@ use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES
 
 mod amd_branches;
 mod bounded_loops;
+mod even_meetings;
 mod guarded_facts;
+mod values;
 
 use amd_branches::AmdBranches;
 
@@ -95,6 +97,11 @@ pub const LEGACY_MUL_CLEAN: u32 = 1 << 15;
 /// `fuse_raw_loads()` so `raw_bias_max()`'s `capped_at()` matches stay intact, and stays
 /// outside [`MODULE`] and [`ALL`] so non-Intel hosts have 0-byte DXIL and cache-key delta.
 pub const UMIN_FOLD: u32 = 1 << 16;
+/// Intel-gated clean `FENCES` (`ASTRA_V09_PHASE2_SHADER_GATE.md` §4b):
+/// downgrades `dx.op.barrier(11)` to `9` when no reachable UAV access precedes
+/// any UAV fence and no UAV atomic exists in the module. Excluded from
+/// [`MODULE`] and [`ALL`] so NVIDIA/AMD/Wine have 0-byte DXIL delta.
+pub const IDLE_FENCES: u32 = 1 << 17;
 
 /// A scalar load's guarded byte address, with the proof specific to its raw SRV.
 struct BiasProof {
@@ -457,6 +464,48 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
+/// Integer binary operation on `bits`-bit unsigned values; `None` for
+/// undefined shifts (`>= bits`), division/remainder by zero, or non-integer ops.
+pub(super) fn int_bin(op: Bin, bits: u32, a: u64, b: u64) -> Option<u64> {
+    let all = mask(bits);
+    let (x, y) = (a & all, b & all);
+    let amount = u32::try_from(y).ok().filter(|&s| s < bits);
+    let r = match op {
+        Bin::Add => x.wrapping_add(y),
+        Bin::Sub => x.wrapping_sub(y),
+        Bin::Mul => x.wrapping_mul(y),
+        Bin::And => x & y,
+        Bin::Or => x | y,
+        Bin::Xor => x ^ y,
+        Bin::Shl => x << amount?,
+        Bin::LShr => x >> amount?,
+        Bin::AShr => (signed(bits, x) >> amount?) as u64,
+        Bin::UDiv if y != 0 => x / y,
+        Bin::URem if y != 0 => x % y,
+        _ => return None,
+    };
+    Some(r & all)
+}
+
+/// Integer comparison on `bits`-bit unsigned values.
+pub(super) fn int_cmp(p: u8, bits: u32, a: u64, b: u64) -> bool {
+    let all = mask(bits);
+    let (x, y) = (a & all, b & all);
+    match p {
+        pred::EQ => x == y,
+        pred::NE => x != y,
+        pred::IUGT => x > y,
+        pred::IUGE => x >= y,
+        pred::IULT => x < y,
+        pred::IULE => x <= y,
+        pred::SGT => signed(bits, x) > signed(bits, y),
+        pred::SGE => signed(bits, x) >= signed(bits, y),
+        pred::SLT => signed(bits, x) < signed(bits, y),
+        pred::SLE => signed(bits, x) <= signed(bits, y),
+        _ => false,
+    }
+}
+
 /// What `v` stands for after the replacements so far.
 fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
@@ -633,6 +682,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
                     changed |= self.simplify_guarded_uses();
+                    changed |= self.fold_few_values();
                     let pruned = self.prune();
                     changed |= pruned;
                     if branches == AmdBranches::Plain {
@@ -722,9 +772,160 @@ impl Module {
                 let effects = self.effects();
                 self.drop_dead_insts(&effects);
             }
+            if passes & IDLE_FENCES != 0 {
+                self.clean_idle_fences();
+            }
             self.drop_unused_functions();
             self.drop_unused_tables();
+        } else if passes & IDLE_FENCES != 0 {
+            self.clean_idle_fences();
         }
+    }
+
+    /// Rewrites all instruction, phi, and terminator operands through `repl`.
+    pub(super) fn rewrite_values(&mut self, repl: &[Option<V>]) {
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut self.insts[id as usize].op, |v| resolve(repl, v));
+            }
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
+            }
+        }
+    }
+
+    /// The mode of a `dx.op.barrier` call; a non-constant mode returns `u32::MAX`.
+    pub(super) fn barrier_mode(&self, id: u32, barrier: u32) -> Option<u32> {
+        match &self.insts[id as usize].op {
+            Op::Call(f, args) if *f == barrier => Some(
+                args.get(1)
+                    .and_then(|&mode| self.int_k(mode))
+                    .map_or(u32::MAX, |(_, mode)| mode as u32),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Clean `FENCES` (`ASTRA_V09_PHASE2_SHADER_GATE.md` §4b): downgrades
+    /// `dx.op.barrier(11)` (`Sync | UavGlobal | Tgsm`) to `9` (`Sync | Tgsm`)
+    /// ONLY when no reachable UAV access precedes ANY reachable UAV fence on
+    /// any entry or back-edge path. Unknown barrier modes, ambiguous handles,
+    /// `rayQuery_Proceed`, atomics, or any UAV read/write before a UAV fence
+    /// conservatively abort. Modes `2, 8, 9, 13` are never modified.
+    pub(super) fn clean_idle_fences(&mut self) -> bool {
+        let Some(&barrier) = self.func_ids.get("dx.op.barrier") else {
+            return false;
+        };
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        // Forward dataflow: None (unreachable) < Some(false) (clean) < Some(true) (may touch UAV).
+        let mut entry: Vec<Option<bool>> = vec![None; self.blocks.len()];
+        entry[0] = Some(false);
+        let mut work = vec![0usize];
+        while let Some(b) = work.pop() {
+            let mut touched = entry[b].expect("queued block is reachable");
+            for &i in &self.blocks[b].body {
+                if !self.is_barrier_call(i, barrier) {
+                    touched |= self.may_touch_uav(&effects, i);
+                }
+            }
+            let out = Some(touched);
+            for &s in successors(self.blocks[b].term).iter() {
+                if entry[s] < out {
+                    entry[s] = out;
+                    work.push(s);
+                }
+            }
+        }
+        let mut idle = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            let Some(mut touched) = entry[b] else {
+                continue;
+            };
+            for &i in &blk.body {
+                if !self.is_barrier_call(i, barrier) {
+                    if self.is_uav_atomic_call(i) {
+                        return false;
+                    }
+                    touched |= self.may_touch_uav(&effects, i);
+                    continue;
+                }
+                // Bits 1 (2: device UAV) and 2 (4: group UAV).
+                match self.barrier_mode(i, barrier) {
+                    Some(mode) if mode != u32::MAX && mode & 6 == 0 => {}
+                    Some(mode) if mode != u32::MAX && !touched => {
+                        if mode == 11 {
+                            idle.push(i);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        if idle.is_empty() {
+            return false;
+        }
+        let mode9 = self.i32(9);
+        for i in idle {
+            if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                args[1] = mode9;
+            }
+        }
+        true
+    }
+
+    fn is_barrier_call(&self, i: u32, barrier: u32) -> bool {
+        matches!(&self.insts[i as usize].op, Op::Call(f, _) if *f == barrier)
+    }
+
+    fn is_uav_atomic_call(&self, i: u32) -> bool {
+        matches!(
+            &self.insts[i as usize].op,
+            Op::Call(f, _) if self.funcs[*f as usize].name.contains("atomic")
+        )
+    }
+
+    /// Conservative UAV touch check: any `Effect::Writes` call (including
+    /// stores, atomics, `rayQuery_Proceed`, unknown calls) returns `true`;
+    /// `Effect::Reads` returns `true` unless the view handle is directly an
+    /// `annotateHandle` with UAV bit `0x1000` clear.
+    fn may_touch_uav(&self, effects: &[Effect], i: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        if name == "dx.op.barrier" || name.starts_with("dx.op.createHandle") {
+            return false;
+        }
+        match effects[*f as usize] {
+            Effect::Pure | Effect::Lanes => false,
+            Effect::Reads => !args.get(1).is_some_and(|&view| self.is_known_readonly_view(view)),
+            Effect::Writes => true,
+        }
+    }
+
+    fn is_known_readonly_view(&self, view: V) -> bool {
+        let V::Inst(id) = view else { return false };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(props)) = args.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        words
+            .first()
+            .and_then(|&w| self.int_k(V::Const(w)))
+            .is_some_and(|(bits, k)| bits == 32 && k & 0x1000 == 0)
     }
 
     #[cfg(test)]
@@ -7798,7 +7999,8 @@ mod tests {
         let f_next = k.m.bin(head, Bin::Add, f_val, one_f);
         let f_next_i = k.m.cast(head, Cast::Bitcast, f_next, i32t);
         let next_idx = k.m.bin(head, Bin::Add, idx, k1);
-        let more = k.m.cmp(head, pred::IULT, next_idx, k1);
+        let k4 = k.m.i32(4);
+        let more = k.m.cmp(head, pred::IULT, next_idx, k4);
         k.m.terminate(head, Term::CondBr(more, head, exit));
         k.m.set_phi(
             idx,
@@ -7929,7 +8131,8 @@ mod tests {
         let inf_next = k.m.bin(head, Bin::Add, inf_f, one_f);
         let inf_next_i = k.m.cast(head, Cast::Bitcast, inf_next, i32t);
         let next_idx = k.m.bin(head, Bin::Add, idx, k1);
-        let more = k.m.cmp(head, pred::IULT, next_idx, k1);
+        let k4 = k.m.i32(4);
+        let more = k.m.cmp(head, pred::IULT, next_idx, k4);
         k.m.terminate(head, Term::CondBr(more, head, exit));
         k.m.set_phi(idx, vec![(k0, br_a), (k0, br_b), (next_idx, head)]);
         k.m.set_phi(
@@ -8042,7 +8245,8 @@ mod tests {
 
         let idx = k.m.phi(head, i32t);
         let next_idx = k.m.bin(head, Bin::Add, idx, k1);
-        let more = k.m.cmp(head, pred::IULT, next_idx, k1);
+        let k4 = k.m.i32(4);
+        let more = k.m.cmp(head, pred::IULT, next_idx, k4);
         k.m.set_phi(idx, vec![(k0, b1), (k0, b2), (next_idx, head)]);
 
         let make_loop_phi = |m: &mut Module, init_a: V, init_b: V| {
@@ -11564,5 +11768,192 @@ mod tests {
             false, false, false, false, 32, 0, Some(0), (ALL & !FOLD) | RAW_FUSE | UMIN_FOLD,
         );
         assert_eq!(xe2_no_fold, nv_no_fold, "S1.2 FOLD=0 0-byte identity");
+    }
+
+    #[test]
+    fn clean_idle_fences_downgrades_clean_11_and_refuses_uav_or_ambiguous_paths() {
+        fn barrier_modes(m: &Module) -> Vec<u32> {
+            let Some(&bar) = m.func_ids.get("dx.op.barrier") else {
+                return Vec::new();
+            };
+            m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter_map(|&id| m.barrier_mode(id, bar))
+                .collect()
+        }
+
+        // 1. Clean SRV read-only handle + mode 11 -> downgraded to 9; modes 2, 8, 9, 13 untouched.
+        {
+            let mut m = Module::default();
+            let i1t = m.int(1);
+            let i8t = m.int(8);
+            let i32t = m.int(32);
+            let void = m.void();
+            let p_i8 = m.ptr(i8t);
+            let handle_ty = m.named_struct("dx.types.Handle", vec![p_i8]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let b = m.new_block();
+            let create = m.declare(
+                "dx.op.createHandleFromHeap",
+                handle_ty,
+                &[i32t, i32t, i1t, i1t],
+                Some(Attr::ReadNone),
+            );
+            let annot = m.declare(
+                "dx.op.annotateHandle",
+                handle_ty,
+                &[i32t, handle_ty, props_ty],
+                Some(Attr::ReadNone),
+            );
+            let load = m.declare(
+                "dx.op.rawBufferLoad.i32",
+                res_ret,
+                &[i32t, handle_ty, i32t, i32t, i8t, i32t],
+                Some(Attr::ReadOnly),
+            );
+            let bar = m.declare("dx.op.barrier", void, &[i32t, i32t], Some(Attr::NoDuplicate));
+            let k0 = m.i32(0);
+            let k4 = m.i32(4);
+            let k11 = m.i32(11);
+            let op80 = m.i32(80);
+            let op139 = m.i32(139);
+            let op216 = m.i32(216);
+            let op218 = m.i32(218);
+            let m1 = m.i8(1);
+            let f = m.bool(false);
+            let raw_h = m.call(b, create, vec![op218, k0, f, f]);
+            // SRV raw buffer: 11 (bit 0x1000 clear)
+            let p_srv = m.aggregate(props_ty, &[k11, k0]);
+            let srv_h = m.call(b, annot, vec![op216, raw_h, p_srv]);
+            let _ = m.call(b, load, vec![op139, srv_h, k0, k0, m1, k4]);
+            for mode in [11u32, 2, 8, 9, 13] {
+                let km = m.i32(mode);
+                let _ = m.call(b, bar, vec![op80, km]);
+            }
+            m.terminate(b, Term::Ret);
+            assert!(m.clean_idle_fences());
+            assert_eq!(barrier_modes(&m), vec![9, 2, 8, 9, 13]);
+        }
+
+        // 2. Loop-carried UAV write after mode 11 flows around back-edge -> MUST refuse.
+        {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let void = m.void();
+            let entry = m.new_block();
+            let loop_b = m.new_block();
+            let exit = m.new_block();
+            let bar = m.declare("dx.op.barrier", void, &[i32t, i32t], Some(Attr::NoDuplicate));
+            let store = m.declare("dx.op.rawBufferStore.i32", void, &[i32t], Some(Attr::NoUnwind));
+            let op80 = m.i32(80);
+            let k11 = m.i32(11);
+            let op140 = m.i32(140);
+            let k0 = m.i32(0);
+            let k1 = m.i32(1);
+            m.terminate(entry, Term::Br(loop_b));
+            let _ = m.call(loop_b, bar, vec![op80, k11]);
+            let _ = m.call(loop_b, store, vec![op140]);
+            let cond = m.cmp(loop_b, pred::EQ, k0, k1);
+            m.terminate(loop_b, Term::CondBr(cond, loop_b, exit));
+            m.terminate(exit, Term::Ret);
+            assert!(!m.clean_idle_fences(), "loop-carried UAV store must prevent 11->9");
+            assert_eq!(barrier_modes(&m), vec![11]);
+        }
+
+        // 3. Ambiguous handle (ReadOnly load from unannotated handle), UAV read,
+        //    rayQuery_Proceed, or UAV atomic anywhere -> MUST refuse.
+        for kind in ["ambiguous_handle", "uav_read", "rayquery_proceed", "uav_atomic_after"] {
+            let mut m = Module::default();
+            let i1t = m.int(1);
+            let i8t = m.int(8);
+            let i32t = m.int(32);
+            let void = m.void();
+            let p_i8 = m.ptr(i8t);
+            let handle_ty = m.named_struct("dx.types.Handle", vec![p_i8]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+            let b = m.new_block();
+            let bar = m.declare("dx.op.barrier", void, &[i32t, i32t], Some(Attr::NoDuplicate));
+            let k0 = m.i32(0);
+            let k4 = m.i32(4);
+            let k11 = m.i32(11);
+            let kuav = m.i32(11 | 0x1000);
+            let op80 = m.i32(80);
+            let op139 = m.i32(139);
+            let op180 = m.i32(180);
+            let op216 = m.i32(216);
+            let op218 = m.i32(218);
+            let m1 = m.i8(1);
+            let f = m.bool(false);
+            match kind {
+                "ambiguous_handle" => {
+                    let create = m.declare(
+                        "dx.op.createHandleFromHeap",
+                        handle_ty,
+                        &[i32t, i32t, i1t, i1t],
+                        Some(Attr::ReadNone),
+                    );
+                    let load = m.declare(
+                        "dx.op.rawBufferLoad.i32",
+                        res_ret,
+                        &[i32t, handle_ty, i32t, i32t, i8t, i32t],
+                        Some(Attr::ReadOnly),
+                    );
+                    let h = m.call(b, create, vec![op218, k0, f, f]);
+                    let _ = m.call(b, load, vec![op139, h, k0, k0, m1, k4]);
+                }
+                "uav_read" => {
+                    let create = m.declare(
+                        "dx.op.createHandleFromHeap",
+                        handle_ty,
+                        &[i32t, i32t, i1t, i1t],
+                        Some(Attr::ReadNone),
+                    );
+                    let annot = m.declare(
+                        "dx.op.annotateHandle",
+                        handle_ty,
+                        &[i32t, handle_ty, props_ty],
+                        Some(Attr::ReadNone),
+                    );
+                    let load = m.declare(
+                        "dx.op.rawBufferLoad.i32",
+                        res_ret,
+                        &[i32t, handle_ty, i32t, i32t, i8t, i32t],
+                        Some(Attr::ReadOnly),
+                    );
+                    let raw_h = m.call(b, create, vec![op218, k0, f, f]);
+                    let p_uav = m.aggregate(props_ty, &[kuav, k0]);
+                    let uav_h = m.call(b, annot, vec![op216, raw_h, p_uav]);
+                    let _ = m.call(b, load, vec![op139, uav_h, k0, k0, m1, k4]);
+                }
+                "rayquery_proceed" => {
+                    let proceed = m.declare(
+                        "dx.op.rayQuery_Proceed",
+                        i1t,
+                        &[i32t, i32t],
+                        Some(Attr::NoUnwind),
+                    );
+                    let _ = m.call(b, proceed, vec![op180, k0]);
+                }
+                "uav_atomic_after" => {}
+                _ => unreachable!(),
+            }
+            let _ = m.call(b, bar, vec![op80, k11]);
+            if kind == "uav_atomic_after" {
+                let atomic = m.declare(
+                    "dx.op.atomicBinOp.i32",
+                    i32t,
+                    &[i32t, i32t],
+                    Some(Attr::NoUnwind),
+                );
+                let op78 = m.i32(78);
+                let _ = m.call(b, atomic, vec![op78, k0]);
+            }
+            m.terminate(b, Term::Ret);
+            assert!(!m.clean_idle_fences(), "{kind} must refuse 11->9");
+            assert_eq!(barrier_modes(&m), vec![11], "{kind}");
+        }
     }
 }

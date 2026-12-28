@@ -152,6 +152,23 @@ pub fn bary_settings() -> u8 {
     }
     1 | u8::from(lower::bary_approx()) << 2 | u8::from(lower::bary_emulate()) << 3
 }
+
+/// Whether a mesh program writes each of its outputs in one place
+/// (`bitcode/mesh_once.rs`, #1447): on by default for AMD cards, whose compiler
+/// keeps outputs written in several places in group memory.
+pub fn mesh_outputs_once() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_OUTPUTS_ONCE.get() {
+        return on;
+    }
+    lower::host_is_amd()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`mesh_outputs_once`].
+    pub(crate) static TEST_MESH_OUTPUTS_ONCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,

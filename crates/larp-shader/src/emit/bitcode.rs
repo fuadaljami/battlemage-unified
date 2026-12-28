@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod mesh_once;
 pub mod opt;
 mod pairs;
 
@@ -1198,6 +1199,39 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// Splits `at` so that `store(ptr, val)` runs only when `pred` is true,
+    /// moving `at`'s existing terminator (if any) onto the returned continuation
+    /// block and updating successor phis that referenced `at`.
+    pub(super) fn split_block_for_guarded_store(
+        &mut self,
+        at: usize,
+        pred: V,
+        ptr: V,
+        val: V,
+    ) -> usize {
+        let old_term = self.blocks[at].term.take();
+        let store_blk = self.new_block();
+        let cont = self.new_block();
+        self.terminate(at, Term::CondBr(pred, store_blk, cont));
+        self.store(store_blk, ptr, val);
+        self.terminate(store_blk, Term::Br(cont));
+        if let Some(term) = old_term {
+            self.terminate(cont, term);
+            for &succ in successors(Some(term)).iter() {
+                for &phi in &self.blocks[succ].phis {
+                    if let Op::Phi(inc) = &mut self.insts[phi as usize].op {
+                        for (_, from) in inc.iter_mut() {
+                            if *from == at {
+                                *from = cont;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cont
+    }
+
     /// How `block` ends, once it does.
     pub fn term(&self, block: usize) -> Option<Term> {
         self.blocks[block].term
@@ -1655,6 +1689,198 @@ impl Module {
             }
         }
         (rpo, preds, idom)
+    }
+
+    /// Immediate post-dominator of each block (`usize::MAX` where there is none: the block's
+    /// ways meet only at exit, or it never reaches exit).
+    fn post_dominators(&self, reached: &[bool]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let exit = n;
+        let mut back: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for b in (0..n).filter(|&b| reached[b]) {
+            let succs = successors(self.blocks[b].term);
+            if succs.is_empty() {
+                back[exit].push(b);
+            }
+            for &s in succs.iter() {
+                back[s].push(b);
+            }
+        }
+        let mut seen = vec![false; n + 1];
+        let mut post = Vec::new();
+        let mut stack = vec![(exit, 0usize)];
+        seen[exit] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match back[b].get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let mut order = vec![usize::MAX; n + 1];
+        for (k, &b) in post.iter().enumerate() {
+            order[b] = k;
+        }
+        let mut idom = vec![usize::MAX; n + 1];
+        idom[exit] = exit;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in post.iter().skip(1) {
+                let succs = successors(self.blocks[b].term);
+                let ends = succs.is_empty().then_some(exit);
+                let mut new = usize::MAX;
+                for p in succs.iter().copied().chain(ends) {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while order[x] > order[y] {
+                                x = idom[x];
+                            }
+                            while order[y] > order[x] {
+                                y = idom[y];
+                            }
+                        }
+                        x
+                    };
+                }
+                if new != idom[b] {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        (0..n)
+            .map(|b| if idom[b] == exit { usize::MAX } else { idom[b] })
+            .collect()
+    }
+
+    /// Test-only: runs the module as one lane whose `flattenedThreadIdInGroup` (and
+    /// `threadIdInGroup`) is `lane`, over its integer ops and branches, returning every
+    /// `setMeshOutputCounts` (168), `emitIndices` (169), `storeVertexOutput` (171) and
+    /// `storePrimitiveOutput` (172) call the lane reaches, in order, with its argument values.
+    #[cfg(test)]
+    pub(crate) fn mesh_calls_in(
+        &self,
+        lane: i64,
+        group: i64,
+        lds: &mut HashMap<i64, i64>,
+    ) -> Vec<Vec<i64>> {
+        let mut vals: HashMap<u32, i64> = HashMap::new();
+        let get = |vals: &HashMap<u32, i64>, v: V| match v {
+            V::Inst(i) => vals.get(&i).copied().unwrap_or(0),
+            _ => self.int_value(v).unwrap_or(0),
+        };
+        let mut out = Vec::new();
+        let (mut b, mut prev) = (0usize, usize::MAX);
+        for _ in 0..100_000 {
+            let incoming: Vec<(u32, i64)> = self.blocks[b]
+                .phis
+                .iter()
+                .map(|&p| {
+                    let Op::Phi(inc) = &self.insts[p as usize].op else {
+                        unreachable!()
+                    };
+                    let v = inc.iter().find(|(_, from)| *from == prev).map(|&(v, _)| v);
+                    (p, v.map_or(0, |v| get(&vals, v)))
+                })
+                .collect();
+            vals.extend(incoming);
+            for &i in &self.blocks[b].body {
+                let x = match &self.insts[i as usize].op {
+                    Op::Bin(op, l, r) => {
+                        let (l, r) = (get(&vals, *l) as u32, get(&vals, *r) as u32);
+                        i64::from(match op {
+                            Bin::Add => l.wrapping_add(r),
+                            Bin::Sub => l.wrapping_sub(r),
+                            Bin::Mul => l.wrapping_mul(r),
+                            Bin::Shl => l.wrapping_shl(r),
+                            Bin::LShr => l.wrapping_shr(r),
+                            Bin::And => l & r,
+                            Bin::Or => l | r,
+                            Bin::Xor => l ^ r,
+                            _ => 0,
+                        })
+                    }
+                    Op::Cmp(p, l, r) => {
+                        let (l, r) = (get(&vals, *l) as u32, get(&vals, *r) as u32);
+                        i64::from(match *p {
+                            pred::EQ => l == r,
+                            pred::NE => l != r,
+                            pred::IUGT => l > r,
+                            pred::IUGE => l >= r,
+                            pred::IULT => l < r,
+                            pred::IULE => l <= r,
+                            pred::SGT => (l as i32) > (r as i32),
+                            pred::SGE => (l as i32) >= (r as i32),
+                            pred::SLT => (l as i32) < (r as i32),
+                            pred::SLE => (l as i32) <= (r as i32),
+                            _ => false,
+                        })
+                    }
+                    Op::Select(c, t, f) => get(&vals, if get(&vals, *c) != 0 { *t } else { *f }),
+                    Op::Cast(_, v) => get(&vals, *v),
+                    Op::Gep(_, _, idx) => idx.last().map_or(0, |&v| get(&vals, v)),
+                    Op::Load(ptr) => lds.get(&get(&vals, *ptr)).copied().unwrap_or(0),
+                    Op::Store(ptr, v) => {
+                        lds.insert(get(&vals, *ptr), get(&vals, *v));
+                        0
+                    }
+                    Op::Call(_, args) => match args.first().and_then(|&a| self.int_value(a)) {
+                        Some(94) => group,
+                        Some(95 | 96) => lane,
+                        Some(118) => args.get(1).map_or(0, |&v| get(&vals, v)),
+                        Some(168 | 169 | 171 | 172) => {
+                            out.push(args.iter().map(|&v| get(&vals, v)).collect());
+                            0
+                        }
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                vals.insert(i, x);
+            }
+            prev = b;
+            b = match self.blocks[b].term {
+                Some(Term::Br(t)) => t,
+                Some(Term::CondBr(c, t, f)) => {
+                    if get(&vals, c) != 0 {
+                        t
+                    } else {
+                        f
+                    }
+                }
+                Some(Term::Ret) | None => return out,
+            };
+        }
+        panic!("lane {lane} did not return");
+    }
+
+    #[cfg(test)]
+    pub(super) fn declare(
+        &mut self,
+        name: &str,
+        ret: Ty,
+        params: &[Ty],
+        attr: Option<Attr>,
+    ) -> V {
+        let fty = self.func_ty(ret, params.to_vec());
+        let _ = self.ptr(fty);
+        self.function(name, fty, attr, false)
     }
 
     pub fn write(&self) -> Vec<u8> {

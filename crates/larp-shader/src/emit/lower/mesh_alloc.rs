@@ -200,6 +200,8 @@ impl Lower<'_> {
         self.group_sync(self.cur);
 
         let c = self.cur;
+        let threads = self.s.threads.expect("mesh")[0];
+        let max_p = super::mesh_primitives(mesh, threads);
         let mut count = |ptr, limit| {
             let raw = self.s.m.load(c, ptr);
             let max = self.s.m.i32(limit);
@@ -213,7 +215,7 @@ impl Lower<'_> {
             )
         };
         let v = count(vp, mesh.max_vertices);
-        let p = count(pp, mesh.max_primitives);
+        let p = count(pp, max_p);
         let empty = self.s.m.cmp(c, pred::EQ, v, zero);
         let p = self.s.m.select(c, empty, zero, p);
         self.s.op(
@@ -229,7 +231,7 @@ impl Lower<'_> {
         let done = self.abort_block();
         self.cur = self.s.m.new_block();
         self.s.m.terminate(c, Term::CondBr(none, done, self.cur));
-        self.init_primitives(mesh.max_primitives, p);
+        self.init_primitives(max_p, p);
         #[cfg(test)]
         self.s.m.check_mesh_allocation(
             c,

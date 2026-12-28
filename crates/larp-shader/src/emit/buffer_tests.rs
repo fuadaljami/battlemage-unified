@@ -1258,7 +1258,7 @@ mod gpu {
         // must retain the global fence even at the first static barrier site.
         for body in [
             &[S_BARRIER, a, b][..],
-            &[s_mov_b32(0, 130), S_BARRIER, lo, hi, 0x8080_8100, 0xBF85_FFFB],
+            &[s_mov_b32(0, 130), S_BARRIER, lo, hi, 0x8080_8100, 0xBF84_FFFB],
         ] {
             let shader = build_cs_with(body, false, [64, 1, 1], false, false);
             assert_eq!(lower::dxil_call_tail(&shader.dxil, b"dx.op.barrier", 6), [(80, 11)]);

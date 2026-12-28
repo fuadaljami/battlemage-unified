@@ -64,4 +64,5 @@
     0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
     0xbad01f53f53248e5, // plane-shot LDS fault (131 dwords)
     0x34992f2b65a789a5, // TemporalResolve1_Alpha
+    0x369cbe906ea72764, // CS_Visibility: inactive lanes hold arbitrary bits at ds_read_b32
 ]

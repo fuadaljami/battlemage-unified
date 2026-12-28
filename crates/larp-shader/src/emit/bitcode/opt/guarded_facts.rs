@@ -26,7 +26,7 @@
 //! shrinks).
 
 use super::super::{Bin, Cast, Const, Func, Module, Op, Term, TypeDef, V, for_each_operand};
-use super::{Effect, dominates, map_operands};
+use super::{Effect, dominates, map_operands, mask};
 
 const MAX_SET: usize = 8;
 
@@ -300,6 +300,19 @@ fn is_poison_free_cone(m: &Module, effects: &[Effect], v: V, depth: u8) -> bool 
                 return false;
             }
             let inst = &m.insts[id as usize];
+            if let Op::Call(f, _) = &inst.op {
+                let name = m.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if matches!(
+                    name,
+                    "threadId.i32"
+                        | "threadIdInGroup.i32"
+                        | "groupId.i32"
+                        | "flattenedThreadIdInGroup.i32"
+                ) {
+                    return true;
+                }
+            }
             if !can_propagate(m, &m.funcs, effects, id) {
                 return false;
             }
@@ -523,6 +536,325 @@ impl Module {
                 }
             }
         }
+        changed |= self.simplify_defined_int_projections(&tree.order, &effects);
         changed
+    }
+
+    /// Conservative upper bound of bits that may be `1` in a defined lane-local
+    /// integer expression (`depth`-bounded). Never inspects wave/memory/effect
+    /// calls, floats, or `undef` (returns full width mask when unknown).
+    fn possible_one_bits(&self, v: V, bits: u32, depth: u8) -> u64 {
+        let all = mask(bits);
+        if let Some((kb, kv)) = self.int_k(v)
+            && kb == bits
+        {
+            return kv & all;
+        }
+        let V::Inst(id) = v else { return all };
+        if depth == 0 {
+            return all;
+        }
+        match self.insts[id as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                self.possible_one_bits(a, bits, depth - 1)
+                    & self.possible_one_bits(b, bits, depth - 1)
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                (self.possible_one_bits(a, bits, depth - 1)
+                    | self.possible_one_bits(b, bits, depth - 1))
+                    & all
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                if let Some((_, s)) = self.int_k(b)
+                    && s < u64::from(bits)
+                {
+                    (self.possible_one_bits(a, bits, depth - 1) << s) & all
+                } else {
+                    all
+                }
+            }
+            Op::Bin(Bin::LShr, a, b) => {
+                if let Some((_, s)) = self.int_k(b)
+                    && s < u64::from(bits)
+                {
+                    self.possible_one_bits(a, bits, depth - 1) >> s
+                } else {
+                    all
+                }
+            }
+            Op::Cast(Cast::ZExt, x) => {
+                if let Some(from) = self.int_bits(self.type_of(x))
+                    && from <= bits
+                {
+                    self.possible_one_bits(x, from, depth - 1) & mask(from)
+                } else {
+                    all
+                }
+            }
+            Op::Select(_, t, f) => {
+                (self.possible_one_bits(t, bits, depth - 1)
+                    | self.possible_one_bits(f, bits, depth - 1))
+                    & all
+            }
+            _ => all,
+        }
+    }
+
+    /// True when defined lane-local integer values `n` and `o` are provably
+    /// bit-for-bit identical on every bit set in `demand_mask` (e.g., `n` is
+    /// a halfword overwrite `(o & ~M) | (x & M)` disjoint from `demand_mask`).
+    fn agrees_on_mask(&self, n: V, o: V, bits: u32, demand_mask: u64, depth: u8) -> bool {
+        if demand_mask == 0 || n == o {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(id) = n else { return false };
+        match self.insts[id as usize].op {
+            Op::Bin(Bin::Or, a, b) => {
+                if (self.possible_one_bits(a, bits, depth - 1) & demand_mask) == 0
+                    && self.agrees_on_mask(b, o, bits, demand_mask, depth - 1)
+                {
+                    return true;
+                }
+                if (self.possible_one_bits(b, bits, depth - 1) & demand_mask) == 0
+                    && self.agrees_on_mask(a, o, bits, demand_mask, depth - 1)
+                {
+                    return true;
+                }
+                false
+            }
+            Op::Bin(Bin::And, a, b) => {
+                if let Some((_, k)) = self.int_k(b)
+                    && (demand_mask & !k) == 0
+                {
+                    return self.agrees_on_mask(a, o, bits, demand_mask, depth - 1);
+                }
+                if let Some((_, k)) = self.int_k(a)
+                    && (demand_mask & !k) == 0
+                {
+                    return self.agrees_on_mask(b, o, bits, demand_mask, depth - 1);
+                }
+                false
+            }
+            Op::Select(_, t, f) => {
+                self.agrees_on_mask(t, o, bits, demand_mask, depth - 1)
+                    && self.agrees_on_mask(f, o, bits, demand_mask, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Defined lane-local integer bit-projection simplifications
+    /// (`ASTRA_V09_PHASE2_SHADER_GATE.md` §2):
+    /// - Strips disjoint `or` arms under a constant `and` mask or `lshr` shift
+    ///   (e.g., low/high halfword projections from packed `(L & 0xffff) | ((H & 0xffff) << 16)`).
+    /// - Eliminates a `select(P, N, O)` under a demanded bit mask `K` ONLY when
+    ///   `N` and `O` provably agree on every bit in `K`, preserving `O` on
+    ///   inactive lanes and never touching `f16` conversions, wave ops, loads,
+    ///   or potentially undef/poison values.
+    fn simplify_defined_int_projections(&mut self, order: &[usize], effects: &[Effect]) -> bool {
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut any = false;
+
+        for &b in order {
+            for idx in 0..self.blocks[b].body.len() {
+                let id = self.blocks[b].body[idx];
+                let ty = self.insts[id as usize].ty;
+                let Some(bits) = self.int_bits(ty).filter(|&w| w <= 32) else {
+                    continue;
+                };
+                let all = mask(bits);
+                match self.insts[id as usize].op {
+                    Op::Bin(Bin::And, a, b2) => {
+                        let Some((src, mask_v, k)) = self
+                            .int_k(b2)
+                            .map(|(_, k)| (a, b2, k & all))
+                            .or_else(|| self.int_k(a).map(|(_, k)| (b2, a, k & all)))
+                        else {
+                            continue;
+                        };
+                        if !is_poison_free_cone(self, effects, src, 8) {
+                            continue;
+                        }
+                        let mut cur = src;
+                        // Unwrap disjoint `or` / agreeing `select` layers under mask `k`.
+                        for _ in 0..8 {
+                            let V::Inst(sid) = cur else { break };
+                            match self.insts[sid as usize].op {
+                                Op::Bin(Bin::Or, x, y) => {
+                                    if (self.possible_one_bits(x, bits, 6) & k) == 0 {
+                                        cur = y;
+                                    } else if (self.possible_one_bits(y, bits, 6) & k) == 0 {
+                                        cur = x;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                Op::Select(_, t, f) => {
+                                    if self.agrees_on_mask(t, f, bits, k, 6) {
+                                        cur = f;
+                                    } else if self.agrees_on_mask(f, t, bits, k, 6) {
+                                        cur = t;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        if (self.possible_one_bits(cur, bits, 6) & (all & !k)) == 0 {
+                            repl[id as usize] = Some(cur);
+                            any = true;
+                        } else if cur != src {
+                            self.insts[id as usize].op = Op::Bin(Bin::And, cur, mask_v);
+                            any = true;
+                        }
+                    }
+                    Op::Bin(Bin::LShr, src, shift) => {
+                        let Some((_, s)) = self.int_k(shift) else {
+                            continue;
+                        };
+                        if s == 0 || s >= u64::from(bits) {
+                            continue;
+                        }
+                        if !is_poison_free_cone(self, effects, src, 8) {
+                            continue;
+                        }
+                        let demand = (all.wrapping_shl(s as u32)) & all;
+                        let mut cur = src;
+                        for _ in 0..8 {
+                            let V::Inst(sid) = cur else { break };
+                            match self.insts[sid as usize].op {
+                                Op::Bin(Bin::Or, x, y) => {
+                                    if (self.possible_one_bits(x, bits, 6) & demand) == 0 {
+                                        cur = y;
+                                    } else if (self.possible_one_bits(y, bits, 6) & demand) == 0 {
+                                        cur = x;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                Op::Select(_, t, f) => {
+                                    if self.agrees_on_mask(t, f, bits, demand, 6) {
+                                        cur = f;
+                                    } else if self.agrees_on_mask(f, t, bits, demand, 6) {
+                                        cur = t;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        if cur != src {
+                            self.insts[id as usize].op = Op::Bin(Bin::LShr, cur, shift);
+                            any = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if repl.iter().any(Option::is_some) {
+            for blk in &mut self.blocks {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+        }
+        any
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::super::super::{Attr, Bin, Module, Op, Term, V, pred};
+
+    #[test]
+    fn halfword_pack_and_guarded_other_half_preserve_exact_bits() {
+        // Exhaustive check of Astra Gate 2A §2 algebraic rule over all 65,536 halfword pairs
+        // plus `O = 0xdeadbeef`, `L = 0x3c00` low-write under predicate `P`.
+        for h in 0u32..=0xFFFF {
+            let l = h ^ 0xA55A;
+            let packed = (l & 0xFFFF) | ((h & 0xFFFF) << 16);
+            assert_eq!(packed & 0xFFFF, l);
+            assert_eq!(packed >> 16, h);
+        }
+        let old = 0xDEAD_BEEFu32;
+        let low_write = (old & 0xFFFF_0000) | 0x3C00;
+        assert_eq!(low_write, 0xDEAD_3C00);
+        // Active P -> 0xdead3c00, inactive P -> 0xdeadbeef; high half is 0xdead in both!
+        assert_eq!(low_write >> 16, old >> 16);
+        assert_eq!(old >> 16, 0xDEAD);
+
+        // Build IR: `n = (o & 0xffff0000) | (l & 0xffff)`, `sel = select(p, n, o)`,
+        // high projection `lshr(sel, 16)` folds to `lshr(o, 16)`, while low projection
+        // `and(sel, 0xffff)` MUST stay dependent on `sel` (so inactive lanes keep `o`).
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let void = m.void();
+        let b = m.new_block();
+        let sink = m.declare("sink", void, &[i32t, i32t], Some(Attr::NoUnwind));
+        let k_hi = m.i32(0xFFFF_0000);
+        let k_lo = m.i32(0x0000_FFFF);
+        let k16 = m.i32(16);
+        let o = m.i32(0xDEAD_BEEF);
+        let l = m.i32(0x0000_3C00);
+        let tid = m.declare("dx.op.threadId.i32", i32t, &[i32t, i32t], Some(Attr::ReadNone));
+        let op93 = m.i32(93);
+        let k0 = m.i32(0);
+        let lane = m.call(b, tid, vec![op93, k0]);
+        let p = m.cmp(b, pred::EQ, lane, k0);
+        let keep_hi = m.bin(b, Bin::And, o, k_hi);
+        let masked_l = m.bin(b, Bin::And, l, k_lo);
+        let n = m.bin(b, Bin::Or, keep_hi, masked_l);
+        let sel = m.select(b, p, n, o);
+        let hi_proj = m.bin(b, Bin::LShr, sel, k16);
+        let lo_proj = m.bin(b, Bin::And, sel, k_lo);
+        let _ = m.call(b, sink, vec![hi_proj, lo_proj]);
+        m.terminate(b, Term::Ret);
+        let _ = i1t;
+
+        assert!(m.simplify_guarded_uses());
+        let V::Inst(hi_id) = hi_proj else { unreachable!() };
+        assert!(
+            matches!(m.insts[hi_id as usize].op, Op::Bin(Bin::LShr, src, _) if src == o),
+            "high projection of low-only guarded write must unwrap select directly to `o`"
+        );
+        let V::Inst(lo_id) = lo_proj else { unreachable!() };
+        assert!(
+            matches!(m.insts[lo_id as usize].op, Op::Bin(Bin::And, src, _) if src == sel),
+            "low projection must keep guarded select so inactive lanes retain `o`"
+        );
+    }
+
+    #[test]
+    fn refuses_wave_op_and_undef_in_bit_projections() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let b = m.new_block();
+        let rla = m.declare("dx.op.waveReadLaneAt.i32", i32t, &[i32t, i32t, i32t], Some(Attr::NoUnwind));
+        let sink = m.declare("sink", void, &[i32t, i32t], Some(Attr::NoUnwind));
+        let op117 = m.i32(117);
+        let k0 = m.i32(0);
+        let k_lo = m.i32(0xFFFF);
+        let k_hi = m.i32(0xFFFF_0000);
+        let u = m.undef(i32t);
+        let w = m.call(b, rla, vec![op117, k0, k0]);
+        let or_w = m.bin(b, Bin::Or, w, k_hi);
+        let proj_w = m.bin(b, Bin::And, or_w, k_lo);
+        let or_u = m.bin(b, Bin::Or, u, k_hi);
+        let proj_u = m.bin(b, Bin::And, or_u, k_lo);
+        let _ = m.call(b, sink, vec![proj_w, proj_u]);
+        m.terminate(b, Term::Ret);
+
+        assert!(
+            !m.simplify_guarded_uses(),
+            "wave ops and undef must never be folded by bit projections"
+        );
     }
 }
