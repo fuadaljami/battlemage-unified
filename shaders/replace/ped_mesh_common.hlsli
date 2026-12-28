@@ -293,7 +293,7 @@ void main(
     // Fetch 16-bit vertex index from the meshlet vertex index stream.
     uint vertStart  = ((mDesc.x << 2u) & 65536u) | (mDesc.y & 65535u);
     uint idxByteOff = dataBase + (meshHeader.y << 2u) + (vertStart << 1u) + (tid << 1u);
-    uint idxWord    = meshletBuf.Load(raw_off_simple(meshletBase, idxByteOff & 0x7FFFFFFCu));
+    uint idxWord    = meshletBuf.Load(raw_off_simple(meshletBase, idxByteOff & ~3u));
     uint vIdx       = ((idxByteOff & 2u) != 0u) ? (idxWord >> 16u) : (idxWord & 65535u);
 
     // Coalesce tab1+0 (drawBuf) and tab1+32 (instIdBuf) descriptor words into one Load2.

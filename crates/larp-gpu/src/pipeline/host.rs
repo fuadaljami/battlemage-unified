@@ -670,6 +670,14 @@ impl Plan {
     }
 }
 
+/// Whether a pipeline stage should inherit replacement-only `heap_structures`
+/// tracking: true only when the bound variant actually came from a shader
+/// replacement (`translated.replaced`), never for translated fallbacks such as
+/// quad-masked pixel variants.
+pub(super) fn stage_heap_structures(translated: &Translated, hash: &str) -> bool {
+    translated.replaced && crate::shader_replace::heap_structures(hash)
+}
+
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         let t = if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
@@ -1299,7 +1307,7 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: stage_heap_structures(translated, &shader.hash),
                 quad,
                 fallback: false,
                 plan: Plan::of(translated),

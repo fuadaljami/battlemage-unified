@@ -424,6 +424,101 @@ impl Module {
         }
     }
 
+    /// For tests: verifies that a single-slot `gone()` sequence guards zero-init on
+    /// `flattenedThreadIdInGroup == 0`, syncs, guards `atomicrmw or` on `waveIsFirstLane`,
+    /// syncs, loads the same slot, syncs again, and emits no unguarded stores to that slot.
+    #[cfg(test)]
+    pub(super) fn has_guarded_single_slot_gone_or(&self) -> bool {
+        let is_call = |id: u32, expected: &str| -> bool {
+            matches!(&self.insts[id as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name == expected)
+        };
+        let is_const_i32 = |v: V, want: i64| -> bool { self.int_value(v) == Some(want) };
+
+        for b_start in 0..self.blocks.len() {
+            let Some(Term::CondBr(cond0, t0, f0)) = self.blocks[b_start].term else {
+                continue;
+            };
+            let V::Inst(cmp_id) = cond0 else { continue };
+            let (init_blk, sync1) = match &self.insts[cmp_id as usize].op {
+                Op::Cmp(pred::EQ, a, b)
+                    if (matches!(*a, V::Inst(i) if is_call(i, "dx.op.flattenedThreadIdInGroup.i32"))
+                        && is_const_i32(*b, 0))
+                        || (matches!(*b, V::Inst(i) if is_call(i, "dx.op.flattenedThreadIdInGroup.i32"))
+                            && is_const_i32(*a, 0)) =>
+                {
+                    (t0, f0)
+                }
+                _ => continue,
+            };
+            let ib = &self.blocks[init_blk];
+            if !matches!(ib.term, Some(Term::Br(dst)) if dst == sync1) {
+                continue;
+            }
+            let Some(slot_ptr) = ib.body.iter().find_map(|&id| match self.insts[id as usize].op {
+                Op::Store(ptr, val) if is_const_i32(val, 0) => Some(ptr),
+                _ => None,
+            }) else {
+                continue;
+            };
+            // `sync1`: unconditional barrier -> waveIsFirstLane -> CondBr(first, atomic_blk, sync2)
+            let s1 = &self.blocks[sync1];
+            let Some(b1) = s1.body.iter().position(|&id| is_call(id, "dx.op.barrier")) else {
+                continue;
+            };
+            let Some(fp) = s1.body.iter().position(|&id| is_call(id, "dx.op.waveIsFirstLane")) else {
+                continue;
+            };
+            if b1 >= fp {
+                continue;
+            }
+            let Some(Term::CondBr(cond1, atomic_blk, sync2)) = s1.term else {
+                continue;
+            };
+            if cond1 != V::Inst(s1.body[fp]) {
+                continue;
+            }
+            // `atomic_blk`: AtomicRmw(Rmw::Or, slot_ptr, _) -> Br(sync2)
+            let ab = &self.blocks[atomic_blk];
+            if !matches!(ab.term, Some(Term::Br(dst)) if dst == sync2) {
+                continue;
+            }
+            let has_or = ab.body.iter().any(|&id| {
+                matches!(self.insts[id as usize].op, Op::AtomicRmw(Rmw::Or, ptr, _) if ptr == slot_ptr)
+            });
+            if !has_or {
+                continue;
+            }
+            // `sync2`: barrier -> Load(slot_ptr) -> barrier
+            let s2 = &self.blocks[sync2];
+            let Some(b2) = s2.body.iter().position(|&id| is_call(id, "dx.op.barrier")) else {
+                continue;
+            };
+            let Some(ld) = s2.body[b2 + 1..]
+                .iter()
+                .position(|&id| matches!(self.insts[id as usize].op, Op::Load(ptr) if ptr == slot_ptr))
+                .map(|p| b2 + 1 + p)
+            else {
+                continue;
+            };
+            let has_b3 = s2.body[ld + 1..].iter().any(|&id| is_call(id, "dx.op.barrier"));
+            if !has_b3 {
+                continue;
+            }
+            // Ensure no other block stores directly to `slot_ptr`.
+            let extra_store = (0..self.blocks.len()).any(|b| {
+                b != init_blk
+                    && self.blocks[b]
+                        .body
+                        .iter()
+                        .any(|&id| matches!(self.insts[id as usize].op, Op::Store(ptr, _) if ptr == slot_ptr))
+            });
+            if !extra_store {
+                return true;
+            }
+        }
+        false
+    }
+
     /// For tests: verifies that the `wave_base` prologue guards counter initialization on
     /// `flattenedThreadIdInGroup == 0`, executes an unconditional group `barrier` before the
     /// atomic, guards `atomicrmw add 32` on `waveIsFirstLane`, and broadcasts via
@@ -1215,6 +1310,39 @@ impl Module {
         self.terminate(at, Term::CondBr(pred, store_blk, cont));
         self.store(store_blk, ptr, val);
         self.terminate(store_blk, Term::Br(cont));
+        if let Some(term) = old_term {
+            self.terminate(cont, term);
+            for &succ in successors(Some(term)).iter() {
+                for &phi in &self.blocks[succ].phis {
+                    if let Op::Phi(inc) = &mut self.insts[phi as usize].op {
+                        for (_, from) in inc.iter_mut() {
+                            if *from == at {
+                                *from = cont;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cont
+    }
+
+    /// Splits `at` so that `atomic(Rmw::Or, ptr, val)` runs only when `pred` is true,
+    /// moving `at`'s existing terminator (if any) onto the returned continuation
+    /// block and updating successor phis that referenced `at`.
+    pub(super) fn split_block_for_guarded_atomic_or(
+        &mut self,
+        at: usize,
+        pred: V,
+        ptr: V,
+        val: V,
+    ) -> usize {
+        let old_term = self.blocks[at].term.take();
+        let atomic_blk = self.new_block();
+        let cont = self.new_block();
+        self.terminate(at, Term::CondBr(pred, atomic_blk, cont));
+        self.atomic(atomic_blk, Rmw::Or, ptr, val);
+        self.terminate(atomic_blk, Term::Br(cont));
         if let Some(term) = old_term {
             self.terminate(cont, term);
             for &succ in successors(Some(term)).iter() {

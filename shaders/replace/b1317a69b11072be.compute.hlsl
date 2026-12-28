@@ -65,10 +65,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     if (group != 0u)
         return;
 
-    // Hoist count load; uniform early-exit if there are no elements to sort.
+    // Hoist count load; uniform early-exit if there are no elements to sort
+    // or if count exceeds the clamped buffer domain (prevents loop-wrap deadlock / aliasing).
     RWBuffer<float4> bufCount = ResourceDescriptorHeap[table_slot(table0, 64u)];
     uint count = asuint(bufCount[min(count_idx, MAX_ELEMENT)].x);
-    if (count == 0u)
+    if (count == 0u || count > MAX_ELEMENT + 1u)
         return;
 
     // Hoist input & output buffer handles once outside both inner loops.

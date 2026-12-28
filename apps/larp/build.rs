@@ -354,13 +354,12 @@ fn replacements() {
         let is_intel_hpg_only = intel_hpg_only(path);
         let is_intel_only = intel_only(path);
         let uses_intel_wave = source.contains(INTEL_WAVE_AGNOSTIC_DEFINE);
-        // A flag-only edit must regenerate both heap sizes, even when
-        // the shader inputs themselves have not changed.
+        // A flag-only edit in build.rs must regenerate all variants (1M and 2M),
+        // even when the shader inputs themselves have not changed.
+        let from = from.max(modified(Path::new("build.rs")));
         let from = if native_matmul(path) {
             let shared = modified(&sources.join("matmul.hlsli")).expect("missing MatMul include");
-            from.max(modified(Path::new("build.rs"))).max(Some(shared))
-        } else if is_intel_hpg_only || is_intel_only || uses_intel_wave {
-            from.max(modified(Path::new("build.rs")))
+            from.max(Some(shared))
         } else {
             from
         };

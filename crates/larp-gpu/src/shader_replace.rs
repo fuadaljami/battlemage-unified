@@ -1496,15 +1496,20 @@ pub(crate) fn wave_lanes(dxil: &[u8]) -> Option<(u32, u32)> {
 /// Refuses a compute shader replacement whose declared `[WaveSize]` (`PSV0`
 /// `(min, max)`) has no overlap with the host adapter's supported
 /// `(WaveLaneCountMin, WaveLaneCountMax)` range (e.g. `[WaveSize(16)]` on
-/// NVIDIA `32..=32` or AMD `32..=64`), or whose host range is unknown
-/// (fail-closed per Astra soundness gate).
+/// NVIDIA `32..=32` or AMD `32..=64`), declares a reversed range, or whose
+/// host range is unknown (fail-closed per Astra soundness gate).
 fn wave_range_refusal(stage: &str, declared: Option<(u32, u32)>, host: Option<(u32, u32)>) -> Option<String> {
     if stage != "compute" {
         return None;
     }
     let (dmin, dmax) = declared?;
-    if dmin == 0 && dmax == 0 {
+    if dmin == 0 && (dmax == 0 || dmax == u32::MAX) {
         return None;
+    }
+    if dmin != 0 && dmax != 0 && dmin > dmax {
+        return Some(format!(
+            "it declares an invalid reversed wave lane range ({dmin}..={dmax})"
+        ));
     }
     let Some((hmin, hmax)) = host.filter(|&(lo, hi)| lo != 0 && hi >= lo) else {
         return Some(format!(
@@ -1521,45 +1526,18 @@ fn wave_range_refusal(stage: &str, declared: Option<(u32, u32)>, host: Option<(u
     })
 }
 
-/// Fail-closed PSV0 + wave-range verification for `df11dcd012cd7382` (pinned
-/// Wave32 `[numthreads(64, 1, 1)]` TAA2 compute replacement): requires SM 6.6+,
-/// validated PSV0 `wave_lanes == (32, 32)`, `numthreads == (64, 1, 1)`, and a
-/// known host wave range containing 32 (refuses 64-only or unknown hosts).
-fn df11_wave32_refusal(
-    hash: &str,
-    stage: &str,
-    dxil: &[u8],
-    host: Option<(u32, u32)>,
-) -> Option<String> {
-    if stage != "compute" || hash != "df11dcd012cd7382" {
+/// Refuses a compute shader replacement whose `PSV0` runtime info declares a
+/// non-compute shader stage (`psv_stage != 5`).
+fn compute_psv_stage_refusal(stage: &str, dxil: &[u8]) -> Option<String> {
+    if stage != "compute" {
         return None;
     }
-    let Some(meta) = compute_dxil_meta(dxil) else {
-        return Some("df11dcd012cd7382 replacement failed DXIL/PSV0 metadata parse".to_owned());
-    };
-    if meta.shader_model < (6, 6) {
-        return Some(format!(
-            "df11dcd012cd7382 replacement requires SM 6.6+, got {}.{}",
-            meta.shader_model.0, meta.shader_model.1
-        ));
-    }
-    if meta.wave_lanes != Some((32, 32)) {
-        return Some(format!(
-            "df11dcd012cd7382 replacement requires pinned PSV0 WaveSize(32), got {:?}",
-            meta.wave_lanes
-        ));
-    }
-    if meta.numthreads != Some((64, 1, 1)) {
-        return Some(format!(
-            "df11dcd012cd7382 replacement requires numthreads (64, 1, 1), got {:?}",
-            meta.numthreads
-        ));
-    }
-    match host {
-        Some((lo, hi)) if lo != 0 && lo <= 32 && 32 <= hi => None,
-        other => Some(format!(
-            "df11dcd012cd7382 pinned WaveSize(32) unsupported by host wave range {other:?}"
+    let meta = compute_dxil_meta(dxil)?;
+    match meta.psv_stage {
+        Some(s) if s != 5 => Some(format!(
+            "compute replacement declares non-compute PSV0 shader stage {s} (expected 5)"
         )),
+        _ => None,
     }
 }
 
@@ -1924,7 +1902,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             }
         }
     }
-    if let Some(why) = df11_wave32_refusal(hash, stage, &file.bytes, crate::host::wave_lane_range())
+    if let Some(why) = compute_psv_stage_refusal(stage, &file.bytes)
         .or_else(|| wave_range_refusal(stage, wave_lanes(&file.bytes), crate::host::wave_lane_range()))
     {
         REFUSED.fetch_add(1, Relaxed);
@@ -2173,6 +2151,33 @@ pub fn heap_structures(hash: &str) -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .contains(&hash)
     })
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_heap_structures<R>(hash: &str, f: impl FnOnce() -> R) -> R {
+    let parsed = ReplacementHash::parse(hash).expect("valid replacement hash");
+    let inserted = {
+        let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
+        if heap.contains(&parsed) {
+            false
+        } else {
+            heap.push(parsed);
+            true
+        }
+    };
+    struct Guard(ReplacementHash, bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.1 {
+                let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = heap.iter().position(|&h| h == self.0) {
+                    heap.swap_remove(pos);
+                }
+            }
+        }
+    }
+    let _g = Guard(parsed, inserted);
+    f()
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -3494,10 +3499,16 @@ mod shadow_ray_tile_sync_tests {
     #[test]
     fn wave_range_refusal_checks_overlap_with_host_range() {
         use super::wave_range_refusal;
-        // Non-compute or undeclared (0, 0) / None never refuse.
+        // Non-compute or undeclared (0, 0) / (0, u32::MAX) / None never refuse, even on unknown hosts.
         assert!(wave_range_refusal("pixel", Some((16, 16)), Some((32, 32))).is_none());
         assert!(wave_range_refusal("compute", Some((0, 0)), Some((32, 32))).is_none());
+        assert!(wave_range_refusal("compute", Some((0, 0)), None).is_none());
+        assert!(wave_range_refusal("compute", Some((0, u32::MAX)), None).is_none());
+        assert!(wave_range_refusal("compute", Some((0, u32::MAX)), Some((32, 32))).is_none());
         assert!(wave_range_refusal("compute", None, Some((32, 32))).is_none());
+        // Reversed declared range refuses regardless of host range.
+        assert!(wave_range_refusal("compute", Some((64, 32)), Some((32, 64))).is_some());
+        assert!(wave_range_refusal("compute", Some((64, 32)), None).is_some());
         // Fail closed when a compute replacement declares [WaveSize] and host range is unknown.
         assert!(wave_range_refusal("compute", Some((16, 16)), None).is_some());
         assert!(wave_range_refusal("compute", Some((32, 32)), None).is_some());
@@ -3515,11 +3526,11 @@ mod shadow_ray_tile_sync_tests {
     }
 
     #[test]
-    fn df11_wave32_refusal_enforces_psv_wave32_and_host_range() {
-        use super::df11_wave32_refusal;
-        fn synth_df11(sm: (u8, u8), wave: Option<(u32, u32)>, threads: (u32, u32, u32)) -> Vec<u8> {
+    fn compute_psv_stage_refusal_rejects_non_compute_stage() {
+        use super::compute_psv_stage_refusal;
+        fn synth_compute_dxil(psv_stage: Option<u8>) -> Vec<u8> {
             let mut dxil_part = vec![0u8; 28];
-            let ver = (5u32 << 16) | (u32::from(sm.0) << 4) | u32::from(sm.1);
+            let ver = (5u32 << 16) | (6u32 << 4) | 6u32; // Compute SM 6.6
             dxil_part[0..4].copy_from_slice(&ver.to_le_bytes());
             dxil_part[4..8].copy_from_slice(&7u32.to_le_bytes());
             dxil_part[8..12].copy_from_slice(b"DXIL");
@@ -3529,15 +3540,13 @@ mod shadow_ray_tile_sync_tests {
             dxil_part[24..28].copy_from_slice(&[0x42, 0x43, 0xC0, 0xDE]);
 
             let mut parts: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"DXIL", dxil_part)];
-            if let Some((wmin, wmax)) = wave {
+            if let Some(stage_byte) = psv_stage {
                 let mut psv = vec![0u8; 4 + 48];
                 psv[0..4].copy_from_slice(&48u32.to_le_bytes());
-                psv[4 + 16..4 + 20].copy_from_slice(&wmin.to_le_bytes());
-                psv[4 + 20..4 + 24].copy_from_slice(&wmax.to_le_bytes());
-                psv[4 + 24] = 5; // Compute
-                psv[4 + 36..4 + 40].copy_from_slice(&threads.0.to_le_bytes());
-                psv[4 + 40..4 + 44].copy_from_slice(&threads.1.to_le_bytes());
-                psv[4 + 44..4 + 48].copy_from_slice(&threads.2.to_le_bytes());
+                psv[4 + 24] = stage_byte;
+                psv[4 + 36..4 + 40].copy_from_slice(&64u32.to_le_bytes());
+                psv[4 + 40..4 + 44].copy_from_slice(&1u32.to_le_bytes());
+                psv[4 + 44..4 + 48].copy_from_slice(&1u32.to_le_bytes());
                 parts.push((b"PSV0", psv));
             }
             let header_len = 32 + parts.len() * 4;
@@ -3557,24 +3566,17 @@ mod shadow_ray_tile_sync_tests {
             out
         }
 
-        let good = synth_df11((6, 6), Some((32, 32)), (64, 1, 1));
-        assert!(df11_wave32_refusal("df11dcd012cd7382", "compute", &good, Some((16, 32))).is_none());
-        assert!(df11_wave32_refusal("df11dcd012cd7382", "compute", &good, Some((32, 32))).is_none());
-        assert!(df11_wave32_refusal("df11dcd012cd7382", "compute", &good, Some((32, 64))).is_none());
-        // Fail closed on 64-only host, unknown host, missing PSV0, wrong wave size, wrong threads, or SM < 6.6.
-        assert!(df11_wave32_refusal("df11dcd012cd7382", "compute", &good, Some((64, 64))).is_some());
-        assert!(df11_wave32_refusal("df11dcd012cd7382", "compute", &good, None).is_some());
-        assert!(df11_wave32_refusal("df11dcd012cd7382", "compute", &good, Some((0, 0))).is_some());
-        let no_psv = synth_df11((6, 6), None, (64, 1, 1));
-        assert!(df11_wave32_refusal("df11dcd012cd7382", "compute", &no_psv, Some((32, 32))).is_some());
-        let w16 = synth_df11((6, 6), Some((16, 16)), (64, 1, 1));
-        assert!(df11_wave32_refusal("df11dcd012cd7382", "compute", &w16, Some((16, 32))).is_some());
-        let bad_threads = synth_df11((6, 6), Some((32, 32)), (32, 1, 1));
-        assert!(df11_wave32_refusal("df11dcd012cd7382", "compute", &bad_threads, Some((32, 32))).is_some());
-        let sm65 = synth_df11((6, 5), Some((32, 32)), (64, 1, 1));
-        assert!(df11_wave32_refusal("df11dcd012cd7382", "compute", &sm65, Some((32, 32))).is_some());
-        // Unrelated hashes are untouched by df11 check.
-        assert!(df11_wave32_refusal("c7feccae4e01e454", "compute", &no_psv, None).is_none());
+        let valid_compute = synth_compute_dxil(Some(5));
+        assert!(compute_psv_stage_refusal("compute", &valid_compute).is_none());
+        let no_psv = synth_compute_dxil(None);
+        assert!(compute_psv_stage_refusal("compute", &no_psv).is_none());
+        // Non-compute PSV0 stage (0 = Pixel, 1 = Vertex) must refuse for compute replacements.
+        let pixel_psv = synth_compute_dxil(Some(0));
+        assert!(compute_psv_stage_refusal("compute", &pixel_psv).is_some());
+        let vertex_psv = synth_compute_dxil(Some(1));
+        assert!(compute_psv_stage_refusal("compute", &vertex_psv).is_some());
+        // Non-compute stages are unaffected.
+        assert!(compute_psv_stage_refusal("pixel", &pixel_psv).is_none());
     }
 
     #[test]

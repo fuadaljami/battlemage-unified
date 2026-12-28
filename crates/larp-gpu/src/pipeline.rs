@@ -1851,4 +1851,30 @@ mod dxil_eviction_tests {
             quad.host.user_data
         );
     }
+
+    #[test]
+    fn quad_translated_variant_does_not_inherit_replacement_heap_structures() {
+        let container = minimal_ps_container();
+        let replaced_dxil = vec![0x44, 0x58, 0x42, 0x43, 0xAA, 0xBB, 0xCC, 0xDD];
+        let hash = "43e24028d4a1faef";
+        let shader = make_shader("pixel", hash, &container, replaced_dxil, true, true);
+
+        crate::shader_replace::with_test_heap_structures(hash, || {
+            let base = shader.translated().expect("base replacement present");
+            assert!(base.replaced);
+            assert!(
+                super::host::stage_heap_structures(base, &shader.hash),
+                "replaced variant should retain replacement heap_structures"
+            );
+
+            let quad = shader
+                .quad_translated()
+                .expect("quad-masked fallback translation present");
+            assert!(!quad.replaced);
+            assert!(
+                !super::host::stage_heap_structures(quad, &shader.hash),
+                "translated quad variant must not inherit replacement-only heap_structures"
+            );
+        });
+    }
 }

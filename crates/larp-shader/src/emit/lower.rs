@@ -101,6 +101,9 @@ pub(crate) struct Lowered {
     /// For tests: whether the lowered IR carries the guarded `wave_base` prologue.
     #[cfg(test)]
     pub(super) wave_base_guarded: bool,
+    /// For tests: whether the lowered IR carries the guarded single-slot `gone()` atomic OR.
+    #[cfg(test)]
+    pub(super) gone_single_slot_guarded: bool,
     /// For tests: IR blocks recorded in `Lower::meets` during lowering.
     #[cfg(test)]
     pub(super) meets: Vec<usize>,
@@ -2753,9 +2756,9 @@ fn lds_mem_access(i: &Inst) -> Option<(bool, bool)> {
     }
 }
 
-/// Whether any CFG path has an unbarriered LDS RW interaction (write/atomic -> read/atomic,
-/// read/atomic -> write/atomic, or non-empty state reaching an indirect exit) without passing
-/// through an emitted `s_barrier` (excluding blocks in `no_barrier`).
+/// Whether any CFG path has an unbarriered LDS RW/WAW interaction (write/atomic -> read/atomic,
+/// read/atomic -> write/atomic, write/atomic -> write/atomic, or non-empty state reaching an
+/// indirect exit) without passing through an emitted `s_barrier` (excluding blocks in `no_barrier`).
 fn has_unbarriered_lds_rw(p: &Program, st: &Structured, no_barrier: &HashSet<usize>) -> bool {
     const WROTE: u8 = 1;
     const READ: u8 = 2;
@@ -2770,7 +2773,7 @@ fn has_unbarriered_lds_rw(p: &Program, st: &Structured, no_barrier: &HashSet<usi
             if inst.name() == "s_barrier" && !no_barrier.contains(&b) {
                 state = 0;
             } else if let Some((reads, writes)) = lds_mem_access(inst) {
-                if (reads && (state & WROTE) != 0) || (writes && (state & READ) != 0) {
+                if (reads && (state & WROTE) != 0) || (writes && (state & (READ | WROTE)) != 0) {
                     return true;
                 }
                 if writes {
@@ -4947,20 +4950,21 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            // a stripped form: one dword per host wave of a group, for the waves to say
-            // together whether a lane is left at a branch the form left out (`gone`)
+            // a stripped form: one dword per host wave of a group when `halves.is_some()`
+            // (console Wave64 split across Wave32 host waves with `wave_base`), otherwise
+            // a single shared LDS dword accumulated via `waveIsFirstLane` atomic OR (`gone`).
             if group > 32 && !fixed.left.is_empty() {
                 gone_slot = Some(s.lds_dwords);
-                s.lds_dwords += group.div_ceil(32);
+                s.lds_dwords += if halves.is_some() { group.div_ceil(32) } else { 1 };
             }
             if console_lanes
                 || (one_wave && s.lds_dwords > 0)
                 || (host_uses_wave32() && (unbarriered_lds_raw || split_lds))
             {
                 s.wave_size = Some(wave);
-            } else if gone_slot.is_some() && host_uses_wave32() && wave == 32 {
-                // `gone()` indexes `group.div_ceil(32)` LDS slots by `console_thread() >> 5`,
-                // requiring exact 32-lane host waves so SIMD8/16 hosts do not collide on slots.
+            } else if gone_slot.is_some() && halves.is_some() {
+                // `gone()` indexes `group.div_ceil(32)` LDS slots by `console_thread() >> 5`
+                // using `wave_base()`'s 32-aligned wave bases, requiring exact 32-lane host waves.
                 s.wave_size = Some(32);
             }
             // Native Windows Intel Stage 16: narrow globallyCoherent UAV predicate for compute
@@ -6831,10 +6835,21 @@ impl<'a> Lower<'a> {
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         #[cfg(test)]
         let wave_base_guarded = self.s.m.has_guarded_wave_base_prologue();
+        #[cfg(test)]
+        let gone_single_slot_guarded = self.s.m.has_guarded_single_slot_gone_or();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish_checked(wide_votes, xe_hpg_check)
-                .ok_or(Stop::ConsoleWave)?
+            self.s
+                .finish_checked(wide_votes, xe_hpg_check)
+                .map_err(|e| match e {
+                    super::shader::FinishError::SpeculativeWave => Stop::ConsoleWave,
+                    super::shader::FinishError::DivergentBarrier => Stop::Fail(
+                        ShaderError::Unsupported {
+                            offset: 0,
+                            what: "divergent group barrier after even_meetings",
+                        },
+                    ),
+                })?
         };
         Ok(Lowered {
             #[cfg(all(test, windows))]
@@ -6843,6 +6858,8 @@ impl<'a> Lower<'a> {
             user_rows,
             #[cfg(test)]
             wave_base_guarded,
+            #[cfg(test)]
+            gone_single_slot_guarded,
             #[cfg(test)]
             meets: std::mem::take(&mut self.meets),
             wave_size,
@@ -9305,30 +9322,30 @@ impl<'a> Lower<'a> {
                 return Err("a branch left out before a meeting where not every lane runs");
             }
             let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
-            // Each console wave answers for itself (its two host waves' dwords) where its
-            // going differs from the group's in nothing another wave meets: it ends there,
-            // or the region's meetings are on every way through it ([`Self::settle_left`]).
-            // Else every host wave of the group answers together.
-            let console = group > 64 && group.is_multiple_of(64) && (ends || self.wavewise.contains(&site));
-            let own = match self.gone_own {
-                Some(v) => v,
-                None => {
-                    // (host waves of 32 hold threads 32k..32k+31 of the group, `wave_base`)
-                    let e = self.s.entry;
-                    let thread = self.console_thread();
-                    let five = self.s.m.i32(5);
-                    let wave = self.s.m.bin(e, Bin::LShr, thread, five);
-                    let base = self.s.m.i32(slot);
-                    let v = self.s.m.bin(e, Bin::Add, base, wave);
-                    self.gone_own = Some(v);
-                    v
-                }
-            };
             let i32t = self.s.t.i32;
             let lds = self.s.lds();
             let mine = self.s.m.cast(at, Cast::ZExt, some, i32t);
-            let ptr = self.s.m.element(at, lds, own);
-            if host_uses_wave32() {
+            let all = if self.halves.is_some() {
+                // Each console wave answers for itself (its two host waves' dwords) where its
+                // going differs from the group's in nothing another wave meets: it ends there,
+                // or the region's meetings are on every way through it ([`Self::settle_left`]).
+                // Else every host wave of the group answers together.
+                let console = group > 64 && group.is_multiple_of(64) && (ends || self.wavewise.contains(&site));
+                let own = match self.gone_own {
+                    Some(v) => v,
+                    None => {
+                        // (host waves of 32 hold threads 32k..32k+31 of the group, `wave_base`)
+                        let e = self.s.entry;
+                        let thread = self.console_thread();
+                        let five = self.s.m.i32(5);
+                        let wave = self.s.m.bin(e, Bin::LShr, thread, five);
+                        let base = self.s.m.i32(slot);
+                        let v = self.s.m.bin(e, Bin::Add, base, wave);
+                        self.gone_own = Some(v);
+                        v
+                    }
+                };
+                let ptr = self.s.m.element(at, lds, own);
                 // Elect a single writer per exact 32-lane wave so lanes never race on `lds[own]`.
                 let first = self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
                 let cont = self.s.m.split_block_for_guarded_store(at, first, ptr, mine);
@@ -9337,33 +9354,65 @@ impl<'a> Lower<'a> {
                 }
                 self.tail[site] = Some(cont);
                 at = cont;
-            } else {
-                self.s.m.store(at, ptr, mine);
-            }
-            self.group_sync(at);
-            let mut all = self.s.m.i32(0);
-            if console {
-                // (the console wave's host waves are 2c and 2c + 1)
-                let base = self.s.m.i32(slot);
-                let wave = self.s.m.bin(at, Bin::Sub, own, base);
-                let one = self.s.m.i32(1);
-                let other = self.s.m.bin(at, Bin::Xor, wave, one);
-                let other = self.s.m.bin(at, Bin::Add, base, other);
-                for k in [own, other] {
-                    let ptr = self.s.m.element(at, lds, k);
-                    let x = self.s.m.load(at, ptr);
-                    all = self.s.m.bin(at, Bin::Or, all, x);
+                self.group_sync(at);
+                let mut acc = self.s.m.i32(0);
+                if console {
+                    // (the console wave's host waves are 2c and 2c + 1)
+                    let base = self.s.m.i32(slot);
+                    let wave = self.s.m.bin(at, Bin::Sub, own, base);
+                    let one = self.s.m.i32(1);
+                    let other = self.s.m.bin(at, Bin::Xor, wave, one);
+                    let other = self.s.m.bin(at, Bin::Add, base, other);
+                    for k in [own, other] {
+                        let ptr = self.s.m.element(at, lds, k);
+                        let x = self.s.m.load(at, ptr);
+                        acc = self.s.m.bin(at, Bin::Or, acc, x);
+                    }
+                } else {
+                    for w in 0..group.div_ceil(32) {
+                        let k = self.s.m.i32(slot + w);
+                        let ptr = self.s.m.element(at, lds, k);
+                        let x = self.s.m.load(at, ptr);
+                        acc = self.s.m.bin(at, Bin::Or, acc, x);
+                    }
                 }
+                // the dwords are written again only after every thread read them
+                self.group_sync(at);
+                acc
             } else {
-                for w in 0..group.div_ceil(32) {
-                    let k = self.s.m.i32(slot + w);
-                    let ptr = self.s.m.element(at, lds, k);
-                    let x = self.s.m.load(at, ptr);
-                    all = self.s.m.bin(at, Bin::Or, all, x);
+                // Console Wave32 or native Wave64 (`halves.is_none()`): use one shared LDS dword
+                // with `flat == 0` guarded zero-init and `waveIsFirstLane` atomic OR so non-linear
+                // wave layouts and Wave64 lanes never collide or race.
+                let slot_idx = self.s.m.i32(slot);
+                let ptr = self.s.m.element(at, lds, slot_idx);
+                let zero = self.s.m.i32(0);
+                let flat = self.s.op(at, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                let is_zero = self.s.m.cmp(at, pred::EQ, flat, zero);
+                let cont = self.s.m.split_block_for_guarded_store(at, is_zero, ptr, zero);
+                if self.cur == at {
+                    self.cur = cont;
                 }
-            }
-            // the dwords are written again only after every thread read them
-            self.group_sync(at);
+                self.tail[site] = Some(cont);
+                at = cont;
+
+                self.group_sync(at);
+
+                let first = self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+                self.s.flags |= flags::WAVE_OPS;
+                let cont = self.s.m.split_block_for_guarded_atomic_or(at, first, ptr, mine);
+                if self.cur == at {
+                    self.cur = cont;
+                }
+                self.tail[site] = Some(cont);
+                at = cont;
+
+                self.group_sync(at);
+
+                let acc = self.s.m.load(at, ptr);
+
+                self.group_sync(at);
+                acc
+            };
             let z = self.s.m.i32(0);
             some = self.s.m.cmp(at, pred::NE, all, z);
         }
@@ -9528,7 +9577,8 @@ impl<'a> Lower<'a> {
         let own: Vec<usize> = (0..self.left.len())
             .filter(|&k| {
                 let site = self.left[k].block;
-                group > 64
+                self.halves.is_some()
+                    && group > 64
                     && group.is_multiple_of(64)
                     && self.gone.contains_key(&k)
                     && self.ask.contains(&site)
@@ -19072,15 +19122,14 @@ impl<'a> Lower<'a> {
         let used = self.used_kind(src);
         let scalar_uint = typed
             && !d16
-            && (super::by_hash::current_lowering().all_uint_buffers
-                || used.is_some_and(|u| {
-                    u.kind == ResourceType::Uav
-                        && super::by_hash::current_lowering().uint_buffer
-                            == Some((u.user_data, u.table_offset_dwords))
-                        && self
-                            .table_place(src)
-                            .is_some_and(|(_, dword)| dword == u.table_offset_dwords)
-                }));
+            && used.is_some_and(|u| {
+                u.kind == ResourceType::Uav
+                    && super::by_hash::current_lowering().uint_buffer
+                        == Some((u.user_data, u.table_offset_dwords))
+                    && self
+                        .table_place(src)
+                        .is_some_and(|(_, dword)| dword == u.table_offset_dwords)
+            });
         // Sixteen bits a channel through a view loaded from a fixed place of
         // a table, where every access through that place moves halves: the
         // bits go as they are, as unsigned integers through an unsigned
@@ -29624,5 +29673,172 @@ mod gate6_xe2_idiom_tests {
             let _g = HostGuard::set(true, true, false, false, 32, false, 0, None);
             assert!(super::super::mesh_outputs_once());
         }
+    }
+
+    #[test]
+    fn has_unbarriered_lds_rw_detects_waw_before_barrier() {
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        let check = |words: &[u32]| -> bool {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, false, 16).expect("ir");
+            let st = crate::structure::structure(&p).expect("st");
+            super::has_unbarriered_lds_rw(&p, &st, &std::collections::HashSet::new())
+        };
+        // ds_write -> ds_write -> s_barrier -> ds_read: WAW before barrier must return true.
+        let waw = [
+            0x7E02_0280,             // v_mov_b32 v1, 0
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
+            1 << 8 | 1,
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
+            1 << 8 | 1,
+            S_BARRIER,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32 v2, v1
+            2 << 24 | 1,
+            S_ENDPGM,
+        ];
+        assert!(check(&waw), "ds_write -> ds_write -> s_barrier -> ds_read must flag WAW");
+
+        // ds_write -> s_barrier -> ds_write: barrier separates writes, must return false.
+        let barriered = [
+            0x7E02_0280,             // v_mov_b32 v1, 0
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
+            1 << 8 | 1,
+            S_BARRIER,
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
+            1 << 8 | 1,
+            S_ENDPGM,
+        ];
+        assert!(!check(&barriered), "ds_write -> s_barrier -> ds_write must not flag hazard");
+    }
+
+    #[test]
+    fn gone_single_slot_guarded_atomic_or_for_no_wave_base_wave32_and_wave64() {
+        use crate::native::ComputeIo;
+
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        let vop1 = |op: u32, vdst: u8, src0: u16| -> u32 {
+            0x7E00_0000 | (u32::from(vdst) << 17) | (op << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let sop1 = |op: u32, sdst: u8, ssrc0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(ssrc0)
+        };
+        let s_mov_b32 = |sdst: u8, imm: u8| -> u32 { 0xBE80_0300 | (u32::from(sdst) << 16) | u32::from(imm) };
+        let s_load_dwordx4 = |sdst: u8, sbase: u8| -> [u32; 2] {
+            [
+                (0x3Du32 << 26) | (0x02 << 18) | (u32::from(sdst) << 6) | u32::from(sbase >> 1),
+                125u32 << 25,
+            ]
+        };
+        let buffer_store_dword = |vdata: u8, srsrc: u8| -> [u32; 2] {
+            [
+                (0x38u32 << 26) | (0x1Cu32 << 18),
+                (128u32 << 24) | (u32::from(srsrc >> 2) << 16) | (u32::from(vdata) << 8),
+            ]
+        };
+        let s_cbranch_execz = |rel: i16| -> u32 { 0xBF88_0000 | u32::from(rel as u16) };
+
+        let lower_case = |console_wave64: bool, host_wave32: bool, threads: [u32; 3]| -> super::Lowered {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.push(vop1(0x01, 1, 0)); // v_mov_b32 v1, s0
+            words.push(vopc(0xC5, 1, 128)); // v_cmp_ne_u32 vcc, 0, v1
+            let saveexec_op = if console_wave64 { 0x24 } else { 0x3C };
+            words.push(sop1(saveexec_op, 20, 106)); // s_and_saveexec_b{64,32}
+            // Jump past s_barrier (1) + buffer_store_dword (2) = 3 dwords to S_ENDPGM.
+            words.push(s_cbranch_execz(3));
+            words.push(S_BARRIER);
+            words.extend_from_slice(&buffer_store_dword(1, 8));
+            words.push(S_ENDPGM);
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: console_wave64,
+                vgprs: 4,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+
+            let _g = HostGuard::set(false, false, false, false, 32, host_wave32, 0, None);
+            crate::ir::with_gone(true, || {
+                let raw = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+                let p = crate::ir::without_early_outs(&raw).expect("strip early-out");
+                assert!(!crate::ir::left(&p).is_empty(), "early-out must be recorded in left");
+                let st = crate::structure::structure(&p).expect("st");
+                let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+                let io = crate::io::raise(&p, &native).expect("io");
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower gone")
+            })
+        };
+
+        // (a) No-wave_base console Wave32 (group > 32) on Wave32 host:
+        // uses 1-slot guarded zero + waveIsFirstLane atomic OR, no waveReadLaneFirst slot mapping, no WaveSize pin.
+        let w32 = lower_case(false, true, [64, 1, 1]);
+        assert!(
+            w32.gone_single_slot_guarded,
+            "no-wave_base Wave32 gone() must emit flat==0 zero-init + waveIsFirstLane atomic OR"
+        );
+        assert!(!w32.wave_base_guarded, "console Wave32 must not emit wave_base prologue");
+        assert!(
+            !super::dxil_has_op(&w32.dxil, b"dx.op.waveReadLaneFirst.i32"),
+            "no-wave_base Wave32 gone() must not index slots via waveReadLaneFirst"
+        );
+        assert_eq!(w32.wave_size, None, "single-slot gone() must not pin WaveSize(32)");
+
+        // (b) Native Wave64 (group > 64) on Wave64 host:
+        // uses the exact same elected atomic OR (no multi-lane racing stores).
+        let w64 = lower_case(true, false, [128, 1, 1]);
+        assert!(
+            w64.gone_single_slot_guarded,
+            "Wave64 gone() must emit flat==0 zero-init + waveIsFirstLane atomic OR"
+        );
+        assert!(!w64.wave_base_guarded, "native Wave64 must not emit wave_base prologue");
+        assert!(
+            !super::dxil_has_op(&w64.dxil, b"dx.op.waveReadLaneFirst.i32"),
+            "Wave64 gone() must not use waveReadLaneFirst"
+        );
     }
 }

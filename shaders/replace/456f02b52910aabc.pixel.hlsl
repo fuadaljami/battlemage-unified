@@ -198,11 +198,11 @@ float4 main(PSInput input) : SV_Target0
         float minCoc = min(cocBias, abs(physCoc));
         alpha = saturate(mad(2.0f, minCoc, -1.0f));
 
-        // Win 1C: Discard when alpha == 0 instead of returning float4(0,0,0,0) to avoid ROP RMW.
+        // Win 1C: Return float4(0,0,0,0) early when alpha == 0 to skip bokeh/jitter/blue-noise
+        // fetches while preserving exact pixel-write semantics for all blend/depth states.
         [branch]
         if (!(alpha > 0.0f))
         {
-            discard;
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     }

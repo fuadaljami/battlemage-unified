@@ -417,8 +417,6 @@ pub(super) struct Lowering {
     pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
-    /// Native Windows Intel Arc: all typed buffer views in this culling shader are `R32_UINT`.
-    pub all_uint_buffers: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -448,32 +446,7 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
-        all_uint_buffers: cull_uint_buffers(h, super::lower::host_intel_windows()),
     }
-}
-
-/// Culling-chain compute shaders whose typed buffers are exclusively `DXGI_FORMAT_R32_UINT`
-/// packed integer lists/counters (subnormal/NaN bit patterns corrupt under `4xF32` on Intel Arc).
-fn cull_uint_buffers(hash: u64, intel_windows: bool) -> bool {
-    intel_windows
-        && matches!(
-            hash,
-            0x0452_fc2d_2e2f_c4c3
-                | 0x1046_40cf_af62_c06c
-                | 0x1f32_b230_2bce_7ce4
-                | 0x3b47_1c12_2be7_9b3e
-                | 0x4fb4_1636_9fc5_0b6e
-                | 0x764c_a63d_aec9_c616
-                | 0x87bf_9e3f_2bf2_f052
-                | 0x91b1_0a73_e48b_2192
-                | 0x9f01_7d90_1137_7efa
-                | 0xb836_29b9_0cd2_b7bc
-                | 0xc00c_13b9_1c2a_72c5
-                | 0xc148_8f48_5ad6_06fb
-                | 0xe8da_e012_dd07_a9ba
-                | 0xf953_c90d_606f_02be
-                | 0xfc5e_66f8_f873_d3bb
-        )
 }
 
 thread_local! {
@@ -493,7 +466,6 @@ thread_local! {
             cube_array_sample: None,
             rounded_points: false,
             uint_buffer: None,
-            all_uint_buffers: false,
         }) };
 }
 
@@ -550,7 +522,12 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    rule_for_host(h, super::host_nvidia(), super::intel_forms() != 0, super::host_intel_xe_hpg())
+    rule_for_host(
+        h,
+        super::host_nvidia(),
+        super::lower::host_intel_windows(),
+        super::host_intel_xe_hpg(),
+    )
 }
 
 fn rule_for_host(h: u64, nvidia: bool, intel: bool, intel_xe_hpg: bool) -> Option<Rule> {
@@ -1008,7 +985,6 @@ fn rules_digest_with_scoped_and_digest(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             one_thread: _, bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer,
-            all_uint_buffers,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1041,11 +1017,6 @@ fn rules_digest_with_scoped_and_digest(
         // program keys suffer zero drift.
         if rounded_points {
             f.u64(15);
-        }
-        // Only when active (native Windows Intel + 15-hash culling set), so NVIDIA/AMD/Wine
-        // program keys suffer zero drift.
-        if all_uint_buffers {
-            f.u64(16);
         }
         any = true;
     }
@@ -1720,14 +1691,32 @@ mod tiled_shadow_tests {
     }
 
     #[test]
-    fn cull_uint_buffers_is_intel_windows_only_and_keyed() {
-        const SAMPLE: u64 = 0x0452_fc2d_2e2f_c4c3;
-        const UNLISTED: u64 = 0xdead_beef_cafe_0001;
-        assert!(super::cull_uint_buffers(SAMPLE, true));
-        assert!(!super::cull_uint_buffers(SAMPLE, false));
-        assert!(!super::cull_uint_buffers(UNLISTED, true));
-        assert!(!super::cull_uint_buffers(UNLISTED, false));
+    fn idle_lds_reads_includes_369c() {
         assert!(super::idle_lds_reads_of(0x369c_be90_6ea7_2764));
+    }
+
+    #[test]
+    fn intel_wave_wide_rules_require_host_intel_windows_not_intel_forms() {
+        struct Reset {
+            intel_win: Option<bool>,
+            forms: Option<u32>,
+            nv: Option<bool>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_INTEL_WINDOWS.set(self.intel_win);
+                super::super::lower::TEST_INTEL_FORMS.set(self.forms);
+                super::super::lower::TEST_HOST_NVIDIA.set(self.nv);
+            }
+        }
+        let _r = Reset {
+            intel_win: super::super::lower::TEST_HOST_INTEL_WINDOWS.replace(Some(false)),
+            forms: super::super::lower::TEST_INTEL_FORMS.replace(Some(super::super::INTEL_COMMITTED_GUARD)),
+            nv: super::super::lower::TEST_HOST_NVIDIA.replace(Some(false)),
+        };
+        assert_eq!(super::rule_of(0xfd83_93c7_f4e0_e3da), None);
+        super::super::lower::TEST_HOST_INTEL_WINDOWS.set(Some(true));
+        assert_eq!(super::rule_of(0xfd83_93c7_f4e0_e3da), Some(Rule::WaveWide));
     }
 }
 
