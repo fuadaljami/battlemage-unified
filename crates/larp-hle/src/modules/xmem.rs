@@ -14,14 +14,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -722,7 +723,17 @@ const PAGE: usize = 64 << 10;
 /// Then its bytes, which of its places hold a page, and whether it is the
 /// alias pool's ([`alias_pool_pages`]): a view of such a section is not
 /// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+struct Section {
+    handle: HANDLE,
+    /// One bit per page. Committing through any view commits it for all.
+    committed: Box<[std::sync::atomic::AtomicU64]>,
+    size: usize,
+    places: Mutex<Places>,
+    /// Alias pool pages are committed on access, not at mapping time.
+    pool: bool,
+    /// Only retained if both attempts to release the temporary view failed.
+    pending: Option<MEMORY_MAPPED_VIEW_ADDRESS>,
+}
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -818,40 +829,78 @@ struct Places {
     next: usize,
 }
 
+impl Places {
+    /// Advance the fallback cursor to the first free page, skipping whole
+    /// occupied words. Bits before the cursor and padding after `n` are never
+    /// candidates. Keep the cursor at `n` when no place remains, as before.
+    fn advance_free(&mut self, n: usize) {
+        if self.next >= n {
+            return;
+        }
+        let first = self.next / 64;
+        let available = !self.taken[first] & (u64::MAX << (self.next % 64));
+        if available != 0 {
+            self.next = (first * 64 + available.trailing_zeros() as usize).min(n);
+            return;
+        }
+        for word in first + 1..n.div_ceil(64) {
+            self.next = word * 64;
+            let used = self.taken[word];
+            if used != u64::MAX {
+                self.next = (self.next + used.trailing_ones() as usize).min(n);
+                return;
+            }
+        }
+        self.next = n;
+    }
+
+    fn take(&mut self, n: usize, wanted: Option<usize>) -> usize {
+        if self.taken.is_empty() {
+            self.taken = vec![0; n.div_ceil(64)];
+        }
+        let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
+        let at = match wanted.filter(|&i| i < n && free(self, i)) {
+            Some(i) => i,
+            None => {
+                self.advance_free(n);
+                self.next.min(n.saturating_sub(1))
+            }
+        };
+        self.taken[at / 64] |= 1 << (at % 64);
+        at
+    }
+}
+
 impl Section {
     /// Takes a place for a page: `wanted` if it is in the section and
     /// free, else the first free one. There is one for every page of the
     /// allocation, and none is given back.
     fn take(&self, wanted: Option<usize>) -> usize {
-        let n = self.2 / PAGE;
-        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
-        if places.taken.is_empty() {
-            places.taken = vec![0; n.div_ceil(64)];
-        }
-        let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
-        let at = match wanted.filter(|&i| i < n && free(&places, i)) {
-            Some(i) => i,
-            None => {
-                while places.next < n && !free(&places, places.next) {
-                    places.next += 1;
-                }
-                places.next.min(n.saturating_sub(1))
-            }
-        };
-        places.taken[at / 64] |= 1 << (at % 64);
-        at
+        let n = self.size / PAGE;
+        self.places
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(n, wanted)
     }
 }
 
-// SAFETY: a section handle may be used from any thread.
+// SAFETY: a section handle may be used from any thread. The temporary
+// view is never dereferenced and only Drop retries its release.
 unsafe impl Send for Section {}
 // SAFETY: as above.
 unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        // SAFETY: the section owns this still-mapped view exclusively.
+        if let Some(view) = self.pending.take()
+            && unsafe { UnmapViewOfFile(view) } == 0
+        {
+            let error = std::io::Error::last_os_error();
+            tracing::error!(%error, "physical pages: temporary view still mapped");
+        }
         // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.0) };
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -864,7 +913,7 @@ struct Slice {
 }
 
 /// A page the title holds: its section, and its place in it once it has
-/// one ([`Physical::slice`]).
+/// one ([`Physical::place`]).
 struct Page {
     section: Arc<Section>,
     place: Option<usize>,
@@ -963,7 +1012,7 @@ impl Physical {
     /// place taken from the address ([`Physical::wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
-    fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
+    fn place(&mut self, page: usize, wanted: Option<usize>) -> Option<usize> {
         let p = self.pages.get_mut(&page)?;
         let index = match p.place {
             Some(index) => index,
@@ -973,13 +1022,22 @@ impl Physical {
                 index
             }
         };
-        Some(Slice { section: p.section.clone(), index })
+        Some(index)
     }
 
     /// Where `page` lives, if it has a place yet.
     fn placed(&self, page: usize) -> Option<Slice> {
+        let (section, index) = self.placed_ref(page)?;
+        Some(Slice {
+            section: section.clone(),
+            index,
+        })
+    }
+
+    /// The page and its section stay alive in PHYSICAL for a read-only check.
+    fn placed_ref(&self, page: usize) -> Option<(&Arc<Section>, usize)> {
         let p = self.pages.get(&page)?;
-        Some(Slice { section: p.section.clone(), index: p.place? })
+        Some((&p.section, p.place?))
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -1003,6 +1061,90 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Physical host RAM in GiB (0 if unknown).
+fn physical_ram_gib() -> u64 {
+    let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    info.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: valid struct of size `cb`.
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 || info.PhysicalTotal == 0 {
+        return 0;
+    }
+    ((info.PhysicalTotal as u64).saturating_mul(info.PageSize as u64)) >> 30
+}
+
+/// On <= 20 GiB Windows systems, reserve physical sections lazily (`SEC_RESERVE`)
+/// and commit pages on map, avoiding an upfront ~6.1 GiB commit spike.
+fn lazy_commit_for(ram_gib: u64) -> bool {
+    ram_gib == 0 || ram_gib <= 20
+}
+
+fn lazy_commit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let ram_gib = physical_ram_gib();
+        let on = lazy_commit_for(ram_gib);
+        tracing::info!(on, ram_gib, "physical pages: lazy SEC_RESERVE commit policy");
+        on
+    })
+}
+
+fn release_temporary_view(
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    unmap: impl FnOnce(MEMORY_MAPPED_VIEW_ADDRESS) -> BOOL,
+    fallback: impl FnOnce(MEMORY_MAPPED_VIEW_ADDRESS) -> BOOL,
+) -> Option<MEMORY_MAPPED_VIEW_ADDRESS> {
+    if unmap(view) != 0 || fallback(view) != 0 {
+        return None;
+    }
+    let error = std::io::Error::last_os_error();
+    tracing::warn!(%error, "physical pages: retrying temporary view cleanup on section release");
+    Some(view)
+}
+
+/// Commits every page of a reserved section through a private temporary view
+/// (used under Wine so remapped views stay closed until the section is mapped).
+fn commit_reserved_section(
+    handle: HANDLE,
+    size: usize,
+    pending: &mut Option<MEMORY_MAPPED_VIEW_ADDRESS>,
+) -> std::io::Result<()> {
+    // SAFETY: the new section spans `size` bytes. Request a separate private
+    // view in this process and unmap it before returning.
+    let process = unsafe { GetCurrentProcess() };
+    let view = unsafe {
+        MapViewOfFile3(
+            handle,
+            process,
+            std::ptr::null(),
+            0,
+            size,
+            0,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if view.Value.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the successful mapping covers this entire range.
+    let committed = unsafe { VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE) };
+    let result = if committed.is_null() {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: both calls use our view and the second only runs if the first failed.
+    *pending = release_temporary_view(
+        view,
+        |at| unsafe { UnmapViewOfFile2(process, at, 0) },
+        |at| unsafe { UnmapViewOfFile(at) },
+    );
+    result
+}
+
+const COMMIT_RETRY_BACKOFF_MS: &[u64] = &[25, 50, 100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000];
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -1017,12 +1159,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // On Wine a SEC_COMMIT remap can briefly expose zeroed placeholder pages.
+    // SEC_RESERVE keeps them inaccessible until the view replaces them, so the
+    // gap handler can wait; commit whole through a private temporary view.
+    // On native Windows, systems with <= 20 GiB RAM reserve lazily and commit
+    // on map; larger systems commit eagerly with a lazy SEC_RESERVE fallback.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1037,9 +1178,26 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let wine = crate::on_wine();
+    let eager = !pool && !wine && !lazy_commit();
+    let mut handle = make(if eager { SEC_COMMIT } else { SEC_RESERVE });
+    let mut pending = None;
+    let whole = if pool || handle.is_null() {
+        false
+    } else if wine {
+        commit_reserved_section(handle, size, &mut pending)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    n,
+                    %error,
+                    "physical pages: a section was not committed whole under Wine, its pages are committed as they are mapped"
+                );
+            })
+            .is_ok()
+    } else {
+        eager
+    };
+    if handle.is_null() && eager {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1057,12 +1215,23 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     tracing::debug!(
         n,
+        whole,
+        reserved = !eager || !whole,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
     // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let committed = (0..n.div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 }))
+        .collect();
+    let section = Arc::new(Section {
+        handle,
+        committed,
+        size,
+        places: Mutex::default(),
+        pool,
+        pending,
+    });
     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;
@@ -1149,10 +1318,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
     // Pages mapped for the first time take their places by their
-    // addresses (`Physical::slice`).
+    // addresses (`Physical::place`).
     let wanted = physical.wanted(base);
     for (k, page) in pages.iter().enumerate() {
-        physical.slice(*page, wanted.map(|w| w + k));
+        let _ = physical.place(*page, wanted.map(|w| w + k));
+    }
+    if let Some(&bad) = pages.iter().find(|&&page| physical.placed_ref(page).is_none()) {
+        tracing::warn!(page = bad, "XMemMapPhysicalPages: unknown page");
+        return std::ptr::null_mut();
     }
     let mut i = 0;
     while i < n {
@@ -1165,13 +1338,13 @@ pub extern "system" fn XMemMapPhysicalPages(
             .iter()
             .zip(1..)
             .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
+                physical.placed_ref(*page).is_some_and(|(section, index)| {
+                    Arc::ptr_eq(section, &first.section) && index == first.index + k
                 })
             })
             .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
+        if let Some((section, _)) = pages.get(i + run).and_then(|page| physical.placed_ref(*page)) {
+            let why = if Arc::ptr_eq(section, &first.section) {
                 larp_gpu::ViewShort::Place
             } else {
                 larp_gpu::ViewShort::Section
@@ -1248,20 +1421,34 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
-    pages.iter().enumerate().all(|(k, page)| {
+    // PHYSICAL is held, and its OS views are disjoint. Retain the immutable
+    // view only while this sequential address stays inside it.
+    let mut cached = None;
+    for (k, page) in pages.iter().enumerate() {
         let at = base + k * PAGE;
-        let Some(want) = physical.placed(*page) else {
+        let Some((section, index)) = physical.placed_ref(*page) else {
             return false;
         };
-        physical
-            .views
-            .range(..=at)
-            .next_back()
-            .filter(|(start, (size, _))| at < *start + size)
-            .is_some_and(|(start, (_, slice))| {
-                Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
-            })
-    })
+        let (start, _, slice) = match cached {
+            Some((start, end, slice)) if at < end => (start, end, slice),
+            _ => {
+                let Some((&start, &(size, ref slice))) = physical.views.range(..=at).next_back()
+                else {
+                    return false;
+                };
+                let end = start + size;
+                if at >= end {
+                    return false;
+                }
+                cached = Some((start, end, slice));
+                (start, end, slice)
+            }
+        };
+        if !Arc::ptr_eq(&slice.section, section) || slice.index + (at - start) / PAGE != index {
+            return false;
+        }
+    }
+    true
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -1505,7 +1692,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     let replace = || {
         larp_gpu::mapping_call(false, || unsafe {
             MapViewOfFile3(
-                slice.section.0,
+                slice.section.handle,
                 GetCurrentProcess(),
                 base as *const c_void,
                 (slice.index * PAGE) as u64,
@@ -1584,7 +1771,12 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     }
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
-    larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    larp_gpu::title_memory_view(
+        base,
+        len,
+        slice.section.handle as usize,
+        (slice.index * PAGE) as u64,
+    );
     physical.views.insert(base, (len, slice));
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     true
@@ -1596,28 +1788,54 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
 fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Release};
     let pages = slice.index..slice.index + len.div_ceil(PAGE);
-    if slice.section.4 {
+    if slice.section.pool {
         return true;
     }
-    let committed = &slice.section.1;
+    let committed = &slice.section.committed;
     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
         return true;
     }
+    let try_commit =
+        || !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null();
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    if try_commit() {
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
         }
         return true;
     }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
+    // SAFETY: VirtualAlloc just failed on this thread.
+    let mut code = unsafe { GetLastError() };
+    if code == ERROR_COMMITMENT_LIMIT {
+        for (attempt, &delay_ms) in COMMIT_RETRY_BACKOFF_MS.iter().enumerate() {
+            tracing::warn!(
+                attempt = attempt + 1,
+                delay_ms,
+                len,
+                "physical pages: commit limit reached; waiting before retry"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            if try_commit() {
+                for i in pages {
+                    committed[i / 64].fetch_or(1 << (i % 64), Release);
+                }
+                return true;
+            }
+            code = unsafe { GetLastError() };
+            if code != ERROR_COMMITMENT_LIMIT {
+                break;
+            }
+        }
+    }
+    let error = std::io::Error::from_raw_os_error(code as i32);
+    if code == ERROR_COMMITMENT_LIMIT {
         let mut info = PERFORMANCE_INFORMATION {
             cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
             ..Default::default()
         };
         // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
         let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
+        tracing::error!(len, %error, "physical pages: Windows commit limit reached");
         larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
     } else {
         tracing::warn!(len, %error, "physical pages: committing failed");
@@ -2267,5 +2485,138 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn temporary_view_retries_only_after_failed_unmaps() {
+        let mut byte = 0u8;
+        let view = MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: std::ptr::from_mut(&mut byte).cast(),
+        };
+        let pending = release_temporary_view(view, |_| 1, |_| panic!("already released"));
+        assert!(pending.is_none());
+        for released in [true, false] {
+            let mut tried = false;
+            let pending = release_temporary_view(
+                view,
+                |at| {
+                    assert_eq!(at.Value, view.Value);
+                    0
+                },
+                |at| {
+                    tried = true;
+                    assert_eq!(at.Value, view.Value);
+                    BOOL::from(released)
+                },
+            );
+            assert!(tried);
+            assert_eq!(
+                pending.map(|at| at.Value),
+                (!released).then_some(view.Value)
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_commit_defaults_on_for_systems_up_to_20_gib() {
+        assert!(lazy_commit_for(16));
+        assert!(lazy_commit_for(20));
+        assert!(lazy_commit_for(8));
+        assert!(lazy_commit_for(0));
+        assert!(!lazy_commit_for(24));
+        assert!(!lazy_commit_for(32));
+        assert!(!lazy_commit_for(64));
+        assert_eq!(COMMIT_RETRY_BACKOFF_MS.len(), 12);
+        assert_eq!(*COMMIT_RETRY_BACKOFF_MS.last().unwrap(), 2000);
+    }
+
+    #[test]
+    fn mapped_physical_pages_are_committed_and_can_be_guarded() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let mut count = PAGES;
+        let mut pages = [0usize; PAGES];
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(
+            XMemMapPhysicalPages(base as *mut c_void, PAGES, pages.as_ptr()) as usize,
+            base
+        );
+        // SAFETY: plain query and protection changes on our mapped view.
+        unsafe {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                base as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            );
+            assert_eq!(
+                (info.State, info.Protect, info.RegionSize),
+                (MEM_COMMIT, PAGE_READWRITE, PAGES * PAGE)
+            );
+            let mut old = 0;
+            assert_ne!(VirtualProtect(base as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+            assert_eq!(old, PAGE_READWRITE);
+            assert_ne!(VirtualProtect(base as *const c_void, PAGE, PAGE_READWRITE, &mut old), 0);
+            assert_eq!(old, PAGE_READONLY);
+            (base as *mut u64).write_volatile(1);
+        }
+        {
+            let phys = physical();
+            assert!(shown_already(&phys, base, &pages[..4]));
+            assert!(shown_already(&phys, base + PAGE, &pages[1..4]));
+            assert!(shown_already(&phys, base, &[]));
+            assert!(!shown_already(&phys, base, &[pages[0], pages[2]]));
+            assert!(!shown_already(&phys, base, &[pages[0], 0]));
+        }
+        XMemMapPhysicalPages(base as *mut c_void, PAGES, std::ptr::null());
+        placeholders_there(base);
+        assert_eq!(XMemFreePhysicalPages(PAGES, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn places_scan_matches_scalar() {
+        fn scalar_take(places: &mut Places, n: usize, wanted: Option<usize>) -> usize {
+            if places.taken.is_empty() {
+                places.taken = vec![0; n.div_ceil(64)];
+            }
+            let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
+            let at = match wanted.filter(|&i| i < n && free(places, i)) {
+                Some(i) => i,
+                None => {
+                    while places.next < n && !free(places, places.next) {
+                        places.next += 1;
+                    }
+                    places.next.min(n.saturating_sub(1))
+                }
+            };
+            places.taken[at / 64] |= 1 << (at % 64);
+            at
+        }
+
+        let compare = |taken: Vec<u64>, next: usize, n: usize, wanted: Option<usize>| {
+            let mut a = Places { taken: taken.clone(), next };
+            let mut b = Places { taken, next };
+            assert_eq!(scalar_take(&mut a, n, wanted), b.take(n, wanted));
+            assert_eq!((a.next, a.taken), (b.next, b.taken));
+        };
+        for n in 1..=10 {
+            for mask in 0..1u64 << n {
+                for next in 0..=n + 1 {
+                    for wanted in [None, Some(0), Some(n / 2), Some(n)] {
+                        compare(vec![mask], next, n, wanted);
+                    }
+                }
+            }
+        }
+        compare(Vec::new(), 0, 65, None);
+        compare(Vec::new(), 0, 65, Some(64));
+        compare(vec![u64::MAX, 1], 0, 65, None);
+        compare(vec![u64::MAX, u64::MAX], 0, 65, None);
+        let mut p = Places { taken: vec![u64::MAX, 0], next: 0 };
+        assert_eq!(p.take(128, Some(127)), 127);
+        assert_eq!(p.next, 0);
+        assert_eq!(p.take(128, Some(127)), 64);
+        assert_eq!(p.next, 64);
     }
 }

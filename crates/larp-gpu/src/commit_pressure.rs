@@ -47,6 +47,12 @@ const LIVE_TIGHT_GROWABLE_FROM: u64 = 10 * GIB;
 pub(crate) const CRITICAL_BELOW: u64 = 3 << 29;
 /// Growable headroom from which `Critical` recovers to `Tight` (2.5 GiB).
 pub(crate) const TIGHT_FROM: u64 = 5 << 29;
+/// Physical free RAM under which the level is `Critical` (1.0 GiB).
+const RAM_CRITICAL_BELOW: u64 = 1 << 30;
+/// Physical free RAM under which `Normal` enters `Tight` (2.25 GiB).
+const RAM_TIGHT_BELOW: u64 = 9 << 28;
+/// Physical free RAM from which `Tight` / `Critical` may recover to `Normal` (3.0 GiB).
+const RAM_NORMAL_FROM: u64 = 3 << 30;
 
 /// Whether commit-pressure shedding is active: on by default on native
 /// Windows, off under Wine/Proton.
@@ -125,7 +131,7 @@ pub(crate) fn current() -> CommitPressure {
     CommitPressure::from_stored(LEVEL.load(Ordering::Relaxed))
 }
 
-/// One sample of Windows system commit, in bytes.
+/// One sample of Windows system commit and physical RAM, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reading {
     /// Commit currently in use across all processes.
@@ -135,25 +141,40 @@ pub(crate) struct Reading {
     /// Current limit plus usable remaining pagefile growth (`#2446`), sampled
     /// together so growth that later moves into `limit` is not double-counted.
     pub(crate) ceiling: u64,
+    /// Total installed physical RAM (0 when unknown, disabling RAM hysteresis).
+    pub(crate) ram_total: u64,
+    /// Available physical RAM.
+    pub(crate) ram_free: u64,
 }
 
 impl Reading {
     /// Growable headroom sets the baseline, including both `Critical`
     /// thresholds. Low live headroom raises `Normal -> Tight` or delays
     /// recovery to `Normal` only when growable headroom is modest.
+    /// Physical RAM hysteresis also guards systems whose system-managed
+    /// pagefile inflates `ceiling` well past installed RAM.
     pub(crate) fn level_after(self, was: CommitPressure) -> CommitPressure {
         use CommitPressure::{Critical, Normal, Tight};
         let room = self.growable_headroom();
-        let baseline = CommitPressure::after(was, room);
+        let mut level = CommitPressure::after(was, room);
         let (live_limit, room_limit) = match was {
             Normal => (TIGHT_BELOW, LIVE_TIGHT_GROWABLE_BELOW),
             Tight | Critical => (NORMAL_FROM, LIVE_TIGHT_GROWABLE_FROM),
         };
-        if baseline == Normal && room < room_limit && self.live_headroom() < live_limit {
-            Tight
-        } else {
-            baseline
+        if level == Normal && room < room_limit && self.live_headroom() < live_limit {
+            level = Tight;
         }
+        if self.ram_total != 0 {
+            if self.ram_free < RAM_CRITICAL_BELOW {
+                level = Critical;
+            } else if level < Tight
+                && (self.ram_free < RAM_TIGHT_BELOW
+                    || (was >= Tight && self.ram_free < RAM_NORMAL_FROM))
+            {
+                level = Tight;
+            }
+        }
+        level
     }
 
     /// Headroom available without waiting for Windows to grow a pagefile.
@@ -197,6 +218,7 @@ pub(crate) fn note(reading: Reading) {
             growth_mib = reading.growable() >> 20,
             live_headroom_mib = reading.live_headroom() >> 20,
             growable_headroom_mib = reading.growable_headroom() >> 20,
+            ram_free_mib = reading.ram_free >> 20,
             "commit pressure: {was:?} to {now:?}: Windows commit headroom is low; {}. Close other apps or let \
              Windows grow the page file (said once per level)",
             now.action()
@@ -208,6 +230,7 @@ pub(crate) fn note(reading: Reading) {
             growth_mib = reading.growable() >> 20,
             live_headroom_mib = reading.live_headroom() >> 20,
             growable_headroom_mib = reading.growable_headroom() >> 20,
+            ram_free_mib = reading.ram_free >> 20,
             "commit pressure: {was:?} to {now:?}; {}",
             now.action()
         );
@@ -669,6 +692,8 @@ mod tests {
                 used: 32 * GIB,
                 limit: 32 * GIB + live,
                 ceiling: 32 * GIB + total,
+                ram_total: 0,
+                ram_free: 0,
             };
             level = reading.level_after(level);
             assert_eq!(level, expected, "{reading:?}");
@@ -680,11 +705,36 @@ mod tests {
         for was in [Normal, Tight, Critical] {
             for threshold in [CRITICAL_BELOW, TIGHT_FROM, TIGHT_BELOW, NORMAL_FROM] {
                 for room in [threshold - 1, threshold] {
-                    let reading = Reading { used: 0, limit: room, ceiling: room };
+                    let reading = Reading {
+                        used: 0,
+                        limit: room,
+                        ceiling: room,
+                        ram_total: 0,
+                        ram_free: 0,
+                    };
                     assert_eq!(reading.level_after(was), CommitPressure::after(was, room));
                 }
             }
         }
+    }
+
+    #[test]
+    fn physical_ram_hysteresis_raises_and_recovers_pressure() {
+        let base = |ram_free| Reading {
+            used: 10 * GIB,
+            limit: 20 * GIB,
+            ceiling: 40 * GIB,
+            ram_total: 16 * GIB,
+            ram_free,
+        };
+        assert_eq!(base(6 * GIB).level_after(Normal), Normal);
+        assert_eq!(base(RAM_TIGHT_BELOW).level_after(Normal), Normal);
+        assert_eq!(base(RAM_TIGHT_BELOW - 1).level_after(Normal), Tight);
+        assert_eq!(base(RAM_NORMAL_FROM - 1).level_after(Tight), Tight);
+        assert_eq!(base(RAM_NORMAL_FROM).level_after(Tight), Normal);
+        assert_eq!(base(RAM_CRITICAL_BELOW - 1).level_after(Normal), Critical);
+        assert_eq!(base(RAM_CRITICAL_BELOW).level_after(Critical), Tight);
+        assert_eq!(base(RAM_NORMAL_FROM).level_after(Critical), Normal);
     }
 
     #[test]

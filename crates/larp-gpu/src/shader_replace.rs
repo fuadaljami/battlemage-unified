@@ -1738,10 +1738,36 @@ fn raw_entry_if_open(hash: &str, stage: &str) -> Option<&'static File> {
     FOLDER.get()?.as_ref().ok()?.get(&(key, stage))
 }
 
+/// Graphics-stage replacement shaders in `shaders/replace/` whose constant-row
+/// `ud[2]`/`ud[3]` cbuffer reads omit the `#2811` NVIDIA `USER_ZERO` (`ud_zero`)
+/// guard. Skipped only on NVIDIA (`0x10DE`) so native translation runs; Intel
+/// and AMD keep all replacements.
+const NVIDIA_USER_ZERO_GATED: &[(&str, &str)] = &[
+    ("43e24028d4a1faef", "pixel"),
+    ("43fc2af1f70920f1", "pixel"),
+    ("64ea0f3428db6a24", "pixel"),
+    ("6539386abadf88c7", "pixel"),
+    ("7c649c422f6208e4", "pixel"),
+    ("c3f65a5eb6b8cbb3", "pixel"),
+    ("89a622617919c92a", "mesh"),
+    ("a6a6702e5c2a8ba9", "mesh"),
+    ("adc5c689b0552cc2", "mesh"),
+    ("b7a81f5b96f4ca93", "mesh"),
+];
+
+fn is_nvidia_user_zero_gated(hash: &str, stage: &str) -> bool {
+    NVIDIA_USER_ZERO_GATED
+        .iter()
+        .any(|&(h, s)| h == hash && s == stage)
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if larp_shader::emit::host_nvidia() && is_nvidia_user_zero_gated(hash, stage) {
+        return None;
+    }
     let policy = compute_policy(hash, stage);
     if policy == ComputePolicy::RefuseLooseGc3 {
         if raw_entry_if_open(hash, stage).is_some() {
@@ -4088,5 +4114,17 @@ mod shadow_ray_tile_sync_tests {
             "non-eligible host policy exclusion must not increment REFUSED"
         );
         assert_eq!(preserved.dxil, orig_dxil);
+    }
+
+    #[test]
+    fn nvidia_user_zero_gated_matches_local_constant_ud_graphics_shaders() {
+        for &(hash, stage) in super::NVIDIA_USER_ZERO_GATED {
+            assert!(super::is_nvidia_user_zero_gated(hash, stage), "missing {hash}.{stage}");
+            assert!(!super::is_nvidia_user_zero_gated(hash, "compute"), "wrong stage matched {hash}");
+        }
+        assert_eq!(super::NVIDIA_USER_ZERO_GATED.len(), 10);
+        // 19acd330dacc8f32 carries the `ud_zero` guard and stays active on NVIDIA.
+        assert!(!super::is_nvidia_user_zero_gated("19acd330dacc8f32", "pixel"));
+        assert!(!super::is_nvidia_user_zero_gated("0000000000000000", "pixel"));
     }
 }

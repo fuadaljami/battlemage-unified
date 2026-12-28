@@ -844,7 +844,10 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    // Not When::Now: the title's set puts the level into the title's own copy
+    // at once, but the scene the rays are traced in keeps the level it was
+    // built with until a frame reset, which the set does not ask for.
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_texture_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -1514,6 +1517,15 @@ mod when_tests {
         // say "at once" for it.
         let s = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").expect("the option is there");
         assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
+    }
+
+    #[test]
+    fn the_ray_tracing_structures_level_does_not_claim_to_take_effect_at_once() {
+        let when = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the option is there").when;
+        assert!(matches!(when("bvh_quality"), When::Start(_)), "{:?}", when("bvh_quality"));
+        for key in ["global_illumination_quality", "reflection_quality"] {
+            assert_eq!(when(key), When::Reset, "{key}");
+        }
     }
 }
 

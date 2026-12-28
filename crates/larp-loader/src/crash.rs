@@ -375,6 +375,14 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // SAFETY: the system passed non-null record and context pointers above.
+    let fault = unsafe { &*pointers.ExceptionRecord };
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        // SAFETY: the faulting thread's context for this exception.
+        && crate::script_null::recover(fault, unsafe { &mut *pointers.ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
@@ -404,6 +412,27 @@ fn stacks_at_kill() -> bool {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     *ON.get_or_init(|| std::env::var_os("LARP_STACKS_AT_KILL").is_some_and(|v| v == "1"))
         && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Diagnostic pointers may be stale. Let Windows check the source range and
+/// discard partial reads instead of faulting again inside the crash reporter
+/// or script-null guard.
+pub(crate) fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut read = 0usize;
+    // SAFETY: `ReadProcessMemory` validates `address` before copying into `bytes`.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut read,
+        )
+    };
+    ok != 0 && read == bytes.len()
 }
 
 /// For an unhandled-exception filter: reports the exception that is about

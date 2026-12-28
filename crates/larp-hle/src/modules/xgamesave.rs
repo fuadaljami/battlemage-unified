@@ -25,7 +25,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -33,6 +33,13 @@ use super::xgameruntime::{
 };
 use super::{storage, xuser};
 use crate::runtime;
+
+mod layout;
+mod order;
+use layout::{
+    BLOB_COUNT, MANIFEST, QUOTA, container_dir, file_name, legacy_name, linked, manifest,
+    version_number,
+};
 
 pub const PROVIDER: Guid = Guid::new(
     0x704c_3f58,
@@ -104,62 +111,15 @@ fn public_hr(hr: HRESULT) -> HRESULT {
     if hr == OUT_OF_REACH { NO_ACCESS } else { hr }
 }
 
-/// Per user and title, as documented.
-const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
-const MANIFEST: &str = "manifest";
-/// The number of blob names in the version's manifest (u32 LE). Not a
-/// number, so no blob file can have this name.
-const BLOB_COUNT: &str = "blobs";
-/// Readable part of a container's folder name, at most.
-const READABLE: usize = 100;
 
-/// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+/// One FIFO for synchronous access and accepted background commits.
+/// The mutex protects admission and turn changes only, never disk I/O.
+static SAVES: LazyLock<Arc<order::Order>> = LazyLock::new(Arc::default);
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// `name` as a file name: letters, digits, `-` and `_` stay, every other
-/// byte becomes `%XX`. The result never contains a dot.
-fn file_name(name: &str) -> String {
-    name.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => (b as char).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-/// The name behind a file name from [`file_name`]; `None` for other files.
-fn decode(file: &str) -> Option<String> {
-    if file.contains('.') {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut bytes = file.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hex = [bytes.next()?, bytes.next()?];
-            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-        } else {
-            out.push(b);
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-/// The container's folder: its name made safe, cut short, then `~` and a
-/// hash of the exact name (64-bit FNV-1a, stable across builds).
-fn container_dir(root: &Path, name: &str) -> PathBuf {
-    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-    });
-    let mut readable = file_name(name);
-    readable.truncate(READABLE); // ASCII only
-    root.join(format!("{readable}~{hash:016x}"))
+fn saves_lock() -> order::Turn<'static> {
+    SAVES.enter()
 }
 
 /// Documented: the path part (up to the last `/`) letters, digits, `_` and
@@ -188,6 +148,8 @@ struct Version {
     display: String,
     /// Blob names; blob `i` is the file `i`.
     blobs: Vec<String>,
+    /// Discovered sizes captured during manifest validation, in manifest order.
+    blob_sizes: Vec<u64>,
 }
 
 impl Version {
@@ -196,49 +158,16 @@ impl Version {
     }
 
     fn sizes(&self) -> Vec<(String, u64)> {
-        self.sizes_checked().unwrap_or_default()
+        self.blobs
+            .iter()
+            .cloned()
+            .zip(self.blob_sizes.iter().copied())
+            .collect()
     }
 
     fn sizes_checked(&self) -> Result<Vec<(String, u64)>, HRESULT> {
-        let mut out = Vec::with_capacity(self.blobs.len());
-        for (i, n) in self.blobs.iter().enumerate() {
-            let path = self.blob(i);
-            let meta = std::fs::metadata(&path).map_err(|e| classify_io_hr(&e))?;
-            out.push((n.clone(), meta.len()));
-        }
-        Ok(out)
+        Ok(self.sizes())
     }
-}
-
-/// The manifest: length-prefixed strings (u32 LE): container name, display
-/// name, then each blob name.
-fn manifest(name: &str, display: &str, blobs: &[&str]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for s in [name, display].into_iter().chain(blobs.iter().copied()) {
-        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        out.extend_from_slice(s.as_bytes());
-    }
-    out
-}
-
-fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let (len, tail) = rest.split_first_chunk::<4>()?;
-        let len = u32::from_le_bytes(*len) as usize;
-        out.push(String::from_utf8(tail.get(..len)?.to_vec()).ok()?);
-        rest = &tail[len..];
-    }
-    (out.len() >= 2).then_some(out)
-}
-
-fn version_number(name: &str) -> Option<u64> {
-    let digits = name.strip_prefix('v')?;
-    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
 }
 
 /// VIctory's recovery rule: establish a readable version before pruning
@@ -260,39 +189,26 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     committed.sort_unstable_by(|a, b| b.cmp(a));
     for (i, number) in committed.iter().enumerate() {
         let path = dir.join(format!("v{number}"));
-        let manifest = match std::fs::read(path.join(MANIFEST)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        let Some(mut names) = parse_manifest(&manifest) else { continue };
-        let blobs = names.split_off(2);
-        let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
-        // A manifest cut at a string boundary parses with fewer blob names
-        // whose files are here; the count, written before it, tells. None:
-        // a version written before the count.
-        match std::fs::read(path.join(BLOB_COUNT)) {
-            Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
-            Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let expected = container_dir(Path::new(""), &name);
-        if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
+        let Some(layout::Manifest {
+            name,
+            display,
+            blobs,
+            blob_sizes,
+        }) = layout::complete_manifest(&path)?
+        else {
             continue;
-        }
-        let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
-            match std::fs::metadata(path.join(b.to_string())) {
-                Ok(m) => Ok(ok && m.is_file()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
-            }
-        })?;
-        if !complete { continue; }
+        };
         for old in &committed[i + 1..] {
             let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
-        return Ok(Some(Version { dir: path, highest, name, display, blobs }));
+        return Ok(Some(Version {
+            dir: path,
+            highest,
+            name,
+            display,
+            blobs,
+            blob_sizes,
+        }));
     }
     if highest == 0 { Ok(None) } else {
         Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
@@ -373,7 +289,7 @@ fn containers_checked(root: &Path) -> Result<Vec<(String, PathBuf)>, HRESULT> {
         let entry = entry.map_err(|e| classify_io_hr(&e))?;
         let path = entry.path();
         let file = entry.file_name().to_string_lossy().into_owned();
-        if !path.is_dir() {
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !linked(&m)) {
             continue;
         }
         if file.ends_with(".gone") {
@@ -385,7 +301,7 @@ fn containers_checked(root: &Path) -> Result<Vec<(String, PathBuf)>, HRESULT> {
                 Err(e) if is_out_of_reach_io(&e) => return Err(OUT_OF_REACH),
                 Err(_) => {}
             }
-        } else if let Some(name) = decode(&file) {
+        } else if let Some(name) = legacy_name(&file) {
             match migrate_checked(root, &name, &path) {
                 Ok(Some(dir)) => out.push((name, dir)),
                 Ok(None) => {}
@@ -442,24 +358,22 @@ fn migrate_checked(root: &Path, name: &str, old: &Path) -> Result<Option<PathBuf
             );
             hr
         };
-        let display = match std::fs::read_to_string(old.join(".display")) {
-            Ok(display) => display,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(refused(&old.join(".display"), e)),
-        };
-        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in std::fs::read_dir(old).map_err(|e| refused(old, e))? {
-            let entry = entry.map_err(|e| refused(old, e))?;
-            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
-            if entry.file_type().map_err(|e| refused(&entry.path(), e))?.is_dir() {
-                continue;
-            }
-            match std::fs::read(entry.path()) {
-                Ok(data) => blobs.push((blob, data)),
-                Err(e) => return Err(refused(&entry.path(), e)),
+        let legacy = layout::legacy_contents(old).map_err(|e| refused(old, e))?;
+        let display = legacy.display.unwrap_or_default();
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::with_capacity(legacy.blobs.len());
+        for (blob, path, expected_size) in legacy.blobs {
+            match std::fs::read(&path) {
+                Ok(data) if data.len() as u64 == expected_size => blobs.push((blob, data)),
+                Ok(_) => {
+                    let err = std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "legacy blob changed while reading",
+                    );
+                    return Err(refused(&path, err));
+                }
+                Err(e) => return Err(refused(&path, e)),
             }
         }
-        blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
@@ -524,6 +438,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -628,16 +543,29 @@ fn io_error(op: &str, name: &str, dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
-    fn submit(&self) -> HRESULT {
-        self.submit_with_space(|root| Ok((used_bytes_checked(root)?, disk_free(root))))
+    /// Applies the update as one new version of the container under an acquired turn.
+    fn apply(&self, turn: order::Turn<'_>) -> HRESULT {
+        self.apply_with_space(turn, |root| Ok((used_bytes_checked(root)?, disk_free(root))))
     }
 
+    #[cfg(test)]
+    fn submit(&self) -> HRESULT {
+        self.apply(saves_lock())
+    }
+
+    #[cfg(test)]
     fn submit_with_space(
         &self,
         space: impl FnOnce(&Path) -> Result<(u64, Option<u64>), HRESULT>,
     ) -> HRESULT {
-        let _saves = saves_lock();
+        self.apply_with_space(saves_lock(), space)
+    }
+
+    fn apply_with_space(
+        &self,
+        _turn: order::Turn<'_>,
+        space: impl FnOnce(&Path) -> Result<(u64, Option<u64>), HRESULT>,
+    ) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1065,24 +993,73 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
+/// The public blob records have a 32-bit size even on a 64-bit host.
+fn blob_size(bytes: u64) -> Result<u32, HRESULT> {
+    u32::try_from(bytes).map_err(|_| NO_ACCESS)
+}
+
+fn read_payload(path: &Path, expected: u64) -> Result<Vec<u8>, HRESULT> {
+    use std::io::Read;
+
+    let size = blob_size(expected)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| public_hr(classify_io_hr(&e)))?;
+    if !meta.is_file() || linked(&meta) {
+        return Err(NO_ACCESS);
+    }
+    let file = std::fs::File::open(path).map_err(|e| public_hr(classify_io_hr(&e)))?;
+    // Discovery and the read share the save turn, but an external writer can
+    // still modify the file. Probe one extra byte to detect growth/shrink.
+    let mut data = Vec::new();
+    data.try_reserve_exact(size as usize + 1)
+        .map_err(|_| NO_ACCESS)?;
+    file.take(expected + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| public_hr(classify_io_hr(&e)))?;
+    if data.len() != size as usize {
+        return Err(NO_ACCESS);
+    }
+    Ok(data)
+}
+
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error("read", &c.name, &c.dir, &e))?
         .ok_or_else(|| save_status("read", &c.name, BLOB_NOT_FOUND, "container missing"))?;
-    let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
-        .into_iter()
-        .map(|name| {
-            let i = version.blobs.iter().position(|b| *b == name).ok_or_else(|| {
-                save_status("read", &c.name, BLOB_NOT_FOUND, format_args!("missing blob {name:?}"))
-            })?;
-            let path = version.blob(i);
-            let data = std::fs::read(&path).map_err(|e| io_error("read", &c.name, &path, &e))?;
-            Ok((name, data))
-        })
-        .collect()
+    read_version(&version, names)
+}
+
+fn read_version(
+    version: &Version,
+    names: Option<Vec<String>>,
+) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    let read_at = |i, name| {
+        let data = read_payload(&version.blob(i), version.blob_sizes[i])?;
+        Ok((name, data))
+    };
+    match names {
+        None => version
+            .blobs
+            .iter()
+            .enumerate()
+            .map(|(i, name)| read_at(i, name.clone()))
+            .collect(),
+        Some(names) => names
+            .into_iter()
+            .map(|name| {
+                let i = version.blobs.iter().position(|b| *b == name).ok_or_else(|| {
+                    save_status(
+                        "read",
+                        &version.name,
+                        BLOB_NOT_FOUND,
+                        format_args!("missing blob {name:?}"),
+                    )
+                })?;
+                read_at(i, name)
+            })
+            .collect(),
+    }
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -1090,9 +1067,19 @@ const BLOB: usize = 24;
 
 /// Blobs laid out as the title reads them: the blob array, then each name
 /// (NUL-terminated) and its data, with pointers `base` plus offset.
-fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
-    let mut out = vec![0u8; blobs.len() * BLOB];
+fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Result<Vec<u8>, HRESULT> {
+    let headers = blobs.len().checked_mul(BLOB).ok_or(NO_ACCESS)?;
+    let total = blobs
+        .iter()
+        .try_fold(headers, |len, (name, data)| {
+            len.checked_add(name.len() + 1)?.checked_add(data.len())
+        })
+        .ok_or(NO_ACCESS)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| NO_ACCESS)?;
+    out.resize(headers, 0);
     for (i, (name, data)) in blobs.iter().enumerate() {
+        let size = blob_size(data.len() as u64)?;
         let name_at = base + out.len();
         out.extend_from_slice(name.as_bytes());
         out.push(0);
@@ -1100,10 +1087,10 @@ fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
         out.extend_from_slice(data);
         let entry = &mut out[i * BLOB..(i + 1) * BLOB];
         entry[..8].copy_from_slice(&name_at.to_le_bytes());
-        entry[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        entry[8..12].copy_from_slice(&size.to_le_bytes());
         entry[16..].copy_from_slice(&data_at.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 /// The names a title passes (`count` strings, or all blobs if null).
@@ -1342,32 +1329,39 @@ extern "system" fn enumerate_blobs(
         return E_INVALIDARG;
     };
     let prefix = text(prefix).unwrap_or_default();
-    let blobs = {
+    let version = {
         let _saves = saves_lock();
-        let version = match current_named(&c.dir, &c.name) {
-            Ok(v) => v,
+        match current_named(&c.dir, &c.name) {
+            Ok(Some(v)) => v,
+            Ok(None) => return S_OK,
             Err(e) => return io_error("enumerate_blobs", &c.name, &c.dir, &e),
-        };
-        match version {
-            Some(v) => match v.sizes_checked() {
-                Ok(sizes) => sizes,
-                Err(hr) => {
-                    return save_status(
-                        "enumerate_blobs",
-                        &c.name,
-                        public_hr(hr),
-                        format_args!("blob metadata unreadable in {}", v.dir.display()),
-                    );
-                }
-            },
-            None => Vec::new(),
         }
     };
-    for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+    report_blobs(version, &prefix, context, callback)
+}
+
+fn report_blobs(
+    version: Version,
+    prefix: &str,
+    context: *mut c_void,
+    callback: BlobCallback,
+) -> HRESULT {
+    let matches = version
+        .blobs
+        .into_iter()
+        .zip(version.blob_sizes)
+        .filter(|(name, _)| name.starts_with(prefix))
+        .map(|(name, size)| Ok((name, blob_size(size)?)))
+        .collect::<Result<Vec<_>, HRESULT>>();
+    let blobs = match matches {
+        Ok(blobs) => blobs,
+        Err(hr) => return hr,
+    };
+    for (name, size) in blobs {
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -1393,7 +1387,10 @@ extern "system" fn read_blobs(
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
-    let bytes = layout(&blobs, out as usize);
+    let bytes = match layout(&blobs, out as usize) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
     if out.is_null() || size < bytes.len() {
         return save_status("read", &c.name, BUFFER_TOO_SMALL, "null or undersized blob buffer");
     }
@@ -1413,7 +1410,7 @@ extern "system" fn read_async(
 ) -> HRESULT {
     let container = get(container);
     let result = match container {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
         None => Err(save_status("read", "<unknown>", E_INVALIDARG, "invalid container handle")),
     };
     // Completion may close the handle before finished_with returns.
@@ -1461,28 +1458,28 @@ extern "system" fn create_update(
     _: This,
     container: *const Container,
     display: *const c_char,
-    out: *mut *mut Update,
+    out: *mut *mut Arc<Update>,
 ) -> HRESULT {
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
     put(
         out,
-        give(Update {
+        give(Arc::new(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
             display: text(display),
             changes: Vec::new(),
-        }),
+        })),
     )
 }
-extern "system" fn close_update(_: This, update: *mut Update) {
+extern "system" fn close_update(_: This, update: *mut Arc<Update>) {
     take(update);
 }
 
 extern "system" fn write_blob(
     _: This,
-    update: *mut Update,
+    update: *mut Arc<Update>,
     name: *const c_char,
     data: *const u8,
     size: usize,
@@ -1503,15 +1500,15 @@ extern "system" fn write_blob(
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
-    update.changes.push((name, Some(data)));
+    Arc::make_mut(update).changes.push((name, Some(data)));
     S_OK
 }
 
-extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
+extern "system" fn delete_blob(_: This, update: *mut Arc<Update>, name: *const c_char) -> HRESULT {
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            Arc::make_mut(update).changes.push((name, None));
             S_OK
         }
         (update, _) => save_status(
@@ -1523,15 +1520,21 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
-extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let update = get(update);
-    let hr = update.map_or_else(
-        || save_status("submit", "<unknown>", E_INVALIDARG, "invalid update handle"),
-        Update::submit,
-    );
-    let name = update.map(|u| u.name.clone());
-    let started = xasync::finished(block, (&raw const SUBMIT).cast(), hr);
-    save_status("submit", name.as_deref().unwrap_or("<unknown>"), started, "XAsyncBegin failed")
+extern "system" fn submit_async(
+    _: This,
+    update: *const Arc<Update>,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    let identity = (&raw const SUBMIT).cast();
+    let Some(snapshot) = get(update).cloned() else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    // Cancellation ends the wait, not the accepted commit. A callback
+    // entering the FIFO must already be behind this snapshot.
+    SAVES.schedule(
+        || xasync::pending_status(block, identity),
+        move |turn| snapshot.apply(turn),
+    )
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1747,5 +1750,82 @@ mod crash_tests {
         assert_eq!(left, Some(new));
         assert!(old_gone);
         assert_eq!(kept, b"old b");
+    }
+
+    #[test]
+    fn blob_sizes_cannot_wrap_at_four_gib_and_toctou_size_changes_fail() {
+        let max = u64::from(u32::MAX);
+        assert_eq!(blob_size(0), Ok(0));
+        assert_eq!(blob_size(max), Ok(u32::MAX));
+        assert_eq!(blob_size(max + 1), Err(NO_ACCESS));
+        assert_eq!(blob_size(u64::MAX), Err(NO_ACCESS));
+
+        let root = scratch("toctou");
+        let path = root.join("payload");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(read_payload(&path, 3).unwrap(), b"abc");
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(read_payload(&path, 3), Err(NO_ACCESS));
+        std::fs::write(&path, b"ab").unwrap();
+        assert_eq!(read_payload(&path, 3), Err(NO_ACCESS));
+        assert_eq!(read_payload(&path, 1 << 32), Err(NO_ACCESS));
+        let _ = std::fs::remove_dir_all(&root);
+
+        extern "system" fn record(info: *const BlobInfo, context: *mut c_void) -> bool {
+            unsafe { (*context.cast::<Vec<u32>>()).push((*info).size) };
+            true
+        }
+        let version = || Version {
+            dir: PathBuf::new(),
+            highest: 1,
+            name: "slot".into(),
+            display: String::new(),
+            blobs: vec!["ok-a".into(), "large".into(), "ok-b".into()],
+            blob_sizes: vec![3, 1 << 32, 0],
+        };
+        let mut sizes = Vec::<u32>::new();
+        let ctx = (&raw mut sizes).cast();
+        assert_eq!(report_blobs(version(), "", ctx, record), NO_ACCESS);
+        assert!(sizes.is_empty());
+        assert_eq!(report_blobs(version(), "ok-", ctx, record), S_OK);
+        assert_eq!(sizes, [3, 0]);
+    }
+
+    #[test]
+    fn async_submit_runs_in_fifo_order_without_holding_mutex_during_disk_io() {
+        let root = scratch("fifo");
+        let slot = Provider { root: root.clone() }.container("slot");
+        let mut q = std::ptr::null();
+        assert_eq!(xasync::XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut first = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let mut second = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let mut u1 = std::ptr::null_mut();
+        assert_eq!(create_update(std::ptr::null(), &slot, c"Slot".as_ptr(), &mut u1), S_OK);
+        assert_eq!(write_blob(std::ptr::null(), u1, c"v".as_ptr(), b"old".as_ptr(), 3), S_OK);
+        assert_eq!(submit_async(std::ptr::null(), u1, &mut first), S_OK);
+        close_update(std::ptr::null(), u1);
+
+        let mut u2 = std::ptr::null_mut();
+        assert_eq!(create_update(std::ptr::null(), &slot, c"Slot".as_ptr(), &mut u2), S_OK);
+        assert_eq!(write_blob(std::ptr::null(), u2, c"v".as_ptr(), b"new".as_ptr(), 3), S_OK);
+        assert_eq!(submit_async(std::ptr::null(), u2, &mut second), S_OK);
+        close_update(std::ptr::null(), u2);
+
+        // Synchronous read joins the FIFO behind both async commits.
+        assert_eq!(read(&slot, None).unwrap(), [("v".into(), b"new".to_vec())]);
+        assert_eq!(xasync::XAsyncGetStatus(&mut first, true), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut second, true), S_OK);
+        xasync::XTaskQueueCloseHandle(q);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -993,6 +993,121 @@ fn reap_completed_copy_lists<L, A, B>(
     (dropped_leases, kept)
 }
 
+/// Maximum completed idle auxiliary command lists kept in each pool
+/// (`SMALL_LISTS`, `COPY_LISTS`, `BACK_COPY_LISTS`) across sweeps.
+const MAX_IDLE_AUX_LISTS: usize = 32;
+
+/// Reclaims leases, held shadow refs, and excess completed entries above
+/// `keep_idle` from a small-list pool; caller drops returned vectors outside
+/// the pool mutex so COM release / allocator reset never runs under lock.
+fn drain_finished_small_entries<L, A, H>(
+    pool: &mut Vec<(u64, Option<L>, A, Vec<H>)>,
+    finished: u64,
+    keep_idle: usize,
+) -> (Vec<L>, Vec<Vec<H>>, Vec<(u64, Option<L>, A, Vec<H>)>) {
+    let mut leases = Vec::new();
+    let mut freed_held = Vec::new();
+    let mut excess = Vec::new();
+    let mut idle_kept = 0usize;
+    let mut i = pool.len();
+    while i > 0 {
+        i -= 1;
+        if pool[i].0 <= finished {
+            if let Some(l) = pool[i].1.take() {
+                leases.push(l);
+            }
+            if !pool[i].3.is_empty() {
+                freed_held.push(std::mem::take(&mut pool[i].3));
+            }
+            if idle_kept < keep_idle {
+                idle_kept += 1;
+            } else {
+                excess.push(pool.swap_remove(i));
+            }
+        }
+    }
+    (leases, freed_held, excess)
+}
+
+/// Reclaims leases and excess completed entries above `keep_idle` from a
+/// copy-list pool; caller drops returned vectors outside the pool mutex.
+fn drain_finished_copy_entries<L, A, B>(
+    pool: &mut Vec<(u64, Option<L>, A, B)>,
+    completed: u64,
+    keep_idle: usize,
+) -> (Vec<L>, Vec<(u64, Option<L>, A, B)>) {
+    let mut leases = Vec::new();
+    let mut excess = Vec::new();
+    let mut idle_kept = 0usize;
+    let mut i = pool.len();
+    while i > 0 {
+        i -= 1;
+        if pool[i].0 <= completed {
+            if let Some(l) = pool[i].1.take() {
+                leases.push(l);
+            }
+            if idle_kept < keep_idle {
+                idle_kept += 1;
+            } else {
+                excess.push(pool.swap_remove(i));
+            }
+        }
+    }
+    (leases, excess)
+}
+
+/// Sweeps completed auxiliary command lists in `SMALL_LISTS`, `COPY_LISTS`,
+/// and `BACK_COPY_LISTS` using each pool's own fence value, dropping all
+/// released leases, held refs, and excess COM command lists outside the locks.
+fn sweep_finished_aux_lists(
+    finished: u64,
+    copy_completed: Option<u64>,
+    back_copy_completed: Option<u64>,
+    keep_idle: usize,
+) {
+    let (leases_g, held_g, excess_g) = {
+        let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        drain_finished_small_entries(&mut pool, finished, keep_idle)
+    };
+    let copy_drop = copy_completed.map(|completed| {
+        let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        drain_finished_copy_entries(&mut pool, completed, keep_idle)
+    });
+    let back_copy_drop = back_copy_completed.map(|completed| {
+        let mut pool = BACK_COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        drain_finished_copy_entries(&mut pool, completed, keep_idle)
+    });
+    drop((leases_g, held_g, excess_g, copy_drop, back_copy_drop));
+}
+
+#[cfg(test)]
+mod aux_list_trim_tests {
+    use super::*;
+
+    #[test]
+    fn drain_finished_entries_caps_idle_lists_and_preserves_in_flight() {
+        let mut small: Vec<(u64, Option<u32>, u32, Vec<u32>)> = (0..40)
+            .map(|i| (if i < 36 { 10 } else { 20 }, Some(i), i, vec![i]))
+            .collect();
+        let (leases, held, excess) = drain_finished_small_entries(&mut small, 10, MAX_IDLE_AUX_LISTS);
+        assert_eq!(leases.len(), 36);
+        assert_eq!(held.len(), 36);
+        assert_eq!(excess.len(), 4);
+        assert_eq!(small.len(), MAX_IDLE_AUX_LISTS + 4);
+        assert_eq!(small.iter().filter(|e| e.0 > 10).count(), 4);
+        assert!(small.iter().filter(|e| e.0 <= 10).all(|e| e.1.is_none() && e.3.is_empty()));
+
+        let mut copies: Vec<(u64, Option<u32>, u32, u32)> = (0..38)
+            .map(|i| (if i < 35 { 5 } else { 9 }, Some(i), i, i))
+            .collect();
+        let (c_leases, c_excess) = drain_finished_copy_entries(&mut copies, 5, MAX_IDLE_AUX_LISTS);
+        assert_eq!(c_leases.len(), 35);
+        assert_eq!(c_excess.len(), 3);
+        assert_eq!(copies.len(), MAX_IDLE_AUX_LISTS + 3);
+        assert_eq!(copies.iter().filter(|e| e.0 > 5).count(), 3);
+    }
+}
+
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
 fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
@@ -2333,15 +2448,20 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Total and available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn physical_ram_bytes() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullTotalPhys, m.ullAvailPhys))
+}
+
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    physical_ram_bytes().map(|(_, avail)| avail)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -2469,6 +2589,19 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     let finished = finished();
+    let (copy_completed, back_copy_completed) = HOST
+        .get()
+        .and_then(|o| o.as_ref())
+        .map(|h| {
+            (
+                Some(completed_value(&h.copy_fence, "copy queue")),
+                h.back_queue
+                    .as_ref()
+                    .map(|(_, f)| completed_value(f, "back copy queue")),
+            )
+        })
+        .unwrap_or((None, None));
+    sweep_finished_aux_lists(finished, copy_completed, back_copy_completed, MAX_IDLE_AUX_LISTS);
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
     crate::scatter::trim_uploads(finished, now);
@@ -5218,6 +5351,11 @@ fn headless_adapters_are_named_by_their_description() {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // Under Wine, before vkd3d-proton makes its first device: keep UPLOAD
+    // heaps in system memory (matching Windows drivers).
+    if on_wine() {
+        wine_upload_heaps_in_system_memory();
+    }
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -28392,6 +28530,56 @@ fn enforce_borderless_bounds(hwnd: HWND, lparam: isize) {
 }
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
+/// `current` with `option` added to vkd3d-proton's comma/semicolon list, or
+/// `None` when it is already there.
+fn with_vkd3d_option(current: &str, option: &str) -> Option<String> {
+    if current.split([',', ';']).any(|o| o.trim() == option) {
+        return None;
+    }
+    Some(if current.trim().is_empty() {
+        option.to_owned()
+    } else {
+        format!("{current},{option}")
+    })
+}
+
+/// Under Wine/Proton, asks vkd3d-proton to keep `UPLOAD` heaps in system
+/// memory (`VKD3D_CONFIG=no_upload_hvv`), matching Windows drivers.
+fn wine_upload_heaps_in_system_memory() {
+    const OPTION: &str = "no_upload_hvv";
+    let current = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+    let Some(config) = with_vkd3d_option(&current, OPTION) else {
+        return;
+    };
+    // SAFETY: vkd3d-proton reads `VKD3D_CONFIG` at the first device, before
+    // `create()` creates it.
+    unsafe { std::env::set_var("VKD3D_CONFIG", &config) };
+    tracing::info!(
+        config,
+        "vkd3d-proton: UPLOAD heaps in system memory, not ReBAR (as on Windows)"
+    );
+}
+
+/// A borderless window's style: its frame removed, and under Wine also
+/// `WS_POPUP` (some Wayland compositors otherwise treat a frameless window
+/// as undecorated rather than full-screen).
+fn borderless_style(style: isize, wine: bool) -> isize {
+    let bare = style & !(WS_OVERLAPPEDWINDOW.0 as isize);
+    if wine {
+        bare | WS_POPUP.0 as isize
+    } else {
+        bare
+    }
+}
+
+/// The style saved before going borderless, put back while keeping whether
+/// the window is currently shown (a window started borderless was saved
+/// before it was shown).
+fn restored_style(saved: isize, current: isize) -> isize {
+    let shown = WS_VISIBLE.0 as isize;
+    (saved & !shown) | (current & shown)
+}
+
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
@@ -28400,7 +28588,8 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
+            let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style(was.style, current));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
             // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
@@ -28423,9 +28612,8 @@ fn switch_borderless(hwnd: HWND) {
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style, on_wine()));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
@@ -32979,7 +33167,8 @@ impl<T> InlinePlanes<T> {
 
 #[cfg(test)]
 mod w9a_3a_tests {
-    use super::{Deferred, InlinePlanes};
+    use super::{Deferred, InlinePlanes, borderless_style, restored_style, with_vkd3d_option};
+    use windows::Win32::UI::WindowsAndMessaging::{WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE};
 
     #[test]
     fn keep_pair_ids_tracks_a_b_a_with_shared_root_independently() {
@@ -33012,5 +33201,27 @@ mod w9a_3a_tests {
         p.push(30);
         assert!(matches!(p, InlinePlanes::Spill(_)));
         assert_eq!(p.as_slice(), &[10, 20, 30]);
+    }
+
+    #[test]
+    fn vkd3d_config_gets_no_upload_hvv_only_once_and_keeps_existing_options() {
+        let opt = "no_upload_hvv";
+        assert_eq!(with_vkd3d_option("", opt).as_deref(), Some(opt));
+        assert_eq!(
+            with_vkd3d_option("pipeline_library_app_cache", opt).as_deref(),
+            Some("pipeline_library_app_cache,no_upload_hvv")
+        );
+        assert_eq!(with_vkd3d_option("no_upload_hvv", opt), None);
+        assert_eq!(with_vkd3d_option("fault; no_upload_hvv", opt), None);
+    }
+
+    #[test]
+    fn a_borderless_window_is_a_popup_under_wine_and_comes_back_shown() {
+        let (framed, shown) = (WS_OVERLAPPEDWINDOW.0 as isize, WS_VISIBLE.0 as isize);
+        let popup = WS_POPUP.0 as isize;
+        assert_eq!(borderless_style(framed | shown, false), shown);
+        assert_eq!(borderless_style(framed | shown, true), popup | shown);
+        assert_eq!(restored_style(framed, popup | shown), framed | shown);
+        assert_eq!(restored_style(framed | shown, popup), framed);
     }
 }

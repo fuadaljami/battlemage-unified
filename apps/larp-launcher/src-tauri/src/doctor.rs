@@ -2062,6 +2062,91 @@ fn has_cache_scope_evidence(dir: &Path) -> bool {
     false
 }
 
+/// Validates that a cache or custom pipelines directory is safe to clean or prune (#1531):
+/// rejects filesystem roots (`C:\`, `/`), Windows system folders (`Windows`, `System32`,
+/// `Program Files`, `Program Files (x86)`, `ProgramData`, `Users` root), reparse points,
+/// and directories equal to or containing `game_dir`.
+pub fn validate_safe_cache_dir(dir: &Path, game_dir: Option<&Path>) -> Result<(), String> {
+    use std::path::Component;
+
+    let abs = std::path::absolute(dir)
+        .map_err(|e| format!("Failed to resolve cache folder {}: {e}", dir.display()))?;
+
+    let normal_parts: Vec<String> = abs
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+
+    if normal_parts.is_empty() {
+        return Err(format!(
+            "Refusing to clean filesystem root directory: {}",
+            abs.display()
+        ));
+    }
+
+    let first = normal_parts[0].as_str();
+    let is_windows_system = matches!(
+        first,
+        "windows" | "program files" | "program files (x86)" | "programdata" | "$recycle.bin"
+            | "system volume information"
+    ) || (first == "users" && normal_parts.len() <= 2);
+    if is_windows_system {
+        return Err(format!(
+            "Refusing to clean protected system or user-root folder: {}",
+            abs.display()
+        ));
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        if is_reparse_point(&meta) || !meta.is_dir() {
+            return Err(format!(
+                "Cache folder is a symlink/reparse point or not a directory: {}",
+                abs.display()
+            ));
+        }
+    }
+
+    if let Some(game) = game_dir {
+        let game_abs = std::path::absolute(game).unwrap_or_else(|_| game.to_path_buf());
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        let a = norm(&abs);
+        let g = norm(&game_abs);
+        if a == g || g.starts_with(&format!("{a}\\")) {
+            return Err(format!(
+                "Refusing to clean cache folder {} because it matches or contains the game directory {}",
+                abs.display(),
+                game_abs.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns true only when `resolved_pipelines_dir` is the usual `<cache_dir>/pipelines`
+/// folder (as opposed to a user-chosen custom pipeline cache directory where generic
+/// `blobs` / `blobs-pix` folders might belong to unrelated data, #1531).
+fn is_usual_pipelines_dir(cache_dir: Option<&Path>, resolved_pipelines_dir: &Path) -> bool {
+    let Some(c) = cache_dir else {
+        return false;
+    };
+    let expected = c.join("pipelines");
+    match (std::path::absolute(&expected), std::path::absolute(resolved_pipelines_dir)) {
+        (Ok(a), Ok(b)) => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => expected == resolved_pipelines_dir,
+    }
+}
+
 /// Strict pipeline blob scope directory validator matching
 /// `crates/larp-gpu/src/pipeline/blobs.rs:178-183`:
 /// - `"blobs"` or `"blobs-pix"`
@@ -2632,6 +2717,7 @@ pub fn prune_old_cache_at(
             freed_bytes: 0,
         });
     };
+    validate_safe_cache_dir(pipelines_dir, None)?;
 
     let pipe_meta = match fs::symlink_metadata(pipelines_dir) {
         Ok(m) => m,
@@ -2807,6 +2893,7 @@ pub fn clean_compiled_cache_at(
     let mut freed_bytes = 0u64;
 
     if let Some(root) = cache_dir {
+        validate_safe_cache_dir(root, None)?;
         match fs::symlink_metadata(root) {
             Ok(root_meta) => {
                 if is_reparse_point(&root_meta) || !root_meta.is_dir() {
@@ -2824,10 +2911,13 @@ pub fn clean_compiled_cache_at(
         }
     }
 
-    if let Some(pipelines_dir) = resolved_pipelines_dir
-        && let Ok(pipe_meta) = fs::symlink_metadata(pipelines_dir)
-    {
-        if pipe_meta.is_dir() && !is_reparse_point(&pipe_meta) {
+    if let Some(pipelines_dir) = resolved_pipelines_dir {
+        validate_safe_cache_dir(pipelines_dir, None)?;
+        let usual_pipelines = is_usual_pipelines_dir(cache_dir, pipelines_dir);
+        if let Ok(pipe_meta) = fs::symlink_metadata(pipelines_dir)
+            && pipe_meta.is_dir()
+            && !is_reparse_point(&pipe_meta)
+        {
             let entries = fs::read_dir(pipelines_dir)
                 .map_err(|e| format!("Failed to read {}: {e}", pipelines_dir.display()))?;
             for entry in entries {
@@ -2843,7 +2933,14 @@ pub fn clean_compiled_cache_at(
                     continue;
                 }
                 let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if entry_meta.is_dir() && is_valid_blob_scope_dir(&path) {
+                // In a custom user pipelines folder (#1531), never touch generic `blobs`
+                // or `blobs-pix` folders that could belong to unrelated software.
+                let allowed_scope = if usual_pipelines {
+                    is_valid_blob_scope_dir(&path)
+                } else {
+                    lower != "blobs" && lower != "blobs-pix" && is_valid_blob_scope_dir(&path)
+                };
+                if entry_meta.is_dir() && allowed_scope {
                     let (rf, fb) = clean_blob_scope_safe(&path)?;
                     removed_files = removed_files.saturating_add(rf);
                     freed_bytes = freed_bytes.saturating_add(fb);
@@ -4154,6 +4251,35 @@ fn classify_crash_lines(
         ));
     }
 
+    // 2a. Explicit Windows virtual-memory commit-limit exhaustion (ERROR_COMMITMENT_LIMIT / 1455).
+    if let Some(line) = lines.iter().rev().find(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("error_commitment_limit")
+            || low.contains("0x000005af")
+            || low.contains("paging file is too small")
+            || low.contains("os error 1455")
+            || (low.contains("commit pressure:") && low.contains("to critical"))
+    }) {
+        return Some(attach_facts(
+            CrashDiagnosis {
+                kind: "commit_limit_exhausted".to_owned(),
+                title: "Windows Commit Limit Exhausted (Pagefile Too Small)".to_owned(),
+                cause: "Windows ran out of virtual memory commit charge (ERROR_COMMITMENT_LIMIT / 1455).".to_owned(),
+                fix: "Set a system-managed or at least 16 GB Windows pagefile (32 GB+ total commit limit) in System Properties -> Advanced -> Performance -> Virtual memory, and close background browsers/apps before relaunching.".to_owned(),
+                exit_code,
+                evidence_line: Some((*line).to_owned()),
+                dred_enabled,
+                actions: vec!["open_doctor".to_owned(), "save_zip".to_owned()],
+                reason_code: Some("ERROR_COMMITMENT_LIMIT".to_owned()),
+                build_commit: None,
+                vram_summary: None,
+                in_flight_summary: None,
+                hanging_shader: None,
+            },
+            &facts,
+        ));
+    }
+
     // E_OUTOFMEMORY alone cannot distinguish system commit pressure from GPU allocation failure.
     if let Some(line) = lines.iter().rev().find(|l| {
         let low = l.to_ascii_lowercase();
@@ -4164,7 +4290,7 @@ fn classify_crash_lines(
                 kind: "out_of_memory".to_owned(),
                 title: "Memory allocation failed".to_owned(),
                 cause: "A memory allocation failed (0x8007000E)".to_owned(),
-                fix: "Check GPU memory and system commit usage. If near the commit limit, check pagefile settings.".to_owned(),
+                fix: "Check GPU memory and Windows virtual memory commit limit (ensure a system-managed or >= 16 GB pagefile and >= 32 GB total commit limit, and close background apps).".to_owned(),
                 exit_code,
                 evidence_line: Some((*line).to_owned()),
                 dred_enabled,
@@ -6334,5 +6460,57 @@ ERROR host GPU device removed: 0x887A0006 DXGI_ERROR_DEVICE_HUNG
         let ok_32_16 = commit_limit_pagefile_check(32 * 1024, 48 * 1024);
         assert_eq!(ok_32_16.severity, DoctorSeverity::Ok);
         assert_eq!(ok_32_16.action, None);
+    }
+
+    #[test]
+    fn custom_cache_dir_validation_blocks_system_root_and_game_folders() {
+        let game = Path::new(r"D:\Games\MyTitle");
+        for bad in [
+            Path::new(r"C:\"),
+            Path::new(r"C:\Windows"),
+            Path::new(r"C:\Windows\System32"),
+            Path::new(r"C:\Program Files"),
+            Path::new(r"C:\Users\Alice"),
+            Path::new(r"D:\Games"),
+            Path::new(r"D:\Games\MyTitle"),
+        ] {
+            assert!(
+                validate_safe_cache_dir(bad, Some(game)).is_err(),
+                "expected {} to be rejected",
+                bad.display()
+            );
+        }
+        assert!(validate_safe_cache_dir(Path::new(r"D:\LarpCache\pipelines"), Some(game)).is_ok());
+
+        // #1531: In a custom pipelines folder, bare `blobs` / `blobs-pix` are left untouched.
+        let base = std::env::temp_dir().join(format!("larp-custom-cache-1531-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        let custom_pipes = base.join("shared_custom");
+        fs::create_dir_all(cache_dir.join("pipelines")).unwrap();
+        fs::create_dir_all(custom_pipes.join("blobs").join("aa")).unwrap();
+        fs::create_dir_all(custom_pipes.join("blobs-pix").join("bb")).unwrap();
+        let hex30 = "0123456789abcdef0123456789abcd";
+        fs::write(custom_pipes.join("blobs").join("aa").join(hex30), b"user-data").unwrap();
+        fs::write(custom_pipes.join("blobs-pix").join("bb").join(hex30), b"user-pix").unwrap();
+
+        let res = clean_compiled_cache(Some(&cache_dir), Some(&custom_pipes)).unwrap();
+        assert_eq!(res.removed_files, 0);
+        assert!(custom_pipes.join("blobs").join("aa").join(hex30).is_file());
+        assert!(custom_pipes.join("blobs-pix").join("bb").join(hex30).is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn commit_limit_exhaustion_is_diagnosed_with_pagefile_hint() {
+        let diag = diagnose_crash_logs(
+            "WARN commit failed: The paging file is too small for this operation to complete (os error 1455)\n",
+            "",
+            Some(1),
+        )
+        .expect("commit limit exhaustion should be diagnosed");
+        assert_eq!(diag.kind, "commit_limit_exhausted");
+        assert_eq!(diag.reason_code.as_deref(), Some("ERROR_COMMITMENT_LIMIT"));
+        assert!(diag.fix.contains("16 GB") && diag.fix.contains("32 GB"));
     }
 }

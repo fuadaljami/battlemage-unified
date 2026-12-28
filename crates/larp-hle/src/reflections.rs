@@ -301,13 +301,13 @@ impl ReflectionCore {
 
 static CORE: ReflectionCore = ReflectionCore::new();
 
-/// Maps reflection quality tier to expected upscale flag:
-/// `0 | 1` (Low / Medium) -> `1` (half-res), `2 | 3` (High / Ultra) -> `0` (full-res).
+/// Maps reflection quality tier to expected upscale flag when `full_reflections`
+/// is active: all four tiers (`0 | 1 | 2 | 3`: Low / Medium / High / Ultra) trace
+/// full-resolution reflections, so the half-res upscale byte must be `0`.
 /// Unknown tiers (`>= 4`) return `None` and are never treated as Ultra.
 pub const fn expected_upscale(tier: u32) -> Option<u8> {
     match tier {
-        0 | 1 => Some(1),
-        2 | 3 => Some(0),
+        0..=3 => Some(0),
         _ => None,
     }
 }
@@ -447,7 +447,7 @@ fn status_of(state: u8, frozen_set: bool, frozen_on: bool, requested_on: bool) -
             if frozen_set && requested_on != frozen_on {
                 "active (off on next start)"
             } else {
-                "active (full-resolution High reflections)"
+                "active (full-resolution reflections)"
             }
         }
         STATE_OFF => {
@@ -512,7 +512,7 @@ pub unsafe fn install(
         Ok(true) => {
             INSTALL_STATE.store(STATE_ACTIVE, Ordering::Release);
             tracing::info!(
-                "reflections: shared C2/C7 hook installed at title+{:#x} (High shifts zeroed)",
+                "reflections: shared C2/C7 hook installed at title+{:#x} (Low/Medium/High shifts zeroed)",
                 spec.reset.rva
             );
             Ok(())
@@ -549,6 +549,12 @@ unsafe fn install_core(
     let Some(reset_addr) = check_code_range(base, image_size, spec.reset.rva, spec.reset.entry.len()) else {
         return Ok(false);
     };
+    let Some(low_shifts) = check_writable_data_range(base, image_size, spec.low_shifts_rva, 12, 4) else {
+        return Ok(false);
+    };
+    let Some(med_shifts) = check_writable_data_range(base, image_size, spec.med_shifts_rva, 12, 4) else {
+        return Ok(false);
+    };
     let Some(high_shifts) = check_writable_data_range(base, image_size, spec.high_shifts_rva, 12, 4) else {
         return Ok(false);
     };
@@ -576,6 +582,8 @@ unsafe fn install_core(
 
     if !spans_disjoint(&[
         (reset_addr, spec.reset.entry.len()),
+        (low_shifts, 12),
+        (med_shifts, 12),
         (high_shifts, 12),
         (ultra_shifts, 12),
         (tier, 4),
@@ -588,19 +596,27 @@ unsafe fn install_core(
         return Ok(false);
     }
 
+    let shift_rows = [
+        (low_shifts, spec.low_shifts_rva),
+        (med_shifts, spec.med_shifts_rva),
+        (high_shifts, spec.high_shifts_rva),
+    ];
+
     // Check prologue bytes and initial global values before any write.
     // SAFETY: all addresses above passed range, alignment, and VirtualQuery checks.
     unsafe {
         if std::slice::from_raw_parts(reset_addr as *const u8, spec.reset.entry.len()) != spec.reset.entry {
             return Ok(false);
         }
-        let high_now = [
-            read_u32(high_shifts),
-            read_u32(high_shifts + 4),
-            read_u32(high_shifts + 8),
-        ];
-        if high_now != EXPECTED_HIGH_SHIFTS {
-            return Ok(false);
+        for &(row_addr, _) in &shift_rows {
+            let now = [
+                read_u32(row_addr),
+                read_u32(row_addr + 4),
+                read_u32(row_addr + 8),
+            ];
+            if now != EXPECTED_HIGH_SHIFTS {
+                return Ok(false);
+            }
         }
         let ultra_now = [
             read_u32(ultra_shifts),
@@ -656,25 +672,29 @@ unsafe fn install_core(
         return Ok(false);
     }
 
-    // 2. Patch only the three High shifts `[1, 1, 1] -> [0, 0, 0]`, then read back.
-    // SAFETY: `high_shifts` was verified writable and 4-byte aligned.
+    // 2. Patch Low, Medium, and High reflection shifts `[1, 1, 1] -> [0, 0, 0]`, then read back.
+    // SAFETY: all three rows were verified writable and 4-byte aligned.
     unsafe {
-        for (i, &val) in PATCHED_HIGH_SHIFTS.iter().enumerate() {
-            write_u32(high_shifts + i * 4, val);
-        }
-        let after = [
-            read_u32(high_shifts),
-            read_u32(high_shifts + 4),
-            read_u32(high_shifts + 8),
-        ];
-        if after != PATCHED_HIGH_SHIFTS {
-            for (i, &val) in EXPECTED_HIGH_SHIFTS.iter().enumerate() {
-                write_u32(high_shifts + i * 4, val);
+        for &(row_addr, row_rva) in &shift_rows {
+            for (i, &val) in PATCHED_HIGH_SHIFTS.iter().enumerate() {
+                write_u32(row_addr + i * 4, val);
             }
-            return Err(format!(
-                "reflections: High shifts readback mismatch at title+{:#x} (restored snapshot, aborting due to committed wrapper)",
-                spec.high_shifts_rva
-            ));
+            let after = [
+                read_u32(row_addr),
+                read_u32(row_addr + 4),
+                read_u32(row_addr + 8),
+            ];
+            if after != PATCHED_HIGH_SHIFTS {
+                for &(restore_addr, _) in &shift_rows {
+                    for (i, &val) in EXPECTED_HIGH_SHIFTS.iter().enumerate() {
+                        write_u32(restore_addr + i * 4, val);
+                    }
+                }
+                return Err(format!(
+                    "reflections: shifts readback mismatch at title+{:#x} (restored snapshot, aborting due to committed wrapper)",
+                    row_rva
+                ));
+            }
         }
     }
 
@@ -726,6 +746,8 @@ mod tests {
                     entry: retail.reset.entry,
                     rip_relative: &[],
                 },
+                low_shifts_rva: 0x20C0,
+                med_shifts_rva: 0x20E0,
                 high_shifts_rva: 0x2000,
                 ultra_shifts_rva: 0x1000,
                 tier_rva: 0x2010, // writable in fixture so tests can change tier dynamically
@@ -744,7 +766,9 @@ mod tests {
             f.write_bytes(0x0100, &code);
             // Ultra shifts = [0, 0, 0] on read-only page (proves Ultra is never written!).
             f.write_u32s(0x1000, &EXPECTED_ULTRA_SHIFTS);
-            // High shifts = [1, 1, 1], tier = 2 (High), upscale = 1.
+            // Low/Med/High shifts = [1, 1, 1], tier = 2 (High), upscale = 1.
+            f.write_u32s(0x20C0, &EXPECTED_HIGH_SHIFTS);
+            f.write_u32s(0x20E0, &EXPECTED_HIGH_SHIFTS);
             f.write_u32s(0x2000, &EXPECTED_HIGH_SHIFTS);
             f.write_u32s(0x2010, &[2]);
             f.write_bytes(0x2020, &[1]);
@@ -835,7 +859,7 @@ mod tests {
         assert_eq!(status_of(STATE_SERIES_S, true, true, true), "unavailable (Series X only)");
         assert_eq!(status_of(STATE_NO_FRAME_HOOK, true, true, true), "unavailable (frame callback missing)");
         assert_eq!(status_of(STATE_OTHER_BUILD, true, true, true), "unavailable (build 1.0.2.1 only)");
-        assert_eq!(status_of(STATE_ACTIVE, true, true, true), "active (full-resolution High reflections)");
+        assert_eq!(status_of(STATE_ACTIVE, true, true, true), "active (full-resolution reflections)");
         assert_eq!(status_of(STATE_ACTIVE, true, true, false), "active (off on next start)");
 
         // 2. Preflight refuses every bad global cleanly without writing High shifts or detouring.
@@ -888,12 +912,14 @@ mod tests {
             assert_eq!(f.read_u32s::<3>(0x2000), EXPECTED_HIGH_SHIFTS);
         }
 
-        // 3. Valid single install: patches High shifts only (Ultra stays RO [0,0,0]),
+        // 3. Valid single install: patches Low/Med/High shifts (Ultra stays RO [0,0,0]),
         //    idempotent second call does not re-detour.
         let f = Fixture::new();
         let core = ReflectionCore::new();
         // SAFETY: owned fixture.
         assert!(unsafe { install_core(&core, &f.spec, f.base(), f.size, noop_hook as *const () as usize).unwrap() });
+        assert_eq!(f.read_u32s::<3>(0x20C0), PATCHED_HIGH_SHIFTS);
+        assert_eq!(f.read_u32s::<3>(0x20E0), PATCHED_HIGH_SHIFTS);
         assert_eq!(f.read_u32s::<3>(0x2000), PATCHED_HIGH_SHIFTS);
         assert_eq!(f.read_u32s::<3>(0x1000), EXPECTED_ULTRA_SHIFTS);
         let first_orig = core.orig.load(Ordering::Acquire);
@@ -905,7 +931,7 @@ mod tests {
 
         // 4. Tier 0..=3 matrix + unknown tier + frame drift correction on same thread.
         let tid = 1001u32;
-        for (tier, want) in [(0u32, 1u8), (1, 1), (2, 0), (3, 0)] {
+        for (tier, want) in [(0u32, 0u8), (1, 0), (2, 0), (3, 0)] {
             f.write_u32s(0x2010, &[tier]);
             f.write_u8(0x2020, 1 - want);
             let mut calls = 0usize;

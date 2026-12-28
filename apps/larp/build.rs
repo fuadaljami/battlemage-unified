@@ -86,6 +86,10 @@ fn main() {
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+        // Under Wine this one brings in `wined3d.dll`, whose start loads Wine's
+        // X11 driver, and that reads its settings at once: it has to wait for
+        // `larp_hle::input_method::settle` in `main`.
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3dcompiler_47.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();

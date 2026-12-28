@@ -140,11 +140,83 @@ fn control_rows() -> Vec<ControlRow> {
     rows
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Rebind {
     control_idx: usize,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
+    /// Keys held from before capture or part of Alt+Enter until lifted.
+    ignored: Vec<u8>,
+    /// Standalone Alt held alone; binds on release if not combined with Enter.
+    pending_alt: Option<u8>,
+}
+
+fn is_alt_vk(vk: u8) -> bool {
+    matches!(vk, 0x12 | 0xA4 | 0xA5)
+}
+
+impl Rebind {
+    fn new(control_idx: usize) -> Self {
+        Self {
+            control_idx,
+            wait_release: true,
+            ignored: Vec::new(),
+            pending_alt: None,
+        }
+    }
+
+    fn next_key(&mut self, raw_vks: &[u8]) -> Option<u8> {
+        self.ignored.retain(|key| raw_vks.contains(key));
+        if raw_vks.contains(&0x0D) && raw_vks.iter().copied().any(is_alt_vk) {
+            // Ignore both halves of the Alt+Enter fullscreen shortcut until each lifts.
+            self.pending_alt = None;
+            for &vk in raw_vks {
+                if (vk == 0x0D || is_alt_vk(vk)) && !self.ignored.contains(&vk) {
+                    self.ignored.push(vk);
+                }
+            }
+        }
+        let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
+        let fresh = raw_vks
+            .iter()
+            .copied()
+            .filter(|&vk| vk != 0 && vk != 0x79 && !self.ignored.contains(&vk));
+        let key = fresh
+            .clone()
+            .find(|&vk| vk != 0x7B && !is_modifier(vk))
+            .or_else(|| fresh.clone().find(|&vk| vk != 0x7B))
+            .or_else(|| fresh.clone().find(|&vk| vk == 0x7B));
+        if key.is_some_and(is_alt_vk) {
+            self.pending_alt = key;
+            return None;
+        }
+        if key.is_some() {
+            self.pending_alt = None;
+            return key;
+        }
+        self.pending_alt.take()
+    }
+}
+
+/// Another window is in front, though pads may still report. F10 stays up
+/// but cancels active rebind/repeat and suppresses held-on-return edges.
+pub(crate) fn suspend() -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut().filter(|s| s.menu.open) else {
+        return false;
+    };
+    suspend_menu(s);
+    true
+}
+
+fn suspend_menu(s: &mut State) {
+    s.menu.held = !0;
+    s.menu.repeat = None;
+    if s.menu.rebind.take().is_some() {
+        mouse::set_capturing_rebind(false);
+        s.menu.note = Some("Rebind cancelled.".to_owned());
+        show(s);
+    }
 }
 
 #[derive(Default)]
@@ -400,36 +472,26 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     }
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
-        && let Some(mut rb) = s.menu.rebind
+        && s.menu.rebind.is_some()
     {
+        let rb = s.menu.rebind.as_mut().unwrap();
         if rb.wait_release {
             let _ = mouse::take_rebind_mouse_vk();
             if (held & CONFIRM) == 0 && raw_vks.is_empty() {
                 rb.wait_release = false;
-                s.menu.rebind = Some(rb);
+                rb.ignored.extend_from_slice(raw_vks);
             }
             s.menu.held = held;
             return true;
         }
-        // Prefer a side/middle mouse button click or non-modifier keyboard key
-        // if multiple keys are held at once, while still allowing standalone
-        // Shift / Ctrl / Alt bindings.
-        let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
-        let key_vk = mouse::take_rebind_mouse_vk()
-            .or_else(|| {
-                raw_vks
-                    .iter()
-                    .copied()
-                    .find(|&vk| vk != 0x79 && vk != 0x7B && !is_modifier(vk))
-            })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79 && vk != 0x7B))
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk == 0x7B));
+        let key_vk = mouse::take_rebind_mouse_vk().or_else(|| rb.next_key(raw_vks));
+        let control_idx = rb.control_idx;
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
-            let meta = mouse::CONTROLS[rb.control_idx];
+            let meta = mouse::CONTROLS[control_idx];
             if vk == 0x1B {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
             } else if vk == 0x7B {
@@ -870,16 +932,13 @@ pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
     }
     mouse::set_capturing_rebind(true);
     s.menu.look.hover = None;
-    s.menu.rebind = Some(Rebind {
-        control_idx,
-        wait_release: true,
-    });
+    s.menu.rebind = Some(Rebind::new(control_idx));
     s.menu.note = Some("Press any key or mouse button (Esc cancel, Del unbind).".to_owned());
 }
 
 /// Returns the active keybind index being captured, if any.
 pub(super) fn rebind_active_control(s: &State) -> Option<usize> {
-    s.menu.rebind.map(|rb| rb.control_idx)
+    s.menu.rebind.as_ref().map(|rb| rb.control_idx)
 }
 
 /// Cancels any active keybind capture cleanly.
@@ -956,10 +1015,7 @@ fn act_on_controls(s: &mut State, act: u32) {
             }
             ControlRow::Bind(control_idx) => {
                 mouse::set_capturing_rebind(true);
-                s.menu.rebind = Some(Rebind {
-                    control_idx,
-                    wait_release: true,
-                });
+                s.menu.rebind = Some(Rebind::new(control_idx));
                 s.menu.note = Some(
                     "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
                 );
@@ -1028,6 +1084,14 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    if def.target == larp_game::settings::Target::TextureDetail && s.live {
+        if let Some(u) = s.opts.iter_mut().find(|u| u.def.key == "texture_upgrades_a_frame")
+            && u.written().is_none()
+        {
+            u.queued = Some(None);
+            QUEUED.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
     if def.target == larp_game::settings::Target::UnlockBrokenSettings && s.live {
         // Reapply the five saved picks without changing any file entries.
         for row in &mut s.opts {
@@ -1690,12 +1754,11 @@ mod dialog_cap_tests {
     #[test]
     fn f12_is_rejected_during_f10_rebind_capture() {
         let _held = super::super::test_globals();
+        let mut rb = Rebind::new(0);
+        rb.wait_release = false;
         let menu = Menu {
             open: true,
-            rebind: Some(Rebind {
-                control_idx: 0,
-                wait_release: false,
-            }),
+            rebind: Some(rb),
             ..Menu::default()
         };
         install(menu);
@@ -1708,5 +1771,44 @@ mod dialog_cap_tests {
             note.contains("F12"),
             "expected F12 reservation note, got: {note:?}"
         );
+    }
+
+    #[test]
+    fn alt_enter_does_not_leak_into_rebind_and_bare_alt_binds_on_release() {
+        let mut rb = Rebind::new(0);
+        rb.wait_release = false;
+        // Holding Alt alone defers binding until release.
+        assert_eq!(rb.next_key(&[0x12]), None);
+        // Pressing Enter while Alt is held cancels pending_alt and ignores both until lifted (Enter lifts first).
+        assert_eq!(rb.next_key(&[0x12, 0x0D]), None);
+        assert_eq!(rb.next_key(&[0x12]), None);
+        assert_eq!(rb.next_key(&[]), None);
+        // Alt lifts first after Alt+Enter: held Enter stays ignored until lifted.
+        assert_eq!(rb.next_key(&[0x12, 0x0D]), None);
+        assert_eq!(rb.next_key(&[0x0D]), None);
+        assert_eq!(rb.next_key(&[]), None);
+        // Bare Alt pressed then released binds Alt.
+        assert_eq!(rb.next_key(&[0xA4]), None);
+        assert_eq!(rb.next_key(&[]), Some(0xA4));
+    }
+
+    #[test]
+    fn suspend_cancels_active_rebind_and_blocks_held_return_edges() {
+        let _held = super::super::test_globals();
+        let mut rb = Rebind::new(0);
+        rb.wait_release = false;
+        let menu = Menu {
+            open: true,
+            rebind: Some(rb),
+            repeat: Some((DOWN, Instant::now())),
+            ..Menu::default()
+        };
+        install(menu);
+        assert!(suspend());
+        let s = take_state();
+        assert!(s.menu.rebind.is_none());
+        assert!(s.menu.repeat.is_none());
+        assert_eq!(s.menu.held, !0);
+        assert_eq!(s.menu.note.as_deref(), Some("Rebind cancelled."));
     }
 }

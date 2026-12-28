@@ -329,11 +329,36 @@ struct Snapshot {
 }
 
 /// Between the thread and the source.
-struct Shared {
+pub(super) struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
+}
+
+impl Shared {
+    pub(super) fn source(self: &Arc<Self>) -> Box<dyn Source> {
+        Box::new(Sdl {
+            shared: self.clone(),
+            packets: Packets::default(),
+            steam: [None; PADS],
+        })
+    }
+
+    /// Connected SDL pad presence for startup `LARP_PROMPTS=auto`, without
+    /// counting idle presence as input activity.
+    pub(super) fn prompt_pad(&self) -> Option<super::LastInput> {
+        use super::LastInput;
+        let pads = lock(&self.pads);
+        let mut kind = None;
+        for pad in pads.iter().flatten() {
+            if pad.steam.is_some() {
+                return Some(LastInput::PlayStationPad);
+            }
+            kind = Some(LastInput::Pad);
+        }
+        kind
+    }
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -371,8 +396,8 @@ impl Source for Sdl {
 }
 
 /// Starts SDL on a thread of its own and, once its gamepads run and the pads
-/// there are open, the source over them; why not, when it does not start.
-pub(super) fn start() -> Result<Box<dyn Source>, String> {
+/// there are open, returns the shared snapshots; why not, when it does not start.
+pub(super) fn start() -> Result<Arc<Shared>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
@@ -388,11 +413,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     match started.recv_timeout(START_WAIT) {
         Ok(Ok(what)) => {
             tracing::info!("host pads: from {what}");
-            Ok(Box::new(Sdl {
-                shared,
-                packets: Packets::default(),
-                steam: [None; PADS],
-            }))
+            Ok(shared)
         }
         Ok(Err(why)) => Err(why),
         Err(RecvTimeoutError::Timeout) => Err(format!(
@@ -731,20 +752,15 @@ impl Thread<'_> {
                 continue;
             };
             let stop = speeds == (0, 0);
-            // SAFETY: an open gamepad.
-            let sent = unsafe {
-                (self.api.rumble_gamepad)(
-                    pad.gamepad,
-                    low,
-                    high,
-                    if stop { 0 } else { RUMBLE_HOLD_MS },
-                )
-            };
+            let sent = send_rumble((low, high), |left, right, ms| {
+                // SAFETY: an open gamepad on the SDL thread.
+                unsafe { (self.api.rumble_gamepad)(pad.gamepad, left, right, ms) }
+            });
             if !sent && !self.rumble_refused {
                 self.rumble_refused = true;
                 tracing::warn!(
                     slot,
-                    "host pads: SDL refused a rumble, the pad stays still: {}",
+                    "host pads: SDL refused body rumble: {}",
                     self.api.error()
                 );
             }
@@ -760,6 +776,16 @@ impl Thread<'_> {
         }
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
+    }
+}
+
+/// A mute or handoff can be the last request. Retry a refused stop once
+/// without renewing the previous effect.
+fn send_rumble((left, right): (u16, u16), mut send: impl FnMut(u16, u16, u32) -> bool) -> bool {
+    if (left, right) == (0, 0) {
+        send(0, 0, 0) || send(0, 0, 0)
+    } else {
+        send(left, right, RUMBLE_HOLD_MS)
     }
 }
 
@@ -932,5 +958,56 @@ mod tests {
             pads[slot] = None;
         }
         assert_eq!(period(&pads), IDLE_TICK);
+    }
+
+    #[test]
+    fn body_rumble_retries_only_a_refused_stop() {
+        for (levels, failures, expected) in [
+            ((42, 24), 1, 1),
+            ((0, 0), 0, 1),
+            ((0, 0), 1, 2),
+            ((0, 0), 2, 2),
+        ] {
+            let mut attempts = 0;
+            let sent = send_rumble(levels, |low, high, duration| {
+                assert_eq!((low, high), levels);
+                assert_eq!(duration, if levels == (0, 0) { 0 } else { RUMBLE_HOLD_MS });
+                attempts += 1;
+                attempts > failures
+            });
+            assert_eq!(attempts, expected);
+            assert_eq!(sent, expected > failures);
+        }
+    }
+
+    #[test]
+    fn mapped_pads_are_visible_at_rest_and_follow_hotplug() {
+        use super::super::LastInput;
+        let shared = Arc::new(Shared {
+            pads: Mutex::new([None; PADS]),
+            rumble: Mutex::new([None; PADS]),
+        });
+        let idle = Snapshot {
+            state: PadState::default(),
+            down: 0,
+            changes: 1,
+            steam: None,
+        };
+        assert_eq!(shared.prompt_pad(), None);
+        lock(&shared.pads)[2] = Some(idle);
+        assert_eq!(shared.prompt_pad(), Some(LastInput::Pad));
+        let mut source = shared.source();
+        let pad = source.pad(2).unwrap();
+        assert!(!pad.pressed());
+        lock(&shared.pads)[3] = Some(Snapshot {
+            steam: Some(Sony::DualSense),
+            ..idle
+        });
+        assert_eq!(shared.prompt_pad(), Some(LastInput::PlayStationPad));
+        lock(&shared.pads)[3] = None;
+        assert_eq!(shared.prompt_pad(), Some(LastInput::Pad));
+        lock(&shared.pads)[2] = None;
+        assert_eq!(shared.prompt_pad(), None);
+        assert!(source.pad(2).is_none());
     }
 }

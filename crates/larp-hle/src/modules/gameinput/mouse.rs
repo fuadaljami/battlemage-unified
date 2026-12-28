@@ -3953,6 +3953,13 @@ fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
         .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
 }
 
+/// Whether a key of D-pad Right is held: on a pad that opens the character switch.
+fn switch_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons
+        .iter()
+        .any(|&(vk, bit)| bit == RIGHT && bound_vk_held(keys, mb, vk))
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn eval_buttons(
     cfg: &Bindings,
@@ -3978,7 +3985,10 @@ fn eval_buttons_with_phone(
     // While the weapon / item wheel key (LB, Tab) is held they keep their on-foot action
     // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
     // otherwise turn into D-pad Left, so Tab + Q could not switch panels on a bike or in a car.
+    // The character switch (D-pad Right held) also uses RB for "next", so the radio key keeps
+    // its on-foot action there too while horn and headlights stay.
     let in_vehicle = driving && !lb_key_held(cfg, keys, mb);
+    let radio_active = in_vehicle && !switch_key_held(cfg, keys, mb);
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -3998,9 +4008,8 @@ fn eval_buttons_with_phone(
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
-                    && (cfg.horn_vks.contains(&vk)
-                        || cfg.radio_vks.contains(&vk)
-                        || cfg.headlights_vks.contains(&vk)))
+                    && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+                && !(radio_active && cfg.radio_vks.contains(&vk))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -4008,12 +4017,14 @@ fn eval_buttons_with_phone(
         if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
             buttons |= LEFT_STICK;
         }
+        if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
+            buttons |= X;
+        }
+    }
+    if radio_active {
         // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
         if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
             buttons |= LEFT;
-        }
-        if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
-            buttons |= X;
         }
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
@@ -4673,6 +4684,23 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_radio_key_goes_to_the_next_character_while_the_switch_is_open() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let (right, q) = (ks(0x27), ks(b'Q'));
+        for driving in [true, false] {
+            assert_eq!(
+                eval_buttons(&b, &[right, q], 0, driving, false, false),
+                RIGHT | RIGHT_SHOULDER,
+                "driving={driving}"
+            );
+        }
+        // Alone at the wheel Q stays radio; horn and headlights stay while switch is held.
+        assert_eq!(eval_buttons(&b, &[q], 0, true, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[right, ks(b'G')], 0, true, false, false), RIGHT | LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[right, ks(b'H')], 0, true, false, false), RIGHT | X);
     }
 
     #[test]

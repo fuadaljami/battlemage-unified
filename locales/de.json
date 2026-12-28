@@ -376,6 +376,8 @@
         "recommend.why.stream_default": "Left alone, larp sizes the stream budget for this card. A budget above its share fills the card and the frame rate collapses; one too low starves texture streaming.",
         "recommend.why.tex_1": "One level down takes about three quarters off the nearest textures' memory, so an 8 GB card does not fill over a long session.",
         "recommend.why.tex_2": "A card with 6 GB or less fills quickly: two levels down keeps the textures in its memory.",
+        "recommend.why.tex_bias_default": "Der Standardwert setzt einen negativen Mip-Bias, der höher aufgelöste Mip-Stufen anfordert und den Speichervorteil einer niedrigeren Texturdetailstufe aufheben kann. 0 lässt die Low-VRAM-Detailbegrenzung wirksam werden.",
+        "recommend.why.fg_ada_2x": "Jedes generierte Bild über 2x hinaus braucht eigenen Grafikspeicher, und eine Karte mit 8 GB hat keinen übrig. Ohne Unlocker endet DLSS auf einer RTX 40 ohnehin bei 2x.",
         "setting.alpha_transmission.about": "Qualität des Lichts durch dünne Oberflächen (Blätter, Stoff).",
         "setting.alpha_transmission.label": "Lichtdurchlässigkeit",
         "setting.antilag2.about": "Startet jeden Frame-Tick so spät wie möglich für geringere Eingabelatenz. Aus, solange die Frame-Erzeugung läuft (AMD).",

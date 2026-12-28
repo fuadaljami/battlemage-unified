@@ -1307,6 +1307,45 @@ pub struct FenceWait {
     pub default_compare: usize,
 }
 
+/// A place in the title's code a hook relies on without changing it, with
+/// its bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct Code {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// The title's record sets, whose 16-bit capacity overflows (`apps/larp`
+/// `record_guard.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSetGuard {
+    /// The type-0x1A pusher `(set, a2, a3, a4) -> record` (rcx the set),
+    /// whose entry is hooked: `push r14, rsi, rdi, rbx; sub rsp, 28h`.
+    pub pusher: Function,
+    /// The rest of its start: `mov r14, r9; mov rbx, r8; mov r8b, 1Ah; mov
+    /// r9b, 20h; mov rsi, rcx; call` (the generic push).
+    pub pusher_body: Code,
+    /// Its only call site (`call` the pusher).
+    pub pusher_call: CallSite,
+    /// The title's record kill `(record)`: marks it dead (type 0), or
+    /// releases it when its flag 0x1000 says so.
+    pub kill: Code,
+    pub kill_clear: Code,
+    pub kill_release: Code,
+    /// The title's compaction `(set)`: drops dead records and moves live ones together.
+    pub compact: Code,
+    /// The grow's `mov [r14+8], rbx; mov [r14+28h], di`: the 16-bit capacity store.
+    pub grow_cap_store: Code,
+    /// The dedup's `cmp bl, 1Ah; je` (keep): type-0x1A records stay.
+    pub dedup_keep: Code,
+    pub base_at: usize,
+    pub count_at: usize,
+    pub used_at: usize,
+    pub cap_at: usize,
+    pub record_size_at: usize,
+    pub record_type_at: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1403,6 +1442,8 @@ pub struct Hooks {
     pub clarity: Option<Clarity>,
     pub sun_reach: Option<SunReach>,
     pub reflections: Option<Reflections>,
+    /// Where a record set is kept from passing its 16-bit capacity.
+    pub record_set_guard: Option<RecordSetGuard>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1456,6 +1497,8 @@ pub struct SunReach {
 #[derive(Debug, Clone, Copy)]
 pub struct Reflections {
     pub reset: Function,
+    pub low_shifts_rva: usize,
+    pub med_shifts_rva: usize,
     pub high_shifts_rva: usize,
     pub ultra_shifts_rva: usize,
     pub tier_rva: usize,
@@ -2244,6 +2287,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
             rip_relative: &[],
         },
+        low_shifts_rva: 0x06B4_D780,
+        med_shifts_rva: 0x06B4_D880,
         high_shifts_rva: 0x06B4_D980,
         ultra_shifts_rva: 0x06B4_DA80,
         tier_rva: 0x06B4_DEF4,
@@ -2252,6 +2297,46 @@ const HOOKS: &[Hooks] = &[Hooks {
         tile_buffers_second_rva: 0x0876_E680,
         tile_views_first_rva: 0x0876_E660,
         tile_views_second_rva: 0x0876_E6A0,
+    }),
+    record_set_guard: Some(RecordSetGuard {
+        // push r14, rsi, rdi, rbx; sub rsp, 28h.
+        pusher: Function {
+            rva: 0x4E4_E010,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        pusher_body: Code {
+            rva: 0x4E4_E019,
+            bytes: &[
+                0x4D, 0x89, 0xCE, 0x4C, 0x89, 0xC3, 0x41, 0xB0, 0x1A, 0x41, 0xB1, 0x20, 0x48, 0x89, 0xCE, 0xE8,
+                0x63, 0x4D, 0xF5, 0xFF,
+            ],
+        },
+        pusher_call: CallSite { rva: 0x4E4_DF49, bytes: [0xE8, 0xC2, 0x00, 0x00, 0x00] },
+        kill: Code {
+            rva: 0x4E4_E790,
+            bytes: &[
+                0x56, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB7, 0x41, 0x0C, 0xA9, 0x00, 0x10, 0x00, 0x00, 0x75, 0x1A,
+                0x25, 0xFF, 0xEF, 0x00, 0x00,
+            ],
+        },
+        kill_clear: Code {
+            rva: 0x4E4_E7A5,
+            bytes: &[0xC7, 0x41, 0x08, 0x00, 0x00, 0x00, 0x00, 0xC6, 0x41, 0x0F, 0x00, 0x66, 0x89, 0x41, 0x0C],
+        },
+        kill_release: Code { rva: 0x4E4_E7BA, bytes: &[0x48, 0x89, 0xCE, 0xE8, 0xDE, 0x34, 0xF8, 0xFF] },
+        compact: Code {
+            rva: 0x529_6600,
+            bytes: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x18],
+        },
+        grow_cap_store: Code { rva: 0x4DA_2EAC, bytes: &[0x49, 0x89, 0x5E, 0x08, 0x66, 0x41, 0x89, 0x7E, 0x28] },
+        dedup_keep: Code { rva: 0x4E4_E59E, bytes: &[0x80, 0xFB, 0x1A, 0x74, 0xB8] },
+        base_at: 8,
+        count_at: 0x24,
+        used_at: 0x26,
+        cap_at: 0x28,
+        record_size_at: 0xE,
+        record_type_at: 0xF,
     }),
 }];
 
@@ -2411,6 +2496,8 @@ mod tests {
             ("sun_site_1", sun.sites[1].0, 8),
             ("sun_constant", sun.constant_rva, 4),
             ("refl_reset", refl.reset.rva, refl.reset.entry.len()),
+            ("refl_low_shifts", refl.low_shifts_rva, 12),
+            ("refl_med_shifts", refl.med_shifts_rva, 12),
             ("refl_high_shifts", refl.high_shifts_rva, 12),
             ("refl_ultra_shifts", refl.ultra_shifts_rva, 12),
             ("refl_tier", refl.tier_rva, 4),
@@ -2444,6 +2531,17 @@ mod tests {
         if let Some(f) = h.spatial_audio_init {
             spans.push(("spatial_audio_init", f.init.rva, f.init.entry.len()));
         }
+        if let Some(r) = h.record_set_guard {
+            spans.push(("record_guard_pusher", r.pusher.rva, r.pusher.entry.len()));
+            spans.push(("record_guard_pusher_body", r.pusher_body.rva, r.pusher_body.bytes.len()));
+            spans.push(("record_guard_pusher_call", r.pusher_call.rva, r.pusher_call.bytes.len()));
+            spans.push(("record_guard_kill", r.kill.rva, r.kill.bytes.len()));
+            spans.push(("record_guard_kill_clear", r.kill_clear.rva, r.kill_clear.bytes.len()));
+            spans.push(("record_guard_kill_release", r.kill_release.rva, r.kill_release.bytes.len()));
+            spans.push(("record_guard_compact", r.compact.rva, r.compact.bytes.len()));
+            spans.push(("record_guard_grow_cap", r.grow_cap_store.rva, r.grow_cap_store.bytes.len()));
+            spans.push(("record_guard_dedup_keep", r.dedup_keep.rva, r.dedup_keep.bytes.len()));
+        }
         for &rva in h.constant_alignments {
             spans.push(("constant_alignment", rva, 6));
         }
@@ -2458,5 +2556,20 @@ mod tests {
                 "retail site overlap: {name_a} [{start_a:#x}, {end_a:#x}) overlaps {name_b} at {start_b:#x}"
             );
         }
+    }
+
+    #[test]
+    fn the_record_guard_places_hang_together() {
+        let r = hooks(RETAIL_BLAKE3)
+            .and_then(|h| h.record_set_guard)
+            .expect("the build's record_set_guard entry");
+        let rel = i32::from_le_bytes(r.pusher_call.bytes[1..].try_into().unwrap()) as i64;
+        assert_eq!(r.pusher_call.bytes[0], 0xE8);
+        assert_eq!((r.pusher_call.rva + 5) as i64 + rel, r.pusher.rva as i64);
+        assert_eq!(r.pusher_body.rva, r.pusher.rva + r.pusher.entry.len());
+        assert_eq!(r.kill_clear.rva, r.kill.rva + r.kill.bytes.len());
+        assert_eq!(r.kill.bytes[0xE], 0x75);
+        assert_eq!(r.kill.rva + 0x10 + r.kill.bytes[0xF] as usize, r.kill_release.rva);
+        assert!(r.pusher.rip_relative.is_empty() && (5..=19).contains(&r.pusher.entry.len()));
     }
 }

@@ -226,15 +226,20 @@ fn sync_active_hooks() {
 }
 
 fn clear_effects() {
+    clear_triggers();
+    *TITLE_LIGHTBAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Clears hooked and level-driven adaptive triggers without disturbing the lightbar.
+pub(super) fn clear_triggers() {
     *HOOKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
     *LEVELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
-    *TITLE_LIGHTBAR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// Optional DualSense lightbar override via `LARP_DS_LIGHTBAR`
@@ -452,6 +457,11 @@ pub(super) fn set_levels(left: f32, right: f32) {
     if RELEASING.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
+    let (left, right) = if super::feedback::Feedback::current().enabled() {
+        (left, right)
+    } else {
+        (0.0, 0.0)
+    };
     let mut levels = LEVELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -904,6 +914,61 @@ fn full_press_short_of_end(state: &mut PadState) {
     state.right_trigger = stretch(state.right_trigger);
 }
 
+/// Where a trigger that read fully pressed lets go of full again: 80% of its
+/// travel (as the title reads it after [`full_press_short_of_end`]).
+///
+/// Under the title's resistance and trigger rumble a DualSense trigger is
+/// pushed back against a finger holding it at its end (225-245 of 255 instead
+/// of 255). Once full, it stays full until let back past 80% travel.
+#[cfg(any(windows, test))]
+const FULL_LATCH_RELEASE: f32 = 0.80 / FULL_PRESS;
+
+#[cfg(any(windows, test))]
+const fn hold_band_of(steps: u8) -> f32 {
+    steps as f32 / 255.0 / FULL_PRESS
+}
+
+/// Default trigger anti-flutter hold band (~6 raw steps of 255).
+#[cfg(any(windows, test))]
+const DEFAULT_TRIGGER_HOLD_BAND: f32 = hold_band_of(6);
+
+/// The trigger values last passed on, per pad, and whether each trigger is
+/// held at full ([`FULL_LATCH_RELEASE`]).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TriggerHold {
+    left: f32,
+    right: f32,
+    left_full: bool,
+    right_full: bool,
+}
+
+#[cfg(any(windows, test))]
+impl TriggerHold {
+    pub(super) fn apply(&mut self, state: &mut PadState) {
+        self.apply_with(state, DEFAULT_TRIGGER_HOLD_BAND);
+    }
+
+    pub(super) fn apply_with(&mut self, state: &mut PadState, band: f32) {
+        let hold = |last: &mut f32, full: &mut bool, value: &mut f32| {
+            if *value >= 1.0 {
+                *full = true;
+            } else if *full && *value >= FULL_LATCH_RELEASE {
+                *value = 1.0;
+            } else {
+                *full = false;
+            }
+            if *value <= 0.0 || *value >= 1.0 || (*value - *last).abs() >= band {
+                *last = *value;
+            } else {
+                *value = *last;
+            }
+        };
+        hold(&mut self.left, &mut self.left_full, &mut state.left_trigger);
+        hold(&mut self.right, &mut self.right_full, &mut state.right_trigger);
+    }
+}
+
 /// The Bluetooth address in a pairing feature report (0x09, the address at
 /// 1..7 on both transports), `None` when it is too short or all zeros.
 fn mac(pairing: &[u8]) -> Option<[u8; 6]> {
@@ -1201,6 +1266,7 @@ pub(super) fn hid_for_slot(
 
 #[cfg(windows)]
 mod host {
+    use super::TriggerHold;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
@@ -1846,6 +1912,7 @@ mod host {
         };
         let touchpad_mode = super::super::touchpad::mode();
         let mut touchpad = super::super::touchpad::TouchpadTracker::new();
+        let mut trigger_hold = TriggerHold::default();
         // SAFETY: unnamed manual-reset events; no security attributes.
         let (event, wrote) = unsafe {
             (
@@ -1960,6 +2027,7 @@ mod host {
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
                 touchpad.reset();
+                trigger_hold = TriggerHold::default();
                 set(None, Some(None));
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
@@ -1976,12 +2044,14 @@ mod host {
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
                 touchpad.reset();
+                trigger_hold = TriggerHold::default();
                 pulse_update = Some(None);
                 Some(None)
             } else {
                 parse(kind, report, bluetooth).map(|mut state| {
                     if kind == Sony::DualSense {
                         full_press_short_of_end(&mut state);
+                        trigger_hold.apply(&mut state);
                     }
                     if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
                         let packets =
@@ -2194,6 +2264,38 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn r2_held_full_under_trigger_effects_reads_a_steady_full_throttle() {
+        use super::{Sony, TriggerHold, full_press_short_of_end, hold_band_of, parse};
+        let report = |full: bool, r2: u8| {
+            let mut r = vec![0u8; 78];
+            r[0] = if full { 0x31 } else { 0x01 };
+            let (sticks, triggers, buttons) = if full { (2, 6, 9) } else { (1, 8, 5) };
+            r[sticks..sticks + 4].copy_from_slice(&[128; 4]);
+            r[buttons] = 0x08;
+            r[triggers + 1] = r2;
+            r
+        };
+        let mut hold = TriggerHold::default();
+        let mut read = |full: bool, r2: u8| {
+            let mut state = parse(Sony::DualSense, &report(full, r2), true).expect("a pad report");
+            full_press_short_of_end(&mut state);
+            hold.apply_with(&mut state, hold_band_of(6));
+            state.right_trigger
+        };
+        assert_eq!(read(true, 255), 1.0);
+        let swings = [238u8, 226, 255, 231, 244, 225, 249, 236, 229, 255, 241, 227];
+        for (n, &r2) in swings.iter().cycle().take(240).enumerate() {
+            assert_eq!(read(n % 7 != 3, r2), 1.0, "report {n}: R2 at {r2}");
+        }
+        let eased = read(true, 190);
+        assert!(eased < 0.8 && eased > 0.7, "{eased}");
+        assert!(read(true, 235) < 1.0);
+        assert_eq!(read(true, 252), 1.0);
+        assert_eq!(read(true, 226), 1.0);
+        assert_eq!(read(false, 0), 0.0);
+    }
+
     /// A trigger that stops a few percent short of its end reads as fully
     /// pressed, and the pull stays proportional below that.
     #[test]

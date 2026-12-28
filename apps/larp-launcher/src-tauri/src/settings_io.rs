@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::doctor::{GpuVendor, HardwareInfo};
 use crate::schema::{self, LAYER_KEYS, SettingPageDto, SettingWhenDto};
-use crate::state::atomic_write;
+use crate::state::{atomic_write, atomic_write_merged};
 
 /// Decodes INI bytes tolerating UTF-16LE BOM, UTF-16BE BOM, and UTF-8 BOM
 /// (mirroring `crates/larp-hle/src/modules/gameinput/mouse.rs::decode_controls`).
@@ -380,12 +380,14 @@ pub const CONTROLS_BINDING_KEY_NAMES: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct IniDocument {
     lines: Vec<String>,
+    crlf: bool,
 }
 
 impl IniDocument {
     pub fn parse_settings(text: &str) -> Self {
-        let lines = text
-            .trim_start_matches('\u{FEFF}')
+        let stripped = text.trim_start_matches('\u{FEFF}');
+        let crlf = stripped.contains("\r\n");
+        let lines = stripped
             .lines()
             .map(|l| {
                 match parse_entry(l)
@@ -396,16 +398,14 @@ impl IniDocument {
                 }
             })
             .collect();
-        Self { lines }
+        Self { lines, crlf }
     }
 
     pub fn parse_plain(text: &str) -> Self {
-        let lines = text
-            .trim_start_matches('\u{FEFF}')
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        Self { lines }
+        let stripped = text.trim_start_matches('\u{FEFF}');
+        let crlf = stripped.contains("\r\n");
+        let lines = stripped.lines().map(str::to_owned).collect();
+        Self { lines, crlf }
     }
 
     pub fn to_map(&self) -> BTreeMap<String, String> {
@@ -504,8 +504,9 @@ impl IniDocument {
         if self.lines.is_empty() {
             return String::new();
         }
-        let mut out = self.lines.join("\n");
-        out.push('\n');
+        let nl = if self.crlf { "\r\n" } else { "\n" };
+        let mut out = self.lines.join(nl);
+        out.push_str(nl);
         out
     }
 }
@@ -1177,6 +1178,135 @@ fn validate_ini_token(kind: &str, s: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn merge_settings_file(path: &Path, patch: &SettingsPatch) -> Result<Vec<u8>, String> {
+    let mut doc = if path.is_file() {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        IniDocument::parse_settings(&decode_ini_bytes(&bytes))
+    } else {
+        IniDocument::parse_settings("")
+    };
+    // Auto-scrub any legacy corrupt display-label values on explicit write (M1).
+    let _ = scrub_invalid_settings_doc(&mut doc);
+
+    for (k, v) in &patch.settings {
+        let canonical = schema::renamed_key(k).unwrap_or(k.as_str());
+        let validated = schema::validate_setting_value(canonical, v)?;
+        let sec = section_for_settings_key(canonical);
+        doc.set(canonical, &validated, Some(sec));
+    }
+    for (k, v) in &patch.layer {
+        if !LAYER_KEYS.contains(&k.as_str()) {
+            return Err(format!("Unknown [layer] key '{k}'."));
+        }
+        let trimmed = v.trim();
+        if k == "keep_graphics_pipelines" {
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                doc.remove(k);
+            } else if trimmed == "on" {
+                doc.set(k, "on", Some("layer"));
+            } else {
+                return Err(format!(
+                    "Invalid value '{trimmed}' for [layer] keep_graphics_pipelines (engine only accepts exact 'on' or empty/removed)."
+                ));
+            }
+        } else if trimmed.is_empty() {
+            doc.remove(k);
+        } else {
+            doc.set(k, trimmed, Some("layer"));
+        }
+    }
+    Ok(doc.to_text().into_bytes())
+}
+
+fn merge_menu_file(path: &Path, patch: &SettingsPatch) -> Result<Vec<u8>, String> {
+    let mut map = if path.is_file() {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        parse_menu_style(&decode_ini_bytes(&bytes))
+    } else {
+        BTreeMap::new()
+    };
+    for (k, v) in &patch.menu {
+        let trimmed = v.trim();
+        if k == "stream_budget" {
+            match validate_stream_budget(trimmed)? {
+                Some(mib) => {
+                    map.insert(k.clone(), mib);
+                }
+                None => {
+                    map.remove(k);
+                }
+            }
+        } else if trimmed.is_empty()
+            || (k == "card_budget" && (trimmed == "0" || trimmed.eq_ignore_ascii_case("default")))
+        {
+            map.remove(k);
+        } else {
+            map.insert(k.clone(), trimmed.to_owned());
+        }
+    }
+    Ok(format_menu_style(&map).into_bytes())
+}
+
+fn merge_controls_file(path: &Path, patch: &SettingsPatch) -> Result<Vec<u8>, String> {
+    let mut doc = if path.is_file() {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        IniDocument::parse_plain(&decode_ini_bytes(&bytes))
+    } else {
+        IniDocument::parse_plain("")
+    };
+    // Validate and apply requested controls profile (`classic`, `modern`, `custom`) 1:1 with mouse.rs (M3).
+    let profile_req = patch
+        .controls
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("profile"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase());
+    let edits_binding = patch
+        .controls
+        .keys()
+        .any(|k| canonical_controls_binding_group(k).is_some());
+    if let Some(ref prof) = profile_req
+        && !prof.is_empty()
+    {
+        apply_controls_profile_to_doc(&mut doc, prof)?;
+    } else if edits_binding {
+        materialize_classic_for_custom_edit(&mut doc);
+        doc.set_controls("profile", "custom");
+    }
+    for (k, v) in &patch.controls {
+        if k.eq_ignore_ascii_case("profile")
+            && profile_req.as_deref().is_some_and(|p| !p.is_empty())
+        {
+            continue;
+        }
+        if let Some((canon, all_spellings)) = canonical_controls_binding_group(k) {
+            let trimmed = v.trim();
+            let losing: Vec<&str> = all_spellings
+                .iter()
+                .copied()
+                .filter(|&s| s != canon)
+                .collect();
+            if !losing.is_empty() {
+                doc.remove_controls_keys(&losing);
+            }
+            if trimmed.is_empty() {
+                doc.remove_controls_keys(&[canon]);
+            } else {
+                doc.set_controls(canon, trimmed);
+            }
+        } else {
+            let lower_k = k.trim().to_ascii_lowercase();
+            match validate_and_normalize_controls_scalar(&lower_k, v)? {
+                Some(normalized) => doc.set_controls(&lower_k, &normalized),
+                None => doc.remove_controls_keys(&[k.as_str()]),
+            }
+        }
+    }
+    Ok(doc.to_text().into_bytes())
+}
+
 pub fn save_settings_patch(
     settings_path: Option<&Path>,
     menu_path: Option<&Path>,
@@ -1184,7 +1314,6 @@ pub fn save_settings_patch(
     patch: &SettingsPatch,
     _larp_running: bool,
 ) -> Result<AllSettingsSnapshot, String> {
-
     for (k, v) in patch
         .settings
         .iter()
@@ -1196,151 +1325,45 @@ pub fn save_settings_patch(
         validate_ini_token("value", v)?;
     }
 
-    // Phase 1: Read, validate, and stage ALL 3 INI files in memory before touching disk.
-    // Any validation or path error on any file aborts before any atomic_write occurs.
-    let mut staged: Vec<(&Path, String)> = Vec::with_capacity(3);
-
-    // 1. settings.ini (settings + [layer])
-    if !patch.settings.is_empty() || !patch.layer.is_empty() {
+    // Phase 1: Read and validate ALL 3 INI files in memory before touching disk.
+    // Any validation or path error on any file aborts before any atomic write occurs.
+    let write_settings = if !patch.settings.is_empty() || !patch.layer.is_empty() {
         let path = settings_path
             .ok_or_else(|| "settings.ini path is not resolved (configure Game and Data folders).".to_owned())?;
-        let mut doc = if path.is_file() {
-            let bytes = fs::read(path)
-                .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-            IniDocument::parse_settings(&decode_ini_bytes(&bytes))
-        } else {
-            IniDocument::parse_settings("")
-        };
-        // Auto-scrub any legacy corrupt display-label values on explicit write (M1).
-        let _ = scrub_invalid_settings_doc(&mut doc);
+        let _ = merge_settings_file(path, patch)?;
+        Some(path)
+    } else {
+        None
+    };
 
-        for (k, v) in &patch.settings {
-            let canonical = schema::renamed_key(k).unwrap_or(k.as_str());
-            let validated = schema::validate_setting_value(canonical, v)?;
-            let sec = section_for_settings_key(canonical);
-            doc.set(canonical, &validated, Some(sec));
-        }
-        for (k, v) in &patch.layer {
-            if !LAYER_KEYS.contains(&k.as_str()) {
-                return Err(format!("Unknown [layer] key '{k}'."));
-            }
-            let trimmed = v.trim();
-            if k == "keep_graphics_pipelines" {
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
-                    doc.remove(k);
-                } else if trimmed == "on" {
-                    doc.set(k, "on", Some("layer"));
-                } else {
-                    return Err(format!(
-                        "Invalid value '{trimmed}' for [layer] keep_graphics_pipelines (engine only accepts exact 'on' or empty/removed)."
-                    ));
-                }
-            } else if trimmed.is_empty() {
-                doc.remove(k);
-            } else {
-                doc.set(k, trimmed, Some("layer"));
-            }
-        }
-        staged.push((path, doc.to_text()));
-    }
-
-    // 2. menu_style.ini
-    if !patch.menu.is_empty() {
+    let write_menu = if !patch.menu.is_empty() {
         let path = menu_path
             .ok_or_else(|| "menu_style.ini path is not resolved (configure Game and Data folders).".to_owned())?;
-        let mut map = if path.is_file() {
-            let bytes = fs::read(path)
-                .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-            parse_menu_style(&decode_ini_bytes(&bytes))
-        } else {
-            BTreeMap::new()
-        };
-        for (k, v) in &patch.menu {
-            let trimmed = v.trim();
-            if k == "stream_budget" {
-                match validate_stream_budget(trimmed)? {
-                    Some(mib) => {
-                        map.insert(k.clone(), mib);
-                    }
-                    None => {
-                        map.remove(k);
-                    }
-                }
-            } else if trimmed.is_empty()
-                || (k == "card_budget" && (trimmed == "0" || trimmed.eq_ignore_ascii_case("default")))
-            {
-                map.remove(k);
-            } else {
-                map.insert(k.clone(), trimmed.to_owned());
-            }
-        }
-        staged.push((path, format_menu_style(&map)));
-    }
+        let _ = merge_menu_file(path, patch)?;
+        Some(path)
+    } else {
+        None
+    };
 
-    // 3. controls.ini
-    if !patch.controls.is_empty() {
+    let write_controls = if !patch.controls.is_empty() {
         let path = controls_path
             .ok_or_else(|| "controls.ini path is not resolved.".to_owned())?;
-        let mut doc = if path.is_file() {
-            let bytes = fs::read(path)
-                .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-            IniDocument::parse_plain(&decode_ini_bytes(&bytes))
-        } else {
-            IniDocument::parse_plain("")
-        };
-        // Validate and apply requested controls profile (`classic`, `modern`, `custom`) 1:1 with mouse.rs (M3).
-        let profile_req = patch
-            .controls
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("profile"))
-            .map(|(_, v)| v.trim().to_ascii_lowercase());
-        let edits_binding = patch
-            .controls
-            .keys()
-            .any(|k| canonical_controls_binding_group(k).is_some());
-        if let Some(ref prof) = profile_req
-            && !prof.is_empty()
-        {
-            apply_controls_profile_to_doc(&mut doc, prof)?;
-        } else if edits_binding {
-            materialize_classic_for_custom_edit(&mut doc);
-            doc.set_controls("profile", "custom");
-        }
-        for (k, v) in &patch.controls {
-            if k.eq_ignore_ascii_case("profile")
-                && profile_req.as_deref().is_some_and(|p| !p.is_empty())
-            {
-                continue;
-            }
-            if let Some((canon, all_spellings)) = canonical_controls_binding_group(k) {
-                let trimmed = v.trim();
-                let losing: Vec<&str> = all_spellings
-                    .iter()
-                    .copied()
-                    .filter(|&s| s != canon)
-                    .collect();
-                if !losing.is_empty() {
-                    doc.remove_controls_keys(&losing);
-                }
-                if trimmed.is_empty() {
-                    doc.remove_controls_keys(&[canon]);
-                } else {
-                    doc.set_controls(canon, trimmed);
-                }
-            } else {
-                let lower_k = k.trim().to_ascii_lowercase();
-                match validate_and_normalize_controls_scalar(&lower_k, v)? {
-                    Some(normalized) => doc.set_controls(&lower_k, &normalized),
-                    None => doc.remove_controls_keys(&[k.as_str()]),
-                }
-            }
-        }
-        staged.push((path, doc.to_text()));
-    }
+        let _ = merge_controls_file(path, patch)?;
+        Some(path)
+    } else {
+        None
+    };
 
-    // Phase 2: All 3 files validated cleanly; commit atomically.
-    for (path, text) in staged {
-        atomic_write(path, text.as_bytes())?;
+    // Phase 2: Commit atomically with non-destructive read-merge-write retry
+    // on transient `PermissionDenied` races (e.g. concurrent F10 save / AV scan).
+    if let Some(path) = write_settings {
+        atomic_write_merged(path, || merge_settings_file(path, patch))?;
+    }
+    if let Some(path) = write_menu {
+        atomic_write_merged(path, || merge_menu_file(path, patch))?;
+    }
+    if let Some(path) = write_controls {
+        atomic_write_merged(path, || merge_controls_file(path, patch))?;
     }
 
     load_all_settings(settings_path, menu_path, controls_path)
@@ -3964,5 +3987,38 @@ mfg_unlocker = 1
                 "clean preset {preset:?} must have zero legacy issues, got: {preset_issues:?}"
             );
         }
+    }
+
+    #[test]
+    fn save_settings_patch_preserves_bom_crlf_and_untouched_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-settings-crlf-bom-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("settings.ini");
+
+        // UTF-8 BOM + CRLF + untouched F10 key + inline comment
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(
+            b"[picture]\r\n; user comment\r\nframe_rate = 120 ; keep me\r\ntexture_detail = full\r\n",
+        );
+        fs::write(&ini, &raw).unwrap();
+
+        let mut patch = SettingsPatch::default();
+        patch.settings.insert("texture_detail".into(), "1 level down".into());
+        let snap = save_settings_patch(Some(&ini), None, None, &patch, false)
+            .expect("BOM+CRLF merge must succeed");
+        assert_eq!(snap.settings.get("texture_detail").map(String::as_str), Some("1 level down"));
+        assert_eq!(snap.settings.get("frame_rate").map(String::as_str), Some("120"));
+
+        let saved = fs::read_to_string(&ini).unwrap();
+        assert!(saved.contains("\r\n"), "CRLF line endings should be preserved");
+        assert!(saved.contains("; user comment"));
+        assert!(saved.contains("frame_rate = 120 ; keep me"));
+        assert!(saved.contains("texture_detail = 1 level down"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

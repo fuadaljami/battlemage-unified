@@ -24,6 +24,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod recommend;
+mod record_guard;
 mod record_room;
 mod run;
 mod shader;
@@ -69,10 +70,24 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
-// Verified against bundled libmimalloc-sys v3 (`mimalloc/v3/include/mimalloc-stats.h`,
-// `MI_STAT_VERSION == 5`). mimalloc checks `size == sizeof(mi_stats_t)` and
-// `version == MI_STAT_VERSION` before copying, returning `false` on ABI mismatch.
-const MI_STAT_VERSION: usize = 5;
+// The options' numbers are the crate's own; the statistics below are laid out
+// by hand, against `mimalloc/include/mimalloc-stats.h` of libmimalloc-sys 3.7.3
+// (another version does not build: see the check on `MI_STAT_VERSION`).
+use mimalloc::sys::{
+    mi_option_arena_purge_immediate_size as MI_OPTION_ARENA_PURGE_IMMEDIATE_SIZE,
+    mi_option_arena_purge_mult as MI_OPTION_ARENA_PURGE_MULT,
+    mi_option_purge_delay as MI_OPTION_PURGE_DELAY,
+    mi_option_remap_threshold as MI_OPTION_REMAP_THRESHOLD,
+    mi_option_set_default,
+};
+#[cfg(test)]
+use mimalloc::sys::{
+    _mi_option_last, mi_option_get,
+    mi_option_purge_decommits as MI_OPTION_PURGE_DECOMMITS,
+};
+
+const MI_STAT_VERSION: usize = 7;
+const _: () = assert!(mimalloc::sys::MI_STAT_VERSION as usize == MI_STAT_VERSION);
 const MI_BIN_HUGE: usize = 73;
 const MI_CBIN_COUNT: usize = 6;
 
@@ -101,7 +116,7 @@ struct MiStats {
     pages: MiStatCount,
     reserved: MiStatCount,
     committed: MiStatCount,
-    _rest_fields: [u8; 456],
+    _rest_fields: [u8; 584],
     _stat_reserved: [MiStatCount; 4],
     _stat_counter_reserved: [MiStatCounter; 4],
     _malloc_bins: [MiStatCount; MI_BIN_HUGE + 1],
@@ -111,46 +126,47 @@ struct MiStats {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<MiStats>() == 4368);
+    assert!(size_of::<MiStats>() == 4496);
     assert!(std::mem::offset_of!(MiStats, reserved) == 40);
     assert!(std::mem::offset_of!(MiStats, committed) == 64);
 };
 
-// Verified against bundled libmimalloc-sys v3 (`mimalloc/v3/include/mimalloc.h`
-// `enum mi_option_e`, `mimalloc/v3/src/options.c` lines 120 & 133).
-#[cfg(test)]
-const MI_OPTION_PURGE_DECOMMITS: std::ffi::c_int = 5;
-const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
 /// Modest 100 ms arena decommit delay (down from mimalloc v3's 1000 ms default):
 /// returns idle freed arenas after startup/warmup bursts without thrashing hot
 /// 60–120 FPS frame allocations. `mi_option_set_default` preserves explicit
-/// `MIMALLOC_PURGE_DELAY` overrides.
+/// `MIMALLOC_PURGE_DELAY` overrides. The remaining options hold mimalloc 3.3.2
+/// purge/remap defaults so 3.7.3 does not delay large-block purges or double-remap.
 const MIMALLOC_PURGE_DELAY_MS: std::ffi::c_long = 100;
+const MIMALLOC_DEFAULTS: [(std::ffi::c_int, std::ffi::c_long); 4] = [
+    (MI_OPTION_PURGE_DELAY, MIMALLOC_PURGE_DELAY_MS),
+    (MI_OPTION_ARENA_PURGE_MULT, 1),
+    (MI_OPTION_ARENA_PURGE_IMMEDIATE_SIZE, std::ffi::c_long::MAX),
+    (MI_OPTION_REMAP_THRESHOLD, 0),
+];
 
 unsafe extern "C" {
     fn mi_subproc_main() -> MiSubprocId;
     fn mi_subproc_stats_get_exclusive(subproc_id: MiSubprocId, stats: *mut MiStats) -> bool;
     fn mi_collect(force: bool);
-    #[cfg(test)]
-    fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
-    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
 }
 
 /// Opportunistically returns free mimalloc segments without forcing a global purge.
 /// Invoked only outside critical locks at startup/warmup and pressure transitions.
 pub(crate) fn mimalloc_collect() {
     // SAFETY: `mi_collect(bool)` is verified against bundled libmimalloc-sys v3
-    // `mimalloc/v3/include/mimalloc.h` line 189 (`mi_decl_export void mi_collect(bool force)`).
+    // `mimalloc/include/mimalloc.h` (`mi_decl_export void mi_collect(bool force)`).
     unsafe { mi_collect(false) };
 }
 
-/// Tunes mimalloc v3's default purge delay before allocations/gameplay begin,
-/// without overriding an explicit `MIMALLOC_PURGE_DELAY` environment variable.
+/// Tunes mimalloc v3's default purge/remap options before allocations/gameplay begin,
+/// without overriding explicit `MIMALLOC_*` environment variables.
 fn configure_mimalloc() {
-    // SAFETY: `MI_OPTION_PURGE_DELAY` (15) is verified against bundled mimalloc v3
-    // `mimalloc.h`; `mi_option_set_default` is safe to call at startup.
+    // SAFETY: option IDs come directly from `mimalloc::sys` (libmimalloc-sys 3.7.3);
+    // `mi_option_set_default` does not allocate and preserves explicit env overrides.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, MIMALLOC_PURGE_DELAY_MS);
+        for (option, value) in MIMALLOC_DEFAULTS {
+            mi_option_set_default(option, value);
+        }
     }
 }
 
@@ -389,11 +405,17 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 
 fn main() -> Result<()> {
     configure_mimalloc();
+    let cli = Cli::parse();
+    let is_run = matches!(cli.command, Command::Run { .. });
+    // Before anything can make a window or ask for a key (Wine X11 UseXIM).
+    let input_method = is_run.then(larp_hle::input_method::settle);
     agility::choose();
     larp_core::logging::init();
+    if let Some(settled) = input_method {
+        settled.log();
+    }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -908,7 +930,7 @@ mod view_limit_tests {
 
     #[test]
     fn mimalloc_commit_reports_committed_and_reserved_bytes() {
-        let snap = crate::mimalloc_commit().expect("mi_subproc_stats_get_exclusive accepts MiStats v5");
+        let snap = crate::mimalloc_commit().expect("mi_subproc_stats_get_exclusive accepts MiStats v7");
         assert!(snap.committed > 0, "expected non-zero mimalloc committed bytes: {snap:?}");
         assert!(snap.reserved >= snap.committed, "reserved must be >= committed: {snap:?}");
     }
@@ -916,18 +938,239 @@ mod view_limit_tests {
     #[test]
     fn mimalloc_purge_delay_default_is_tuned_and_decommits_enabled() {
         crate::configure_mimalloc();
-        // SAFETY: option IDs verified against bundled libmimalloc-sys v3 `mimalloc.h`.
-        let (decommits, delay) = unsafe {
-            (
-                crate::mi_option_get(crate::MI_OPTION_PURGE_DECOMMITS),
-                crate::mi_option_get(crate::MI_OPTION_PURGE_DELAY),
-            )
-        };
+        // SAFETY: option IDs come from `mimalloc::sys` (libmimalloc-sys 3.7.3).
+        let decommits = unsafe { crate::mi_option_get(crate::MI_OPTION_PURGE_DECOMMITS) };
         assert_eq!(decommits, 1, "mimalloc v3 purge_decommits must stay enabled");
-        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
-            && std::env::var_os("MIMALLOC_RESET_DELAY").is_none()
-        {
-            assert_eq!(delay, crate::MIMALLOC_PURGE_DELAY_MS);
+        if std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("MIMALLOC_")) {
+            return;
         }
+        for (option, value) in crate::MIMALLOC_DEFAULTS {
+            assert!(option < crate::_mi_option_last);
+            assert_eq!(unsafe { crate::mi_option_get(option) }, value, "option {option}");
+        }
+    }
+
+    fn run_live_workers<P: Send, T: Send>(
+        count: usize,
+        fail_spawn_at: Option<usize>,
+        prepare: impl Fn(usize) -> P + Sync,
+        finish: impl Fn(usize, P) -> T + Sync,
+    ) -> std::io::Result<Vec<T>> {
+        use std::{io, sync::mpsc, thread, time::Duration};
+
+        thread::scope(|scope| {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let mut releases = Vec::with_capacity(count);
+            let mut workers = Vec::with_capacity(count);
+            for n in 0..count {
+                if fail_spawn_at == Some(n) {
+                    for _ in 0..n {
+                        ready_rx.recv().map_err(io::Error::other)?;
+                    }
+                    return Err(io::Error::other("injected worker spawn failure"));
+                }
+                let (release_tx, release_rx) = mpsc::channel::<()>();
+                let ready_tx = ready_tx.clone();
+                let prepare = &prepare;
+                let finish = &finish;
+                workers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                    let prepared = prepare(n);
+                    ready_tx.send(()).ok()?;
+                    drop(ready_tx);
+                    release_rx.recv().ok()?;
+                    Some(finish(n, prepared))
+                })?);
+                releases.push(release_tx);
+            }
+            drop(ready_tx);
+            for _ in 0..count {
+                ready_rx
+                    .recv_timeout(Duration::from_secs(60))
+                    .map_err(io::Error::other)?;
+            }
+            for release in releases {
+                release.send(()).map_err(io::Error::other)?;
+            }
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker
+                        .join()
+                        .expect("allocator test worker panicked")
+                        .ok_or_else(|| io::Error::other("worker canceled"))
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn allocator_worker_group_drains_after_partial_start() {
+        let finished = std::sync::atomic::AtomicUsize::new(0);
+        let prepared = std::sync::atomic::AtomicUsize::new(0);
+        let workers = run_live_workers(
+            2,
+            Some(1),
+            |n| {
+                prepared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                n
+            },
+            |_, _| {
+                finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+        );
+        assert!(workers.is_err());
+        assert_eq!(prepared.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(finished.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(run_live_workers(2, None, |n| n, |_, n| n).unwrap(), [0, 1]);
+    }
+
+    #[cfg(windows)]
+    fn thread_address() -> usize {
+        let at: usize;
+        // SAFETY: the TEB's own address, at a fixed place in it.
+        unsafe {
+            std::arch::asm!(
+                "mov {}, gs:[0x30]",
+                out(reg) at,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+        at
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_thread_may_get_the_address_of_one_that_ended_before_main() {
+        use std::io::{Read, Write};
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::Foundation::{FARPROC, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+            Thread32Next,
+        };
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, CreateRemoteThread, LPTHREAD_START_ROUTINE, OpenThread,
+            ResumeThread, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+        };
+
+        if larp_hle::on_wine() {
+            return;
+        }
+        const ALONE: &str = "TEST_MIMALLOC_THREAD_BEFORE_MAIN";
+        if std::env::var_os(ALONE).is_some() {
+            let mut told = String::new();
+            std::io::stdin().read_to_string(&mut told).unwrap();
+            let gone: usize = told.trim().parse().unwrap();
+            const THREADS: usize = 320;
+            let addresses = run_live_workers(
+                THREADS,
+                None,
+                |n| (1..64).map(|i| vec![n as u8; i * 40]).collect::<Vec<_>>(),
+                |n, blocks| {
+                    assert!(blocks.iter().flatten().all(|&b| b == n as u8));
+                    thread_address()
+                },
+            )
+            .expect("all allocator test workers must start and meet");
+            assert!(
+                addresses.contains(&gone),
+                "no thread got the address {gone:#x}: {addresses:x?}"
+            );
+            return;
+        }
+
+        let name = format!(
+            "{}::a_thread_may_get_the_address_of_one_that_ended_before_main",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+            .env(ALONE, "1")
+            .creation_flags(CREATE_SUSPENDED)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // SAFETY: plain calls with places of the sizes given; each handle is checked and closed.
+        let gone = unsafe {
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            assert_ne!(all, INVALID_HANDLE_VALUE);
+            let all = OwnedHandle::from_raw_handle(all);
+            let mut entry = THREADENTRY32 {
+                dwSize: size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            let mut more = Thread32First(all.as_raw_handle(), &mut entry);
+            while more != 0 && entry.th32OwnerProcessID != child.id() {
+                more = Thread32Next(all.as_raw_handle(), &mut entry);
+            }
+            assert_ne!(more, 0, "the child has no thread");
+            let main = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+            assert!(!main.is_null());
+            let main = OwnedHandle::from_raw_handle(main);
+
+            let end = GetProcAddress(
+                GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
+                c"RtlExitUserThread".as_ptr().cast(),
+            );
+            let end = std::mem::transmute::<FARPROC, LPTHREAD_START_ROUTINE>(end);
+            assert!(end.is_some());
+            let short = CreateRemoteThread(
+                child.as_raw_handle(),
+                std::ptr::null(),
+                0,
+                end,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+            );
+            assert!(!short.is_null(), "{}", std::io::Error::last_os_error());
+            let short = OwnedHandle::from_raw_handle(short);
+
+            type Query = unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                i32,
+                *mut [usize; 6],
+                u32,
+                *mut u32,
+            ) -> i32;
+            let query = GetProcAddress(
+                GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
+                c"NtQueryInformationThread".as_ptr().cast(),
+            );
+            let query = std::mem::transmute::<FARPROC, Option<Query>>(query).unwrap();
+            let mut told = [0usize; 6];
+            assert_eq!(
+                query(
+                    short.as_raw_handle(),
+                    0,
+                    &mut told,
+                    size_of_val(&told) as u32,
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            assert_ne!(told[1], 0);
+
+            assert_eq!(
+                WaitForSingleObject(short.as_raw_handle(), 60_000),
+                WAIT_OBJECT_0
+            );
+            assert_eq!(ResumeThread(main.as_raw_handle()), 1);
+            told[1]
+        };
+        write!(child.stdin.take().unwrap(), "{gone}").unwrap();
+        let child = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        let err = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && out.contains("1 passed;"),
+            "{}\n{out}\n{err}",
+            child.status
+        );
     }
 }

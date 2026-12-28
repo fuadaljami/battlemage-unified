@@ -37,11 +37,25 @@ pub mod reflections;
 pub mod screenfx;
 pub mod sunreach;
 pub mod modules;
+pub mod input_method;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+
+/// Whether the process runs under Wine/Proton (`ntdll.dll` exports `wine_get_version`).
+pub fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: static NUL-terminated names for ntdll and Wine's export.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
 pub mod settings;
 pub mod weather;
 pub mod spatial_fallback;

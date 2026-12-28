@@ -3240,10 +3240,13 @@ fn progress() {
                     last_pressure_sample = Instant::now();
                     if let Some(commit) = commit {
                         let before = crate::commit_pressure::current();
+                        let (ram_total, ram_free) = crate::host::physical_ram_bytes().unwrap_or((0, 0));
                         crate::commit_pressure::note(crate::commit_pressure::Reading {
                             used: commit.used,
                             limit: commit.limit,
                             ceiling: commit.ceiling,
+                            ram_total,
+                            ram_free,
                         });
                         if crate::commit_pressure::current() > before {
                             evict_dxil = true;
@@ -3371,12 +3374,19 @@ fn progress() {
 /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
 fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
+    const COLUMNS: u16 = 44;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
     let title = larp_core::i18n::text(key);
-    let count = format!("{made} / {of}");
+    // Both counters are sampled independently as new jobs enter the queue.
+    let made = made.min(of);
+    let fraction = |scale: u16| {
+        (u128::from(made) * u128::from(scale))
+            .checked_div(u128::from(of))
+            .unwrap_or_default() as u16
+    };
+    let count = format!("{made} / {of}  {}%", fraction(100));
     let count_w = larp_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
+    let filled = fraction(u16::MAX);
     Panel {
         columns: COLUMNS,
         rows: vec![
@@ -7179,5 +7189,25 @@ mod w9a_4b_tests {
         // Uncached (not in manifest or blob missing on disk): NEVER skip.
         assert!(!listed_warm_prefilter_skip(false, true, false, false, false, false, Mode::On, None));
         assert!(!listed_warm_prefilter_skip(false, true, false, false, false, false, Mode::On, Some(false)));
+    }
+
+    #[test]
+    fn progress_panel_clamps_counts_and_formats_percent() {
+        for (made, total, shown_made, percent, expected_filled) in [
+            (0, 0, 0, 0, 0),
+            (1, 2, 1, 50, 32767),
+            (6, 5, 5, 100, 65535),
+        ] {
+            for loading in [true, false] {
+                let panel = progress_panel(made, total, loading);
+                assert_eq!(panel.rows[0].spans[1].text, format!("{shown_made} / {total}  {percent}%"));
+                match &panel.rows[1].band {
+                    crate::overlay::Band::Meter { parts, .. } => {
+                        assert_eq!(parts[0].0, expected_filled);
+                    }
+                    other => panic!("unexpected band: {other:?}"),
+                }
+            }
+        }
     }
 }

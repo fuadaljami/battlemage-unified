@@ -325,6 +325,9 @@ pub fn run(
     unsafe { larp_hle::weather::install(&hash, image.base(), image_size) };
     if hash.eq_ignore_ascii_case(larp_game::hooks::RETAIL_BLAKE3) {
         crate::hair::install(image.base(), image_size).map_err(anyhow::Error::msg)?;
+        if larp_loader::answer_gone_objects(image.base()) {
+            tracing::info!("hook: script null guard active");
+        }
     }
     let frame_hook_available = crate::hooks::frame_token_hooked();
     // Retail clarity hooks (DoF off, live heat haze, underwater glass), before the title runs.
@@ -366,6 +369,7 @@ pub fn run(
         // SAFETY: this is the image loaded from the plan's input, before title execution.
         unsafe { plan.install(&image) };
     }
+    crate::record_guard::install(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -900,10 +904,11 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
 fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
-    let style = pick_prompt_style(
+    let style = pick_prompt_style_with_sdl(
         mode,
         gameinput::playstation_pad_present,
         gameinput::xinput_pad_present,
+        gameinput::sdl_prompt_pad,
     );
     tracing::info!(
         controls = match mode {
@@ -958,13 +963,23 @@ fn key_prompt_style(
 
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
 /// (an empty XInput slot is slow to answer).
+#[cfg(test)]
 fn pick_prompt_style(
     mode: larp_hle::modules::gameinput::mouse::ControlsMode,
     playstation_pad: impl FnOnce() -> bool,
     xinput_pad: impl FnOnce() -> bool,
 ) -> Option<larp_game::prompts::Style> {
+    pick_prompt_style_with_sdl(mode, playstation_pad, xinput_pad, || None)
+}
+
+fn pick_prompt_style_with_sdl(
+    mode: larp_hle::modules::gameinput::mouse::ControlsMode,
+    playstation_pad: impl FnOnce() -> bool,
+    xinput_pad: impl FnOnce() -> bool,
+    sdl_pad: impl FnOnce() -> Option<larp_hle::modules::gameinput::LastInput>,
+) -> Option<larp_game::prompts::Style> {
     use larp_game::prompts::Style;
-    use larp_hle::modules::gameinput::mouse::ControlsMode;
+    use larp_hle::modules::gameinput::{LastInput, mouse::ControlsMode};
     if mode == ControlsMode::Mnk {
         Some(Style::KeyCaps)
     } else if playstation_pad() {
@@ -972,7 +987,11 @@ fn pick_prompt_style(
     } else if mode == ControlsMode::Pad || xinput_pad() {
         None
     } else {
-        Some(Style::KeyCaps)
+        match sdl_pad() {
+            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+            Some(LastInput::Pad) => None,
+            Some(LastInput::KeyboardMouse) | None => Some(Style::KeyCaps),
+        }
     }
 }
 

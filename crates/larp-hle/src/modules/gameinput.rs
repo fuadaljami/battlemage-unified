@@ -27,7 +27,9 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod feedback;
 mod haptics;
+pub(crate) use feedback::set_feedback_strength;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -1121,21 +1123,24 @@ impl Hub {
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
+            let mut seen = [feedback::Feedback::default(); PADS];
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble();
+                hub.rumble(&mut seen);
             }
         });
         hub
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad.
-    fn rumble(&self) {
+    /// time, the newest per pad, and sends a stop when in-game feedback is muted.
+    fn rumble(&self, seen: &mut [feedback::Feedback; PADS]) {
+        let now = feedback::Feedback::current();
         for (slot, wanted) in self.rumble.iter().enumerate() {
-            let wanted = wanted.swap(0, Ordering::Relaxed);
-            if wanted & RUMBLE_SET != 0 {
-                (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
+            let motors = feedback::Motors(wanted.swap(0, Ordering::Relaxed));
+            if motors.needs_send(&mut seen[slot], now) {
+                let (low, high) = motors.speeds();
+                (lock(&self.rumbler))(slot, low, high);
             }
         }
     }
@@ -1305,21 +1310,33 @@ impl State {
     }
 }
 
+/// Shared SDL gamepad reader so `LARP_PROMPTS=auto` can inspect idle pad
+/// presence at startup without starting a second SDL thread.
+static SDL: LazyLock<Option<std::sync::Arc<sdl::Shared>>> = LazyLock::new(|| match sdl::start() {
+    Ok(shared) => Some(shared),
+    Err(why) => {
+        let hid = playstation::mode() != playstation::Mode::Off;
+        if hid {
+            tracing::warn!("host pads: from XInput (PlayStation pads via native HID): {why}");
+        } else {
+            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+        }
+        None
+    }
+});
+
+/// Connected SDL pad presence for startup `LARP_PROMPTS=auto` (does not record activity).
+pub fn sdl_prompt_pad() -> Option<LastInput> {
+    SDL.as_deref().and_then(sdl::Shared::prompt_pad)
+}
+
 /// The host's input: pads from SDL when it starts, else from XInput, wrapped
 /// with PlayStation HID fallback unless `LARP_DUALSENSE=0`; the keyboard
 /// either way.
 fn host() -> Box<dyn Source> {
-    let inner: Box<dyn Source> = match sdl::start() {
-        Ok(sdl) => sdl,
-        Err(why) => {
-            let hid = playstation::mode() != playstation::Mode::Off;
-            if hid {
-                tracing::warn!("host pads: from XInput (PlayStation pads via native HID): {why}");
-            } else {
-                tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
-            }
-            Box::new(host::Host::default())
-        }
+    let inner: Box<dyn Source> = match SDL.as_ref() {
+        Some(shared) => shared.source(),
+        None => Box::new(host::Host::default()),
     };
     Box::new(PlayStationSource::new(inner))
 }
@@ -1903,12 +1920,12 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
     let asked = Instant::now();
-    let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
+    let wanted = feedback::Feedback::current()
+        .motors(speed(low), speed(high))
+        .0;
     device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
 }
-
-const RUMBLE_SET: u64 = 1 << 32;
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),

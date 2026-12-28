@@ -130,6 +130,8 @@ pub const CUSTOM_ENV_TRAP_DENYLIST: &[&str] = &[
     "LARP_OPT_BUFFER_BARRIERS",
     "LARP_FAST_LEGACY_MUL",
     "LARP_KEEP_GRAPHICS_PIPELINES",
+    "LARP_INTEL_NO_BUF_CLAMP",
+    "LARP_WAVE_NO_S32_CS",
 ];
 
 /// Checks whether a custom env variable name matches `^LARP_[A-Z0-9_]+$`.
@@ -460,15 +462,28 @@ pub fn save_state(base_dir: &Path, state: &LauncherState) -> Result<(), String> 
     atomic_write(&state_file_path(base_dir), &json)
 }
 
-/// Atomically writes `bytes` to `target` using a same-directory temporary file,
-/// `sync_all`, and atomic rename/replace.
-pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| format!("Target path has no parent: {}", target.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+const REPLACE_RETRY_COUNT: usize = 20;
+const REPLACE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
+fn retry_replace_with<F, S>(mut replace: F, mut sleep: S) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
+    let mut retries = REPLACE_RETRY_COUNT;
+    loop {
+        match replace() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+                retries -= 1;
+                sleep(REPLACE_RETRY_DELAY);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn stage_temp_file(parent: &Path, target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = target
@@ -491,8 +506,22 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Failed writing temp file {}: {e}", tmp_path.display()));
     }
+    Ok(tmp_path)
+}
 
-    if let Err(e) = replace_file(&tmp_path, target) {
+/// Atomically writes `bytes` to `target` using a same-directory temporary file,
+/// `sync_all`, and atomic rename/replace with transient `PermissionDenied` retry
+/// backoff (`20 x 25ms`) for AV scanners or concurrent readers/writers.
+pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("Target path has no parent: {}", target.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+
+    let tmp_path = stage_temp_file(parent, target, bytes)?;
+
+    if let Err(e) = retry_replace_with(|| replace_file(&tmp_path, target), std::thread::sleep) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
             "Failed replacing {} from {}: {e}",
@@ -501,6 +530,43 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Non-destructive read-merge-write with transient `PermissionDenied` retry
+/// backoff (`20 x 25ms`). On each attempt `build` re-reads and merges the latest
+/// on-disk contents before staging + `sync_all` + atomic replace, preventing
+/// concurrent F10/launcher saves from clobbering untouched keys.
+pub fn atomic_write_merged(
+    target: &Path,
+    mut build: impl FnMut() -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("Target path has no parent: {}", target.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+
+    let mut retries = REPLACE_RETRY_COUNT;
+    loop {
+        let bytes = build()?;
+        let tmp_path = stage_temp_file(parent, target, &bytes)?;
+        match replace_file(&tmp_path, target) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+                let _ = fs::remove_file(&tmp_path);
+                retries -= 1;
+                std::thread::sleep(REPLACE_RETRY_DELAY);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Failed replacing {} from {}: {e}",
+                    target.display(),
+                    tmp_path.display()
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -847,6 +913,8 @@ mod tests {
             ("LARP_NO_LIVE_QUADS", "ALL"),
             ("LARP_FAST_LEGACY_MUL", "1"),
             ("LARP_KEEP_GRAPHICS_PIPELINES", "1"),
+            ("LARP_INTEL_NO_BUF_CLAMP", "1"),
+            ("LARP_WAVE_NO_S32_CS", "1"),
         ] {
             assert!(
                 validate_custom_env_entry(k, v).is_err(),
@@ -876,5 +944,53 @@ mod tests {
         let val = sanitized.get("LARP_TEST_NOTE").unwrap();
         assert!(!val.contains("PrivateUser"), "username leaked: {val}");
         assert!(val.contains("<REDACTED>"), "expected redaction marker: {val}");
+    }
+
+    #[test]
+    fn retry_replace_backs_off_only_on_permission_denied() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        retry_replace_with(
+            || {
+                attempts += 1;
+                if attempts <= 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "held by scanner",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            |d| sleeps.push(d),
+        )
+        .expect("should succeed after transient PermissionDenied");
+        assert_eq!(attempts, 4);
+        assert_eq!(sleeps, vec![REPLACE_RETRY_DELAY; 3]);
+
+        // Non-PermissionDenied errors fail immediately without sleeping.
+        let mut other_sleeps = 0usize;
+        let err = retry_replace_with(
+            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone")),
+            |_| other_sleeps += 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(other_sleeps, 0);
+
+        // Exhausting all 20 retries returns PermissionDenied.
+        let mut exhausted = 0usize;
+        let err = retry_replace_with(
+            || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "stuck",
+                ))
+            },
+            |_| exhausted += 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(exhausted, REPLACE_RETRY_COUNT);
     }
 }

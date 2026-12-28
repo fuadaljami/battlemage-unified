@@ -21,7 +21,7 @@
 mod extra;
 mod file;
 mod look;
-mod menu;
+pub(crate) mod menu;
 pub mod recommend;
 mod share;
 
@@ -1446,12 +1446,41 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
+/// Adaptive `texture_upgrades_a_frame` (`+0x560`) when the user leaves
+/// `texture_upgrades_a_frame` at `default` (`None`):
+/// - `texture_detail = 2 levels down` (`drop >= 2`) -> `20` (1/16 mip size, 4x faster pop-in)
+/// - `texture_detail = 1 level down` (`drop == 1`) -> `10` (1/4 mip size, 2x faster pop-in)
+/// - `texture_detail = full` (`drop == 0`) -> `None` (preserve title default `5`)
+/// Any explicit user or environment override of `texture_upgrades_a_frame` always wins.
+pub(super) const fn auto_texture_upgrades_for_drop(drop: u32) -> Option<f64> {
+    match drop {
+        0 => None,
+        1 => Some(10.0),
+        _ => Some(20.0),
+    }
+}
+
+fn current_texture_drop(opts: &[Opt]) -> u32 {
+    opts.iter()
+        .find(|o| o.def.target == Target::TextureDetail)
+        .and_then(|o| o.written())
+        .map_or(0, |v| v.max(0.0) as u32)
+}
+
 pub unsafe fn applying(block: *mut u8) {
+    // In-game Vibration & Haptics Strength (`+0x230`, 0..=10): mute GameInput
+    // motors, DualSense triggers, and PadHaptics audio when set to 0.
+    if 0x230 + std::mem::size_of::<u32>() <= BLOCK_SIZE {
+        // SAFETY: `block` is `BLOCK_SIZE` bytes of readable title settings.
+        let strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
+        crate::modules::gameinput::set_feedback_strength(strength);
+    }
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
     let unlock = unlocked(&s.opts);
+    let tex_drop = current_texture_drop(&s.opts);
     let mut low = 0;
     let mut ours = Vec::new();
     let mut own = Vec::new();
@@ -1471,7 +1500,11 @@ pub unsafe fn applying(block: *mut u8) {
             o.title = Some(was);
         }
         let key = o.def.key;
-        let requested = o.written();
+        let requested = if key == "texture_upgrades_a_frame" {
+            o.written().or_else(|| auto_texture_upgrades_for_drop(tex_drop))
+        } else {
+            o.written()
+        };
         let value = if !first && RT_CYCLE.load(Ordering::Relaxed) == 1 && cycling(o) {
             o.title.unwrap_or(was)
         } else {
@@ -1623,6 +1656,7 @@ unsafe fn hand_over(manager: usize) {
     };
     let mut given = Vec::new();
     let unlock = unlocked(&s.opts);
+    let tex_drop = current_texture_drop(&s.opts);
     if let Some(step) = cycle {
         RT_CYCLE_FRAME.store(larp_gpu::frame::current(), Ordering::Relaxed);
         RT_CYCLE.store(step, Ordering::Release);
@@ -1642,11 +1676,16 @@ unsafe fn hand_over(manager: usize) {
         if o.def.key == LOD_KEY {
             lod_want(o.written());
         }
+        let wanted = o.written().or_else(|| {
+            (o.def.key == "texture_upgrades_a_frame")
+                .then(|| auto_texture_upgrades_for_drop(tex_drop))
+                .flatten()
+        });
         if o.def.target.in_block()
             && let Some(value) = (if cycle == Some(1) && cycling(o) {
                 o.title
             } else {
-                o.written().or(o.title)
+                wanted.or(o.title)
             })
         {
             let v = effective(o, value, unlock);
@@ -2759,5 +2798,56 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_texture_upgrades_scales_with_texture_detail_and_preserves_full() {
+        let _lock = super::test_globals();
+        assert_eq!(super::auto_texture_upgrades_for_drop(0), None);
+        assert_eq!(super::auto_texture_upgrades_for_drop(1), Some(10.0));
+        assert_eq!(super::auto_texture_upgrades_for_drop(2), Some(20.0));
+        assert_eq!(super::auto_texture_upgrades_for_drop(3), Some(20.0));
+
+        let td = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::TextureDetail)
+            .expect("texture_detail exists");
+        let up = SETTINGS
+            .iter()
+            .find(|s| s.key == "texture_upgrades_a_frame")
+            .expect("texture_upgrades_a_frame exists");
+        let idx_drop = |want: f64| td.choices.iter().position(|c| (c.value - want).abs() < 1e-6);
+        let idx_up = |want: f64| up.choices.iter().position(|c| (c.value - want).abs() < 1e-6);
+
+        let run = |td_pick: Pick, up_pick: Pick| {
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            *super::state() = Some(State {
+                path: PathBuf::new(),
+                file: super::file::File::parse(""),
+                opts: vec![
+                    Opt { def: td, wanted: td_pick, running: td_pick, queued: None, title: None, env: None },
+                    Opt { def: up, wanted: up_pick, running: up_pick, queued: None, title: None, env: None },
+                ],
+                menu: super::menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            });
+            let after = unsafe {
+                super::put(block, up.target, 5.0);
+                applying(block);
+                super::get(block, up.target)
+            };
+            let title = super::state().take().and_then(|s| s.opts[1].title);
+            (after, title)
+        };
+
+        assert_eq!(run(None, None), (Some(5.0), Some(5.0)));
+        assert_eq!(run(idx_drop(0.0), None), (Some(5.0), Some(5.0)));
+        assert_eq!(run(idx_drop(1.0), None), (Some(10.0), Some(5.0)));
+        assert_eq!(run(idx_drop(2.0), None), (Some(20.0), Some(5.0)));
+        assert_eq!(run(idx_drop(2.0), idx_up(5.0)), (Some(5.0), Some(5.0)));
+        assert_eq!(run(idx_drop(2.0), idx_up(40.0)), (Some(40.0), Some(5.0)));
     }
 }

@@ -123,63 +123,110 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 /// Host paths from this length on take the `\\?\` form, which lifts the
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
+#[cfg(test)]
+const PATH_CAP: usize = 32_768;
 
-/// `root` and the title's `tail` as a `\\?\` path. That form turns off the
-/// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
-/// here (`..` stops at the root).
+/// Root and tail as a verbatim path, without the NUL, for the tests.
+#[cfg(test)]
+#[allow(dead_code)]
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
-    let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
-        root.to_vec()
-    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
-        out.extend("UNC\\".encode_utf16());
-        out.extend_from_slice(unc);
-        out
-    } else {
-        [&VERBATIM[..], root].concat()
-    };
-    while out.last() == Some(&backslash) {
-        out.pop();
-    }
-    let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
-    for part in tail.split(|c| SEPARATORS.contains(c)) {
-        match part {
-            [] => {}
-            [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
-        }
-    }
-    for part in parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
-    }
-    // A bare drive root (`\\?\C:`) names the raw volume device on Windows;
-    // keep the trailing separator so it names the root directory (`\\?\C:\`).
-    if out.last() == Some(&u16::from(b':')) {
-        out.push(backslash);
-    }
+    let mut out = rewrite_with_root(root, true, tail);
+    out.pop();
     out
 }
 
-/// Rewrites `path` against the given host `root`, returning a NUL-terminated
-/// UTF-16 host path.
+/// The verbatim root, exactly as for the original path builder. Only
+/// backslashes are trimmed here; the ordinary path trims either separator.
+fn append_verbatim_root(out: &mut Vec<u16>, root: &[u16]) {
+    let floor = out.len();
+    let backslash = u16::from(b'\\');
+    if root.starts_with(&VERBATIM) {
+        out.extend_from_slice(root);
+    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
+        out.extend_from_slice(&VERBATIM);
+        out.extend("UNC\\".encode_utf16());
+        out.extend_from_slice(unc);
+    } else {
+        out.extend_from_slice(&VERBATIM);
+        out.extend_from_slice(root);
+    }
+    while out.len() > floor && out.last() == Some(&backslash) {
+        out.pop();
+    }
+}
+
+/// Append the cleaned tail directly after any root already in `out`.
+/// From the right, a parent consumes the next ordinary component to its
+/// left; leftover parents stop at the prefix. Write only surviving
+/// components in reverse order, then reverse just the appended tail.
+/// This restores the original component order and every UTF-16 code unit.
+fn append_clean_tail(out: &mut Vec<u16>, tail: &[u16]) {
+    let floor = out.len();
+    let backslash = u16::from(b'\\');
+    let dot = u16::from(b'.');
+    let mut parents = 0usize;
+    for part in tail.rsplit(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => {}
+            [d, e] if [*d, *e] == [dot; 2] => parents += 1,
+            _ if parents != 0 => parents -= 1,
+            _ => {
+                out.extend(part.iter().rev().copied());
+                out.push(backslash);
+            }
+        }
+    }
+    out[floor..].reverse();
+    if out.len() == floor || tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        out.push(backslash);
+    }
+}
+
+#[cfg(test)]
+fn clean_tail(tail: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(tail.len().saturating_add(1));
+    append_clean_tail(&mut out, tail);
+    out
+}
+
+/// Rewrites the title's `tail` against the host `root`, returning a
+/// NUL-terminated UTF-16 host path. The short form stays short when the
+/// cleaned path is below [`LONG`], even if its uncleaned tail was longer.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
-    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
-    if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
-        let mut out = verbatim(root, tail);
-        out.push(0);
-        return out;
+    let mut base = root;
+    while let [rest @ .., last] = base
+        && SEPARATORS.contains(last)
+    {
+        base = rest;
     }
-    let mut out = Vec::with_capacity(root.len() + usize::from(needs_sep) + tail.len() + 1);
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
+    let upper = tail.len().saturating_add(1);
+    let known_short = !is_verbatim && base.len().saturating_add(upper) < LONG;
+    let prefix = if known_short {
+        base.len()
+    } else {
+        root.len().saturating_add(VERBATIM.len() + 4)
+    };
+    let mut out = Vec::with_capacity(prefix.saturating_add(upper).saturating_add(1));
+    if known_short {
+        out.extend_from_slice(base);
+        append_clean_tail(&mut out, tail);
+    } else if is_verbatim {
+        append_verbatim_root(&mut out, root);
+        append_clean_tail(&mut out, tail);
+    } else {
+        // Only ambiguous lengths need to put the cleaned tail first.
+        // Choose the exact root, append it, then rotate the two spans.
+        append_clean_tail(&mut out, tail);
+        let clean = out.len();
+        if base.len().saturating_add(clean) >= LONG {
+            append_verbatim_root(&mut out, root);
+        } else {
+            out.extend_from_slice(base);
+        }
+        let prefix = out.len() - clean;
+        out.rotate_right(prefix);
     }
-    out.extend_from_slice(tail);
     out.push(0);
     out
 }
@@ -1079,5 +1126,119 @@ mod tests {
         assert_eq!(super::fread_total(0, usize::MAX), Some(0));
         assert_eq!(super::fread_total(usize::MAX, 2), None);
         assert_eq!(super::fread_total(usize::MAX / 2 + 1, 2), None);
+    }
+
+    #[test]
+    fn one_buffer_rewrite_matches_the_original_component_stack() {
+        let w = |s: &str| utf16(s);
+        fn reference_tail(tail: &[u16]) -> Vec<u16> {
+            let mut parts = Vec::new();
+            for part in tail.split(|c| SEPARATORS.contains(c)) {
+                match part {
+                    [] | [46] => {}
+                    [46, 46] => {
+                        parts.pop();
+                    }
+                    _ => parts.push(part),
+                }
+            }
+            let mut out = Vec::new();
+            for part in parts {
+                out.push(92);
+                out.extend_from_slice(part);
+            }
+            if out.is_empty() || tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
+                out.push(92);
+            }
+            out
+        }
+        fn reference(root: &[u16], is_verbatim: bool, clean: &[u16]) -> Vec<u16> {
+            let mut base = root;
+            while let [rest @ .., last] = base
+                && SEPARATORS.contains(last)
+            {
+                base = rest;
+            }
+            let mut out = Vec::new();
+            if is_verbatim || base.len() + clean.len() >= LONG {
+                if root.starts_with(&VERBATIM) {
+                    out.extend_from_slice(root);
+                } else if let Some(unc) = root.strip_prefix(&[92, 92][..]) {
+                    out.extend_from_slice(&VERBATIM);
+                    out.extend("UNC\\".encode_utf16());
+                    out.extend_from_slice(unc);
+                } else {
+                    out.extend_from_slice(&VERBATIM);
+                    out.extend_from_slice(root);
+                }
+                while out.last() == Some(&92) {
+                    out.pop();
+                }
+            } else {
+                out.extend_from_slice(base);
+            }
+            out.extend_from_slice(clean);
+            out.push(0);
+            out
+        }
+        let roots = [
+            w(""),
+            w("C:"),
+            w(r"C:\"),
+            w("C:/"),
+            w(r"C:\title\\"),
+            w(r"\\server\share"),
+            w(r"\\?\C:\title\"),
+            w(r"\\?\UNC\server\share\"),
+            w(r"\\"),
+            w(r"\\?\"),
+            vec![0xd800, 92, 0, 47],
+        ];
+        let parts: [&[u16]; 10] = [
+            &[],
+            &[97],
+            &[46],
+            &[46, 46],
+            &[46, 32],
+            &[46, 46, 46],
+            &[0xd800],
+            &[0xdc00, 98],
+            &[0],
+            &[32, 46],
+        ];
+        let check = |tail: &[u16]| {
+            let clean = reference_tail(tail);
+            assert_eq!(clean_tail(tail), clean);
+            for root in &roots {
+                for is_verb in [false, true] {
+                    assert_eq!(
+                        rewrite_with_root(root, is_verb, tail),
+                        reference(root, is_verb, &clean),
+                        "root={root:?} tail={tail:?} verbatim={is_verb}"
+                    );
+                }
+            }
+        };
+        // Include malformed code units and embedded NULs without interpreting them.
+        for n in 0..10_000 {
+            let mut key = n;
+            let mut tail = Vec::new();
+            for i in 0..4 {
+                tail.extend_from_slice(parts[key % parts.len()]);
+                key /= parts.len();
+                if i < 3 || n % 2 == 0 {
+                    tail.push(if (n + i) % 2 == 0 { 92 } else { 47 });
+                }
+            }
+            check(&tail);
+        }
+        for len in 232..=264 {
+            let mut tail = vec![97; len];
+            check(&tail);
+            tail.extend(w(r"\..\b\"));
+            check(&tail);
+        }
+        check(&[]);
+        check(&vec![97; PATH_CAP]);
     }
 }

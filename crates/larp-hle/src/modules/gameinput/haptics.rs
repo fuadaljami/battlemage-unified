@@ -190,7 +190,16 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(super) fn clear_pending() {
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
+}
+
 fn push_capture(left: &[f32], right: &[f32]) {
+    if !super::feedback::Feedback::current().enabled() {
+        return;
+    }
     // Losing a haptic frame is preferable to stalling the audio mixer.
     let mut state = match RING_STATE.try_lock() {
         Ok(state) => state,

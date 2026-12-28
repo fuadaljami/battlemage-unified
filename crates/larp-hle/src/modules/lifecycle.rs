@@ -292,9 +292,7 @@ fn hook(hwnd: HWND) {
 /// during gameplay. Opt out with `LARP_IME_DETACH=0`.
 fn detach_ime(hwnd: HWND) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| {
-        std::env::var("LARP_IME_DETACH").ok().as_deref().map(str::trim) != Some("0")
-    });
+    let enabled = *ENABLED.get_or_init(crate::input_method::detached);
     if !enabled || hwnd.is_null() {
         return;
     }
@@ -400,6 +398,9 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
+    }
+    if message == wm::WM_KILLFOCUS {
+        let _ = crate::settings::menu::suspend();
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;

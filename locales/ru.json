@@ -375,6 +375,8 @@
         "recommend.why.stream_default": "Left alone, larp sizes the stream budget for this card. A budget above its share fills the card and the frame rate collapses; one too low starves texture streaming.",
         "recommend.why.tex_1": "One level down takes about three quarters off the nearest textures' memory, so an 8 GB card does not fill over a long session.",
         "recommend.why.tex_2": "A card with 6 GB or less fills quickly: two levels down keeps the textures in its memory.",
+        "recommend.why.tex_bias_default": "Значение по умолчанию задаёт отрицательное смещение MIP, которое запрашивает более детальные уровни и может свести на нет экономию памяти от снижения детализации текстур. Значение 0 позволяет применить ограничение для видеокарт с малой памятью.",
+        "recommend.why.fg_ada_2x": "Каждый сгенерированный кадр сверх 2x занимает свою видеопамять, а у карты с 8 ГБ её нет в запасе. Без разблокировщика DLSS на RTX 40 и так ограничена 2x.",
         "setting.alpha_transmission.about": "Качество прохождения света через тонкие поверхности (листва, ткань).",
         "setting.alpha_transmission.label": "Свет через листву/ткань",
         "setting.antilag2.about": "Драйвер запускает игровой такт каждого кадра как можно позже, когда видеокарта готова принять кадр, поэтому действия с геймпада видны быстрее. Видеокарты AMD. Отключается сам при генерации кадров.",
