@@ -261,6 +261,28 @@ static XELL_LOADED_DIR: OnceLock<PathBuf> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 static XELL_VERSION: OnceLock<String> = OnceLock::new();
 
+/// True while Intel's XeSS-FG proxy swap chain is being created. First-run driver
+/// compilation inside `xefg::swap_chain` can exceed the title's 30 s watchdog;
+/// `pipeline::make::feeder` keeps the heartbeat alive while this is set.
+pub(crate) static BUILDING: AtomicBool = AtomicBool::new(false);
+
+/// Unwind-safe guard that keeps [`BUILDING`] true while XeSS-FG swap-chain
+/// creation is in progress and clears it on exit or panic.
+pub(crate) struct BuildingGuard;
+
+impl BuildingGuard {
+    pub(crate) fn enter() -> Self {
+        BUILDING.store(true, Release);
+        Self
+    }
+}
+
+impl Drop for BuildingGuard {
+    fn drop(&mut self) {
+        BUILDING.store(false, Release);
+    }
+}
+
 /// Hazard B5 pure gate: true ONLY on native Windows Intel GPUs (`0x8086`, not Wine).
 pub(crate) fn supported_for(vendor_id: u32, on_wine: bool) -> bool {
     vendor_id == INTEL_VENDOR_ID && !on_wine

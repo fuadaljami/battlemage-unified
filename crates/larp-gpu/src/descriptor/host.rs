@@ -144,7 +144,7 @@ pub(crate) struct HostHeap {
     /// `made_locks[stripes.at(index)]`.
     freed_buffers: FreedBufferPending,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
+    /// [`HostHeap::take_buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
@@ -1230,6 +1230,85 @@ fn dynamic_refusal_due(failures: u64) -> bool {
     failures == 1 || failures % 1024 == 0
 }
 
+/// The indices of a ring of `len` slots searched from `next`, wrapping back
+/// so a free run that lies across `next` is found too.
+#[cfg(test)]
+fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
+    let next = next.min(len);
+    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+    (next..len).chain(0..back)
+}
+
+/// The first of `n` free slots in a row in `taken` (a ring of `taken.len()`
+/// slots), searched from `next`. A run does not wrap past the end of the ring.
+fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+    let len = taken.len();
+    if n == 0 || n > len {
+        return None;
+    }
+    let next = next.min(len);
+    if n == 1 && next < len && !taken[next] {
+        return Some(next);
+    }
+    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+    // Two separate scans: a run can cross next, but not the ring's end.
+    scan_free_run(&taken[next..], next, n).or_else(|| scan_free_run(&taken[..back], 0, n))
+}
+
+/// Search a single contiguous portion of the ring. A short scalar prefix
+/// handles ordinary near-cursor allocations without testing whole blocks.
+/// In a long scan, skip fully taken/free groups; mixed ones are visited
+/// in exactly the original order, with a run carried between groups.
+fn scan_free_run(taken: &[bool], start: usize, n: usize) -> Option<usize> {
+    let mut run = 0;
+    let (front, remaining) = taken.split_at(taken.len().min(32));
+    for (i, &taken) in front.iter().enumerate() {
+        run = if taken { 0 } else { run + 1 };
+        if run == n {
+            return Some(start + i + 1 - n);
+        }
+    }
+    let (chunks, tail) = remaining.as_chunks::<16>();
+    for (c, chunk) in chunks.iter().enumerate() {
+        let at = start + front.len() + c * 16;
+        if *chunk == [true; 16] {
+            run = 0;
+        } else if *chunk == [false; 16] {
+            if run + 16 >= n {
+                return Some(at - run);
+            }
+            run += 16;
+        } else {
+            for (i, &taken) in chunk.iter().enumerate() {
+                run = if taken { 0 } else { run + 1 };
+                if run == n {
+                    return Some(at + i + 1 - n);
+                }
+            }
+        }
+    }
+    let at = start + front.len() + chunks.len() * 16;
+    for (i, &taken) in tail.iter().enumerate() {
+        run = if taken { 0 } else { run + 1 };
+        if run == n {
+            return Some(at + i + 1 - n);
+        }
+    }
+    None
+}
+
+/// Atomically detach this pass's notifications. Only an empty spare goes
+/// back to the writers; notifications arriving after the swap stay there
+/// for the next pass. Draining and sorting happen outside this lock.
+fn swap_buffer_changes(
+    changed: &Mutex<std::collections::HashSet<u32>>,
+    spare: &mut std::collections::HashSet<u32>,
+) {
+    debug_assert!(spare.is_empty());
+    let mut changed = changed.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::swap(&mut *changed, spare);
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1247,23 +1326,11 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough {
+            free_run(&taken[..self.dynamic as usize], *next as usize, n)
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1699,13 +1766,12 @@ impl HostHeap {
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
-    pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+    pub(crate) fn take_buffer_changes(&self, spare: &mut std::collections::HashSet<u32>) {
+        swap_buffer_changes(&self.changed, spare);
     }
 
     /// Whether title slot `index` is among those the next
-    /// [`HostHeap::buffer_changes`] gives.
+    /// [`HostHeap::take_buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
         self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
@@ -1713,7 +1779,7 @@ impl HostHeap {
 
     /// The title gave title slot `index` back to its view pool
     /// (`super::view_slot_freed`): if the slot is among those holding
-    /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
+    /// buffer views, the next [`HostHeap::take_buffer_changes`] gives it, as it
     /// does a slot written, and whatever looks at it then finds no view
     /// there. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
@@ -3977,6 +4043,77 @@ fn buffer_uav_with(
     Some((Some(shadow.buffer.clone()), shift))
 }
 
+/// Whether `count` levels or slices from `first` on are among `of` of them,
+/// at least one; `u32::MAX`: all from `first` on.
+fn within(first: u32, count: u32, of: u32) -> bool {
+    first < of && (count == u32::MAX || (count > 0 && count <= of - first))
+}
+
+/// Where the shader view `words` names its slices, if it does (the word of the
+/// first; the count is the next), and how many of them one of its count is: a
+/// cube has six, of any slice on.
+fn slices_named(words: &[u32; 10]) -> Option<(usize, u32)> {
+    match words[1] {
+        // Texture1D and Texture2D arrays.
+        3 | 5 => Some((6, 1)),
+        // Texture2DMSArray, which has no levels before them.
+        7 => Some((4, 1)),
+        // TextureCubeArray.
+        10 => Some((6, 6)),
+        _ => None,
+    }
+}
+
+/// Moves the shader view `desc` onto what a texture of description `d` has of
+/// it. The console takes a view of levels past its texture's last, and the
+/// host's null view in its place reads zero: a black edge or picture. Such a
+/// view shows the last level instead, as a view of a texture streamed in does
+/// (`crate::texevents::from_level`), and levels or slices past the last are
+/// cut off one that starts before them. One that starts past the last slice
+/// stays as it is, for [`in_texture`] to refuse: another slice is another
+/// picture. So does an unordered view: several of levels past the last would
+/// write one level over each other.
+fn onto_texture(d: &D3D12_RESOURCE_DESC, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    let mips = u32::from(d.MipLevels).max(1);
+    let slices = u32::from(d.DepthOrArraySize).max(1);
+    let named = view_words(desc);
+    let mut words = named;
+    // The first level and the count are words 4 and 5 of every view that has
+    // levels; a view of none is no view.
+    if words[5] != 0 && !within(words[4], words[5], mips) {
+        crate::texevents::from_level(&mut words, 0, 0, mips);
+    }
+    if let Some((at, of_one)) = slices_named(&words)
+        && words[at + 1] != u32::MAX
+    {
+        let there = slices.saturating_sub(words[at]) / of_one;
+        if there > 0 {
+            words[at + 1] = words[at + 1].min(there);
+        }
+    }
+    if words == named {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        tracing::warn!(
+            view = ?named,
+            width = d.Width,
+            height = d.Height,
+            depth_or_array = d.DepthOrArraySize,
+            mips = d.MipLevels,
+            format = d.Format.0,
+            "texture view: past its host texture's last level or slice, reads the last it has"
+        );
+    }
+    // SAFETY: 40 bytes in the host's layout, as `view_words` took them.
+    *desc = unsafe {
+        std::ptr::from_ref(&words)
+            .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
+            .read_unaligned()
+    };
+}
+
 /// Whether the mips and slices a view names are ones `texture` has.
 /// `words` is the view's description in the host's layout, `at` the dword
 /// its union starts on (4 for a shader view, 2 for an unordered access
@@ -3989,9 +4126,12 @@ fn buffer_uav_with(
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    in_texture_desc(&d, words, at, unordered)
+}
+
+fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
-    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
     let dimension = words[1];
     let ok = if unordered {
         let mip = words[at];
@@ -4005,13 +4145,16 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
             _ => true,
         }
     } else {
-        match dimension {
-            // Texture1D, Texture2D, Texture3D, a cube.
-            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
-            // Texture1D and Texture2D arrays.
-            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+        let levels = match dimension {
+            // Texture1D, Texture2D, Texture3D, a cube, and the arrays of them.
+            2..=5 | 8..=10 => within(words[at], words[at + 1], mips),
             _ => true,
-        }
+        };
+        levels
+            // TextureCube names six faces implicitly (no slice words).
+            && (dimension != 9 || depth >= 6)
+            && slices_named(words)
+                .is_none_or(|(at, of_one)| within(0, words[at + 1], depth.saturating_sub(words[at]) / of_one))
     };
     if !ok {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -4050,10 +4193,14 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
-    use crate::resource::{DEPTH_FORMATS, family};
+fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    fits_desc(&d, format, unordered, casts)
+}
+
+fn fits_desc(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+    use crate::resource::{DEPTH_FORMATS, family};
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -4391,12 +4538,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
-                    return None;
-                }
-                if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
-                {
+                if !shader_view_fits(texture, desc.as_mut(), copy.casts()) {
                     return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
@@ -4580,7 +4722,7 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    if !shader_view_fits(texture, Some(&mut desc), &[]) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -4591,6 +4733,26 @@ fn make_event_found(
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
+}
+
+/// Whether the host can make the shader view `desc` of `texture` (none: the
+/// texture as it is): [`fits`], which may change its format, then
+/// [`in_texture`] of the levels and slices [`onto_texture`] leaves it, all
+/// judged from one description of `texture`, asked of the runtime once.
+fn shader_view_fits(
+    texture: &ID3D12Resource,
+    mut desc: Option<&mut D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    casts: &[u32],
+) -> bool {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if !fits_desc(&d, desc.as_deref_mut().map(|v| &mut v.Format), false, casts) {
+        return false;
+    }
+    desc.is_none_or(|v| {
+        onto_texture(&d, v);
+        in_texture_desc(&d, &view_words(v), 4, false)
+    })
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view
@@ -5261,6 +5423,231 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_buffer_changes_do_not_lose_writes_to_the_next_pass() {
+        let changes = std::sync::Arc::new(Mutex::new(std::collections::HashSet::from([2u32, 3])));
+        let mut spare = std::collections::HashSet::with_capacity(16);
+        let spare_capacity = spare.capacity();
+        swap_buffer_changes(&changes, &mut spare);
+        // Producer can mark the same slot again, plus a new one, while detached
+        // notifications are still being processed outside the change lock.
+        let producer = changes.clone();
+        std::thread::spawn(move || {
+            let mut changed = producer.lock().unwrap();
+            assert_eq!(changed.capacity(), spare_capacity);
+            changed.extend([3, 7]);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(spare, std::collections::HashSet::from([2, 3]));
+        spare.clear();
+        swap_buffer_changes(&changes, &mut spare);
+        assert_eq!(spare, std::collections::HashSet::from([3, 7]));
+        assert!(changes.lock().unwrap().is_empty());
+    }
+
+    fn scalar_free_run_reference(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+        let len = taken.len();
+        if n == 0 || n > len {
+            return None;
+        }
+        let (mut run, mut last) = (0, usize::MAX);
+        for at in search_order(len, next, n) {
+            if at != last.wrapping_add(1) {
+                run = 0;
+            }
+            last = at;
+            run = if taken[at] { 0 } else { run + 1 };
+            if run == n {
+                return Some(at + 1 - n);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn free_run_small_rings_match_scalar_search() {
+        for len in 0..=12 {
+            for mask in 0..1usize << len {
+                let taken: Vec<_> = (0..len).map(|k| mask & (1 << k) != 0).collect();
+                for next in 0..=len + 1 {
+                    for n in 0..=len + 1 {
+                        assert_eq!(
+                            free_run(&taken, next, n),
+                            scalar_free_run_reference(&taken, next, n)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn free_run_large_ring_and_chunk_edges_match_scalar_search() {
+        let mut seed = 0x5bad5eadu32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for len in [17, 31, 32, 33, 63, 64, 65, 127, 128, 4096, 1 << 17] {
+            for occupied in [1, 5, 50, 95, 99] {
+                let taken: Vec<_> = (0..len).map(|_| random() % 100 < occupied).collect();
+                for _ in 0..100 {
+                    let next = random() % (len + 2);
+                    let n = if random() % 2 == 0 {
+                        random() % 32
+                    } else {
+                        random() % (len + 2)
+                    };
+                    assert_eq!(
+                        free_run(&taken, next, n),
+                        scalar_free_run_reference(&taken, next, n)
+                    );
+                }
+            }
+        }
+        let mut taken = vec![true; 1 << 17];
+        taken[29..100].fill(false);
+        assert_eq!(free_run(&taken, 0, 71), Some(29));
+        assert_eq!(free_run(&taken, 40, 71), Some(29));
+        assert_eq!(free_run(&taken, 0, 72), None);
+        taken.fill(true);
+        taken[..20].fill(false);
+        let len = taken.len();
+        taken[len - 20..].fill(false);
+        assert_eq!(free_run(&taken, len - 30, 40), None);
+        assert_eq!(free_run(&taken, len - 30, 20), Some(len - 20));
+    }
+
+    #[test]
+    fn a_shader_view_past_the_last_level_reads_the_last_level() {
+        const ALL: u32 = u32::MAX;
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 128,
+            Height: 512,
+            DepthOrArraySize: 6,
+            MipLevels: 5,
+            Format: DXGI_FORMAT_R16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let made = |words: [u32; 10]| {
+            let mut desc = srv_desc(&words);
+            onto_texture(&d, &mut desc);
+            let words = view_words(&desc);
+            in_texture_desc(&d, &words, 4, false).then_some(words)
+        };
+        let least = 1.5f32.to_bits();
+        let one = |dimension, [first, levels]: [u32; 2]| {
+            let mut words = [54, dimension, 0x1688, 0, first, levels, 0, 0, 0, 0];
+            words[if dimension == 4 { 7 } else { 6 }] = least;
+            words
+        };
+        for dimension in [2, 4, 8, 9] {
+            for (named, shown) in [
+                ([0, 5], Some([0, 5])),
+                ([1, ALL], Some([1, ALL])),
+                ([4, 1], Some([4, 1])),
+                ([0, 9], Some([0, 5])),
+                ([3, 4], Some([3, 2])),
+                ([5, 1], Some([4, 1])),
+                ([7, 3], Some([4, 1])),
+                ([9, ALL], Some([4, ALL])),
+                ([2, 0], None),
+            ] {
+                let shown = shown.map(|levels| one(dimension, levels));
+                assert_eq!(
+                    made(one(dimension, named)),
+                    shown,
+                    "dimension {dimension}, levels {named:?}"
+                );
+            }
+        }
+        let array = |[level, levels]: [u32; 2], [slice, slices]: [u32; 2]| {
+            [54, 5, 0x1688, 0, level, levels, slice, slices, 0, least]
+        };
+        for (levels, slices, shown) in [
+            ([0, 5], [0, 6], Some(([0, 5], [0, 6]))),
+            ([6, 1], [2, 1], Some(([4, 1], [2, 1]))),
+            ([0, 5], [2, ALL], Some(([0, 5], [2, ALL]))),
+            ([0, 5], [4, 6], Some(([0, 5], [4, 2]))),
+            ([0, 5], [6, 1], None),
+            ([6, 1], [7, ALL], None),
+        ] {
+            assert_eq!(
+                made(array(levels, slices)),
+                shown.map(|(l, s)| array(l, s)),
+                "{levels:?} {slices:?}"
+            );
+        }
+        let cubes = |[level, levels]: [u32; 2], [slice, cubes]: [u32; 2]| {
+            [54, 10, 0x1688, 0, level, levels, slice, cubes, least, 0]
+        };
+        for (levels, faces, shown) in [
+            ([0, 5], [0, 1], Some(([0, 5], [0, 1]))),
+            ([0, 5], [0, ALL], Some(([0, 5], [0, ALL]))),
+            ([0, 9], [0, 4], Some(([0, 5], [0, 1]))),
+            ([0, 5], [1, 1], None),
+            ([0, 5], [1, ALL], None),
+            ([0, 5], [6, 1], None),
+            ([0, 5], [0, 0], None),
+        ] {
+            assert_eq!(
+                made(cubes(levels, faces)),
+                shown.map(|(l, f)| cubes(l, f)),
+                "{levels:?} {faces:?}"
+            );
+        }
+        let samples = |slice, slices| [54, 7, 0x1688, 0, slice, slices, 0, 0, 0, 0];
+        for ([slice, slices], shown) in [
+            ([0, 6], Some([0, 6])),
+            ([2, ALL], Some([2, ALL])),
+            ([4, 6], Some([4, 2])),
+            ([6, 1], None),
+            ([0, 0], None),
+        ] {
+            assert_eq!(
+                made(samples(slice, slices)),
+                shown.map(|[a, n]| samples(a, n)),
+                "{slice} {slices}"
+            );
+        }
+        for mip in 0..7 {
+            let written = [54, 4, mip, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(in_texture_desc(&d, &written, 2, true), mip < 5, "mip {mip}");
+        }
+    }
+
+    #[test]
+    fn a_single_cube_needs_six_faces_even_when_mips_are_clamped() {
+        for faces in [5, 1, 6, 12] {
+            let d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 128,
+                Height: 128,
+                DepthOrArraySize: faces,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R16_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            for mip in [1, 0, 7] {
+                let mut desc = srv_desc(&[54, 9, 0x1688, 0, mip, 1, 0, 0, 0, 0]);
+                onto_texture(&d, &mut desc);
+                let words = view_words(&desc);
+                assert_eq!(&words[4..6], &[0, 1], "the one mip is shown");
+                assert_eq!(
+                    in_texture_desc(&d, &words, 4, false),
+                    faces >= 6,
+                    "{faces} faces, mip {mip}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn sampler_null_fill_preserves_fallback_tail_and_caps_staging_block() {

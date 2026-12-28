@@ -17698,7 +17698,7 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
-        let mut scopes = scopes::Scopes::default();
+        let mut scopes = scopes::Scopes::cached();
         #[cfg(feature = "diagnostics")]
         let timed = !late && timing_on();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
@@ -26398,9 +26398,11 @@ impl Host {
             let (swap_chain, fsr_proxy, waitable_created, final_standard) = match owner {
                 SwapChainOwner::XeFg => {
                     crate::xefg::destroy_standalone();
+                    let _xefg_building = crate::xefg::BuildingGuard::enter();
                     match crate::xefg::swap_chain(&factory, &self.device, graphics_queue, hwnd, &desc) {
                         Some(chain) => (chain, None, false, false),
                         None => {
+                            drop(_xefg_building);
                             let (chain, waitable) = create_standard(&mut desc)?;
                             (chain, None, waitable, true)
                         }
@@ -28819,11 +28821,14 @@ pub(crate) mod pix_test_support {
         BeginEvent(String),
         EndEvent,
         Close,
+        Global(crate::barriers::Global),
     }
 
     const VTBL_SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
     const SLOT_ADD_REF: usize = 1;
     const SLOT_RELEASE: usize = 2;
+    const SLOT_GET_TYPE: usize =
+        offset_of!(ID3D12CommandList_Vtbl, GetType) / size_of::<*const ()>();
     const SLOT_CLOSE: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, Close) / size_of::<*const ()>();
     const SLOT_OM_SET_RENDER_TARGETS: usize =
@@ -28834,6 +28839,8 @@ pub(crate) mod pix_test_support {
         offset_of!(ID3D12GraphicsCommandList_Vtbl, BeginEvent) / size_of::<*const ()>();
     const SLOT_END_EVENT: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, EndEvent) / size_of::<*const ()>();
+    const SLOT_BARRIER: usize =
+        offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>();
 
     #[repr(C)]
     struct MockD3D12List {
@@ -28977,15 +28984,50 @@ pub(crate) mod pix_test_support {
         0
     }
 
+    unsafe extern "system" fn mock_get_type(_this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+
+    unsafe extern "system" fn mock_barrier(
+        this: *mut c_void,
+        num_groups: u32,
+        groups: *const D3D12_BARRIER_GROUP,
+    ) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        if groups.is_null() {
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(groups, num_groups as usize) };
+        let mut ops = obj.ops.lock().unwrap_or_else(|e| e.into_inner());
+        for group in slice {
+            if group.Type == D3D12_BARRIER_TYPE_GLOBAL && group.NumBarriers > 0 {
+                let ptr = unsafe { group.Anonymous.pGlobalBarriers };
+                if !ptr.is_null() {
+                    let globals = unsafe {
+                        std::slice::from_raw_parts(
+                            ptr.cast::<crate::barriers::Global>(),
+                            group.NumBarriers as usize,
+                        )
+                    };
+                    for &g in globals {
+                        ops.push(MockListPixOp::Global(g));
+                    }
+                }
+            }
+        }
+    }
+
     const fn build_mock_vtbl() -> [*const (); VTBL_SLOTS] {
         let mut t = [mock_unexpected as *const (); VTBL_SLOTS];
         t[SLOT_ADD_REF] = mock_add_ref as *const ();
         t[SLOT_RELEASE] = mock_release as *const ();
+        t[SLOT_GET_TYPE] = mock_get_type as *const ();
         t[SLOT_CLOSE] = mock_close as *const ();
         t[SLOT_OM_SET_RENDER_TARGETS] = mock_om_set_render_targets as *const ();
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();
         t[SLOT_BEGIN_EVENT] = mock_begin_event as *const ();
         t[SLOT_END_EVENT] = mock_end_event as *const ();
+        t[SLOT_BARRIER] = mock_barrier as *const ();
         t
     }
 

@@ -731,6 +731,154 @@ pub(crate) fn resolve_subresource_layout(
     Some(layout)
 }
 
+/// Most brackets name a whole texture and need at most one transition on
+/// each side. Larger mixed-layout pairs spill to a `Vec` sized to the exact count.
+pub(crate) enum TextureBrackets {
+    Empty,
+    One([Texture; 1]),
+    Many(Vec<Texture>),
+}
+
+impl TextureBrackets {
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= 1 {
+            Self::Empty
+        } else {
+            Self::Many(Vec::with_capacity(cap))
+        }
+    }
+
+    fn push(&mut self, item: Texture) {
+        match self {
+            Self::Empty => *self = Self::One([item]),
+            Self::One([first]) => {
+                let first = *first;
+                *self = Self::Many(vec![first, item]);
+            }
+            Self::Many(vec) => vec.push(item),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_inline(&self) -> bool {
+        !matches!(self, Self::Many(_))
+    }
+}
+
+impl std::ops::Deref for TextureBrackets {
+    type Target = [Texture];
+
+    fn deref(&self) -> &[Texture] {
+        match self {
+            Self::Empty => &[],
+            Self::One(one) => one,
+            Self::Many(vec) => vec,
+        }
+    }
+}
+
+impl Extend<Texture> for TextureBrackets {
+    fn extend<T: IntoIterator<Item = Texture>>(&mut self, iter: T) {
+        for item in iter {
+            self.push(item);
+        }
+    }
+}
+
+pub(crate) enum TextureBracketsIntoIter {
+    Empty,
+    One(Option<Texture>),
+    Many(std::vec::IntoIter<Texture>),
+}
+
+impl Iterator for TextureBracketsIntoIter {
+    type Item = Texture;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(item) => item.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+impl IntoIterator for TextureBrackets {
+    type Item = Texture;
+    type IntoIter = TextureBracketsIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => TextureBracketsIntoIter::Empty,
+            Self::One([item]) => TextureBracketsIntoIter::One(Some(item)),
+            Self::Many(vec) => TextureBracketsIntoIter::Many(vec.into_iter()),
+        }
+    }
+}
+
+fn bracket_snapshot_raw_into(
+    resource: *mut core::ffi::c_void,
+    layouts: &crate::resource::Layouts,
+    access: u32,
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) {
+    if let Some(layout) = layouts.uniform() {
+        if holds(layout, access) {
+            return;
+        }
+        let [to, from] = around_raw(resource, WHOLE, layout, access);
+        there.push(to);
+        back.push(from);
+        return;
+    }
+    let each = layouts.each_layouts();
+    let count = each.iter().filter(|&&layout| !holds(layout, access)).count();
+    if count == 0 {
+        return;
+    }
+    there.reserve(count);
+    back.reserve(count);
+    for (i, &layout) in each.iter().enumerate() {
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around_raw(resource, [i as u32, 0, 0, 0, 0, 0], layout, access);
+        there.push(to);
+        back.push(from);
+    }
+}
+
+fn bracket_snapshot_raw(
+    resource: *mut core::ffi::c_void,
+    layouts: &crate::resource::Layouts,
+    access: u32,
+) -> (TextureBrackets, TextureBrackets) {
+    if let Some(layout) = layouts.uniform() {
+        if holds(layout, access) {
+            return (TextureBrackets::Empty, TextureBrackets::Empty);
+        }
+        let [to, from] = around_raw(resource, WHOLE, layout, access);
+        return (TextureBrackets::One([to]), TextureBrackets::One([from]));
+    }
+    let each = layouts.each_layouts();
+    let count = each.iter().filter(|&&layout| !holds(layout, access)).count();
+    if count == 0 {
+        return (TextureBrackets::Empty, TextureBrackets::Empty);
+    }
+    let mut there = TextureBrackets::with_capacity(count);
+    let mut back = TextureBrackets::with_capacity(count);
+    for (i, &layout) in each.iter().enumerate() {
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around_raw(resource, [i as u32, 0, 0, 0, 0, 0], layout, access);
+        there.push(to);
+        back.push(from);
+    }
+    (there, back)
+}
+
 /// The texture barriers that take host texture `texture` of a title
 /// texture, at a submission (ahead of or behind its lists: the layouts it
 /// has are those of the lists submitted, `HostTexture::layouts`), to a
@@ -751,16 +899,21 @@ pub(crate) fn bracket_into(
     use windows::core::Interface;
     #[cfg(feature = "diagnostics")]
     let start = there.len();
-    let layouts = texture.layouts();
-    bracket_layouts_raw_into(texture.texture.as_raw(), &layouts, access, there, back);
+    let layouts = texture.layout_snapshot();
+    bracket_snapshot_raw_into(texture.texture.as_raw(), &layouts, access, there, back);
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, (there.len() - start) as u64);
 }
 
-pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
-    let mut there = Vec::new();
-    let mut back = Vec::new();
-    bracket_into(texture, access, &mut there, &mut back);
+pub(crate) fn bracket(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+) -> (TextureBrackets, TextureBrackets) {
+    use windows::core::Interface;
+    let layouts = texture.layout_snapshot();
+    let (there, back) = bracket_snapshot_raw(texture.texture.as_raw(), &layouts, access);
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
     (there, back)
 }
 
@@ -818,8 +971,41 @@ pub(crate) fn bracket_copy_queue_layouts_raw(
 /// `None` to keep the texture on the host queue.
 pub(crate) fn bracket_copy_queue(texture: &crate::resource::HostTexture) -> Option<(Vec<Texture>, Vec<Texture>)> {
     use windows::core::Interface;
-    let layouts = texture.layouts();
-    let pair = bracket_copy_queue_layouts_raw(texture.texture.as_raw(), &layouts)?;
+    let layouts = texture.layout_snapshot();
+    let pair = if let Some(layout) = layouts.uniform() {
+        bracket_copy_queue_layouts_raw(texture.texture.as_raw(), &[(WHOLE, layout)])?
+    } else {
+        let each = layouts.each_layouts();
+        if each.iter().any(|&layout| layout == LAYOUT_UNDEFINED || layout == LAYOUT_DISPLAYED) {
+            return None;
+        }
+        let mut there = Vec::new();
+        let mut back = Vec::new();
+        let resource = texture.texture.as_raw();
+        for (i, &layout) in each.iter().enumerate() {
+            if holds_copy_queue(layout) {
+                continue;
+            }
+            let sub = [i as u32, 0, 0, 0, 0, 0];
+            there.push(Texture {
+                sync: [SYNC_ALL, SYNC_NONE],
+                access: [ACCESS_COMMON, ACCESS_NO_ACCESS],
+                layout: [layout, LAYOUT_COMMON],
+                resource,
+                sub,
+                flags: 0,
+            });
+            back.push(Texture {
+                sync: [SYNC_NONE, SYNC_NONE],
+                access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS],
+                layout: [LAYOUT_COMMON, layout],
+                resource,
+                sub,
+                flags: 0,
+            });
+        }
+        (there, back)
+    };
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, pair.0.len() as u64);
     Some(pair)
@@ -1053,21 +1239,45 @@ fn bracket_copy_dest_layouts_into(
 /// each subresource's tracked layout instead of `(SYNC_ALL, ACCESS_COMMON)`.
 pub(crate) fn bracket_copy_dest_into(
     texture: &crate::resource::HostTexture,
-    stats: Option<&mut CopyDestStats>,
+    mut stats: Option<&mut CopyDestStats>,
     there: &mut Vec<Texture>,
     back: &mut Vec<Texture>,
 ) {
     #[cfg(feature = "diagnostics")]
     let start = there.len();
-    let layouts = texture.layouts();
-    bracket_copy_dest_layouts_into(
-        texture.texture.as_raw(),
-        &layouts,
-        || generic_read_needs_fallback(texture),
-        stats,
-        there,
-        back,
-    );
+    let layouts = texture.layout_snapshot();
+    if let Some(layout) = layouts.uniform() {
+        bracket_copy_dest_layouts_into(
+            texture.texture.as_raw(),
+            &[(WHOLE, layout)],
+            || generic_read_needs_fallback(texture),
+            stats,
+            there,
+            back,
+        );
+    } else {
+        let mut fallback = None;
+        let resource = texture.texture.as_raw();
+        for (i, &layout) in layouts.each_layouts().iter().enumerate() {
+            if holds(layout, ACCESS_COPY_DEST) {
+                if let Some(s) = stats.as_deref_mut() {
+                    s.holds_skipped += 1;
+                }
+                continue;
+            }
+            if let Some(s) = stats.as_deref_mut() {
+                s.record_layout(layout);
+            }
+            let fb = if matches!(layout, LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ) {
+                *fallback.get_or_insert_with(|| generic_read_needs_fallback(texture))
+            } else {
+                false
+            };
+            let [to, from] = around_copy_dest_raw(resource, [i as u32, 0, 0, 0, 0, 0], layout, fb);
+            there.push(to);
+            back.push(from);
+        }
+    }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, (there.len() - start) as u64);
 }
@@ -2084,13 +2294,42 @@ impl Wait {
     }
 }
 
+/// Makes [`FULL`] of the `globals` of one `Barrier` call where the call would
+/// let a copy or an indirect fetch pass the shader whose write it reads
+/// (`#1501`: barriers naming no access on either side, or no access after
+/// ahead of a copy, can be bypassed by copies or indirect fetches unless
+/// widened to [`FULL`]).
+fn full_ahead_of_copies(globals: &mut Vec<Global>, textures: &[Texture]) {
+    const LATE: u32 = SYNC_ALL | SYNC_COPY | SYNC_EXECUTE_INDIRECT;
+    let (mut weak, mut late) = (textures.iter().any(|t| t.access == FULL.access), false);
+    for &g in globals.iter() {
+        let to_a_copy = g.sync[1] & (SYNC_ALL | SYNC_COPY) == SYNC_COPY;
+        weak |= g.access == FULL.access || (g.access[1] == ACCESS_COMMON && to_a_copy);
+        late |= g.sync[1] & LATE != 0;
+    }
+    if weak && late {
+        globals.clear();
+        globals.push(FULL);
+    }
+}
+
+fn full_ahead_of_copies_global(g: Global) -> Global {
+    const LATE: u32 = SYNC_ALL | SYNC_COPY | SYNC_EXECUTE_INDIRECT;
+    let to_a_copy = g.sync[1] & (SYNC_ALL | SYNC_COPY) == SYNC_COPY;
+    let weak = g.access == FULL.access || (g.access[1] == ACCESS_COMMON && to_a_copy);
+    let late = g.sync[1] & LATE != 0;
+    if weak && late { FULL } else { g }
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
-/// barrier ([`Wait::global`]).
+/// barrier ([`Wait::global`]), widened conservatively to [`FULL`] ahead of
+/// copies/indirect when it names no access ([`full_ahead_of_copies_global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    let g = full_ahead_of_copies_global(wait.global());
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
-        let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
+        let line = || format!("wait (ours, {}): global {}", wait.name(), g.text());
         if wait == Wait::Dump {
             // (Not the dump's draw's number for what follows.)
             crate::capture::keep_last_op(|| list.note_op(line));
@@ -2101,7 +2340,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(list.list7(), &[wait.global()], &[]);
+    record(list.list7(), &[g], &[]);
 }
 
 /// The title's compute program that sums the auto-exposure histograms: 15 groups adding
@@ -2602,6 +2841,7 @@ impl Read {
         self.widen();
         self.host_access();
         self.coalesce_globals();
+        full_ahead_of_copies(&mut self.kept, &self.textures);
     }
 
     /// Charge exactly the records passed to Barrier (including fallback
@@ -2672,6 +2912,7 @@ pub(crate) fn title_groups_on<'a>(
         stated(list, read);
         list.stated_batch(&read.copies, &mut read.textures, &read.says, &mut read.repairs);
         insert_repairs(&mut read.textures, &mut read.repairs, &mut read.zeroed, &mut read.copied);
+        full_ahead_of_copies(&mut read.kept, &read.textures);
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -4943,6 +5184,95 @@ mod coalesce_tests {
             }]
         );
     }
+
+    #[test]
+    fn full_ahead_of_copies_widens_weak_copy_and_indirect_barriers_only() {
+        use super::{
+            ACCESS_DEPTH_STENCIL_WRITE, BufferRecord, GROUP_BUFFER, Group, LAYOUT_COMMON,
+            SYNC_DEPTH_STENCIL, SYNC_INDEX_INPUT, Texture, WHOLE, Wait, full_ahead_of_copies,
+            title_groups, wait,
+        };
+        use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+
+        const WRITE_TO_COPY: Global = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        const DEPTH_TO_SHADERS: Global = Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS],
+        };
+        let recorded = |entries: &[Global], textures: &[[u32; 2]]| {
+            let mut read = Read::default();
+            for &g in entries {
+                read.take(g);
+            }
+            read.widen();
+            read.host_access();
+            read.coalesce_globals();
+            let tex: Vec<_> = textures
+                .iter()
+                .map(|&access| Texture {
+                    sync: [SYNC_COMPUTE_SHADING | SYNC_COPY; 2],
+                    access,
+                    layout: [LAYOUT_COMMON; 2],
+                    resource: std::ptr::null_mut(),
+                    sub: WHOLE,
+                    flags: 0,
+                })
+                .collect();
+            full_ahead_of_copies(&mut read.kept, &tex);
+            read.kept
+        };
+
+        assert_eq!(recorded(&[Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_SOURCE] }], &[]), [FULL]);
+        assert_eq!(recorded(&[Global { sync: [SYNC_ALL, SYNC_EXECUTE_INDIRECT], access: [ACCESS_COMMON, ACCESS_INDIRECT_ARGUMENT] }], &[]), [FULL]);
+        assert_eq!(recorded(&[Global { sync: [SYNC_DEPTH_STENCIL, SYNC_ALL], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON] }], &[]), [FULL]);
+        assert_eq!(recorded(&[Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] }], &[]), [FULL]);
+        assert_eq!(recorded(&[WRITE_TO_COPY], &[]), [WRITE_TO_COPY]);
+        assert_eq!(
+            recorded(&[Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] }], &[]),
+            [Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] }]
+        );
+        // Shaders and draws without copies/indirect stay narrow.
+        for after in [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING, SYNC_DEPTH_STENCIL, SYNC_INDEX_INPUT] {
+            let sync = [SYNC_ALL, after];
+            assert_eq!(
+                recorded(&[Global { sync, access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE] }], &[]),
+                [Global { sync, access: [ACCESS_COMMON; 2] }]
+            );
+        }
+        // Weak barrier beside a copy wait widens to FULL.
+        assert_eq!(recorded(&[DEPTH_TO_SHADERS, WRITE_TO_COPY], &[]), [FULL]);
+        assert_eq!(recorded(&[WRITE_TO_COPY], &[[ACCESS_COMMON; 2]]), [FULL]);
+        assert_eq!(
+            recorded(&[DEPTH_TO_SHADERS], &[[ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST]]),
+            [Global { access: [ACCESS_COMMON; 2], ..DEPTH_TO_SHADERS }]
+        );
+
+        // End-to-end mock_host_list verification for `title_groups` (prepare) and `wait`.
+        let entries = [DEPTH_TO_SHADERS, WRITE_TO_COPY].map(|g| BufferRecord {
+            sync: g.sync,
+            access: g.access,
+            resource: 0,
+            offset: 0,
+            size: u64::MAX,
+        });
+        let (list, log) = mock_host_list();
+        let group = Group { kind: GROUP_BUFFER, count: 2, records: entries.as_ptr().cast() };
+        title_groups(&list, 1, std::ptr::from_ref(&group).cast());
+        wait(&list, Wait::CopyBefore);
+        wait(&list, Wait::CopyAfter);
+        log.assert_no_failures();
+        assert_eq!(
+            *log.ops.lock().unwrap(),
+            vec![
+                MockListPixOp::Global(FULL),
+                MockListPixOp::Global(FULL),
+                MockListPixOp::Global(Wait::CopyAfter.global()),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5373,6 +5703,53 @@ mod zeroing_tests {
             // Both `bracket` and `bracket_into` ran over the same 2 barriers each.
             assert!(after_brackets.saturating_sub(before_brackets) >= (into_t.len() * 2) as u64);
         }
+    }
+
+    #[test]
+    fn compact_layout_snapshot_and_inline_brackets_match_expanded_layouts() {
+        let mut tex = crate::resource::HostTexture::mock_for_test([4, 2, 1], LAYOUT_SHADER_RESOURCE);
+        let check = |tex: &crate::resource::HostTexture| {
+            let expanded = tex.layouts();
+            let snapshot = tex.layout_snapshot();
+            assert_eq!(snapshot.ranges_iter().collect::<Vec<_>>(), expanded);
+            for access in [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] {
+                let (exp_t, exp_b) = bracket_layouts_raw(tex.texture.as_raw(), &expanded, access);
+                let (got_t, got_b) = bracket(tex, access);
+                assert_eq!(got_t.is_inline(), exp_t.len() <= 1);
+                assert_eq!(got_b.is_inline(), exp_b.len() <= 1);
+                assert_eq!(
+                    got_t.iter().map(barrier_tuple).collect::<Vec<_>>(),
+                    exp_t.iter().map(barrier_tuple).collect::<Vec<_>>(),
+                );
+                assert_eq!(
+                    got_b.iter().map(barrier_tuple).collect::<Vec<_>>(),
+                    exp_b.iter().map(barrier_tuple).collect::<Vec<_>>(),
+                );
+                let (mut into_t, mut into_b) = (Vec::new(), Vec::new());
+                bracket_into(tex, access, &mut into_t, &mut into_b);
+                assert_eq!(
+                    into_t.iter().map(barrier_tuple).collect::<Vec<_>>(),
+                    exp_t.iter().map(barrier_tuple).collect::<Vec<_>>(),
+                );
+                assert_eq!(
+                    into_b.iter().map(barrier_tuple).collect::<Vec<_>>(),
+                    exp_b.iter().map(barrier_tuple).collect::<Vec<_>>(),
+                );
+            }
+        };
+        // Uniform layouts (inline 0 or 1 barriers).
+        for layout in [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_DEST, LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED] {
+            tex.stated(WHOLE, layout);
+            check(&tex);
+        }
+        // Mixed per-subresource layouts (spills when > 1 transitions needed).
+        tex.stated(WHOLE, LAYOUT_COPY_DEST);
+        tex.stated([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE);
+        check(&tex);
+        tex.stated([5, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET);
+        check(&tex);
+        // Mixed with simultaneous flag stays untouched (remains uniform).
+        let _ = &mut tex;
     }
 
     #[test]

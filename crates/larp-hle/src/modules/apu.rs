@@ -743,28 +743,103 @@ impl Converter {
         let frames = active.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
         let ramp = ramp.abs();
-        while (self.pos as usize) + 1 < frames {
-            let i = self.pos as usize;
-            let t = (self.pos - i as f64) as f32;
-            for c in 0..channels {
-                let (a, b) = (active[i * channels + c], active[(i + 1) * channels + c]);
-                self.output.push_back(a + (b - a) * t);
+        match channels {
+            1 => Self::run_channels::<1>(active, frames, &mut self.pos, &mut self.pitch, &mut self.output, target, ramp),
+            2 => Self::run_channels::<2>(active, frames, &mut self.pos, &mut self.pitch, &mut self.output, target, ramp),
+            _ => {
+                while (self.pos as usize) + 1 < frames {
+                    let i = self.pos as usize;
+                    let t = (self.pos - i as f64) as f32;
+                    for c in 0..channels {
+                        let (a, b) = (active[i * channels + c], active[(i + 1) * channels + c]);
+                        self.output.push_back(a + (b - a) * t);
+                    }
+                    self.pos += f64::from(self.pitch);
+                    self.pitch = if ramp == 0.0 {
+                        target
+                    } else if self.pitch < target {
+                        (self.pitch + ramp).min(target)
+                    } else {
+                        (self.pitch - ramp).max(target)
+                    };
+                }
             }
-            self.pos += f64::from(self.pitch);
-            // No ramp: straight to the target.
-            self.pitch = if ramp == 0.0 {
-                target
-            } else if self.pitch < target {
-                (self.pitch + ramp).min(target)
-            } else {
-                (self.pitch - ramp).max(target)
-            };
         }
         let used = (self.pos as usize).min(frames);
         self.input_head += used * channels;
         self.pos -= used as f64;
         self.compact_input();
         used
+    }
+
+    fn run_channels<const CHANNELS: usize>(
+        active: &[f32],
+        frames: usize,
+        pos: &mut f64,
+        pitch: &mut f32,
+        output: &mut VecDeque<f32>,
+        target: f32,
+        ramp: f32,
+    ) {
+        const CHUNK_SAMPLES: usize = 64;
+        let chunk_frames: usize = CHUNK_SAMPLES / CHANNELS;
+        let mut cur = *pos;
+        let mut p = *pitch;
+        if p == target {
+            let step = f64::from(p);
+            let est = if (cur as usize) + 1 < frames {
+                (((frames - 1) as f64 - cur) / step).max(0.0) as usize + 1
+            } else {
+                0
+            };
+            output.reserve(est.saturating_mul(CHANNELS));
+            let mut buf = [0.0f32; CHUNK_SAMPLES];
+            while (cur as usize) + 1 < frames {
+                let mut n = 0usize;
+                while n < chunk_frames && (cur as usize) + 1 < frames {
+                    let i = cur as usize;
+                    let t = (cur - i as f64) as f32;
+                    let base = i * CHANNELS;
+                    let dst = n * CHANNELS;
+                    for c in 0..CHANNELS {
+                        let (a, b) = (active[base + c], active[base + CHANNELS + c]);
+                        buf[dst + c] = a + (b - a) * t;
+                    }
+                    cur += step;
+                    n += 1;
+                }
+                output.extend(buf[..n * CHANNELS].iter().copied());
+            }
+            *pos = cur;
+            *pitch = p;
+            return;
+        }
+        let mut buf = [0.0f32; CHUNK_SAMPLES];
+        while (cur as usize) + 1 < frames {
+            let mut n = 0usize;
+            while n < chunk_frames && (cur as usize) + 1 < frames {
+                let i = cur as usize;
+                let t = (cur - i as f64) as f32;
+                let base = i * CHANNELS;
+                let dst = n * CHANNELS;
+                for c in 0..CHANNELS {
+                    let (a, b) = (active[base + c], active[base + CHANNELS + c]);
+                    buf[dst + c] = a + (b - a) * t;
+                }
+                cur += f64::from(p);
+                p = if ramp == 0.0 {
+                    target
+                } else if p < target {
+                    (p + ramp).min(target)
+                } else {
+                    (p - ramp).max(target)
+                };
+                n += 1;
+            }
+            output.extend(buf[..n * CHANNELS].iter().copied());
+        }
+        *pos = cur;
+        *pitch = p;
     }
 
     /// Reclaims consumed prefix without shifting on every command: clears

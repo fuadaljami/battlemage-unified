@@ -1134,6 +1134,19 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> HostCreateOutcome {
     HostCreateOutcome::OtherError
 }
 
+thread_local! {
+    /// Set when the current thread's most recent `HostPipeline::create` failed
+    /// due to a D3D12 driver/device refusal (root signature or PSO creation
+    /// `Err`) rather than an untranslatable shader or unsupported stage.
+    static TRANSIENT_DRIVER_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns and clears whether the last `HostPipeline::create` on this thread
+/// ended in a D3D12 driver refusal eligible for bounded backoff retry.
+pub(super) fn take_transient_driver_refusal() -> bool {
+    TRANSIENT_DRIVER_REFUSAL.replace(false)
+}
+
 impl HostPipeline {
     /// Whether a pipeline with `compute` and first stage hash `first_hash` is
     /// one of the hair resolve compute pipelines (`crate::hairtables`).
@@ -1154,6 +1167,7 @@ impl HostPipeline {
     /// `DeviceRemoved` / `OutOfMemory` / `OtherError`) with at most one shared
     /// emergency OOM reclaim + retry per creation request.
     pub(crate) fn create(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> HostCreateOutcome {
+        TRANSIENT_DRIVER_REFUSAL.set(false);
         let _desc = super::make::stage(super::make::Stage::Desc);
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -1404,6 +1418,7 @@ impl HostPipeline {
                         HostCreateOutcome::OutOfMemory(err)
                     }
                     CreateOutcome::OtherError(err) => {
+                        TRANSIENT_DRIVER_REFUSAL.set(true);
                         tracing::warn!(error = %err, ?shaders, "host root signature: refused");
                         HostCreateOutcome::OtherError
                     }
@@ -1520,6 +1535,7 @@ impl HostPipeline {
                     return HostCreateOutcome::OutOfMemory(e);
                 }
                 CreateOutcome::OtherError(e) => {
+                    TRANSIENT_DRIVER_REFUSAL.set(true);
                     tracing::warn!(error = %e, ?shaders, retried_gc7, "host pipeline: refused");
                     host.log_messages();
                     return HostCreateOutcome::OtherError;
@@ -1679,6 +1695,7 @@ impl HostPipeline {
                     return HostCreateOutcome::OutOfMemory(e);
                 }
                 CreateOutcome::OtherError(e) => {
+                    TRANSIENT_DRIVER_REFUSAL.set(true);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
                     return HostCreateOutcome::OtherError;
@@ -1894,6 +1911,7 @@ impl HostPipeline {
                 return HostCreateOutcome::OutOfMemory(e);
             }
             Fallback::Refused(e) => {
+                TRANSIENT_DRIVER_REFUSAL.set(true);
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
                 return HostCreateOutcome::OtherError;

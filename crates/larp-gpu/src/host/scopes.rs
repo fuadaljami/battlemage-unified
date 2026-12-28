@@ -7,7 +7,66 @@ pub(super) struct Scopes {
     unsorted: bool,
 }
 
+// A submit owns its scratch outright: nested submits take another value,
+// and recycling never holds a borrow across queue submission or destruction.
+thread_local! {
+    static SCOPES_SCRATCH: std::cell::RefCell<Option<Scopes>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Only retain small CPU metadata after a submission (never GPU objects).
+const KEEP_NAMES: usize = 4096;
+const KEEP_CUTS: usize = 256;
+
+pub(super) struct ScopesLease(Scopes);
+
+impl std::ops::Deref for ScopesLease {
+    type Target = Scopes;
+    fn deref(&self) -> &Scopes {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ScopesLease {
+    fn deref_mut(&mut self) -> &mut Scopes {
+        &mut self.0
+    }
+}
+
+impl Drop for ScopesLease {
+    fn drop(&mut self) {
+        let mut scopes = std::mem::take(&mut self.0);
+        if scopes.named.capacity() > KEEP_NAMES {
+            scopes.named = Default::default();
+        } else {
+            scopes.named.clear();
+        }
+        if scopes.cuts.capacity() > KEEP_CUTS {
+            scopes.cuts = Vec::new();
+        } else {
+            scopes.cuts.clear();
+        }
+        scopes.unsorted = false;
+        let _ = SCOPES_SCRATCH.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut()
+                && slot.is_none()
+            {
+                *slot = Some(scopes);
+            }
+        });
+    }
+}
+
 impl Scopes {
+    pub(super) fn cached() -> ScopesLease {
+        ScopesLease(
+            SCOPES_SCRATCH
+                .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        )
+    }
+
     fn push_cut(&mut self, cut: usize) {
         if self.cuts.last().is_some_and(|&prev| cut < prev) {
             self.unsorted = true;
@@ -134,6 +193,58 @@ mod tests {
         })
         .unwrap();
         (events, marks, last)
+    }
+
+    #[test]
+    fn scratch_reuses_small_storage_and_resets_nested_or_unwound_scopes() {
+        SCOPES_SCRATCH.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        {
+            let mut outer = Scopes::cached();
+            outer.title(0, [(7, [false, true])]);
+            outer.push_cut(3);
+            let mut inner = Scopes::cached();
+            assert!(inner.named.is_empty());
+            inner.title(0, [(9, [false; 2])]);
+            inner.push_cut(5);
+            drop(inner);
+            assert_eq!(outer.named.get(&7), Some(&true));
+            assert_eq!(outer.cuts, [3]);
+        }
+        let retained = SCOPES_SCRATCH.with(|slot| {
+            let slot = slot.borrow();
+            let cached = slot.as_ref().unwrap();
+            (cached.named.capacity(), cached.cuts.capacity())
+        });
+        assert!(retained.0 > 0 && retained.1 > 0);
+        let unwind = std::panic::catch_unwind(|| {
+            let mut scopes = Scopes::cached();
+            assert_eq!((scopes.named.capacity(), scopes.cuts.capacity()), retained);
+            assert!(scopes.named.is_empty() && scopes.cuts.is_empty());
+            scopes.title(0, [(9, [false, true])]);
+            scopes.push_cut(5);
+            scopes.push_cut(2);
+            assert!(scopes.unsorted);
+            panic!("test unwind");
+        });
+        assert!(unwind.is_err());
+        let scopes = Scopes::cached();
+        assert!(scopes.named.is_empty() && scopes.cuts.is_empty());
+        assert!(!scopes.unsorted);
+    }
+
+    #[test]
+    fn scratch_discards_oversized_storage() {
+        SCOPES_SCRATCH.with(|slot| {
+            slot.borrow_mut().take();
+        });
+        let mut scopes = Scopes::cached();
+        scopes.named.reserve(KEEP_NAMES + 1);
+        scopes.cuts.reserve(KEEP_CUTS + 1);
+        drop(scopes);
+        let scopes = Scopes::cached();
+        assert_eq!((scopes.named.capacity(), scopes.cuts.capacity()), (0, 0));
     }
 
     #[test]

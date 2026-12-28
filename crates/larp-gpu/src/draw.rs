@@ -1993,6 +1993,10 @@ struct Picks<T = crate::shadow::Shadow> {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// Reusable spare buffer-change set swapped with [`HostHeap::take_buffer_changes`].
+    pass_changed: std::collections::HashSet<u32>,
+    /// Reusable slot list across heap passes (preserves full-pass capacity).
+    pass_slots: Vec<u32>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -2018,6 +2022,8 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            pass_changed: Default::default(),
+            pass_slots: Vec::new(),
             spans: Default::default(),
             views: 0,
             published: None,
@@ -4942,7 +4948,14 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let mut slots = host.buffer_changes();
+        // Swap in an empty change set while holding its lock, then drain into
+        // the pass's reusable slot vector outside that lock.
+        let mut changed = std::mem::take(&mut picks.pass_changed);
+        host.take_buffer_changes(&mut changed);
+        let mut slots = std::mem::take(&mut picks.pass_slots);
+        slots.clear();
+        slots.extend(changed.drain());
+        picks.pass_changed = changed;
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -5096,6 +5109,9 @@ impl State {
             picks.update(index, now);
         }
         drop(_walk);
+        let slot_count = slots.len();
+        slots.clear();
+        picks.pass_slots = slots;
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
@@ -5115,7 +5131,7 @@ impl State {
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         drop(_pass);
-        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[0].fetch_add(slot_count as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -5125,7 +5141,7 @@ impl State {
         if u64::from(views) > seen + seen / 2 {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
             tracing::debug!(
-                slots = slots.len(),
+                slots = slot_count,
                 views,
                 copies = spans.len(),
                 mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,

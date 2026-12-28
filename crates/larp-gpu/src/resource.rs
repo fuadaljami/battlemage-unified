@@ -1501,9 +1501,36 @@ pub(crate) fn demote_cold_textures() -> usize {
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
 /// one for all, or one each (by subresource index: mip, then slice, then
 /// plane) once the title named some apart.
-struct Layouts {
+#[derive(Clone)]
+pub(crate) struct Layouts {
     all: u32,
     each: Vec<u32>,
+}
+
+impl Layouts {
+    pub(crate) fn uniform(&self) -> Option<u32> {
+        self.each.is_empty().then_some(self.all)
+    }
+
+    pub(crate) fn each_layouts(&self) -> &[u32] {
+        &self.each
+    }
+
+    /// Snapshot iterator in the same whole/flattened order as `layouts()`,
+    /// without expanding each layout word into a tuple allocation.
+    #[cfg(test)]
+    pub(crate) fn ranges_iter(&self) -> impl Iterator<Item = ([u32; 6], u32)> + '_ {
+        self.each
+            .is_empty()
+            .then_some((crate::barriers::WHOLE, self.all))
+            .into_iter()
+            .chain(
+                self.each
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)),
+            )
+    }
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -2396,6 +2423,12 @@ impl HostTexture {
         } else {
             layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
         }
+    }
+
+    /// The same layout state under the same lock as `layouts()`, in compact
+    /// form. The caller builds and records barriers after the lock is gone.
+    pub(crate) fn layout_snapshot(&self) -> Layouts {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// A barrier of the title's in a list now submitted leaves the

@@ -877,62 +877,138 @@ impl Layout {
 
         if let Some(tail) = m.tail {
             // Mip tails always lie inside a single block of `block_bytes`.
-            // As on main: the column runs are the same on every row and
-            // slice (column bits never overlap the row and depth bits they
-            // are or'ed with), so they are found once and equal aligned runs
-            // are copied as fixed-size chunks.
+            // When `tx`, `ty`, and `z_off` align to the block's multi-row
+            // strip layout, copy coalesced strips first via `copy_strips_at`
+            // and fall back to per-row `copy_runs` for unaligned or trailing
+            // rows.
             thread_local! {
                 static TAIL_RUNS: std::cell::RefCell<Vec<(usize, usize, usize)>> =
                     const { std::cell::RefCell::new(Vec::new()) };
             }
             let [tx, ty, tz] = [tail.x as usize, tail.y as usize, tail.z as usize];
             let w = m.width as usize;
+            let h = m.height as usize;
+            let run = table.run_elems;
+            let on_run = tx.is_multiple_of(run);
+            let whole_runs = if on_run && matches!(table.run_bytes, 4 | 8 | 16 | 32) {
+                w / run
+            } else {
+                0
+            };
+            let strip_rows = match table.strip {
+                StripKind::Rows4x16 => 4,
+                StripKind::Rows2x32 | StripKind::Rows2x16 => 2,
+                StripKind::SingleRow => 0,
+            };
+            let col_strips = if whole_runs > 0
+                && strip_rows != 0
+                && ty.is_multiple_of(strip_rows)
+                && matches!(block_log2, 8 | 12 | 16)
+            {
+                &table.col_strips[tx / run..][..whole_runs]
+            } else {
+                &[]
+            };
+            let whole = whole_runs * run;
+            let rest = w - whole;
             TAIL_RUNS.with(|runs| {
                 let mut runs = runs.borrow_mut();
-                runs.clear();
-                let mut x = 0;
-                while x < w {
-                    let o = table.axes[0][tx + x] as usize;
-                    let mut k = 1;
-                    while x + k < w && table.axes[0][tx + x + k] as usize == o + k * n {
-                        k += 1;
-                    }
-                    runs.push((o, x * n, k * n));
-                    x += k;
-                }
-                // A mip can end partway through the last run. Check the other
-                // runs once so each row can copy them as fixed-size chunks.
-                let (body, last) = runs.split_at(runs.len().saturating_sub(1));
-                let chunk_size = body.first().map(|run| run.2).filter(|&size| {
-                    body.iter().all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
-                });
+                let mut runs_ready = false;
+                let mut chunk_size = None;
                 for z in 0..depth {
                     let (s, inner) = self.split(first + z);
                     let base = (u64::from(s) * self.slice_size + m.offset) as usize;
                     let z_off = table.axes[2][tz + inner as usize] as usize;
                     let linear_z = z as usize * depth_pitch;
-                    for y in 0..m.height as usize {
-                        let tiled_row = base + ((table.axes[1][ty + y] as usize) | z_off);
-                        let linear_row = linear_z + y * row_pitch;
-                        match chunk_size {
-                            Some(8) if tiled_row.is_multiple_of(8) => {
-                                copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                            }
-                            Some(16) if tiled_row.is_multiple_of(16) => {
-                                copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                            }
-                            Some(32) if tiled_row.is_multiple_of(32) => {
-                                copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                            }
-                            Some(64) if tiled_row.is_multiple_of(64) => {
-                                copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
-                            }
-                            Some(128) if tiled_row.is_multiple_of(128) => {
-                                copy_runs::<128, DETILE>(src, dst, body, tiled_row, linear_row)
-                            }
-                            _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                    let strip_ok = !col_strips.is_empty()
+                        && match table.strip {
+                            StripKind::Rows4x16 | StripKind::Rows2x32 => z_off.is_multiple_of(64),
+                            StripKind::Rows2x16 => z_off.is_multiple_of(32),
+                            StripKind::SingleRow => false,
+                        };
+                    let strip_y = if strip_ok {
+                        let block = BlockCopy {
+                            block_start: base,
+                            block_bytes,
+                            lin_base: linear_z,
+                            row_pitch,
+                            elem_bytes: n,
+                            z_off,
+                            table,
+                        };
+                        match block_log2 {
+                            16 => copy_strips_at::<1024, 2048, DETILE>(
+                                src, dst, &block, ty, h, col_strips,
+                            ),
+                            12 => copy_strips_at::<64, 128, DETILE>(
+                                src, dst, &block, ty, h, col_strips,
+                            ),
+                            8 => copy_strips_at::<4, 8, DETILE>(
+                                src, dst, &block, ty, h, col_strips,
+                            ),
+                            _ => 0,
                         }
-                        copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    } else {
+                        0
+                    };
+                    if strip_y > 0 && rest > 0 {
+                        let tail_x_off = table.axes[0][tx + whole] as usize;
+                        let tail_lin_x = whole * n;
+                        let tail_bytes = rest * n;
+                        for y in 0..strip_y {
+                            let tiled =
+                                base + ((table.axes[1][ty + y] as usize) | z_off) + tail_x_off;
+                            let linear = linear_z + y * row_pitch + tail_lin_x;
+                            copy_run::<DETILE>(src, dst, tiled, linear, tail_bytes);
+                        }
+                    }
+                    if strip_y < h {
+                        if !runs_ready {
+                            runs.clear();
+                            let mut x = 0;
+                            while x < w {
+                                let o = table.axes[0][tx + x] as usize;
+                                let mut k = 1;
+                                while x + k < w
+                                    && table.axes[0][tx + x + k] as usize == o + k * n
+                                {
+                                    k += 1;
+                                }
+                                runs.push((o, x * n, k * n));
+                                x += k;
+                            }
+                            let (body, _) = runs.split_at(runs.len().saturating_sub(1));
+                            chunk_size = body.first().map(|run| run.2).filter(|&size| {
+                                body.iter().all(|&(offset, _, len)| {
+                                    len == size && offset.is_multiple_of(size)
+                                })
+                            });
+                            runs_ready = true;
+                        }
+                        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
+                        for y in strip_y..h {
+                            let tiled_row = base + ((table.axes[1][ty + y] as usize) | z_off);
+                            let linear_row = linear_z + y * row_pitch;
+                            match chunk_size {
+                                Some(8) if tiled_row.is_multiple_of(8) => {
+                                    copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                                }
+                                Some(16) if tiled_row.is_multiple_of(16) => {
+                                    copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                                }
+                                Some(32) if tiled_row.is_multiple_of(32) => {
+                                    copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                                }
+                                Some(64) if tiled_row.is_multiple_of(64) => {
+                                    copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
+                                }
+                                Some(128) if tiled_row.is_multiple_of(128) => {
+                                    copy_runs::<128, DETILE>(src, dst, body, tiled_row, linear_row)
+                                }
+                                _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                            }
+                            copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                        }
                     }
                 }
             });
@@ -963,8 +1039,16 @@ impl Layout {
                 for bx in 0..tile_cols {
                     let x0 = bx * bw;
                     let tile_w = (m.width as usize - x0).min(bw);
-                    let block_start = tile_row_base + (bx << block_log2);
-                    let lin_base = linear_z + y0 * row_pitch - at + x0 * n;
+                    let block_start = if DETILE {
+                        tile_row_base + (bx << block_log2)
+                    } else {
+                        tile_row_base + (bx << block_log2) - at
+                    };
+                    let lin_base = if DETILE {
+                        linear_z + y0 * row_pitch - at + x0 * n
+                    } else {
+                        linear_z + y0 * row_pitch + x0 * n
+                    };
 
                     let block = BlockCopy {
                         block_start,
@@ -980,39 +1064,74 @@ impl Layout {
             }
         };
 
-        // Count active bytes only. Tiling writes interleaved blocks and must stay serial.
+        // Count active bytes only. Detiling splits linear rows; thin-mode tiling
+        // splits macro-tile rows so bands never overlap. Thick 3D tiling shares
+        // blocks across slices and stays serial.
+        const PARALLEL_MIN_BYTES: usize = 16 << 20;
         let units = depth as usize * tile_rows;
-        if DETILE && units >= 8 && depth as usize * m.height as usize * bytes >= 16 << 20 {
+        let total = depth as usize * m.height as usize * bytes;
+        let tile_row_stride = blocks_per_row << block_log2;
+        let tile_row_bytes = tile_cols << block_log2;
+        let slice_stride = self.slice_size as usize;
+        let linear_unit_at =
+            |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
+        let tiled_unit_at = |u: usize| {
+            (first as usize + u / tile_rows) * slice_stride
+                + m.offset as usize
+                + (u % tile_rows) * tile_row_stride
+        };
+        let (start, end, ordered) = if DETILE {
+            // The pitch checks above guarantee increasing offsets, even when
+            // the next slice immediately follows the last active pixel.
+            (0usize, need, true)
+        } else {
+            let tiled_ordered = !self.thick
+                && units > 0
+                && (depth == 1
+                    || self.slice_size >= ((tile_rows * blocks_per_row) as u64) << block_log2);
+            if tiled_ordered {
+                let s = tiled_unit_at(0);
+                let e = tiled_unit_at(units - 1).saturating_add(tile_row_bytes);
+                (s, e, e <= dst.len() && s <= e)
+            } else {
+                (0, 0, false)
+            }
+        };
+        let unit_at = |u: usize| {
+            if DETILE {
+                linear_unit_at(u)
+            } else {
+                tiled_unit_at(u)
+            }
+        };
+        if ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
             let wanted = std::thread::available_parallelism().map_or(0, |n| n.get() - 1);
             let helpers = DetileHelpers::take(wanted);
             if helpers.0 != 0 {
-                // The pitch checks above guarantee increasing offsets, even when
-                // the next slice immediately follows the last active pixel.
-                let run = |band: &mut [u8], at, mut start: usize, end: usize| {
-                    while start < end {
-                        let z = start / tile_rows;
-                        let row = start % tile_rows;
-                        let count = (tile_rows - row).min(end - start);
+                let run = |band: &mut [u8], at, mut start_u: usize, end_u: usize| {
+                    while start_u < end_u {
+                        let z = start_u / tile_rows;
+                        let row = start_u % tile_rows;
+                        let count = (tile_rows - row).min(end_u - start_u);
                         copy_rows(band, at, z as u32, row..row + count);
-                        start += count;
+                        start_u += count;
                     }
                 };
                 std::thread::scope(|scope| {
                     // Split from the end so the caller keeps band zero.
-                    let mut rest = &mut dst[..need];
-                    let mut end = units;
+                    let mut rest = &mut dst[start..end];
+                    let mut end_u = units;
                     for i in (1..=helpers.0).rev() {
-                        let start = units * i / (helpers.0 + 1);
-                        let at = (start / tile_rows) * depth_pitch
-                            + (start % tile_rows) * bh * row_pitch;
-                        let (head, band) = rest.split_at_mut(at);
-                        scope.spawn(move || run(band, at, start, end));
+                        let start_u = units * i / (helpers.0 + 1);
+                        let at = unit_at(start_u);
+                        let (head, band) = rest.split_at_mut(at - start);
+                        scope.spawn(move || run(band, at, start_u, end_u));
                         #[cfg(test)]
                         tests::SPAWNED_HELPERS.set(tests::SPAWNED_HELPERS.get() + 1);
                         rest = head;
-                        end = start;
+                        end_u = start_u;
                     }
-                    run(rest, 0, 0, end);
+                    run(rest, start, 0, end_u);
                 });
                 return Ok(());
             }
@@ -1219,6 +1338,17 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
     tile_h: usize,
     col_strips: &[u16],
 ) -> usize {
+    copy_strips_at::<LINES64, CHUNKS32, DETILE>(src, dst, block, 0, tile_h, col_strips)
+}
+
+fn copy_strips_at<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    block: &BlockCopy<'_>,
+    ty: usize,
+    tile_h: usize,
+    col_strips: &[u16],
+) -> usize {
     let table = block.table;
     let block_end = block.block_start + block.block_bytes;
     let mut ly = 0;
@@ -1228,7 +1358,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             if DETILE {
                 let tile64 = src[block.block_start..block_end].as_chunks::<64>().0;
                 while ly < end {
-                    let y_line = ((table.axes[1][ly] as usize) | block.z_off) >> 6;
+                    let y_line = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 6;
                     detile_strip_4x16::<LINES64>(
                         tile64,
                         col_strips,
@@ -1241,7 +1371,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             } else {
                 let tile64 = dst[block.block_start..block_end].as_chunks_mut::<64>().0;
                 while ly < end {
-                    let y_line = ((table.axes[1][ly] as usize) | block.z_off) >> 6;
+                    let y_line = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 6;
                     tile_strip_4x16::<LINES64>(
                         tile64,
                         col_strips,
@@ -1258,7 +1388,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             if DETILE {
                 let tile64 = src[block.block_start..block_end].as_chunks::<64>().0;
                 while ly < end {
-                    let y_line = ((table.axes[1][ly] as usize) | block.z_off) >> 6;
+                    let y_line = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 6;
                     detile_strip_2::<64, 32, LINES64>(
                         tile64,
                         col_strips,
@@ -1271,7 +1401,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             } else {
                 let tile64 = dst[block.block_start..block_end].as_chunks_mut::<64>().0;
                 while ly < end {
-                    let y_line = ((table.axes[1][ly] as usize) | block.z_off) >> 6;
+                    let y_line = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 6;
                     tile_strip_2::<64, 32, LINES64>(
                         tile64,
                         col_strips,
@@ -1288,7 +1418,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             if DETILE {
                 let tile32 = src[block.block_start..block_end].as_chunks::<32>().0;
                 while ly < end {
-                    let y_chunk = ((table.axes[1][ly] as usize) | block.z_off) >> 5;
+                    let y_chunk = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 5;
                     detile_strip_2::<32, 16, CHUNKS32>(
                         tile32,
                         col_strips,
@@ -1301,7 +1431,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
             } else {
                 let tile32 = dst[block.block_start..block_end].as_chunks_mut::<32>().0;
                 while ly < end {
-                    let y_chunk = ((table.axes[1][ly] as usize) | block.z_off) >> 5;
+                    let y_chunk = ((table.axes[1][ty + ly] as usize) | block.z_off) >> 5;
                     tile_strip_2::<32, 16, CHUNKS32>(
                         tile32,
                         col_strips,
@@ -1621,6 +1751,70 @@ mod tests {
         check(0);
         drop((held, last));
         assert_eq!(FREE_DETILE_HELPERS.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn banded_thin_tile_16mib_matches_reference_and_spawns_helpers() {
+        // 2048x2048 RGBA8 (16 MiB) thin 64KB_S with full mip chain; tests non-zero mip 0 offset too.
+        let layout =
+            Layout::new(&desc(Dimension::Tex2d, [2048, 2048, 2], 12, 4, 1, Swizzle(9))).unwrap();
+        assert!(!layout.thick);
+        let row = 2048 * 4;
+        let mut linear = vec![0u8; row * 2048];
+        fill_pattern(&mut linear, 0x1525_CAFE);
+        let mut expected = vec![0x55u8; layout.size as usize];
+        reference_walk::<false>(&layout, &linear, &mut expected, 0, 1, row, 0).unwrap();
+        let mut got = vec![0x55u8; layout.size as usize];
+        let available = std::thread::available_parallelism().map_or(0, |n| n.get() - 1);
+        SPAWNED_HELPERS.set(0);
+        layout.tile(&mut got, 0, 1, &linear, row, 0).unwrap();
+        assert_eq!(SPAWNED_HELPERS.get(), available.min(MAX_DETILE_HELPERS));
+        assert_same_bytes(&got, &expected, "parallel thin tile");
+    }
+
+    #[test]
+    fn aligned_mip_tail_strip_copy_matches_reference_detile_and_tile() {
+        // Exercises Rows4x16 (SW_64KB_S), Rows2x32 (16B SW_64KB_D), and Rows2x16 (8B SW_64KB_D)
+        // across all tail mips including non-zero (tx, ty) and partial trailing widths/heights.
+        let cases = [
+            (Swizzle::SW_64KB_S, 4, 1, [256, 256]),
+            (Swizzle::SW_64KB_D, 16, 4, [512, 512]),
+            (Swizzle::SW_64KB_D, 8, 4, [512, 512]),
+            (Swizzle::SW_4KB_S, 2, 1, [128, 128]),
+            (Swizzle::SW_64KB_S, 4, 1, [250, 246]),
+        ];
+        let mut saw_tail_strip = false;
+        for (idx, (swizzle, elem, block, [w, h])) in cases.into_iter().enumerate() {
+            let mips = full_chain(&[w, h]);
+            let layout =
+                Layout::new(&desc(Dimension::Tex2d, [w, h, 1], mips, elem, block, swizzle))
+                    .unwrap();
+            let mut tiled = vec![0u8; layout.size as usize];
+            fill_pattern(&mut tiled, 0x1526_0000 + idx as u64);
+            for mip in layout.first_tail_mip..mips {
+                let m = &layout.mips[mip as usize];
+                if let Some(tail) = m.tail
+                    && tail.y > 0
+                    && m.height >= 4
+                {
+                    saw_tail_strip = true;
+                }
+                let row = m.width as usize * elem as usize + 5;
+                let linear_len = row * m.height as usize;
+                let mut want = vec![0xAAu8; linear_len];
+                let mut got = want.clone();
+                reference_walk::<true>(&layout, &tiled, &mut want, mip, 0, row, 0).unwrap();
+                layout.detile(&tiled, mip, 0, &mut got, row, 0).unwrap();
+                assert_same_bytes(&got, &want, &format!("tail detile case={idx} mip={mip}"));
+
+                let mut want_t = vec![0x33u8; layout.size as usize];
+                let mut got_t = want_t.clone();
+                reference_walk::<false>(&layout, &got, &mut want_t, mip, 0, row, 0).unwrap();
+                layout.tile(&mut got_t, mip, 0, &got, row, 0).unwrap();
+                assert_same_bytes(&got_t, &want_t, &format!("tail tile case={idx} mip={mip}"));
+            }
+        }
+        assert!(saw_tail_strip, "expected at least one non-zero ty tail mip");
     }
 
     #[test]

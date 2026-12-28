@@ -316,12 +316,27 @@ pub(crate) struct Pending {
     reload_failures: AtomicU32,
     /// Earliest host timestamp (ms) at which a transient-reload pipeline may be readmitted (0: none).
     reload_retry_after_ms: AtomicU64,
+    /// Count of transient D3D12 driver refusals already scheduled for retry.
+    driver_retry_count: AtomicU8,
+    /// Earliest host timestamp (ms) at which a transient-refused pipeline may be readmitted (`0`: none).
+    driver_retry_after_ms: AtomicU64,
     /// Last draw timestamp in ms for `LARP_PIPELINE_TRIM` (opt-in on Alchemist).
     used_ms: AtomicU64,
     /// Serializes recreation and eviction, and counts draws still binding this PSO.
     trim_lock: Mutex<usize>,
     /// Whether this pipeline has been registered in `TRIMMABLE`.
     trim_listed: AtomicBool,
+}
+
+/// Maximum number of bounded retries after a transient D3D12 driver PSO refusal
+/// (total attempts = `1 + MAX_DRIVER_RETRIES`) before marking permanently refused.
+const MAX_DRIVER_RETRIES: u8 = 4;
+
+/// Exponential backoff delay in milliseconds for retry attempt `attempt` (`0..MAX_DRIVER_RETRIES`):
+/// `1000, 2000, 4000, 8000` ms.
+const fn driver_retry_delay_ms(attempt: u8) -> u64 {
+    let shift = if attempt > 3 { 3 } else { attempt };
+    1_000_u64 << (shift as u32)
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -481,9 +496,55 @@ impl Pending {
         retry_after == 0 || now_ms >= retry_after
     }
 
-    /// Whether a deferred pipeline (OOM or transient DXIL reload) is eligible for readmission at `now_ms`.
+    /// True while this pipeline is cooling down after a transient driver refusal.
+    #[inline]
+    fn in_driver_backoff(&self, now_ms: u64) -> bool {
+        let until = self.driver_retry_after_ms.load(Ordering::Acquire);
+        until != 0 && now_ms < until
+    }
+
+    /// Whether a transient-refused pipeline is eligible for readmission at `now_ms`.
+    fn can_readmit_driver_refusal(&self, now_ms: u64) -> bool {
+        if self.made.get().is_some() {
+            return false;
+        }
+        !self.in_driver_backoff(now_ms)
+    }
+
+    /// Re-arms this pipeline for a future retry after a transient driver refusal
+    /// up to [`MAX_DRIVER_RETRIES`] times. Returns `false` once retries are exhausted.
+    fn schedule_driver_retry(&self, now_ms: u64) -> bool {
+        let attempt = self.driver_retry_count.fetch_add(1, Ordering::AcqRel);
+        if attempt >= MAX_DRIVER_RETRIES {
+            self.driver_retry_after_ms.store(0, Ordering::Release);
+            return false;
+        }
+        let delay_ms = driver_retry_delay_ms(attempt);
+        let until = now_ms.saturating_add(delay_ms).max(1);
+        self.finish_attempt_trace();
+        {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            self.driver_retry_after_ms.store(until, Ordering::Release);
+            self.queue_state.store(NOT_QUEUED, Ordering::Release);
+            self.completed_epoch.fetch_add(1, Ordering::Release);
+        }
+        self.notify_done();
+        tracing::warn!(
+            pipeline = %self.key,
+            attempt = attempt + 1,
+            max_retries = MAX_DRIVER_RETRIES,
+            delay_ms,
+            "pipeline: driver refused PSO; scheduled bounded backoff retry"
+        );
+        true
+    }
+
+    /// Whether a deferred pipeline (OOM, transient DXIL reload, or driver refusal)
+    /// is eligible for readmission at `now_ms`.
     fn can_readmit(&self, now_ms: u64) -> bool {
-        self.can_readmit_oom(now_ms) && self.can_readmit_reload(now_ms)
+        self.can_readmit_oom(now_ms)
+            && self.can_readmit_reload(now_ms)
+            && self.can_readmit_driver_refusal(now_ms)
     }
 
     /// Whether the attempt snapshotted at `start_epoch` has finished (either
@@ -523,6 +584,8 @@ impl Pending {
             oom_retry_after_ms: AtomicU64::new(0),
             reload_failures: AtomicU32::new(0),
             reload_retry_after_ms: AtomicU64::new(0),
+            driver_retry_count: AtomicU8::new(0),
+            driver_retry_after_ms: AtomicU64::new(0),
             used_ms: AtomicU64::new(0),
             trim_lock: Mutex::new(0),
             trim_listed: AtomicBool::new(false),
@@ -553,6 +616,8 @@ impl Pending {
             oom_retry_after_ms: AtomicU64::new(0),
             reload_failures: AtomicU32::new(0),
             reload_retry_after_ms: AtomicU64::new(0),
+            driver_retry_count: AtomicU8::new(0),
+            driver_retry_after_ms: AtomicU64::new(0),
             used_ms: AtomicU64::new(0),
             trim_lock: Mutex::new(0),
             trim_listed: AtomicBool::new(false),
@@ -745,7 +810,10 @@ impl Pending {
             return;
         };
         let made = match outcome {
-            Some(HostCreateOutcome::Made(pso)) => Some(pso),
+            Some(HostCreateOutcome::Made(pso)) => {
+                self.driver_retry_after_ms.store(0, Ordering::Release);
+                Some(pso)
+            }
             Some(HostCreateOutcome::TransientReload(e)) => {
                 self.finish_transient_reload(crate::host::now_ms(), &e);
                 return;
@@ -761,9 +829,15 @@ impl Pending {
                 tracing::warn!(pipeline = %self.key, error = %e, "pipeline: device removed; publishing terminal none");
                 None
             }
-            Some(HostCreateOutcome::OtherError)
-            | Some(HostCreateOutcome::PassedOver)
-            | None => None,
+            Some(HostCreateOutcome::OtherError) => {
+                if super::host::take_transient_driver_refusal()
+                    && self.schedule_driver_retry(crate::host::now_ms())
+                {
+                    return;
+                }
+                None
+            }
+            Some(HostCreateOutcome::PassedOver) | None => None,
         };
         // A worker or the progress thread can pause retention while the driver builds.
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
@@ -2197,6 +2271,16 @@ fn tell_episode() {
 /// every pipeline loaded from its blob in one run; with the blobs refused
 /// and compiled anew, 88 s in another, and three more were ended by
 /// the watchdog 30 s into it with no wait of ours under way).
+fn should_feed_watchdog(
+    waiting: u64,
+    in_wait: u64,
+    at_phases: bool,
+    xefg_building: bool,
+    always: bool,
+) -> bool {
+    waiting != 0 || in_wait != 0 || at_phases || xefg_building || always
+}
+
 fn feeder() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -2206,10 +2290,13 @@ fn feeder() {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
+                    && should_feed_watchdog(
+                        WAITING.load(Ordering::Relaxed),
+                        IN_WAIT.load(Ordering::Relaxed),
+                        AT_PHASES.load(Ordering::Relaxed),
+                        crate::xefg::BUILDING.load(Ordering::Acquire),
+                        feeds_always(),
+                    )
                 {
                     // SAFETY: the heartbeat of this build of the title
                     // (`larp_loader::watchdog_heartbeat`), an aligned
@@ -2779,7 +2866,7 @@ fn note_hold_ended() {
 
 /// Called when the detour of the title's render-phase build is placed.
 pub(crate) fn render_phases_hooked() {
-    PHASES_HOOKED.store(true, Ordering::Relaxed);
+    PHASES_HOOKED.store(true, Ordering::Release);
 }
 
 /// Whether a creation now falls in the world's load: the render-phase
@@ -3061,7 +3148,13 @@ pub fn wait_until_all_made() {
              (said by the progress thread); the title goes on without them"
         );
     }
-    PHASES_DONE.store(true, Ordering::Relaxed);
+    {
+        // Serialize the burst-retirement predicate with workers parking on AVAILABLE.
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        // Release: pairs with the Acquire load in `next` / `spawn_worker_slot` (`burst_workers_active`).
+        PHASES_DONE.store(true, Ordering::Release);
+    }
+    AVAILABLE.notify_all();
     super::evict_dxil();
     crate::host::allocator_collect();
     tracing::info!(
@@ -3587,11 +3680,25 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let _ = start_request(p, priority, crate::host::now_ms());
 }
 
-fn next(worker: usize) -> (Arc<Pending>, bool) {
+fn next(worker: usize, hold_role: Option<(usize, usize)>) -> Option<(Arc<Pending>, bool)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(item) = queue.pop_with_requested(worker) {
-            return item;
+            return Some(item);
+        }
+        if let Some((i, steady)) = hold_role
+            && leaves(
+                i,
+                steady,
+                burst_workers_active(
+                    holding_input(),
+                    PHASES_HOOKED.load(Ordering::Acquire),
+                    PHASES_DONE.load(Ordering::Acquire),
+                ),
+            )
+        {
+            queue.done(worker);
+            return None;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -3690,8 +3797,16 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
+/// Whether extra startup burst workers (`steady..while_held`) stay live:
+/// during startup menu hold (`holding`), or until the title's render phases are
+/// built (`phases_hooked && !phases_done`) so cold first-run menu batches and
+/// initial world-load batches compile at burst concurrency before play starts.
+fn burst_workers_active(holding: bool, phases_hooked: bool, phases_done: bool) -> bool {
+    holding || (phases_hooked && !phases_done)
+}
+
 /// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
+/// ([`hold_workers_for`]), once the burst is over.
 fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
@@ -4089,7 +4204,15 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             // so parked workers never pin an in-flight pipeline ([`wait_for_commit`]).
             wait_for_commit(slot);
             if let Some((i, steady)) = hold_role
-                && leaves(i, steady, holding_input())
+                && leaves(
+                    i,
+                    steady,
+                    burst_workers_active(
+                        holding_input(),
+                        PHASES_HOOKED.load(Ordering::Acquire),
+                        PHASES_DONE.load(Ordering::Acquire),
+                    ),
+                )
             {
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -4097,7 +4220,11 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 return;
             }
             let asked = Instant::now();
-            let (p, requested) = next(slot);
+            let Some((p, requested)) = next(slot, hold_role) else {
+                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                crate::host::allocator_collect();
+                return;
+            };
             // A draw asked for it before this worker took it: raised from the
             // start, and set back after it ([`after_made`]).
             if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
@@ -5291,7 +5418,7 @@ mod tests {
 
     #[test]
     fn translation_wait_and_initialization_are_exclusive() {
-        let cell = OnceLock::new();
+        let cell: OnceLock<Option<super::super::Translated>> = OnceLock::new();
         let init = pending("vertex", "init");
         let wait = pending("vertex", "wait");
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
@@ -5478,6 +5605,82 @@ mod tests {
         assert!(!leaves(9, 9, true));
         assert!(leaves(9, 9, false));
         assert!(leaves(11, 9, false));
+    }
+
+    #[test]
+    fn burst_workers_stay_live_until_render_phases_finish_when_hooked() {
+        // Cold first run: startup warmup finished early (`holding = false`), but
+        // render phases are not built yet, so burst workers stay live for the
+        // title's menu and world-load pipeline batches.
+        assert!(burst_workers_active(false, true, false));
+        assert!(!leaves(4, 4, burst_workers_active(false, true, false)));
+        assert!(!leaves(15, 9, burst_workers_active(false, true, false)));
+        // Once render phases finish and startup warmup is over, extra workers leave.
+        assert!(!burst_workers_active(false, true, true));
+        assert!(leaves(9, 9, burst_workers_active(false, true, true)));
+        assert!(!leaves(8, 9, burst_workers_active(false, true, true)));
+        // If startup warmup is still active when render phases finish, hold still keeps them.
+        assert!(burst_workers_active(true, true, true));
+        // Without the render-phases hook, retirement follows `holding` alone.
+        assert!(burst_workers_active(true, false, false));
+        assert!(!burst_workers_active(false, false, false));
+        assert!(leaves(9, 9, burst_workers_active(false, false, false)));
+    }
+
+    #[test]
+    fn xefg_building_guard_feeds_watchdog_and_resets_on_unwind() {
+        assert!(!should_feed_watchdog(0, 0, false, false, false));
+        assert!(should_feed_watchdog(0, 0, false, true, false));
+        assert!(!crate::xefg::BUILDING.load(Ordering::Acquire));
+        {
+            let _guard = crate::xefg::BuildingGuard::enter();
+            assert!(crate::xefg::BUILDING.load(Ordering::Acquire));
+            assert!(should_feed_watchdog(
+                0,
+                0,
+                false,
+                crate::xefg::BUILDING.load(Ordering::Acquire),
+                false,
+            ));
+        }
+        assert!(!crate::xefg::BUILDING.load(Ordering::Acquire));
+        let unwound = std::panic::catch_unwind(|| {
+            let _guard = crate::xefg::BuildingGuard::enter();
+            assert!(crate::xefg::BUILDING.load(Ordering::Acquire));
+            panic!("xefg swapchain build panic");
+        });
+        assert!(unwound.is_err());
+        assert!(!crate::xefg::BUILDING.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn driver_retry_backoff_doubles_and_stops_at_retry_limit() {
+        assert_eq!(driver_retry_delay_ms(0), 1_000);
+        assert_eq!(driver_retry_delay_ms(1), 2_000);
+        assert_eq!(driver_retry_delay_ms(2), 4_000);
+        assert_eq!(driver_retry_delay_ms(3), 8_000);
+        assert_eq!(driver_retry_delay_ms(9), 8_000);
+
+        let p = Pending::new(Vec::new(), None);
+        assert!(!p.in_driver_backoff(0));
+        assert!(p.can_readmit(0));
+        let mut now = 10_000u64;
+        for attempt in 0..MAX_DRIVER_RETRIES {
+            let prev_epoch = p.completed_epoch.load(Ordering::Acquire);
+            assert!(p.schedule_driver_retry(now));
+            assert_eq!(p.queue_state.load(Ordering::Acquire), NOT_QUEUED);
+            assert_eq!(p.completed_epoch.load(Ordering::Acquire), prev_epoch + 1);
+            let until = p.driver_retry_after_ms.load(Ordering::Acquire);
+            assert_eq!(until, now + driver_retry_delay_ms(attempt));
+            assert!(p.in_driver_backoff(until - 1));
+            assert!(!p.can_readmit(until - 1));
+            assert!(!p.in_driver_backoff(until));
+            assert!(p.can_readmit(until));
+            now = until;
+        }
+        // Exhausting retries clears backoff so caller latches terminal refusal.
+        assert!(!p.schedule_driver_retry(now));
+        assert_eq!(p.driver_retry_after_ms.load(Ordering::Acquire), 0);
     }
 
     #[test]

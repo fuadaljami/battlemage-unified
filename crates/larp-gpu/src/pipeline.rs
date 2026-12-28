@@ -62,9 +62,10 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     pub(crate) ambient: Option<crate::ambient::Role>,
     container: Arc<[u8]>,
+    // Keep the ordinary hot translation inline; cold quad variant allocates only on success.
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
-    quad: OnceLock<Option<Translated>>,
+    quad: OnceLock<Option<Box<Translated>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -298,8 +299,7 @@ fn evict_from(shaders: &[Arc<Shader>]) -> (usize, usize) {
         if shader.container.is_empty() {
             continue;
         }
-        for cell in [&shader.translated, &shader.quad] {
-            let Some(Some(t)) = cell.get() else { continue };
+        for t in published_translations(&shader.translated, [&shader.quad]) {
             if t.replaced || t.code.is_pinned() {
                 continue;
             }
@@ -485,7 +485,7 @@ impl Shader {
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
-        timed(
+        timed_boxed(
             &self.quad,
             || {
                 if self.stage != "pixel" || self.translated()?.replaced {
@@ -592,7 +592,7 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed<T>(cell: &OnceLock<Option<T>>, init: impl FnOnce() -> Option<T>) -> Option<&T> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -607,6 +607,29 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     t.as_ref()
+}
+
+/// Read each publication only when its eviction turn arrives, as before:
+/// a cold translation published while evicting an earlier cell can still
+/// be visited in this sweep.
+fn published_translations<'a, T, const N: usize>(
+    primary: &'a OnceLock<Option<T>>,
+    cold: [&'a OnceLock<Option<Box<T>>>; N],
+) -> impl Iterator<Item = &'a T> {
+    std::iter::once_with(move || primary.get().and_then(Option::as_ref))
+        .chain(cold.into_iter().map(cold_value))
+        .flatten()
+}
+
+/// Read the published cold payload without initializing it or acquiring a new owner.
+fn cold_value<T>(cell: &OnceLock<Option<Box<T>>>) -> Option<&T> {
+    cell.get()?.as_deref()
+}
+
+/// Preserve the same once-only timing/terminal refusal as the primary translation.
+/// A box is made only by the initializer and only for a successful translation.
+fn timed_boxed<T>(cell: &OnceLock<Option<Box<T>>>, init: impl FnOnce() -> Option<T>) -> Option<&T> {
+    timed(cell, || init().map(Box::new)).map(Box::as_ref)
 }
 
 /// Whether the console depth-tests the pixel program of `container` before it
@@ -1505,7 +1528,7 @@ mod dxil_eviction_tests {
     use std::sync::{Arc, OnceLock};
     use std::sync::atomic::Ordering;
 
-    use super::{Code, KEPT, Shader, Translated, evict_from};
+    use super::{Code, KEPT, Shader, Translated, cold_value, evict_from, published_translations, timed_boxed};
 
     fn empty_host() -> larp_shader::emit::HostShader {
         larp_shader::emit::HostShader {
@@ -1645,5 +1668,87 @@ mod dxil_eviction_tests {
         assert_eq!(&second[..], &payload[..]);
         assert!(t.code.resident().is_some());
         let _ = evict_from(std::slice::from_ref(&shader));
+    }
+
+    #[test]
+    fn cold_translation_payloads_are_lazy_and_keep_their_identity() {
+        let make_translated = |bytes: Vec<u8>| Translated {
+            host: empty_host(),
+            code: Code::from_bytes(bytes, false),
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            fallback: None,
+        };
+        let s = make_shader("pixel", "0000000000000001", &[0x11, 0x22], vec![1; 100], false, false);
+        assert!(s.quad.get().is_none());
+        let quad = timed_boxed(&s.quad, || Some(make_translated(vec![3; 20]))).unwrap();
+        assert!(std::ptr::eq(quad, s.quad_translated().unwrap()));
+        assert_eq!(&*s.dxil(quad, true).unwrap(), &[3; 20]);
+        assert_eq!(evict_from(std::slice::from_ref(&s)), (2, 120));
+        assert!(std::ptr::eq(quad, s.quad_translated().unwrap()));
+        assert!(quad.code.resident().is_none());
+
+        let refused = OnceLock::<Option<Box<Translated>>>::new();
+        assert!(cold_value(&refused).is_none());
+        assert!(timed_boxed(&refused, || None).is_none());
+        assert!(matches!(refused.get(), Some(None)));
+        assert!(timed_boxed(&refused, || panic!("a refusal is terminal")).is_none());
+
+        let inline = std::mem::size_of::<OnceLock<Option<Translated>>>();
+        let boxed = std::mem::size_of::<OnceLock<Option<Box<Translated>>>>();
+        assert!(inline > boxed);
+    }
+
+    #[test]
+    fn eviction_observes_cold_publications_after_earlier_slots() {
+        let primary = OnceLock::from(Some(1u32));
+        let quad = OnceLock::new();
+        let mut slots = published_translations(&primary, [&quad]);
+        assert_eq!(slots.next(), Some(&1));
+        quad.set(Some(Box::new(2))).unwrap();
+        assert_eq!(slots.next(), Some(&2));
+        assert_eq!(slots.next(), None);
+    }
+
+    #[test]
+    fn concurrent_cold_translation_initializes_and_allocates_one_owner() {
+        let cell = OnceLock::new();
+        let ready = std::sync::Barrier::new(8);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let mut readers = Vec::new();
+            for _ in 0..8 {
+                readers.push(scope.spawn(|| {
+                    ready.wait();
+                    let t = timed_boxed(&cell, || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Some(Translated {
+                            host: empty_host(),
+                            code: Code::from_bytes(vec![9; 32], false),
+                            used: Vec::new(),
+                            stores: false,
+                            stores_by_address: false,
+                            stores_images: false,
+                            threads: None,
+                            replaced: false,
+                            fallback: None,
+                        })
+                    })
+                    .unwrap();
+                    (std::ptr::from_ref(t) as usize, t.code.len())
+                }));
+            }
+            for reader in readers {
+                assert_eq!(
+                    reader.join().unwrap(),
+                    (std::ptr::from_ref(cold_value(&cell).unwrap()) as usize, 32)
+                );
+            }
+        });
+        assert_eq!(calls.into_inner(), 1);
     }
 }

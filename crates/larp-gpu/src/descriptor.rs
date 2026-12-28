@@ -670,7 +670,7 @@ struct Views {
     shapes: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -678,6 +678,15 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
+/// Incremented under [`VIEWS`] write lock whenever any table entry is retired
+/// (`forget` or `free_ownerless`) so thread-local `view_at` caches stay coherent.
+static VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const VIEW_AT_CACHE_SLOTS: usize = 64;
+
+thread_local! {
+    static VIEW_AT_CACHE: std::cell::RefCell<(u64, Vec<Option<(u32, u32, View)>>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -807,7 +816,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -1079,6 +1088,7 @@ impl Views {
         }
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        VIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.free.push(i);
     }
 
@@ -1135,7 +1145,7 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1149,7 +1159,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1597,7 +1607,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1614,6 +1624,7 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        VIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1633,9 +1644,39 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+            if let Some(hit) = VIEW_AT_CACHE.with_borrow(|(cached_epoch, slots)| {
+                if *cached_epoch == epoch
+                    && let Some(Some((ci, cgen, view))) =
+                        slots.get((i as usize) & (VIEW_AT_CACHE_SLOTS - 1))
+                    && *ci == i
+                    && *cgen == generation
+                {
+                    return Some(view.clone());
+                }
+                None
+            }) {
+                return Some(hit);
+            }
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+            let read_epoch = VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            if *current != generation {
+                return None;
+            }
+            let cloned = view.clone();
+            drop(views);
+            VIEW_AT_CACHE.with_borrow_mut(|(cached_epoch, slots)| {
+                if slots.is_empty() {
+                    slots.resize_with(VIEW_AT_CACHE_SLOTS, || None);
+                } else if *cached_epoch != read_epoch {
+                    slots.fill(None);
+                }
+                *cached_epoch = read_epoch;
+                slots[(i as usize) & (VIEW_AT_CACHE_SLOTS - 1)] =
+                    Some((i, generation, cloned.clone()));
+            });
+            Some(cloned)
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -2321,5 +2362,38 @@ mod tests {
             handle,
             super::FreedBufferSlot { heap_gen, index: 0, slot_gen: 1 },
         );
+    }
+
+    #[test]
+    fn view_at_cache_invalidates_on_forget_free_ownerless_and_reuse() {
+        // 1. Owned view retired via `forget`, then slot reused by a new view.
+        let resource_a = 0xDEAD_BEEF_usize;
+        let sample_a = super::View::Shader(resource_a, None);
+        let [i, gen_a] = super::words_for(sample_a.clone());
+        assert_eq!(super::view_at(i, gen_a), Some(sample_a.clone()));
+        // Second lookup hits the thread-local cache without taking VIEWS lock.
+        assert_eq!(super::view_at(i, gen_a), Some(sample_a));
+        super::forget(resource_a);
+        assert_eq!(super::view_at(i, gen_a), None);
+
+        let resource_b = 0xCAFE_BABE_usize;
+        let sample_b = super::View::Shader(resource_b, None);
+        let [j, gen_b] = super::words_for(sample_b.clone());
+        assert_eq!(super::view_at(j, gen_b), Some(sample_b.clone()));
+        // Old generation must stay invalid even if the table slot index was reused.
+        assert_eq!(super::view_at(i, gen_a), None);
+        super::forget(resource_b);
+        assert_eq!(super::view_at(j, gen_b), None);
+
+        // 2. Ownerless entry retired via `free_ownerless` also bumps VIEW_EPOCH.
+        let ownerless = super::View::Sampler([0x1234_5678; 13]);
+        let [k, gen_k] = super::words_for(ownerless.clone());
+        assert_eq!(super::view_at(k, gen_k), Some(ownerless.clone()));
+        assert_eq!(super::view_at(k, gen_k), Some(ownerless));
+        super::VIEWS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .free_ownerless(k, gen_k);
+        assert_eq!(super::view_at(k, gen_k), None);
     }
 }
