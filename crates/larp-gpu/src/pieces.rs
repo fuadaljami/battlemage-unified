@@ -68,13 +68,12 @@
 //!   with the system copy: every piece whose system range meets memory the
 //!   streaming allocator takes back, a block or a small page's slots
 //!   (`crate::pager`, [`released`]), whatever the memory was handed out
-//!   for. A released piece's space, and an own buffer's slots, are free
-//!   again once the host submissions started before the release have
-//!   finished. The title releases memory and waits for no GPU work, and
-//!   nothing of its ties a release to the lists that name the buffer:
-//!   a list it recorded before a release and sends after the rest reads
-//!   what the space holds by then, as the console's card reads memory the
-//!   title has freed.
+//!   for. A released piece's space, sparse span, and an own buffer's slots
+//!   first wait for every command list live at the release to end
+//!   (`crate::descriptor::stage::after_live_lists`), and then for the host
+//!   submissions started by that end to finish, on all vendors: a list
+//!   recorded before the release and submitted afterwards still finds the
+//!   piece's bytes on mapped memory without reallocation or unmapping.
 //! - **Several buffer objects over the same bytes.** The title makes more
 //!   than one buffer object over one range, or over a part of another's (a
 //!   geometry's vertex buffer and its meshlet descriptors' buffers; the
@@ -298,10 +297,27 @@ struct Buffer {
     sparse: Option<Arc<crate::sparse::Sparse>>,
 }
 
-/// What waits for the submissions started at a release to finish.
+/// Per-release post-live-list marker. `done` starts `false`; once every
+/// `stage::Live` list active at release time has ended, the callback records
+/// the post-live `STARTED` submission stamp in `started` and Release-stores
+/// `done = true`. Separating `done` from `started` avoids any sentinel
+/// collision at `0` or `u64::MAX`.
+struct ListsEnd {
+    done: AtomicBool,
+    started: AtomicU64,
+}
+
+impl ListsEnd {
+    fn new() -> Self {
+        Self { done: AtomicBool::new(false), started: AtomicU64::new(0) }
+    }
+}
+
+/// What waits for live lists to end and then for the submissions started by
+/// that end to finish.
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
-    /// started before the release may still read them.
+    /// recorded before the release may still read them.
     Units(u32, u32, u32, Option<crate::sparse::Span>),
     /// An own buffer's slots.
     Own(u32),
@@ -315,13 +331,15 @@ struct Upload {
 }
 
 /// Objects removed from `State` during [`State::settle`] to be dropped
-/// after releasing `STATE` (and offloaded to `larp-reaper` on the submit path).
+/// after releasing `STATE` and `SHADOWS` (and offloaded to `larp-reaper` on
+/// the submit path).
 #[allow(dead_code)]
 enum SettledDrop {
     Span(crate::sparse::Span),
     Buffer(Buffer),
+    Shadow(Arc<Shadow>),
 }
-// SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
+// SAFETY: `ID3D12Resource`, `Sparse`, `Span`, and `Shadow` are free-threaded / Send.
 unsafe impl Send for SettledDrop {}
 
 #[derive(Default)]
@@ -337,7 +355,13 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
+    /// What waits for submissions to finish, each stamped with its post-live
+    /// `STARTED` submission number.
     resting: VecDeque<(u64, Rest)>,
+    /// What waits for currently recording `stage::Live` command lists to end,
+    /// in release order; once its marker is done, [`State::settle`] moves it
+    /// into `resting` at the post-live submission stamp.
+    held: VecDeque<(Arc<ListsEnd>, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
     bytes: u64,
@@ -351,12 +375,28 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
+/// Lock-free mirrors of `State::copies` non-empty, whether any `State::held`
+/// entry's live lists have ended since the last settle, and the earliest
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
+static LISTS_ENDED: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
+
+/// Records the post-live `STARTED` submission stamp on `end` and raises
+/// [`LISTS_ENDED`]. Runs outside `stage::ORDER` (and may run synchronously
+/// inside [`State::release`] while `STATE` is held), so it MUST NEVER acquire
+/// `STATE` or any other lock.
+fn lists_ended(end: &ListsEnd) {
+    // Write `started` before `done = true` (Release), then raise `LISTS_ENDED`
+    // via an atomic RMW (`swap(true, Release)`) so concurrent callbacks from
+    // different threads preserve the release sequence observed by
+    // `LISTS_ENDED.swap(false, AcqRel)` in `State::settle`.
+    end.started.store(crate::host::submissions().0, Relaxed);
+    end.done.store(true, Ordering::Release);
+    LISTS_ENDED.swap(true, Ordering::Release);
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -392,9 +432,19 @@ impl State {
         found
     }
 
-    /// What waited for submissions that have now finished is free again.
-    /// Returns detached buffers/spans so the caller drops them outside `STATE`.
+    /// What waited for live lists to end and submissions to finish is free
+    /// again. Returns detached buffers/spans/shadows so the caller drops them
+    /// outside `STATE` and `SHADOWS`.
     fn settle(&mut self) -> Vec<SettledDrop> {
+        // Clear the wakeup hint before checking `held`: any callback that
+        // finishes during or after this pass raises `LISTS_ENDED` again.
+        if LISTS_ENDED.swap(false, Ordering::AcqRel) {
+            while self.held.front().is_some_and(|h| h.0.done.load(Ordering::Acquire)) {
+                let Some((end, rest)) = self.held.pop_front() else { break };
+                let started = end.started.load(Relaxed);
+                self.resting.push_back((started, rest));
+            }
+        }
         let finished = crate::host::submissions().1;
         let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
@@ -414,15 +464,17 @@ impl State {
                         let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
                         for s in slot..slot + b.slots {
                             self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
+                            if let Some(e) = shadows.get_mut(s as usize)
+                                && let Some(old) = e.take()
+                            {
+                                dropped.push(SettledDrop::Shadow(old));
                             }
                         }
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
                         // Lists not yet run that still hold the host copy
-                        // keep the buffer; drop outside `STATE`.
+                        // keep the buffer; drop outside `STATE` and `SHADOWS`.
                         dropped.push(SettledDrop::Buffer(b));
                     }
                 }
@@ -561,10 +613,10 @@ impl State {
         Some((slot, offset, span))
     }
 
-    /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished, and the staged views' entries
-    /// of the views the title made of it end
-    /// (`crate::descriptor::stage::left`).
+    /// The piece at `address` is released: its staged views end
+    /// (`crate::descriptor::stage::left`), and its space, sparse span, or own
+    /// buffer slot waits first for every `stage::Live` list active now to end
+    /// and then for all submissions started by that end to finish.
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
         crate::descriptor::stage::left(address, address + p.len.max(1));
@@ -579,11 +631,11 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        let end = Arc::new(ListsEnd::new());
+        self.held.push_back((end.clone(), rest));
+        crate::descriptor::stage::after_live_lists(Box::new(move || lists_ended(&end)));
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -938,6 +990,7 @@ fn release_room(len: u64) {
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     if !HAS_COPIES.load(Ordering::Acquire)
+        && !LISTS_ENDED.load(Ordering::Acquire)
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
     {
         return Vec::new();
@@ -1474,7 +1527,7 @@ pub(crate) fn report(frames: f64) {
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
-            s.resting.len(),
+            s.resting.len() + s.held.len(),
             s.bytes,
         )
     });
@@ -1671,5 +1724,404 @@ mod small_card_tests {
         assert_eq!(fallback, Some((0, 0)));
         assert_eq!(take_at(&mut b0, 0, 6), Some(0));
         assert_eq!(b0.get(&6), Some(&2));
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use std::sync::{MutexGuard, Weak};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::descriptor::stage::{LIVE_TEST_LOCK, Live};
+    use crate::host::RetireTestGuard;
+
+    const LEN: u64 = 16 * UNIT;
+    const ADDRESS: u64 = 0x10_0000_0000;
+
+    fn mock_resource() -> ID3D12Resource {
+        use std::ffi::c_void;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BOX, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_RANGE, D3D12_RESOURCE_DESC,
+            ID3D12DeviceChild_Vtbl, ID3D12Object_Vtbl, ID3D12Pageable_Vtbl, ID3D12Resource_Vtbl,
+        };
+        use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface, PCWSTR};
+
+        type Ptr = *mut c_void;
+        extern "system" fn reference(_: Ptr) -> u32 {
+            1
+        }
+        extern "system" fn gpu_va(_: Ptr) -> u64 {
+            0x1_0000_0000
+        }
+        macro_rules! unused {
+            ($result:ty, $($arg:ty),*) => {{
+                extern "system" fn unused(_: Ptr, $(_: $arg),*) -> $result { std::process::abort() }
+                unused
+            }};
+        }
+        static BUFFER: &ID3D12Resource_Vtbl = &ID3D12Resource_Vtbl {
+            base__: ID3D12Pageable_Vtbl {
+                base__: ID3D12DeviceChild_Vtbl {
+                    base__: ID3D12Object_Vtbl {
+                        base__: IUnknown_Vtbl {
+                            QueryInterface: unused!(HRESULT, *const GUID, *mut Ptr),
+                            AddRef: reference,
+                            Release: reference,
+                        },
+                        GetPrivateData: unused!(HRESULT, *const GUID, *mut u32, Ptr),
+                        SetPrivateData: unused!(HRESULT, *const GUID, u32, *const c_void),
+                        SetPrivateDataInterface: unused!(HRESULT, *const GUID, Ptr),
+                        SetName: unused!(HRESULT, PCWSTR),
+                    },
+                    GetDevice: unused!(HRESULT, *const GUID, *mut Ptr),
+                },
+            },
+            Map: unused!(HRESULT, u32, *const D3D12_RANGE, *mut Ptr),
+            Unmap: unused!((), u32, *const D3D12_RANGE),
+            GetDesc: unused!((), *mut D3D12_RESOURCE_DESC),
+            GetGPUVirtualAddress: gpu_va,
+            WriteToSubresource: unused!(HRESULT, u32, *const D3D12_BOX, *const c_void, u32, u32),
+            ReadFromSubresource: unused!(HRESULT, Ptr, u32, u32, u32, *const D3D12_BOX),
+            GetHeapProperties: unused!(HRESULT, *mut D3D12_HEAP_PROPERTIES, *mut D3D12_HEAP_FLAGS),
+        };
+        // SAFETY: static interface pointer with a valid vtable whose AddRef/Release are no-ops.
+        unsafe { ID3D12Resource::from_raw((&raw const BUFFER).cast_mut().cast()) }
+    }
+
+    struct PiecesTestGuard {
+        // Lock order matches `descriptor.rs`: `LIVE_TEST_LOCK` before `RetireTestGuard`.
+        _live_lock: MutexGuard<'static, ()>,
+        retire: RetireTestGuard,
+        prev_range: [u64; 2],
+        prev_shadows: Vec<Option<Arc<Shadow>>>,
+        prev_state: Option<State>,
+        prev_has_copies: bool,
+        prev_lists_ended: bool,
+        prev_next_rest: u64,
+    }
+
+    impl PiecesTestGuard {
+        fn enter(started: u64, finished: u64) -> Self {
+            let live_lock = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let retire = RetireTestGuard::enter(started, finished);
+            let prev_range = [RANGE[0].swap(ADDRESS, Relaxed), RANGE[1].swap(LARGE * 4, Relaxed)];
+            let prev_shadows = {
+                let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *shadows, vec![None; 4])
+            };
+            let prev_has_copies = HAS_COPIES.swap(false, Ordering::SeqCst);
+            let prev_lists_ended = LISTS_ENDED.swap(false, Ordering::SeqCst);
+            let prev_next_rest = NEXT_REST.swap(u64::MAX, Ordering::SeqCst);
+            let mut s = State { taken: vec![false; 4], ..State::default() };
+            s.taken[0] = true;
+            s.buffers.insert(
+                0,
+                Buffer {
+                    resource: mock_resource(),
+                    slots: 1,
+                    free: Some(BTreeMap::from([(0, UNITS)])),
+                    sparse: None,
+                },
+            );
+            let prev_state = state().replace(s);
+            Self {
+                _live_lock: live_lock,
+                retire,
+                prev_range,
+                prev_shadows,
+                prev_state,
+                prev_has_copies,
+                prev_lists_ended,
+                prev_next_rest,
+            }
+        }
+    }
+
+    impl Drop for PiecesTestGuard {
+        fn drop(&mut self) {
+            let dropped_state = state().take();
+            if let Some(prev) = self.prev_state.take() {
+                *state() = Some(prev);
+            }
+            drop(dropped_state);
+            let dropped_shadows = {
+                let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *shadows, std::mem::take(&mut self.prev_shadows))
+            };
+            drop(dropped_shadows);
+            RANGE[0].store(self.prev_range[0], Relaxed);
+            RANGE[1].store(self.prev_range[1], Relaxed);
+            HAS_COPIES.store(self.prev_has_copies, Ordering::SeqCst);
+            LISTS_ENDED.store(self.prev_lists_ended, Ordering::SeqCst);
+            NEXT_REST.store(self.prev_next_rest, Ordering::SeqCst);
+        }
+    }
+
+    fn put(s: &mut State, slot: u32, offset: u64, len: u64, span: Option<crate::sparse::Span>) -> u64 {
+        s.next_id += 1;
+        let address = slot_address(slot) + offset;
+        let piece = Piece {
+            id: s.next_id,
+            slot,
+            offset,
+            len,
+            system: 0x1000,
+            used: len as usize,
+            object: 0,
+            bind: 0,
+            kind: Kind::Other,
+            written: false,
+            span,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        };
+        assert!(s.pieces.insert(address, piece).is_none());
+        address
+    }
+
+    fn place() -> (u64, Weak<crate::sparse::Sparse>) {
+        let (span, weak) = crate::sparse::Span::unregistered();
+        let (settled_drop, address) = {
+            let mut g = state();
+            let s = g.as_mut().unwrap();
+            let settled_drop = s.settle();
+            let (slot, offset, none) = s.room(LEN).expect("room in the large buffer");
+            assert!(none.is_none());
+            let address = put(s, slot, offset, LEN, Some(span));
+            (settled_drop, address)
+        };
+        drop(settled_drop);
+        (address, weak)
+    }
+
+    fn release_piece(address: u64) {
+        state().as_mut().unwrap().release(address);
+    }
+
+    fn wait_weak_gone<T>(weak: &Weak<T>) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak.upgrade().is_some() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    #[test]
+    fn two_boundary_k_to_k1_retirement_with_reverse_list_end_and_newer_list() {
+        let guard = PiecesTestGuard::enter(10, 10);
+        let (first, span_first) = place();
+        let (second, span_second) = place();
+
+        let (mut old_a, mut old_b, mut newer) = (Live::default(), Live::default(), Live::default());
+        old_a.begin();
+        release_piece(first);
+        old_b.begin();
+        release_piece(second);
+        // Newer list started after both releases stays live across both boundaries.
+        newer.begin();
+
+        // k/k: prior submissions already finished, but old_a and old_b are still live.
+        assert!(take().is_empty());
+        assert_eq!(state().as_ref().unwrap().held.len(), 2);
+        assert!(state().as_ref().unwrap().resting.is_empty());
+        let (third, _) = place();
+        assert_ne!(third, first, "first units must stay held while old_a is live");
+        assert_ne!(third, second, "second units must stay held while old_a/old_b are live");
+        assert!(span_first.upgrade().is_some(), "first span must stay alive while old_a is live");
+        assert!(span_second.upgrade().is_some(), "second span must stay alive while old_b is live");
+
+        // Ending the later old list first (reverse order) must keep BOTH releases held.
+        old_b.end();
+        assert!(take().is_empty());
+        assert_eq!(state().as_ref().unwrap().held.len(), 2);
+        assert!(state().as_ref().unwrap().resting.is_empty());
+        assert!(span_first.upgrade().is_some());
+        assert!(span_second.upgrade().is_some());
+
+        // k+1/k: submission 11 starts before old_a ends; newer list remains live.
+        guard.retire.set_started(11);
+        old_a.end();
+        assert!(LISTS_ENDED.load(Ordering::Acquire));
+
+        // take() transitions both held entries to resting at post-live stamp k+1 (11),
+        // even though `newer` is still active. Units and spans remain protected until k+1/k+1.
+        assert!(take().is_empty());
+        assert!(!LISTS_ENDED.load(Ordering::Acquire));
+        assert!(state().as_ref().unwrap().held.is_empty());
+        assert_eq!(state().as_ref().unwrap().resting.len(), 2);
+        assert_eq!(state().as_ref().unwrap().resting[0].0, 11);
+        assert_eq!(state().as_ref().unwrap().resting[1].0, 11);
+        assert_eq!(NEXT_REST.load(Ordering::Acquire), 11);
+
+        let (fourth, _) = place();
+        assert_ne!(fourth, first, "first units must stay resting until submission k+1 finishes");
+        assert_ne!(fourth, second, "second units must stay resting until submission k+1 finishes");
+        assert!(span_first.upgrade().is_some());
+        assert!(span_second.upgrade().is_some());
+
+        // k+1/k+1: submission 11 finishes -> both settle, spans drop, units reuse deterministically.
+        guard.retire.finish_and_bury(11);
+        assert!(take().is_empty());
+        assert!(state().as_ref().unwrap().held.is_empty());
+        assert!(state().as_ref().unwrap().resting.is_empty());
+        assert_eq!(NEXT_REST.load(Ordering::Acquire), u64::MAX);
+        assert!(wait_weak_gone(&span_first), "first span dropped after both boundaries");
+        assert!(wait_weak_gone(&span_second), "second span dropped after both boundaries");
+        assert_eq!(place().0, first, "first units cleanly reused after both boundaries");
+        assert_eq!(place().0, second, "second units cleanly reused after both boundaries");
+
+        newer.end();
+    }
+
+    #[test]
+    fn empty_fast_path_take_wakes_and_settles_newly_ready_held_entry() {
+        let _guard = PiecesTestGuard::enter(20, 20);
+        let (first, span_weak) = place();
+
+        let mut list = Live::default();
+        list.begin();
+        release_piece(first);
+
+        // Pre-condition: 0 queued copies and NEXT_REST == u64::MAX.
+        assert!(!HAS_COPIES.load(Ordering::Acquire));
+        assert_eq!(NEXT_REST.load(Ordering::Acquire), u64::MAX);
+        assert!(!LISTS_ENDED.load(Ordering::Acquire));
+        assert!(take().is_empty());
+        assert_eq!(state().as_ref().unwrap().held.len(), 1);
+        assert!(span_weak.upgrade().is_some());
+
+        // Ending the list raises LISTS_ENDED while HAS_COPIES is still false and NEXT_REST is u64::MAX.
+        list.end();
+        assert!(!HAS_COPIES.load(Ordering::Acquire));
+        assert_eq!(NEXT_REST.load(Ordering::Acquire), u64::MAX);
+        assert!(LISTS_ENDED.load(Ordering::Acquire));
+
+        // take() must NOT skip settling on the empty fast path.
+        assert!(take().is_empty());
+        assert!(!LISTS_ENDED.load(Ordering::Acquire));
+        assert!(state().as_ref().unwrap().held.is_empty());
+        assert!(state().as_ref().unwrap().resting.is_empty());
+        assert!(wait_weak_gone(&span_weak), "span dropped once fast-path wakeup settles");
+        assert_eq!(place().0, first);
+    }
+
+    #[test]
+    fn own_slot_and_span_drop_after_both_boundaries_outside_locks() {
+        let guard = PiecesTestGuard::enter(30, 30);
+        let (unit_addr, span_weak) = place();
+
+        let (own_addr, shadow_weak) = {
+            let res = mock_resource();
+            let shadow = Arc::new(Shadow::pieces(res.clone(), slot_address(1), LARGE));
+            let weak = Arc::downgrade(&shadow);
+            {
+                let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                shadows[1] = Some(shadow);
+            }
+            let mut g = state();
+            let s = g.as_mut().unwrap();
+            s.taken[1] = true;
+            s.buffers.insert(1, Buffer { resource: res, slots: 1, free: None, sparse: None });
+            let addr = put(s, 1, 0, OWN + UNIT, None);
+            (addr, weak)
+        };
+
+        let mut list = Live::default();
+        list.begin();
+        release_piece(own_addr);
+        release_piece(unit_addr);
+
+        // Boundary 1 still active: own buffer, taken slot, shadow, and span stay live.
+        assert!(take().is_empty());
+        assert!(state().as_ref().unwrap().buffers.contains_key(&1));
+        assert_eq!(state().as_ref().unwrap().free_slots(1), Some(2));
+        assert!(shadow_weak.upgrade().is_some());
+        assert!(span_weak.upgrade().is_some());
+
+        // Boundary 1 passes with submission 31 in flight: moved to resting, still live.
+        guard.retire.set_started(31);
+        list.end();
+        assert!(take().is_empty());
+        assert!(state().as_ref().unwrap().held.is_empty());
+        assert_eq!(state().as_ref().unwrap().resting.len(), 2);
+        assert!(state().as_ref().unwrap().buffers.contains_key(&1));
+        assert_eq!(state().as_ref().unwrap().free_slots(1), Some(2));
+        assert!(shadow_weak.upgrade().is_some());
+        assert!(span_weak.upgrade().is_some());
+
+        // Boundary 2 passes: settle() clears table/SHADOWS under lock, but defers
+        // dropping Buffer, Shadow, and Span until AFTER STATE and SHADOWS unlock.
+        guard.retire.finish_and_bury(31);
+        let settled_drop = {
+            let mut g = state();
+            let s = g.as_mut().unwrap();
+            let dropped = s.settle();
+            assert!(!s.buffers.contains_key(&1));
+            assert_eq!(s.free_slots(1), Some(1));
+            assert!(SHADOWS.read().unwrap_or_else(|e| e.into_inner())[1].is_none());
+            // Still alive while STATE is held!
+            assert!(shadow_weak.upgrade().is_some(), "Shadow must not drop under STATE/SHADOWS");
+            assert!(span_weak.upgrade().is_some(), "Span must not drop under STATE");
+            dropped
+        };
+        // Now outside all locks: STATE and SHADOWS are acquirable and dropping releases both.
+        assert!(STATE.try_lock().is_ok());
+        assert!(SHADOWS.try_write().is_ok());
+        drop(settled_drop);
+        assert!(shadow_weak.upgrade().is_none(), "Shadow drops cleanly outside locks");
+        assert!(span_weak.upgrade().is_none(), "Span drops cleanly outside locks");
+
+        // Synchronous no-live-list release path must not deadlock STATE and settles cleanly.
+        let (sync_addr, sync_span) = place();
+        release_piece(sync_addr);
+        assert!(LISTS_ENDED.load(Ordering::Acquire));
+        assert!(take().is_empty());
+        assert!(wait_weak_gone(&sync_span));
+        assert_eq!(place().0, sync_addr);
+    }
+
+    #[test]
+    fn sentinel_boundary_stamps_zero_and_u64_max_settle_without_collision() {
+        // Stamp 0: STARTED == 0, FINISHED == 0.
+        {
+            let _guard = PiecesTestGuard::enter(0, 0);
+            let (first, span_weak) = place();
+            let mut list = Live::default();
+            list.begin();
+            release_piece(first);
+            list.end();
+            assert!(take().is_empty());
+            assert!(state().as_ref().unwrap().held.is_empty());
+            assert!(state().as_ref().unwrap().resting.is_empty());
+            assert!(wait_weak_gone(&span_weak));
+            assert_eq!(place().0, first);
+        }
+
+        // Stamp u64::MAX: must not collide with any "unsettled" sentinel.
+        {
+            let guard = PiecesTestGuard::enter(u64::MAX, u64::MAX - 1);
+            let (first, span_weak) = place();
+            let mut list = Live::default();
+            list.begin();
+            release_piece(first);
+            list.end();
+
+            // Moves out of held into resting at stamp u64::MAX, waits for FINISHED == u64::MAX.
+            assert!(take().is_empty());
+            assert!(state().as_ref().unwrap().held.is_empty());
+            assert_eq!(state().as_ref().unwrap().resting.front().map(|r| r.0), Some(u64::MAX));
+            assert!(span_weak.upgrade().is_some());
+            assert_ne!(place().0, first);
+
+            guard.retire.finish_and_bury(u64::MAX);
+            assert!(take().is_empty());
+            assert!(state().as_ref().unwrap().resting.is_empty());
+            assert!(wait_weak_gone(&span_weak));
+            assert_eq!(place().0, first);
+        }
     }
 }

@@ -447,11 +447,23 @@ impl Order {
             match ended {
                 Ended::Kept(_) => count(N::EndedViews),
                 Ended::Set(_) => count(N::EndedSets),
-                Ended::Host(_) => {}
+                Ended::Host(_) | Ended::Freed(_) => {}
             }
             self.ended.push_back((stamp, ended));
         }
         self.ready()
+    }
+
+    /// Keeps `then` until every list live now has ended, or returns it
+    /// immediately when no list is live. Leaves unrelated `ended` entries for
+    /// the next list end so callers holding their own locks (such as
+    /// `pieces::STATE`) never trigger unrelated drops synchronously.
+    fn after_live(&mut self, then: Box<dyn FnOnce() + Send>) -> Option<Box<dyn FnOnce() + Send>> {
+        if self.live.is_empty() {
+            return Some(then);
+        }
+        self.ended.push_back((self.serial, Ended::Freed(Freed(Some(then)))));
+        None
     }
 
     /// What may be given back now: what ended with a stamp below every
@@ -468,9 +480,22 @@ impl Order {
     }
 }
 
+/// Callback queued until every `Live` list active at registration has ended.
+/// Runs when dropped outside `ORDER` (never under `ORDER`).
+struct Freed(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        if let Some(then) = self.0.take() {
+            then();
+        }
+    }
+}
+
 /// What ended and waits ([`retire`]): a kept view (its staged slot and host
-/// resource go when it is dropped, [`Staged`]), or a set of views of
-/// per-frame memory with its slots and resources. Dropped when the last
+/// resource go when it is dropped, [`Staged`]), a set of views of per-frame
+/// memory with its slots and resources, a retired host object, or a
+/// post-live-list callback ([`after_live_lists`]). Dropped when the last
 /// list that may name it has ended: the slots are given back and the
 /// resources let go then.
 enum Ended {
@@ -480,6 +505,9 @@ enum Ended {
     /// across all active command-list recordings (`Live`), then handed to
     /// `crate::host::retire` for in-flight GPU submission completion.
     Host(Option<Box<dyn std::any::Any>>),
+    /// Callback fired outside `ORDER` once every `Live` list active at
+    /// registration has ended ([`after_live_lists`]).
+    Freed(#[allow(dead_code)] Freed),
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
@@ -487,7 +515,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         match self {
-            Ended::Kept(_) => {}
+            Ended::Kept(_) | Ended::Freed(_) => {}
             Ended::Host(obj) => {
                 if let Some(obj) = obj.take() {
                     crate::host::retire(obj);
@@ -524,6 +552,17 @@ impl Drop for Ended {
 /// (`crate::host::retire`). Must be called outside registry and stripe locks.
 pub(crate) fn retire_after_live<T: 'static>(object: T) {
     retire(Ended::Host(Some(Box::new(object))));
+}
+
+/// Runs `then` outside `ORDER` once every `Live` command list active now has
+/// ended (or synchronously right now if no list is live). Callers may hold
+/// their own locks (such as `pieces::STATE`), so `then` must NEVER acquire a
+/// lock held by callers of `after_live_lists`.
+pub(crate) fn after_live_lists(then: Box<dyn FnOnce() + Send>) {
+    let now = ORDER.lock().unwrap_or_else(|e| e.into_inner()).after_live(then);
+    if let Some(then) = now {
+        then();
+    }
 }
 
 /// `ended`, which answers no more to any look begun from now on (the
@@ -563,20 +602,24 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
-fn let_go(mut ready: Vec<Ended>) {
+fn let_go(ready: Vec<Ended>) {
     if ready.len() >= REAPED_FROM {
-        // Hand off retired whole heaps inline to `crate::host::retire` (O(1)
-        // queue push) so they latch the current submission fence synchronously
-        // when `Live::end` runs, while bulk view/set drops stay on the reaper.
-        let mut i = 0;
-        while i < ready.len() {
-            if matches!(ready[i], Ended::Host(_)) {
-                drop(ready.swap_remove(i));
-            } else {
-                i += 1;
+        // Hand off retired whole heaps and post-live callbacks inline in FIFO
+        // order so they latch the current submission fence synchronously when
+        // `Live::end` runs, while bulk view/set drops stay on the reaper.
+        if ready.iter().any(|e| matches!(e, Ended::Host(_) | Ended::Freed(_))) {
+            let mut deferred = Vec::new();
+            for item in ready {
+                if matches!(item, Ended::Host(_) | Ended::Freed(_)) {
+                    drop(item);
+                } else {
+                    deferred.push(item);
+                }
             }
-        }
-        if !ready.is_empty() {
+            if !deferred.is_empty() {
+                crate::host::reap_now(0, deferred);
+            }
+        } else {
             crate::host::reap_now(0, ready);
         }
     } else {
@@ -3167,6 +3210,87 @@ mod tests {
             assert!(!kept_view_usable(false));
             assert!(kept_view_usable(true));
         });
+    }
+
+    #[test]
+    fn after_live_waits_for_active_cut_only_and_runs_immediately_when_idle() {
+        let ran = Arc::new(AtomicU64::new(0));
+        let make_cb = || {
+            let ran = ran.clone();
+            Box::new(move || {
+                ran.fetch_add(1, Relaxed);
+            }) as Box<dyn FnOnce() + Send>
+        };
+        let mut order = Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() };
+        let immediate = order.after_live(make_cb());
+        assert!(immediate.is_some(), "no live list: callback returned for immediate invocation");
+        assert!(order.ended.is_empty());
+        immediate.unwrap()();
+        assert_eq!(ran.load(Relaxed), 1);
+
+        order.serial = 1;
+        order.live.insert(1);
+        assert!(order.after_live(make_cb()).is_none());
+        // A list begun after the cut must not block it once list 1 ends.
+        order.serial = 2;
+        order.live.insert(2);
+        assert!(order.ready().is_empty());
+        assert_eq!(ran.load(Relaxed), 1);
+
+        order.live.remove(&1);
+        let ready = order.ready();
+        assert_eq!(ready.len(), 1);
+        drop(ready);
+        assert_eq!(ran.load(Relaxed), 2);
+        assert!(order.ended.is_empty());
+    }
+
+    #[test]
+    fn after_live_reverse_list_end_order_holds_both_until_earlier_list_ends() {
+        let ran = Arc::new(AtomicU64::new(0));
+        let make_cb = || {
+            let ran = ran.clone();
+            Box::new(move || {
+                ran.fetch_add(1, Relaxed);
+            }) as Box<dyn FnOnce() + Send>
+        };
+        let mut order = Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() };
+        order.serial = 1;
+        order.live.insert(1);
+        assert!(order.after_live(make_cb()).is_none());
+        order.serial = 2;
+        order.live.insert(2);
+        assert!(order.after_live(make_cb()).is_none());
+
+        // Ending the later list first must not release either entry.
+        order.live.remove(&2);
+        assert!(order.ready().is_empty());
+        assert_eq!(ran.load(Relaxed), 0);
+        assert_eq!(order.ended.len(), 2);
+
+        // Ending the earlier list releases both.
+        order.live.remove(&1);
+        let ready = order.ready();
+        assert_eq!(ready.len(), 2);
+        drop(ready);
+        assert_eq!(ran.load(Relaxed), 2);
+        assert!(order.ended.is_empty());
+    }
+
+    #[test]
+    fn let_go_runs_freed_callbacks_inline_in_fifo_order_past_reaped_from() {
+        let log = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let mut ready = Vec::new();
+        for i in 0..(REAPED_FROM + 4) {
+            let log = log.clone();
+            ready.push(Ended::Freed(Freed(Some(Box::new(move || {
+                log.lock().unwrap().push(i);
+            })))));
+        }
+        let_go(ready);
+        let recorded = log.lock().unwrap().clone();
+        let expected: Vec<usize> = (0..(REAPED_FROM + 4)).collect();
+        assert_eq!(recorded, expected);
     }
 
 }
