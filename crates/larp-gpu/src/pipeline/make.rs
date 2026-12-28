@@ -276,7 +276,9 @@ pub(crate) struct Pending {
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
     attempt: Mutex<Attempt>,
-    made: OnceLock<Option<HostPipeline>>,
+    /// Empty and refused pipelines do not reserve the much larger host object.
+    /// A successfully published object stays at one address for this `Pending`.
+    made: OnceLock<Option<Box<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -363,7 +365,7 @@ impl Pending {
             attempt.trace = r.trace;
         }
         attempt.published = Some(Instant::now());
-        let _ = self.made.set(made);
+        let _ = self.made.set(made.map(Box::new));
         if attempt.budget_waited
             && attempt.worker.is_some()
             && let Some((cached, driver)) = attempt.trace.creation.take()
@@ -586,6 +588,12 @@ impl Pending {
     /// The base pipeline when this is a quad-mask variant ([`Pending::quad_of`]).
     pub(crate) fn base(&self) -> Option<&Arc<Pending>> {
         self.base.as_ref()
+    }
+
+    /// Frame in which a draw or dispatch first requested this pipeline, if any.
+    pub(super) fn first_request_frame(&self) -> Option<u64> {
+        let frame = self.asked.load(Ordering::Relaxed);
+        (frame != u64::MAX).then_some(frame)
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -1509,7 +1517,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    p.made.get()?.as_deref()
 }
 
 /// Keep the selected graphics PSO resident through the caller's bind, even
@@ -2432,15 +2440,68 @@ fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
+/// Decodes 32 canonical lower-case hex digits into 16 raw bytes; `None` for anything else.
+fn hex16_lower(text: &str) -> Option<[u8; 16]> {
+    let digits = text.as_bytes();
+    if digits.len() != 32 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = [0u8; 16];
+    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
+        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(bytes)
+}
+
+/// Canonical 32-hex pipeline keys stored as 16 raw bytes to avoid duplicating
+/// `Pending::key` heap strings; non-canonical keys keep exact string equality.
+enum SharedKey {
+    Binary([u8; 16]),
+    Other(String),
+}
+
+impl SharedKey {
+    fn of(text: &str) -> Self {
+        match hex16_lower(text) {
+            Some(bytes) => Self::Binary(bytes),
+            None => Self::Other(text.to_owned()),
+        }
+    }
+}
+
+struct SharedIndex<T> {
+    binary: HashMap<[u8; 16], T>,
+    other: HashMap<String, T>,
+}
+
+impl<T: Clone> SharedIndex<T> {
+    fn new() -> Self {
+        Self { binary: HashMap::new(), other: HashMap::new() }
+    }
+
+    fn insert_with(&mut self, key: SharedKey, make: impl FnOnce() -> T) -> T {
+        match key {
+            SharedKey::Binary(bytes) => self.binary.entry(bytes).or_insert_with(make).clone(),
+            SharedKey::Other(text) => self.other.entry(text).or_insert_with(make).clone(),
+        }
+    }
+}
+
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<SharedIndex<Arc<Pending>>>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+    let key = SharedKey::of(p.key());
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared.get_or_insert_with(SharedIndex::new).insert_with(key, || Arc::new(p))
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -2729,6 +2790,32 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
     hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
 }
 
+/// Whether a listed pipeline entry can be skipped BEFORE `shared()` + `queue()`
+/// on warm-manifest startups: only unkept graphics entries (never compute,
+/// resident graphics, drawn-kept, known/prewarmed quad variants, or GC_7) whose
+/// manifest entry is already on disk under `Mode::On`.
+#[allow(clippy::too_many_arguments)]
+fn listed_warm_prefilter_skip(
+    compute: bool,
+    blobs_for_graphics: bool,
+    keep_graphics: bool,
+    keep_drawn: bool,
+    has_quad_variant: bool,
+    has_gc7: bool,
+    manifest_mode: super::manifest::Mode,
+    expected_on_disk: Option<bool>,
+) -> bool {
+    if compute || !blobs_for_graphics || keep_graphics || keep_drawn || has_quad_variant || has_gc7 {
+        return false;
+    }
+    let (listed, on_disk) = match expected_on_disk {
+        Some(on_disk) => (true, on_disk),
+        None => (false, false),
+    };
+    super::manifest::warm_decision(manifest_mode, true, listed, on_disk)
+        == super::manifest::Warm::Skip
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -2773,11 +2860,58 @@ fn listed() {
             return;
         }
         let with_variant = known_quad_keys();
-        let [mut queued, mut variants] = [0u64; 2];
+        let manifest_mode = super::manifest::mode();
+        let blobs_for_graphics = super::blobs::enabled_for(false);
+        let keep_graphics = keep_graphics_pipelines();
+        let quad_all = quad_prewarm();
+        let [mut queued, mut prefiltered, mut variants] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
+            let compute = pending.computes();
+            let has_quad_variant = pending.graphics.as_deref().is_some_and(|g| {
+                with_variant.contains(pending.key()) || (quad_all && g.takes_quad_mask())
+            });
+            let keep_drawn = !compute
+                && blobs_for_graphics
+                && manifest_mode == super::manifest::Mode::On
+                && !keep_graphics
+                && !has_quad_variant
+                && keep_drawn_pipeline(pending.key());
+            let has_gc7 = pending
+                .shaders()
+                .iter()
+                .any(|s| crate::shader_replace::is_gc7_compute(&s.hash, s.stage));
+            let prefilter_candidate = !compute
+                && blobs_for_graphics
+                && manifest_mode == super::manifest::Mode::On
+                && !keep_graphics
+                && !keep_drawn
+                && !has_quad_variant
+                && !has_gc7
+                && !is_bad_key(pending.key())
+                && left_out(pending.shaders()).is_none();
+            let expected_on_disk = if prefilter_candidate {
+                super::manifest::expected(pending.key()).map(|name| super::blobs::on_disk(&name))
+            } else {
+                None
+            };
+            if listed_warm_prefilter_skip(
+                compute,
+                blobs_for_graphics,
+                keep_graphics,
+                keep_drawn,
+                has_quad_variant,
+                has_gc7,
+                manifest_mode,
+                expected_on_disk,
+            ) {
+                prefiltered += 1;
+                super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+                super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                return Arc::new(pending);
+            }
             let p = shared(pending);
             queue(&p);
             queued += 1;
@@ -2794,9 +2928,7 @@ fn listed() {
             // used before, as guessed ones caused real creations on warm
             // starts. `takes_quad_mask` keeps the guess to pipelines that can
             // take the mask at all.
-            if let Some(g) = p.graphics.as_deref()
-                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
-            {
+            if has_quad_variant {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
@@ -2815,8 +2947,9 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
+            listed = queued + prefiltered + without_shader,
             queued,
+            prefiltered_warm_skip = prefiltered,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -3324,19 +3457,23 @@ impl Queue {
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
-    /// by it ([`Pending::maker`]) under the queue's lock.
-    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+    /// by it ([`Pending::maker`]) under the queue's lock, along with whether
+    /// it came from the draw-requested lane.
+    fn pop_with_requested(&mut self, worker: usize) -> Option<(Arc<Pending>, bool)> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
+        let (p, from_requested) = match requested {
+            Some(p) => (p, true),
+            None => (
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| self.pop_graphics())?;
+                    .or_else(|| self.pop_graphics())?,
+                false,
+            ),
+        };
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -3345,7 +3482,13 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.attempt().begin(Some(worker));
         p.maker.store(worker_id(worker), Ordering::Release);
-        Some(p)
+        Some((p, from_requested))
+    }
+
+    /// The next pipeline for worker `worker` to make.
+    #[cfg(test)]
+    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_with_requested(worker).map(|(p, _)| p)
     }
 
     /// The first queued graphics pipeline none of whose shaders another
@@ -3444,11 +3587,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let _ = start_request(p, priority, crate::host::now_ms());
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+        if let Some(item) = queue.pop_with_requested(worker) {
+            return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -3954,7 +4097,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 return;
             }
             let asked = Instant::now();
-            let p = next(slot);
+            let (p, requested) = next(slot);
             // A draw asked for it before this worker took it: raised from the
             // start, and set back after it ([`after_made`]).
             if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
@@ -3971,14 +4114,14 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             });
             let began = Instant::now();
             BUSY.fetch_add(1, Ordering::Relaxed);
-            {
+            super::blobs::publish_before_wait(&p, requested, || {
                 // Cleared however `make` ends: no stale maker for a waiter
                 // to raise. If the compiler crashes in here this thread never
                 // returns: `lost` accounts for what follows for it.
                 let _making = Making::new(&p.maker, worker_id(slot));
                 let _compile = Compile::begin(slot, &p);
                 p.make();
-            }
+            });
             BUSY.fetch_sub(1, Ordering::Relaxed);
             // Raised by a waiter: only the worker sets itself back, at its
             // next pipeline ([`after_made`]).
@@ -6748,5 +6891,90 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod w9a_4b_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn pending_made_cell_is_compact() {
+        use std::mem::size_of;
+        fn cell_type(_: &OnceLock<Option<Box<HostPipeline>>>) {}
+        let pending = Pending::new(Vec::new(), None);
+        cell_type(&pending.made);
+        assert!(pending.made.get().is_none());
+        let inline = size_of::<OnceLock<Option<HostPipeline>>>();
+        let boxed = size_of::<OnceLock<Option<Box<HostPipeline>>>>();
+        assert!(
+            inline > boxed + size_of::<HostPipeline>() / 2,
+            "expected boxed cell ({boxed}) to be much smaller than inline cell ({inline})"
+        );
+    }
+
+    #[test]
+    fn shared_index_exact_key_membership() {
+        let mut old = HashMap::new();
+        let mut new = SharedIndex::new();
+        let creates = Cell::new(0usize);
+        let mut key_stream = Vec::new();
+        for i in 0..2_000u64 {
+            let key = format!(
+                "{:032x}",
+                u128::from(i.wrapping_mul(0x9e3779b97f4a7c15)) << 64 | u128::from(i)
+            );
+            key_stream.extend([key.clone(), key.to_uppercase(), key]);
+        }
+        key_stream.extend(
+            ["", "a", "0x1234", "non-hex-key", "0123456789abcdef"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        for (i, key) in key_stream.iter().enumerate() {
+            let candidate = Arc::new(i);
+            let want = old.entry(key.clone()).or_insert_with(|| candidate.clone()).clone();
+            let got = new.insert_with(SharedKey::of(key), || {
+                creates.set(creates.get() + 1);
+                candidate
+            });
+            assert!(Arc::ptr_eq(&got, &want), "mismatch for key {key:?}");
+        }
+        assert_eq!(creates.get(), old.len());
+        assert_eq!(new.binary.len() + new.other.len(), old.len());
+        let expected_binary: HashMap<_, _> = old
+            .iter()
+            .filter_map(|(k, v)| Some((hex16_lower(k)?, **v)))
+            .collect();
+        let actual_binary: HashMap<_, _> = new.binary.iter().map(|(k, v)| (*k, **v)).collect();
+        assert_eq!(actual_binary, expected_binary);
+    }
+
+    #[test]
+    fn listed_warm_prefilter_skips_unkept_on_disk_graphics_but_keeps_compute_drawn_quad_and_uncached() {
+        use super::super::manifest::Mode;
+
+        // Unkept graphics entry named in warm manifest and present on disk: SKIP.
+        assert!(listed_warm_prefilter_skip(false, true, false, false, false, false, Mode::On, Some(true)));
+
+        // Compute entry: NEVER skip.
+        assert!(!listed_warm_prefilter_skip(true, true, false, false, false, false, Mode::On, Some(true)));
+        // Graphics blobs disabled (`LARP_PIPELINE_BLOBS=compute` / `0`): NEVER skip.
+        assert!(!listed_warm_prefilter_skip(false, false, false, false, false, false, Mode::On, Some(true)));
+        // `keep_graphics_pipelines=true`: NEVER skip.
+        assert!(!listed_warm_prefilter_skip(false, true, true, false, false, false, Mode::On, Some(true)));
+        // Kept-drawn graphics pipeline: NEVER skip.
+        assert!(!listed_warm_prefilter_skip(false, true, false, true, false, false, Mode::On, Some(true)));
+        // Known-quad or `quad_prewarm && takes_quad_mask` entry: NEVER skip.
+        assert!(!listed_warm_prefilter_skip(false, true, false, false, true, false, Mode::On, Some(true)));
+        // GC_7 entry: NEVER skip.
+        assert!(!listed_warm_prefilter_skip(false, true, false, false, false, true, Mode::On, Some(true)));
+        // Manifest off or verify mode: NEVER skip.
+        assert!(!listed_warm_prefilter_skip(false, true, false, false, false, false, Mode::Off, Some(true)));
+        assert!(!listed_warm_prefilter_skip(false, true, false, false, false, false, Mode::Verify, Some(true)));
+        // Uncached (not in manifest or blob missing on disk): NEVER skip.
+        assert!(!listed_warm_prefilter_skip(false, true, false, false, false, false, Mode::On, None));
+        assert!(!listed_warm_prefilter_skip(false, true, false, false, false, false, Mode::On, Some(false)));
     }
 }

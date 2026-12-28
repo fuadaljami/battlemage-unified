@@ -155,7 +155,7 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 fn await_persistence(store: &Store, blob: &[u8]) {
     let path = entry(store);
     let began = Instant::now();
-    while !store.pending.lock().unwrap().is_empty() {
+    while !store.pending.is_empty() {
         assert!(
             began.elapsed() < HANG_GUARD,
             "the writer still had {path:?} after {HANG_GUARD:?}"
@@ -463,7 +463,7 @@ fn a_process_store_keeps_to_the_cap_it_is_given() {
         driver.assert_calls(&[Call::Compiled]);
         assert!(!none.on_disk(PSO));
     }
-    assert!(none.pending.lock().unwrap().is_empty());
+    assert!(none.pending.is_empty());
 
     let room = Store::new(&scratch.0, Scope::NativeWindows(None), BLOB_A.len() as u64);
     assert!(!driver.request(&room, BLOB_A, true));
@@ -622,7 +622,7 @@ fn queue_gate_blocks_background_past_count_or_bytes_and_never_deadlocks_with_pen
 
     let gate = Arc::new((Mutex::new(QueueBudget { count: 0, bytes: 0 }), Condvar::new()));
     let queued = Arc::new(AtomicU64::new(0));
-    let pending: Arc<Pending> = Arc::new(Mutex::new(HashMap::new()));
+    let pending: Arc<Pending> = Arc::new(Pending::new());
     let peak_count = Arc::new(AtomicUsize::new(0));
     let peak_bytes = Arc::new(AtomicUsize::new(0));
 
@@ -636,7 +636,7 @@ fn queue_gate_blocks_background_past_count_or_bytes_and_never_deadlocks_with_pen
             for (name, blob, bytes) in rx {
                 std::thread::sleep(Duration::from_millis(2));
                 {
-                    let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut map = pending.shard(&name).lock().unwrap_or_else(|e| e.into_inner());
                     if map.get(&name).is_some_and(|e| Arc::ptr_eq(e, &blob)) {
                         map.remove(&name);
                     }
@@ -665,7 +665,7 @@ fn queue_gate_blocks_background_past_count_or_bytes_and_never_deadlocks_with_pen
                         peak_bytes.fetch_max(b.bytes, Relaxed);
                     }
                     {
-                        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut map = pending.shard(&name).lock().unwrap_or_else(|e| e.into_inner());
                         map.insert(name.clone(), blob.clone());
                     }
                     tx.send((name, blob, BLOB_SIZE)).unwrap();
@@ -678,7 +678,7 @@ fn queue_gate_blocks_background_past_count_or_bytes_and_never_deadlocks_with_pen
 
     assert!(peak_count.load(Relaxed) <= MAX_COUNT);
     assert!(peak_bytes.load(Relaxed) <= MAX_BYTES, "byte cap should bound queued bytes");
-    assert!(pending.lock().unwrap().is_empty());
+    assert!(pending.is_empty());
     assert_eq!(queued.load(Relaxed), 0);
 
     // Phase 2: foreground `in_play` bypasses both count and byte caps immediately.
@@ -955,4 +955,218 @@ fn device_removed_oom_does_not_reclaim_or_retry_and_preserves_disk_blob() {
             "valid disk blob must remain preserved on device removal"
         );
     }
+}
+
+#[test]
+fn disk_load_borrows_the_validated_payload_in_place() {
+    let payload = b"cached state";
+    let bytes = [header(payload).as_slice(), payload].concat();
+    let start = bytes[HEADER..].as_ptr();
+    let Found::Blob(blob) = Found::from_disk(bytes) else {
+        panic!("valid blob rejected");
+    };
+    assert_eq!(blob.payload(), payload);
+    assert_eq!(blob.payload().as_ptr(), start);
+
+    let mut damaged = [header(payload).as_slice(), payload].concat();
+    damaged[HEADER] ^= 1;
+    assert!(matches!(Found::from_disk(damaged), Found::Damaged));
+    assert!(matches!(Found::from_disk(vec![0; HEADER]), Found::Damaged));
+}
+
+#[test]
+fn pending_blob_locks_follow_the_name_prefix() {
+    let pending = Pending::new();
+    let a = "01000000000000000000000000000000";
+    let b = "02000000000000000000000000000000";
+    let same_bucket = "41000000000000000000000000000000"; // 0x41 % 64 == 0x01
+    assert!(!std::ptr::eq(pending.shard(a), pending.shard(b)));
+    assert!(std::ptr::eq(pending.shard(a), pending.shard(&a.to_owned())));
+    assert!(std::ptr::eq(pending.shard(a), pending.shard(same_bucket)));
+    assert!(std::ptr::eq(pending.shard(""), pending.shard("zz")));
+}
+
+#[test]
+fn on_disk_index_matches_filesystem_and_evicts_damaged_entries() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.as_deref().unwrap();
+
+    let present_a = "01abcdef0123456789abcdef01234567";
+    let present_b = "fe00112233445566778899aabbccddee";
+    let absent = "aa00112233445566778899aabbccddee";
+    let short_file = "02abcdef0123456789abcdef01234567";
+    let non_hex_name = "custom-test-blob";
+
+    // Write valid files, a short <=HEADER file, a .tmp file, and a non-hex file.
+    assert!(write(dir, present_a, BLOB_A, false));
+    assert!(write(dir, present_b, BLOB_B, false));
+    assert!(write(dir, non_hex_name, BLOB_A, false));
+    let short_path = path_of(dir, short_file);
+    fs::create_dir_all(short_path.parent().unwrap()).unwrap();
+    fs::write(&short_path, vec![0u8; HEADER]).unwrap();
+    fs::write(dir.join("01").join("deadbeef.tmp"), vec![1u8; HEADER + 16]).unwrap();
+    fs::write(dir.join("warm-manifest-v1.bin"), vec![2u8; 128]).unwrap();
+
+    // First on_disk populates the read_dir index.
+    assert!(store.on_disk(present_a));
+    assert!(store.on_disk(present_b));
+    assert!(!store.on_disk(absent));
+    assert!(!store.on_disk(short_file), "short <=HEADER file must not be indexed");
+    assert!(store.on_disk(non_hex_name), "non-32-hex test names fall back to metadata");
+
+    // Corrupt present_a in place: read_dir index still has it until read() detects damage.
+    let path_a = path_of(dir, present_a);
+    let mut corrupted = fs::read(&path_a).unwrap();
+    corrupted[HEADER] ^= 0xff;
+    fs::write(&path_a, corrupted).unwrap();
+    assert!(store.on_disk(present_a));
+    assert!(matches!(read(&store, present_a), Found::Damaged));
+    assert!(!store.on_disk(present_a), "damaged entry must be evicted from on_disk index");
+
+    // Delete present_b externally: read() detects NotFound and evicts it from the index.
+    fs::remove_file(path_of(dir, present_b)).unwrap();
+    assert!(store.on_disk(present_b));
+    assert!(matches!(read(&store, present_b), Found::Absent));
+    assert!(!store.on_disk(present_b), "deleted entry must be evicted from on_disk index");
+
+    // Writing through keep() + writer thread populates the index again.
+    let driver = Driver::default();
+    let (res, skipped) = unless_on_disk(false, || {
+        pipeline_in(
+            Some(&store),
+            absent,
+            "graphics",
+            |cached| {
+                assert!(cached.is_none());
+                Ok(Arc::<[u8]>::from(BLOB_A))
+            },
+            |pso| Ok(pso.clone()),
+        )
+    });
+    assert!(!skipped && &*res.unwrap() == BLOB_A);
+    let began = Instant::now();
+    while !store.pending.is_empty() {
+        assert!(began.elapsed() < HANG_GUARD);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(store.on_disk(absent), "writer must update on_disk index on persist");
+    drop(driver);
+}
+
+#[test]
+fn requested_worker_publishes_before_waiting_for_blob_space() {
+    use std::cell::Cell;
+
+    let gate = (Mutex::new(QueueBudget { count: 0, bytes: 0 }), Condvar::new());
+    let queued = AtomicU64::new(0);
+    let blob: Arc<[u8]> = Arc::from([3u8; 8]);
+    let published = Cell::new(false);
+    let saved = Cell::new(false);
+    let pending = Arc::new(Pending::new());
+    let on_disk = Arc::new(OnDiskIndex::new());
+
+    // Fill the queue budget so a background worker would otherwise block.
+    assert!(admit_queue_budget(&gate, &queued, 10, false, false, 4, 12, || false));
+    publish_with(
+        WriterWait::AfterDraw,
+        || {
+            assert!(draw_waiting());
+            let admitted = admit_queue_budget(&gate, &queued, blob.len(), false, draw_waiting(), 4, 12, || false);
+            assert!(!admitted, "requested worker must defer instead of blocking before publication");
+            WRITER_WAIT.replace(WriterWait::Held(DeferredWrite {
+                dir: PathBuf::from("test-dir"),
+                pending: Arc::clone(&pending),
+                on_disk: Arc::clone(&on_disk),
+                name: "a".to_owned(),
+                blob: Arc::clone(&blob),
+                replace: true,
+            }));
+            assert_eq!(queued.load(Relaxed), 10);
+            published.set(true);
+        },
+        |held| {
+            assert!(published.get(), "deferred write must only run after publication");
+            assert!(!draw_waiting(), "WRITER_WAIT must be reset before retry");
+            assert_eq!(held.name, "a");
+            assert!(held.replace && Arc::ptr_eq(&held.blob, &blob));
+            release_queue_budget(&gate, &queued, 10);
+            assert!(admit_queue_budget(&gate, &queued, held.blob.len(), false, false, 4, 12, || false));
+            assert_eq!(queued.load(Relaxed), 8);
+            release_queue_budget(&gate, &queued, 8);
+            saved.set(true);
+        },
+    );
+    assert!(saved.get());
+    assert_eq!(queued.load(Relaxed), 0);
+}
+
+#[test]
+fn an_admitted_blob_and_a_title_thread_never_defer() {
+    let gate = (Mutex::new(QueueBudget { count: 0, bytes: 0 }), Condvar::new());
+    let queued = AtomicU64::new(0);
+    let blob: Arc<[u8]> = Arc::from([0u8; 8]);
+
+    publish_with(
+        WriterWait::AfterDraw,
+        || {
+            // Empty queue admits even an oversized single blob immediately (count == 0).
+            assert!(admit_queue_budget(&gate, &queued, blob.len(), false, draw_waiting(), 4, 4, || false));
+            // Foreground title thread bypasses the full queue immediately and never defers.
+            in_play(|| {
+                assert!(admit_queue_budget(&gate, &queued, blob.len(), in_play_now(), false, 4, 4, || false));
+            });
+        },
+        |_| panic!("unexpected deferred write"),
+    );
+    assert_eq!(queued.load(Relaxed), 16);
+    release_queue_budget(&gate, &queued, 8);
+    release_queue_budget(&gate, &queued, 8);
+    assert_eq!(queued.load(Relaxed), 0);
+}
+
+#[test]
+fn an_interrupted_request_cannot_leak_to_the_next_job() {
+    let gate = (Mutex::new(QueueBudget { count: 0, bytes: 0 }), Condvar::new());
+    let queued = AtomicU64::new(0);
+    let blob: Arc<[u8]> = Arc::from([0u8; 8]);
+    let pending = Arc::new(Pending::new());
+    let on_disk = Arc::new(OnDiskIndex::new());
+
+    assert!(admit_queue_budget(&gate, &queued, 8, false, false, 4, 8, || false));
+    let deferred = AtomicBool::new(false);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        publish_with(
+            WriterWait::AfterDraw,
+            || {
+                let admitted = admit_queue_budget(&gate, &queued, blob.len(), false, draw_waiting(), 4, 8, || false);
+                deferred.store(!admitted, Relaxed);
+                if !admitted {
+                    WRITER_WAIT.replace(WriterWait::Held(DeferredWrite {
+                        dir: PathBuf::from("test-dir"),
+                        pending: Arc::clone(&pending),
+                        on_disk: Arc::clone(&on_disk),
+                        name: "a".to_owned(),
+                        blob: Arc::clone(&blob),
+                        replace: false,
+                    }));
+                }
+                panic!("interrupted creation");
+            },
+            |_| unreachable!("panicking make must not invoke save callback"),
+        );
+    }));
+    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"interrupted creation"));
+    assert!(deferred.load(Relaxed));
+    assert!(!draw_waiting(), "WRITER_WAIT must be restored to Normal after panic unwind");
+    assert_eq!(Arc::strong_count(&blob), 1, "held blob must be dropped on unwind");
+    // A subsequent job on the same thread starts with clean WRITER_WAIT state.
+    publish_with(
+        WriterWait::Watching(Arc::new(super::super::make::Pending::new(Vec::new(), None))),
+        || {
+            assert!(!draw_waiting());
+        },
+        |_| panic!("previous interrupted job leaked into next job"),
+    );
+    release_queue_budget(&gate, &queued, 8);
 }

@@ -553,8 +553,35 @@ pub fn warm_offline(
         "warm: starting offline warmup"
     );
 
+    // Load the warm manifest BEFORE Stage 1 (only when Stage 2 will run) so
+    // resolved shaders whose referencing pipelines all `Warm::Skip` avoid
+    // unnecessary Stage 1 cache-read/decompression work.
+    let skippable_shaders = if !options.shaders_only && !cancel.load(Ordering::Relaxed) {
+        super::manifest::load();
+        let mode = super::manifest::mode();
+        if mode == super::manifest::Mode::On {
+            skippable_stage1_shaders(
+                &pipelines,
+                |p| p.shaders().iter().map(|s| Arc::as_ptr(s) as usize),
+                |p| {
+                    let is_bad = super::make::is_bad_key(p.key());
+                    let is_left_out = super::make::left_out(p.shaders()).is_some();
+                    let has_gc7 = p.shaders().iter().any(|s| gc7_suppress_warm_skip(&s.hash, s.stage));
+                    let expected_on_disk = (!is_bad && !is_left_out && !has_gc7)
+                        .then(|| super::manifest::expected(p.key()).map(|name| super::blobs::on_disk(&name)))
+                        .flatten();
+                    pipeline_warm_skips(mode, is_bad, is_left_out, has_gc7, expected_on_disk)
+                },
+            )
+        } else {
+            HashSet::new()
+        }
+    } else {
+        HashSet::new()
+    };
+
     // Stage 1: Shader translation into `shader_cache`.
-    let shader_stats = warm_shaders(&shaders, jobs, cancel, &on_progress);
+    let shader_stats = warm_shaders(&shaders, &skippable_shaders, jobs, cancel, &on_progress);
     drop(shaders);
 
     // Memory-gated Stage 1 -> Stage 2 handoff: evict reconstructible DXIL under
@@ -756,41 +783,130 @@ fn load_catalog(
     Ok((shaders, pipelines, without_shader))
 }
 
+/// Returns whether a pipeline will take the `Warm::Skip` fast path in Stage 2.
+fn pipeline_warm_skips(
+    mode: super::manifest::Mode,
+    is_bad: bool,
+    is_left_out: bool,
+    has_gc7: bool,
+    expected_on_disk: Option<bool>,
+) -> bool {
+    if is_bad || is_left_out || has_gc7 {
+        return false;
+    }
+    let (listed, on_disk) = match expected_on_disk {
+        Some(on_disk) => (true, on_disk),
+        None => (false, false),
+    };
+    super::manifest::warm_decision(mode, true, listed, on_disk)
+        == super::manifest::Warm::Skip
+}
+
+/// Computes the set of shader identities that can be skipped in Stage 1 because
+/// EVERY referencing pipeline in `pipelines` will `Warm::Skip` in Stage 2.
+/// Shaders not referenced by any pipeline (including unreferenced containers)
+/// are never returned.
+fn skippable_stage1_shaders<'a, S, P, Id>(
+    pipelines: &'a [P],
+    mut shaders_of: impl FnMut(&'a P) -> S,
+    mut will_skip: impl FnMut(&'a P) -> bool,
+) -> HashSet<Id>
+where
+    S: IntoIterator<Item = Id>,
+    Id: Eq + std::hash::Hash + Copy,
+{
+    let mut referenced = HashSet::new();
+    let mut needed = HashSet::new();
+    for p in pipelines {
+        let skip = will_skip(p);
+        for id in shaders_of(p) {
+            referenced.insert(id);
+            if !skip {
+                needed.insert(id);
+            }
+        }
+    }
+    referenced.retain(|id| !needed.contains(id));
+    referenced
+}
+
+fn shader_stage_progress(
+    total: usize,
+    skipped_count: usize,
+    done_work: usize,
+    failed: usize,
+    cache_hits_delta: usize,
+) -> WarmProgress {
+    let ok_work = done_work.saturating_sub(failed);
+    let cache_hits = cache_hits_delta.min(ok_work);
+    let translated = ok_work.saturating_sub(cache_hits);
+    WarmProgress {
+        stage: WarmStage::Shaders,
+        done: skipped_count + done_work,
+        total,
+        cached: skipped_count + cache_hits,
+        built: translated,
+        failed,
+    }
+}
+
 fn warm_shaders(
     shaders: &[WarmShader],
+    skippable_shaders: &HashSet<usize>,
     jobs: usize,
     cancel: &AtomicBool,
     on_progress: &(impl Fn(WarmProgress) + Sync),
 ) -> StageStats {
     let total = shaders.len();
+    let work: Vec<&WarmShader> = shaders
+        .iter()
+        .filter(|item| match item {
+            WarmShader::Resolved(shader) => !skippable_shaders.contains(&(Arc::as_ptr(shader) as usize)),
+            WarmShader::Unreferenced(_) => true,
+        })
+        .collect();
+    let skipped_count = total - work.len();
+    if skipped_count > 0 {
+        tracing::info!(
+            skipped = skipped_count,
+            remaining = work.len(),
+            total,
+            "warm: skipping Stage 1 shader work for resolved shaders whose pipelines all Warm::Skip"
+        );
+    }
+
     let (hits_start, _misses_start) = crate::shader_cache::counts();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
 
     let snapshot = || -> WarmProgress {
-        let d = done.load(Ordering::Relaxed);
+        let d_work = done.load(Ordering::Relaxed);
         let f = failed.load(Ordering::Relaxed);
         let (hits_now, _) = crate::shader_cache::counts();
-        let ok = d.saturating_sub(f);
-        let cached = (hits_now.saturating_sub(hits_start) as usize).min(ok);
-        let translated = ok.saturating_sub(cached);
-        WarmProgress {
-            stage: WarmStage::Shaders,
-            done: d,
+        shader_stage_progress(
             total,
-            cached,
-            built: translated,
-            failed: f,
-        }
+            skipped_count,
+            d_work,
+            f,
+            hits_now.saturating_sub(hits_start) as usize,
+        )
     };
 
-    on_progress(snapshot());
-    if total == 0 {
-        return StageStats::default();
+    let initial = snapshot();
+    on_progress(initial);
+    if work.is_empty() {
+        return StageStats {
+            done: initial.done,
+            total: initial.total,
+            cached: initial.cached,
+            built: initial.built,
+            failed: initial.failed,
+            escaped: false,
+        };
     }
 
-    let worker_count = jobs.min(total);
+    let worker_count = jobs.min(work.len());
     let in_flight: Slots = (0..worker_count).map(|_| Mutex::new(None)).collect();
     let remaining = Mutex::new(worker_count);
     let finished = Condvar::new();
@@ -800,6 +916,7 @@ fn warm_shaders(
             let next = &next;
             let done = &done;
             let failed = &failed;
+            let work = &work;
             let in_flight = &in_flight;
             let remaining = &remaining;
             let finished = &finished;
@@ -813,7 +930,7 @@ fn warm_shaders(
                         break;
                     }
                     let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = shaders.get(idx) else { break };
+                    let Some(&item) = work.get(idx) else { break };
                     let key = match item {
                         WarmShader::Resolved(shader) => format!("{}:{}", shader.stage, shader.hash),
                         WarmShader::Unreferenced(_) => format!("unreferenced:{idx}"),
@@ -843,7 +960,7 @@ fn warm_shaders(
             }
         }
 
-        let mut last_done = 0usize;
+        let mut last_done = initial.done;
         let mut watchdog = StallWatchdog::new(Instant::now());
         let mut left = remaining.lock().unwrap_or_else(|e| e.into_inner());
         while *left > 0 {
@@ -1902,5 +2019,59 @@ mod tests {
         assert!(!gc7_suppress_warm_skip("8bbcbda6008eaa37", "compute"));
         assert!(!gc7_suppress_warm_skip("df3aef23e6df0b24", "compute"));
         assert!(!gc7_suppress_warm_skip("90f66a7ce8cd6085", "pixel"));
+    }
+
+    #[test]
+    fn warm_stage1_skips_shaders_only_when_all_referencing_pipelines_warm_skip_and_respects_verify_and_gc7() {
+        use super::super::manifest::Mode;
+
+        struct MockPipeline {
+            shaders: &'static [usize],
+            is_bad: bool,
+            is_left_out: bool,
+            has_gc7: bool,
+            expected_on_disk: Option<bool>,
+        }
+
+        // Shader 1: only referenced by p_skip1 + p_skip2 (both Warm::Skip) -> SKIP.
+        // Shader 2: shared between p_skip2 (Warm::Skip) and p_uncached (not on disk) -> KEEP.
+        // Shader 3: referenced by p_gc7 (on disk, but GC_7 suppresses Warm::Skip) -> KEEP.
+        // Shader 4: referenced by p_bad (on disk, but is_bad_key) -> KEEP.
+        // Shader 5: unreferenced / not in any pipeline -> KEEP (never in returned skip set).
+        let pipelines = [
+            MockPipeline { shaders: &[1], is_bad: false, is_left_out: false, has_gc7: false, expected_on_disk: Some(true) },
+            MockPipeline { shaders: &[1, 2], is_bad: false, is_left_out: false, has_gc7: false, expected_on_disk: Some(true) },
+            MockPipeline { shaders: &[2], is_bad: false, is_left_out: false, has_gc7: false, expected_on_disk: Some(false) },
+            MockPipeline { shaders: &[3], is_bad: false, is_left_out: false, has_gc7: true, expected_on_disk: Some(true) },
+            MockPipeline { shaders: &[4], is_bad: true, is_left_out: false, has_gc7: false, expected_on_disk: Some(true) },
+        ];
+
+        let skippable_on = skippable_stage1_shaders(
+            &pipelines,
+            |p| p.shaders.iter().copied(),
+            |p| pipeline_warm_skips(Mode::On, p.is_bad, p.is_left_out, p.has_gc7, p.expected_on_disk),
+        );
+        assert_eq!(skippable_on, HashSet::from([1usize]));
+        assert!(!skippable_on.contains(&2), "shared shader needed by uncached pipeline must not skip");
+        assert!(!skippable_on.contains(&3), "GC_7 pipeline shader must not skip");
+        assert!(!skippable_on.contains(&4), "bad-key pipeline shader must not skip");
+        assert!(!skippable_on.contains(&5), "unreferenced shader must never skip");
+
+        // Under Mode::Verify or Mode::Off, NO shader is skipped.
+        for mode in [Mode::Verify, Mode::Off] {
+            let skippable = skippable_stage1_shaders(
+                &pipelines,
+                |p| p.shaders.iter().copied(),
+                |p| pipeline_warm_skips(mode, p.is_bad, p.is_left_out, p.has_gc7, p.expected_on_disk),
+            );
+            assert!(skippable.is_empty(), "mode {mode:?} must never skip Stage 1 shaders");
+        }
+
+        // Verify WarmProgress/WarmSummary accounting: skipped shaders count as `cached` and `done`.
+        let p_all_skipped = shader_stage_progress(10, 10, 0, 0, 0);
+        assert_eq!((p_all_skipped.done, p_all_skipped.total, p_all_skipped.cached, p_all_skipped.built, p_all_skipped.failed), (10, 10, 10, 0, 0));
+
+        let p_mixed = shader_stage_progress(10, 6, 4, 1, 2);
+        assert_eq!((p_mixed.done, p_mixed.total, p_mixed.cached, p_mixed.built, p_mixed.failed), (10, 10, 8, 1, 1));
     }
 }
