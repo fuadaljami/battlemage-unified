@@ -50,6 +50,10 @@ struct Queue {
     /// Set once [`crate::pix::QueueEventStack`] holds tracked scope or
     /// rejected-overflow state for this queue on its host queue.
     pix_active: AtomicBool,
+    /// True while an internal COM reference keeps this queue alive until all
+    /// queued [`Held::Run`] and [`Held::Signal`] items have drained. Mutated
+    /// strictly while holding `self.held`.
+    held_pin: AtomicBool,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -120,19 +124,18 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
-/// taking a submission off its front until the submission is sent, so a
+/// taking a submission off its front until the submission is published, so a
 /// second pass cannot send the one behind it first. What it orders is the
 /// pass's last word, [`STANDS_AT_VALUE`]: each pass says whether a queue
 /// is left standing at an unmet memory value, and with two passes at once
 /// an older pass's "no" could land after a newer pass's "yes", and the
 /// watcher ([`watch_values`]) would sleep while a queue stands at the gate.
-/// It is held for the whole pass, waits for the card included, and is not
-/// narrowed: every wait for the card inside a pass is also under the host's
-/// submission lock (a submission sent or waited for, a settle for a value
-/// wait), which any caller that could send work needs as well, so a
-/// narrower lock would free no one to send. It also keeps a queue from
-/// being freed while a pass reads it from its copy of [`WAITING`]
-/// ([`release`]).
+/// When a late submission hits the host flight-line ceiling, the pass
+/// publishes that prefix and releases `q.held`, `RELEASING`, and evicted
+/// buffers before waiting in [`crate::host::wait_late_room`], then reacquires
+/// `RELEASING` and restarts from a fresh [`WAITING`] snapshot. It also keeps
+/// a queue from being freed while a pass reads it from its copy of
+/// [`WAITING`] ([`release`]).
 static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when a speculative `release_held(false, _)` sees `RELEASING` busy and
 /// returns without blocking; the current holder re-checks after its pass.
@@ -350,11 +353,13 @@ fn submit_cut(this: This, lists: &[This]) {
             );
         }
         {
-            let mut held = lock(&queue(this).held);
+            let q = queue(this);
+            let mut held = lock(&q.held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push(Held::Run(taken, order, [0; 2]));
             }
+            ensure_held_pin(this, q, &held);
         }
         let mut waiting = lock(&WAITING);
         if !waiting.contains(&(this as usize)) {
@@ -372,11 +377,13 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if this.is_null() {
         return false;
     }
-    let mut held = lock(&queue(this).held);
+    let q = queue(this);
+    let mut held = lock(&q.held);
     if held.is_empty() {
         return false;
     }
     held.push(what());
+    ensure_held_pin(this, q, &held);
     true
 }
 
@@ -518,15 +525,290 @@ impl QueueSnapshot {
     }
 }
 
-fn drain_held(all: bool, evicted: &mut crate::host::RecycledBindBuffers) {
-    drain_held_with(all, evicted, emit_pix_op);
+/// Returned by [`drain_held_core`] when publishing a `Held::Run` reached the
+/// host flight-line ceiling and the caller must release `RELEASING`, `evicted`,
+/// and unpinned queues before waiting for room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrainFull {
+    host_cap: usize,
+    /// Opaque queue address (never dereferenced across unlock) used only to
+    /// rotate the fresh [`WAITING`] snapshot cursor past `last_q` on restart.
+    last_q: usize,
 }
 
+/// Deferred internal COM pin releases for queues whose last `Held::Run` /
+/// `Held::Signal` drained. Declared before any `RELEASING` guard so pins drop
+/// strictly outside `q.held` and `RELEASING`, including on unwind.
+#[derive(Default)]
+struct UnpinQueues(Vec<This>);
+
+impl UnpinQueues {
+    fn push(&mut self, q: This) {
+        self.0.push(q);
+    }
+
+    fn flush(&mut self) {
+        for q in self.0.drain(..) {
+            release_inner(q, false);
+        }
+    }
+}
+
+impl Drop for UnpinQueues {
+    fn drop(&mut self) {
+        for q in self.0.drain(..) {
+            release_inner(q, true);
+        }
+    }
+}
+
+fn has_owned_work<V, L>(held: &[Held<V, L>]) -> bool {
+    held.iter().any(|h| matches!(h, Held::Run(..) | Held::Signal(..)))
+}
+
+/// Pins `this` with an internal COM reference while `held` contains any
+/// `Held::Run` or `Held::Signal`, so a title's final `release(q)` while a
+/// drainer is paused unlocked on a capacity wait never drops unsubmitted
+/// detached lists (`#2246`) or loses retained signals. Must hold `q.held`.
+fn ensure_held_pin(this: This, q: &Queue, held: &[Held]) {
+    if !q.held_pin.load(Ordering::Relaxed) && has_owned_work(held) {
+        object::add_ref(this);
+        q.held_pin.store(true, Ordering::Release);
+    }
+}
+
+/// Schedules releasing the internal COM pin once `held` no longer contains any
+/// `Held::Run` or `Held::Signal`. Must hold `q.held`; `unpin` must be flushed
+/// strictly after dropping `q.held` and `RELEASING`.
+fn release_held_pin_if_done(q_addr: usize, q: &Queue, held: &[Held], unpin: &mut UnpinQueues) {
+    if q.held_pin.load(Ordering::Relaxed) && !has_owned_work(held) {
+        q.held_pin.store(false, Ordering::Release);
+        unpin.push(q_addr as This);
+    }
+}
+
+trait DrainOps {
+    fn value_met(&mut self, wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+        value_met(wait)
+    }
+
+    fn run_held(
+        &mut self,
+        q: &Queue,
+        all: bool,
+        held: &mut Vec<Held>,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        after: [u64; 2],
+        evicted: &mut crate::host::RecycledBindBuffers,
+    ) -> Option<usize>;
+
+    fn signal_held(&mut self, fence: crate::fence::FenceRef, value: u64) {
+        if !crate::host::late_signal(fence.as_this(), value) {
+            crate::fence::set(fence.as_this(), value);
+        }
+    }
+
+    fn pix_held(&mut self, q: &Queue, op: PixOp) {
+        emit_pix_op(q, op);
+    }
+
+    fn wait_late_room(&mut self, host_cap: usize) {
+        crate::host::wait_late_room(host_cap);
+    }
+}
+
+struct LiveDrainOps;
+
+impl DrainOps for LiveDrainOps {
+    fn run_held(
+        &mut self,
+        q: &Queue,
+        all: bool,
+        held: &mut Vec<Held>,
+        mut lists: Vec<crate::list::Detached>,
+        mut order: Vec<usize>,
+        mut after: [u64; 2],
+        evicted: &mut crate::host::RecycledBindBuffers,
+    ) -> Option<usize> {
+        if crate::host::late()
+            && let Some(host) = crate::host::host()
+        {
+            let host_q = crate::queues::for_kind(q.kind);
+            let other_q = 1 - host_q;
+            // Coalesce adjacent `Held::Run` parts across ready `Held::Value`
+            // waits — and during forced present drain (`all`), also across
+            // `Held::Wait` and disjoint unmet `Held::Value` waits — while
+            // stopping on `Held::Signal`, `Held::Pix`, `other_q` wait increase,
+            // or any unmet `Held::Value` whose range `lists` may write.
+            let max_lists = crate::host::host_list_cap_for(crate::cardmem::small_card());
+            let q_addr = std::ptr::from_ref(q) as usize;
+            let merged = coalesce_held_runs(
+                all,
+                max_lists,
+                held,
+                &mut lists,
+                &mut order,
+                &mut after,
+                other_q,
+                value_met,
+                lists_may_write_wait,
+                |wait| warn_unmet_value_at_present(q_addr, wait),
+            );
+            #[cfg(feature = "diagnostics")]
+            if merged > 0 {
+                crate::copystat::add(crate::copystat::C::PartsTogether, merged);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = merged;
+            // Not waited for: the host keeps the lists until they are settled.
+            // Returns `Some(host_cap)` when the flight line reached capacity so
+            // `drain_held_core` can release `q.held`, `RELEASING`, and `evicted`
+            // before calling `wait_late_room`.
+            host.execute_late(lists, order, host_q, after, evicted)
+        } else {
+            let _ = after;
+            let ran = {
+                let runs: Vec<&crate::host::HostList> =
+                    order.iter().map(|&i| lists[i].host()).collect();
+                match crate::host::host() {
+                    Some(host) => {
+                        host.execute(&runs);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            // They have run: their host lists are used again.
+            if ran {
+                crate::list::recycle_into(lists, &order, evicted);
+            }
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+struct PixTestOps<F>(F);
+
+#[cfg(test)]
+impl<F: FnMut(&Queue, PixOp)> DrainOps for PixTestOps<F> {
+    fn run_held(
+        &mut self,
+        q: &Queue,
+        all: bool,
+        held: &mut Vec<Held>,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        after: [u64; 2],
+        evicted: &mut crate::host::RecycledBindBuffers,
+    ) -> Option<usize> {
+        LiveDrainOps.run_held(q, all, held, lists, order, after, evicted)
+    }
+
+    fn pix_held(&mut self, q: &Queue, op: PixOp) {
+        (self.0)(q, op);
+    }
+}
+
+#[cfg(test)]
 fn drain_held_with(
     all: bool,
     evicted: &mut crate::host::RecycledBindBuffers,
-    mut on_pix: impl FnMut(&Queue, PixOp),
-) {
+    unpin: &mut UnpinQueues,
+    on_pix: impl FnMut(&Queue, PixOp),
+) -> Option<DrainFull> {
+    let mut ops = PixTestOps(on_pix);
+    drain_held_core(all, None, evicted, unpin, &mut ops)
+}
+
+struct PrefixOutcome {
+    moved: bool,
+    at_value: bool,
+    wait_host_cap: Option<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_queue_prefix<V, L, C>(
+    all: bool,
+    held: &mut Vec<Held<V, L>>,
+    ctx: &mut C,
+    mut check_value: impl FnMut(&mut C, &V) -> Option<[u64; 2]>,
+    mut on_unmet_value: impl FnMut(&mut C, &V),
+    mut on_run: impl FnMut(&mut C, &mut Vec<Held<V, L>>, Vec<L>, Vec<usize>, [u64; 2]) -> Option<usize>,
+    mut on_signal: impl FnMut(&mut C, crate::fence::FenceRef, u64),
+    mut on_pix: impl FnMut(&mut C, PixOp),
+) -> PrefixOutcome {
+    let mut moved = false;
+    let mut at_value = false;
+    let mut wait_host_cap = None;
+    loop {
+        let met = match held.first() {
+            None => break,
+            Some(Held::Wait(fence, value))
+                if !all && crate::fence::value(fence.as_this()) < *value =>
+            {
+                break;
+            }
+            Some(Held::Value(wait)) => match check_value(ctx, wait) {
+                None if !all => {
+                    at_value = true;
+                    break;
+                }
+                met => met,
+            },
+            Some(_) => None,
+        };
+        match held.remove(0) {
+            Held::Wait(..) => {}
+            Held::Value(wait) => {
+                // The part behind the wait goes behind the write
+                // that meets it, on whichever host queue.
+                if let Some(after) = met
+                    && let Some(Held::Run(_, _, behind)) =
+                        held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                {
+                    for (b, a) in behind.iter_mut().zip(after) {
+                        *b = (*b).max(a);
+                    }
+                }
+                // Passed at a present without being met: what the
+                // queue stood at.
+                if all && met.is_none() {
+                    on_unmet_value(ctx, &wait);
+                }
+            }
+            Held::Run(lists, order, after) => {
+                wait_host_cap = on_run(ctx, held, lists, order, after);
+            }
+            // Behind what was sent to the card and not waited
+            // for, if anything was.
+            Held::Signal(fence, value) => {
+                on_signal(ctx, fence, value);
+            }
+            Held::Pix(op) => {
+                on_pix(ctx, op);
+            }
+        }
+        moved = true;
+        if wait_host_cap.is_some() {
+            break;
+        }
+    }
+    PrefixOutcome {
+        moved,
+        at_value,
+        wait_host_cap,
+    }
+}
+
+fn drain_held_core(
+    all: bool,
+    mut start_after: Option<usize>,
+    evicted: &mut crate::host::RecycledBindBuffers,
+    unpin: &mut UnpinQueues,
+    ops: &mut impl DrainOps,
+) -> Option<DrainFull> {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -536,140 +818,68 @@ fn drain_held_with(
             let waiting = lock(&WAITING);
             QueueSnapshot::from_slice(&waiting)
         };
+        let slice = queues.as_slice();
+        let start = start_after
+            .take()
+            .and_then(|prev| slice.iter().position(|&q| q == prev))
+            .map_or(0, |pos| (pos + 1) % slice.len());
         let mut moved = false;
-        for &q in queues.as_slice() {
+        for &q in slice[start..].iter().chain(&slice[..start]) {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
-            loop {
-                let met = match held.first() {
-                    None => break,
-                    Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
-                    {
-                        break;
-                    }
-                    Some(Held::Value(wait)) => match value_met(wait) {
-                        None if !all => {
-                            at_value = true;
-                            break;
-                        }
-                        met => met,
-                    },
-                    Some(_) => None,
-                };
-                match held.remove(0) {
-                    Held::Wait(..) => {}
-                    Held::Value(wait) => {
-                        // The part behind the wait goes behind the write
-                        // that meets it, on whichever host queue.
-                        if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
-                        {
-                            for (b, a) in behind.iter_mut().zip(after) {
-                                *b = (*b).max(a);
-                            }
-                        }
-                        // Passed at a present without being met: what the
-                        // queue stood at.
-                        if all && met.is_none() {
-                            warn_unmet_value_at_present(q, &wait);
-                        }
-                    }
-                    Held::Run(mut lists, mut order, mut after) => {
-                        // Diagnostics: the fed heap's check names the
-                        // lists a released part (`crate::heapfeed::Released`).
+            let q_ref = unsafe { &*(q as *const Queue) };
+            let mut held = lock(&q_ref.held);
+            let outcome = drain_queue_prefix(
+                all,
+                &mut held,
+                ops,
+                |ops, wait| ops.value_met(wait),
+                |_, wait| warn_unmet_value_at_present(q, wait),
+                |ops, held, lists, order, after| {
+                    // Diagnostics: the fed heap's check names the
+                    // lists a released part (`crate::heapfeed::Released`).
+                    #[cfg(feature = "diagnostics")]
+                    let _released = crate::heapfeed::Released::part();
+                    #[cfg(feature = "diagnostics")]
+                    crate::capture::op(q, || {
+                        format!(
+                            "RUN held submission of {} lists (forced {all})",
+                            order.len()
+                        )
+                    });
+                    let wait_host_cap =
+                        ops.run_held(q_ref, all, held, lists, order, after, evicted);
+                    if all {
                         #[cfg(feature = "diagnostics")]
-                        let _released = crate::heapfeed::Released::part();
-                        #[cfg(feature = "diagnostics")]
-                        crate::capture::op(q, || {
-                            format!(
-                                "RUN held submission of {} lists (forced {all})",
-                                order.len()
-                            )
-                        });
-                        if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
-                            let host_q = crate::queues::for_kind(kind);
-                            let other_q = 1 - host_q;
-                            // Coalesce adjacent `Held::Run` parts across ready `Held::Value`
-                            // waits — and during forced present drain (`all`), also across
-                            // `Held::Wait` and disjoint unmet `Held::Value` waits — while
-                            // stopping on `Held::Signal`, `Held::Pix`, `other_q` wait increase,
-                            // or any unmet `Held::Value` whose range `lists` may write.
-                            let max_lists = crate::host::host_list_cap_for(crate::cardmem::small_card());
-                            let merged = coalesce_held_runs(
-                                all,
-                                max_lists,
-                                &mut held,
-                                &mut lists,
-                                &mut order,
-                                &mut after,
-                                other_q,
-                                value_met,
-                                lists_may_write_wait,
-                                |wait| warn_unmet_value_at_present(q, wait),
+                        crate::copystat::add(crate::copystat::C::Forced, 1);
+                        static ONCE: AtomicBool = AtomicBool::new(false);
+                        if !ONCE.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "queues: a queue still held a submission at a present; its fence was not reached"
                             );
-                            #[cfg(feature = "diagnostics")]
-                            if merged > 0 {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, merged);
-                            }
-                            #[cfg(not(feature = "diagnostics"))]
-                            let _ = merged;
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            host.execute_late(lists, order, host_q, after, evicted);
-                        } else {
-                            let _ = after;
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle_into(lists, &order, evicted);
-                            }
-                        }
-                        if all {
-                            #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
-                            static ONCE: AtomicBool = AtomicBool::new(false);
-                            if !ONCE.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    "queues: a queue still held a submission at a present; its fence was not reached"
-                                );
-                            }
                         }
                     }
-                    // Behind what was sent to the card and not waited
-                    // for, if anything was.
-                    Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.as_this(), value) {
-                            crate::fence::set(fence.as_this(), value);
-                        }
-                    }
-                    Held::Pix(op) => {
-                        // SAFETY: `q` is a live `Queue` kept alive while `drain_held` runs.
-                        let q_ref = unsafe { &*(q as *const Queue) };
-                        on_pix(q_ref, op);
-                    }
-                }
-                moved = true;
-            }
+                    wait_host_cap
+                },
+                |ops, fence, value| ops.signal_held(fence, value),
+                |ops, op| ops.pix_held(q_ref, op),
+            );
+            moved |= outcome.moved;
+            at_value |= outcome.at_value;
             if held.is_empty() {
                 lock(&WAITING).retain(|&w| w != q);
+            }
+            release_held_pin_if_done(q, q_ref, &held, unpin);
+            drop(held);
+            if let Some(host_cap) = outcome.wait_host_cap {
+                // Never publish a false all-clear (`false`) from a partial scan;
+                // if an earlier queue already stood at an unmet value, ensure
+                // the value watcher stays awake while waiting for flight room.
+                if at_value {
+                    stands_at_value(true);
+                }
+                return Some(DrainFull { host_cap, last_q: q });
             }
         }
         if !moved {
@@ -677,6 +887,15 @@ fn drain_held_with(
         }
     }
     stands_at_value(at_value);
+    None
+}
+
+fn try_releasing() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match RELEASING.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Runs what waiting queues hold as far as their fences have been reached
@@ -686,62 +905,102 @@ fn drain_held_with(
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
+    release_held_with(all, by, &mut LiveDrainOps);
+}
+
+fn release_held_with(all: bool, by: Releaser, ops: &mut impl DrainOps) {
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    // Declared before `guard` so evicted bind buffers drop strictly after
-    // `RELEASING` is released even on unwind.
+    // Declared before `guard` so unpinned queues and evicted bind buffers drop
+    // strictly after `RELEASING` is released even on unwind.
+    let mut unpin = UnpinQueues::default();
     let mut evicted = crate::host::RecycledBindBuffers::default();
-    let opt = crate::perf_flags::opt_release_held();
     // Only speculative queue/helper/watcher passes may return on contention;
     // fence signals stay synchronous so a rapid fence rewind cannot hide an
     // intermediate signal value, and present drains synchronously.
-    let mut guard = if opt && !all && !matches!(by, Releaser::Fence | Releaser::Present) {
-        RECHECK.store(true, Ordering::SeqCst);
-        match RELEASING.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+    let begin = || {
+        if crate::perf_flags::opt_release_held()
+            && !all
+            && !matches!(by, Releaser::Fence | Releaser::Present)
+        {
+            RECHECK.store(true, Ordering::SeqCst);
+            try_releasing()
+        } else {
+            Some(releasing(by))
         }
-    } else {
-        releasing(by)
     };
-    loop {
+    let mut start_after = None;
+    let mut next = begin();
+    while let Some(guard) = next {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all, &mut evicted);
+        let full = drain_held_core(all, start_after.take(), &mut evicted, &mut unpin, ops);
         drop(guard);
         drop(std::mem::take(&mut evicted));
-        if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
-            break;
-        }
-        guard = match RELEASING.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => break,
+        unpin.flush();
+        next = if let Some(DrainFull { host_cap, last_q }) = full {
+            ops.wait_late_room(host_cap);
+            start_after = Some(last_q);
+            begin()
+        } else if RECHECK.load(Ordering::SeqCst) {
+            try_releasing()
+        } else {
+            None
         };
     }
 }
 
-/// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
-/// before any consumer is forced past an unmet wait.
+/// At a present: runs the normal pass (when `late`) across any full-line
+/// capacity waits until a non-full exit, then runs the forced pass across any
+/// full-line capacity waits until a non-full exit before returning to present.
 fn release_held_at_present(late: bool) {
+    release_held_at_present_with(late, &mut LiveDrainOps);
+}
+
+fn release_held_at_present_with(late: bool, ops: &mut impl DrainOps) {
     if lock(&WAITING).is_empty() {
         return;
     }
+    let mut unpin = UnpinQueues::default();
     let mut evicted = crate::host::RecycledBindBuffers::default();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let guard = releasing(Releaser::Present);
-    RECHECK.store(false, Ordering::SeqCst);
+    let mut guard = releasing(Releaser::Present);
     if late {
-        drain_held(false, &mut evicted);
+        let mut start_after = None;
+        loop {
+            RECHECK.store(false, Ordering::SeqCst);
+            let full = drain_held_core(false, start_after.take(), &mut evicted, &mut unpin, ops);
+            let Some(DrainFull { host_cap, last_q }) = full else {
+                break;
+            };
+            drop(guard);
+            drop(std::mem::take(&mut evicted));
+            unpin.flush();
+            ops.wait_late_room(host_cap);
+            start_after = Some(last_q);
+            guard = releasing(Releaser::Present);
+        }
     }
-    drain_held(true, &mut evicted);
+    let mut start_after = None;
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        let full = drain_held_core(true, start_after.take(), &mut evicted, &mut unpin, ops);
+        let Some(DrainFull { host_cap, last_q }) = full else {
+            break;
+        };
+        drop(guard);
+        drop(std::mem::take(&mut evicted));
+        unpin.flush();
+        ops.wait_late_room(host_cap);
+        start_after = Some(last_q);
+        guard = releasing(Releaser::Present);
+    }
     drop(guard);
     drop(evicted);
-    if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
-        release_held(false, Releaser::Present);
+    unpin.flush();
+    if RECHECK.load(Ordering::SeqCst) {
+        release_held_with(false, Releaser::Present, ops);
     }
 }
 
@@ -844,6 +1103,7 @@ pub(crate) extern "system" fn create(
         held: Default::default(),
         pix_owner: next_pix_owner(),
         pix_active: AtomicBool::new(false),
+        held_pin: AtomicBool::new(false),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -898,6 +1158,10 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// one finds it there freed. A release that leaves a reference takes
 /// neither.
 extern "system" fn release(this: This) -> u32 {
+    release_inner(this, true)
+}
+
+fn release_inner(this: This, handoff_recheck: bool) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
         let one = releasing(Releaser::Queue);
@@ -908,7 +1172,7 @@ extern "system" fn release(this: This) -> u32 {
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
     // queue was being destroyed.
-    if held_releasing && RECHECK.load(Ordering::SeqCst) {
+    if handoff_recheck && held_releasing && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Queue);
     }
     count
@@ -1683,6 +1947,7 @@ mod tests {
             held: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
+            held_pin: AtomicBool::new(false),
         };
         let mut q2 = Queue {
             object: Object::new(&FUNCTIONS),
@@ -1691,6 +1956,7 @@ mod tests {
             held: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
+            held_pin: AtomicBool::new(false),
         };
         assert_eq!(q1.kind, 0);
         assert_eq!(q2.kind, 0);
@@ -1768,6 +2034,7 @@ mod tests {
             held: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
+            held_pin: AtomicBool::new(false),
         };
         let mut q2 = Queue {
             object: Object::new(&FUNCTIONS),
@@ -1776,6 +2043,7 @@ mod tests {
             held: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
+            held_pin: AtomicBool::new(false),
         };
         assert_eq!(q1.kind, 0);
         assert_eq!(q2.kind, 0);
@@ -1894,6 +2162,7 @@ mod tests {
             held: Default::default(),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(true),
+            held_pin: AtomicBool::new(false),
         };
         q.drop_pix_with_cell(&empty);
         assert!(empty.get().is_none());
@@ -1903,6 +2172,9 @@ mod tests {
 
     #[test]
     fn held_pix_drains_in_strict_order_behind_fence_waits_and_signals() {
+        let _serial = QUEUE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::pix::{DecodedMarker, EventKind, MarkerColor};
 
         let make_fence = |initial: u64| -> This {
@@ -1963,12 +2235,13 @@ mod tests {
         assert_eq!(signal(q, progress, 20), S_OK);
 
         let mut drained: Vec<(PixOp, u64)> = Vec::new();
+        let mut unpin = UnpinQueues::default();
         let mut evicted = crate::host::RecycledBindBuffers::default();
         {
             let _guard = releasing(Releaser::Fence);
 
             // While gate1 is still 0, nothing drains.
-            drain_held_with(false, &mut evicted, |_, op| {
+            drain_held_with(false, &mut evicted, &mut unpin, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
             assert!(drained.is_empty());
@@ -1977,7 +2250,7 @@ mod tests {
             // Satisfy gate1 -> drains BeginEvent("Frame") (progress==0), Signal(10),
             // SetMarker("AfterTen") (progress==10), then stops at gate2 == 2.
             crate::fence::set(gate1, 1);
-            drain_held_with(false, &mut evicted, |_, op| {
+            drain_held_with(false, &mut evicted, &mut unpin, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
             assert_eq!(
@@ -1992,11 +2265,12 @@ mod tests {
             // Satisfy gate2 -> drains EndEvent (progress==10), then Signal(20),
             // leaving the queue empty and off WAITING.
             crate::fence::set(gate2, 2);
-            drain_held_with(false, &mut evicted, |_, op| {
+            drain_held_with(false, &mut evicted, &mut unpin, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
         }
         drop(evicted);
+        unpin.flush();
 
         assert_eq!(
             drained,
@@ -2017,6 +2291,9 @@ mod tests {
 
     #[test]
     fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
+        let _serial = QUEUE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let make_fence = |initial: u64| -> This {
             let mut out: This = std::ptr::null();
             assert_eq!(
@@ -2068,12 +2345,14 @@ mod tests {
         assert_eq!(crate::fence::value(gate), 0);
 
         crate::fence::set(gate, 1);
+        let mut unpin = UnpinQueues::default();
         let mut evicted = crate::host::RecycledBindBuffers::default();
         {
             let _guard = releasing(Releaser::Fence);
-            drain_held_with(false, &mut evicted, |_, _| {});
+            drain_held_with(false, &mut evicted, &mut unpin, |_, _| {});
         }
         drop(evicted);
+        unpin.flush();
         assert_eq!(crate::fence::value(signalled), 3);
         assert_eq!(refs(signalled), 1, "drained signal must drop its fence reference");
         assert!(lock(&queue(q).held).is_empty());
@@ -2397,6 +2676,712 @@ mod tests {
         let six = QueueSnapshot::from_slice(&[1, 2, 3, 4, 5, 6]);
         assert!(matches!(six, QueueSnapshot::Spill(_)));
         assert_eq!(six.as_slice(), &[1, 2, 3, 4, 5, 6]);
+    }
+
+    static QUEUE_GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn test_make_fence(initial: u64) -> This {
+        let mut out: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                initial,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut out,
+            ),
+            S_OK
+        );
+        out
+    }
+
+    fn test_make_queue(kind: u32) -> This {
+        let desc = QueueDesc {
+            kind,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q: This = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
+            S_OK
+        );
+        q
+    }
+
+    fn test_release_com(obj: This) -> u32 {
+        let rel: extern "system" fn(This) -> u32 =
+            unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+        rel(obj)
+    }
+
+    fn test_enqueue_held(q: This, items: Vec<Held>) {
+        let q_ref = queue(q);
+        {
+            let mut held = lock(&q_ref.held);
+            held.extend(items);
+            ensure_held_pin(q, q_ref, &held);
+        }
+        let mut waiting = lock(&WAITING);
+        if !waiting.contains(&(q as usize)) {
+            waiting.push(q as usize);
+        }
+    }
+
+    #[test]
+    fn full_wait_releases_all_locks_and_restarts_without_recheck() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        let _serial = QUEUE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        RECHECK.store(false, Ordering::SeqCst);
+
+        let q1 = test_make_queue(0);
+        let q2 = test_make_queue(2);
+        let f1 = test_make_fence(0);
+        let f2 = test_make_fence(0);
+
+        test_enqueue_held(
+            q1,
+            vec![
+                Held::Run(Vec::new(), vec![101], [3, 1]),
+                Held::Signal(crate::fence::FenceRef::retain(f1), 11),
+                Held::Pix(PixOp::SetMarker("MidQ1".to_owned())),
+                Held::Run(Vec::new(), vec![102], [4, 1]),
+            ],
+        );
+        test_enqueue_held(
+            q2,
+            vec![
+                Held::Run(Vec::new(), vec![201], [1, 5]),
+                Held::Signal(crate::fence::FenceRef::retain(f2), 22),
+            ],
+        );
+
+        let submitted = Arc::new(Mutex::new([0u64; 2]));
+        let line_state = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        struct MockOps {
+            q1: This,
+            q2: This,
+            submitted: Arc<Mutex<[u64; 2]>>,
+            line_state: Arc<(Mutex<(usize, usize)>, Condvar)>,
+            events: Arc<Mutex<Vec<String>>>,
+            waits: usize,
+        }
+
+        impl DrainOps for MockOps {
+            fn run_held(
+                &mut self,
+                _q: &Queue,
+                _all: bool,
+                _held: &mut Vec<Held>,
+                _lists: Vec<crate::list::Detached>,
+                order: Vec<usize>,
+                after: [u64; 2],
+                _evicted: &mut crate::host::RecycledBindBuffers,
+            ) -> Option<usize> {
+                let id = order[0];
+                // Publish under `submitted` -> `LINE`, then drop BOTH before returning Full.
+                let mut sub = self.submitted.lock().unwrap();
+                sub[0] += 1;
+                {
+                    let mut line = self.line_state.0.lock().unwrap();
+                    match id {
+                        101 => {
+                            // Landing-before-sleep: published full, then landed before wait enters.
+                            *line = (256, 640);
+                            *line = (200, 500);
+                        }
+                        102 => {
+                            // Landing-during-sleep: stays over both caps until background thread lands.
+                            *line = (256, 640);
+                        }
+                        _ => {
+                            *line = (10, 20);
+                        }
+                    }
+                }
+                drop(sub);
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("run:{id}:{}:{}", after[0], after[1]));
+                match id {
+                    101 | 102 => Some(640),
+                    _ => None,
+                }
+            }
+
+            fn signal_held(&mut self, fence: crate::fence::FenceRef, value: u64) {
+                crate::fence::set(fence.as_this(), value);
+                self.events.lock().unwrap().push(format!("sig:{value}"));
+            }
+
+            fn pix_held(&mut self, _q: &Queue, op: PixOp) {
+                self.events.lock().unwrap().push(format!("pix:{op:?}"));
+            }
+
+            fn wait_late_room(&mut self, host_cap: usize) {
+                self.waits += 1;
+                assert_eq!(host_cap, 640);
+                // All 4 locks MUST be obtainable during capacity wait!
+                assert!(
+                    self.line_state.0.try_lock().is_ok(),
+                    "LINE must be unlocked during capacity wait"
+                );
+                assert!(
+                    self.submitted.try_lock().is_ok(),
+                    "submitted must be unlocked during capacity wait"
+                );
+                assert!(
+                    queue(self.q1).held.try_lock().is_ok(),
+                    "q1.held must be unlocked during capacity wait"
+                );
+                assert!(
+                    queue(self.q2).held.try_lock().is_ok(),
+                    "q2.held must be unlocked during capacity wait"
+                );
+                assert!(
+                    RELEASING.try_lock().is_ok(),
+                    "RELEASING must be unlocked during capacity wait"
+                );
+                // Restart must occur even when RECHECK is false.
+                assert!(!RECHECK.load(Ordering::SeqCst));
+                // Nonempty WAITING membership must be preserved on partial drain
+                // (`waits == 1`), and removed once `q1.held` is empty (`waits == 2`).
+                if self.waits == 1 {
+                    assert!(lock(&WAITING).contains(&(self.q1 as usize)));
+                } else {
+                    assert!(!lock(&WAITING).contains(&(self.q1 as usize)));
+                }
+
+                if self.waits == 1 {
+                    // Landing-before-sleep: already below both caps.
+                    let line = self.line_state.0.lock().unwrap();
+                    assert!(line.0 < 256 && line.1 < host_cap);
+                } else {
+                    // Landing-during-sleep: spawn a thread to drop counts while we sleep.
+                    let ls = Arc::clone(&self.line_state);
+                    let releaser = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(15));
+                        let mut l = ls.0.lock().unwrap();
+                        *l = (255, 639);
+                        ls.1.notify_all();
+                    });
+                    let mut l = self.line_state.0.lock().unwrap();
+                    while l.0 >= 256 || l.1 >= host_cap {
+                        l = self.line_state.1.wait(l).unwrap();
+                    }
+                    drop(l);
+                    releaser.join().unwrap();
+                }
+            }
+        }
+
+        let mut ops = MockOps {
+            q1,
+            q2,
+            submitted,
+            line_state,
+            events: Arc::clone(&events),
+            waits: 0,
+        };
+        release_held_with(false, Releaser::Fence, &mut ops);
+
+        assert_eq!(ops.waits, 2);
+        let log = events.lock().unwrap().clone();
+        // Run101 on q1 hits Full -> restart rotates to q2 (Run201, Sig22),
+        // then resumes q1 (Sig11, Pix("MidQ1"), Run102) -> hits Full -> finishes cleanly.
+        assert_eq!(
+            log,
+            vec![
+                "run:101:3:1",
+                "run:201:1:5",
+                "sig:22",
+                "sig:11",
+                "pix:SetMarker(\"MidQ1\")",
+                "run:102:4:1",
+            ]
+        );
+        assert_eq!(crate::fence::value(f1), 11);
+        assert_eq!(crate::fence::value(f2), 22);
+        assert!(lock(&WAITING).is_empty());
+        assert_eq!(test_release_com(q1), 0);
+        assert_eq!(test_release_com(q2), 0);
+        assert_eq!(test_release_com(f1), 0);
+        assert_eq!(test_release_com(f2), 0);
+    }
+
+    #[test]
+    fn final_release_while_paused_preserves_suffix_runs_and_signals_and_avoids_stale_ptr() {
+        let _serial = QUEUE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        RECHECK.store(false, Ordering::SeqCst);
+
+        let q_owned = test_make_queue(0);
+        let q_wait_only = test_make_queue(0);
+        let gate = test_make_fence(0);
+        let done = test_make_fence(0);
+
+        // `q_wait_only` holds ONLY an unmet fence wait (not pinned).
+        assert_eq!(wait(q_wait_only, gate, 1), S_OK);
+        // `q_owned` holds Run1 -> Signal(done, 7) -> Pix -> Run2 (pinned).
+        test_enqueue_held(
+            q_owned,
+            vec![
+                Held::Run(Vec::new(), vec![1], [0, 0]),
+                Held::Signal(crate::fence::FenceRef::retain(done), 7),
+                Held::Pix(PixOp::SetMarker("AfterRelease".to_owned())),
+                Held::Run(Vec::new(), vec![2], [0, 0]),
+            ],
+        );
+
+        struct ReleaseWhilePausedOps {
+            q_owned: This,
+            q_wait_only: This,
+            title_released: bool,
+            runs: Vec<usize>,
+            signals: Vec<u64>,
+            pix: Vec<PixOp>,
+        }
+
+        impl DrainOps for ReleaseWhilePausedOps {
+            fn run_held(
+                &mut self,
+                _q: &Queue,
+                _all: bool,
+                _held: &mut Vec<Held>,
+                _lists: Vec<crate::list::Detached>,
+                order: Vec<usize>,
+                _after: [u64; 2],
+                _evicted: &mut crate::host::RecycledBindBuffers,
+            ) -> Option<usize> {
+                let id = order[0];
+                self.runs.push(id);
+                (id == 1).then_some(640)
+            }
+
+            fn signal_held(&mut self, fence: crate::fence::FenceRef, value: u64) {
+                crate::fence::set(fence.as_this(), value);
+                self.signals.push(value);
+            }
+
+            fn pix_held(&mut self, _q: &Queue, op: PixOp) {
+                self.pix.push(op);
+            }
+
+            fn wait_late_room(&mut self, _host_cap: usize) {
+                if !self.title_released {
+                    self.title_released = true;
+                    // Title calls final Release on `q_wait_only` while paused:
+                    // freed cleanly and removed from WAITING; fresh snapshot on
+                    // restart must never dereference its stale pointer.
+                    assert_eq!(test_release_com(self.q_wait_only), 0);
+                    assert!(!lock(&WAITING).contains(&(self.q_wait_only as usize)));
+
+                    // Title calls final Release on `q_owned` while suffix Run2 & Signal
+                    // are still queued: pin keeps `q_owned` alive (refcount 2 -> 1),
+                    // suffix Run2 is NOT dropped and Signal(7) is NOT lost.
+                    assert_eq!(test_release_com(self.q_owned), 1);
+                    assert!(lock(&WAITING).contains(&(self.q_owned as usize)));
+                    assert_eq!(lock(&queue(self.q_owned).held).len(), 3);
+                }
+            }
+        }
+
+        let mut ops = ReleaseWhilePausedOps {
+            q_owned,
+            q_wait_only,
+            title_released: false,
+            runs: Vec::new(),
+            signals: Vec::new(),
+            pix: Vec::new(),
+        };
+        release_held_with(false, Releaser::Fence, &mut ops);
+
+        assert!(ops.title_released);
+        assert_eq!(ops.runs, vec![1, 2], "suffix Run2 must run instead of being dropped");
+        assert_eq!(ops.signals, vec![7], "retained signal must fire exactly once");
+        assert_eq!(ops.pix, vec![PixOp::SetMarker("AfterRelease".to_owned())]);
+        assert_eq!(crate::fence::value(done), 7);
+        assert!(lock(&WAITING).is_empty());
+        // `q_owned` was freed automatically by `UnpinQueues::flush` once its suffix drained.
+        assert_eq!(test_release_com(done), 0);
+        assert_eq!(test_release_com(gate), 0);
+    }
+
+    #[test]
+    fn present_drain_completes_ordinary_then_forced_across_full_waits_before_return() {
+        let _serial = QUEUE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        RECHECK.store(false, Ordering::SeqCst);
+
+        let q_ready = test_make_queue(0);
+        let q_blocked = test_make_queue(2);
+        let unmet = test_make_fence(0);
+        let f_ready = test_make_fence(0);
+        let f_forced = test_make_fence(0);
+
+        test_enqueue_held(
+            q_ready,
+            vec![
+                Held::Run(Vec::new(), vec![10], [0, 0]),
+                Held::Signal(crate::fence::FenceRef::retain(f_ready), 1),
+                Held::Run(Vec::new(), vec![11], [0, 0]),
+            ],
+        );
+        test_enqueue_held(
+            q_blocked,
+            vec![
+                Held::Wait(crate::fence::FenceRef::retain(unmet), 99),
+                Held::Run(Vec::new(), vec![20], [0, 0]),
+                Held::Signal(crate::fence::FenceRef::retain(f_forced), 2),
+                Held::Pix(PixOp::SetMarker("ForcedMid".to_owned())),
+                Held::Run(Vec::new(), vec![21], [0, 0]),
+            ],
+        );
+
+        struct PresentOps {
+            trace: Vec<String>,
+            waits: usize,
+        }
+
+        impl DrainOps for PresentOps {
+            fn run_held(
+                &mut self,
+                _q: &Queue,
+                all: bool,
+                _held: &mut Vec<Held>,
+                _lists: Vec<crate::list::Detached>,
+                order: Vec<usize>,
+                _after: [u64; 2],
+                _evicted: &mut crate::host::RecycledBindBuffers,
+            ) -> Option<usize> {
+                let id = order[0];
+                self.trace.push(format!("run:{id}:forced={all}"));
+                // Every single run hits Full so both ordinary and forced phases
+                // must loop across multiple unlocked capacity waits.
+                Some(640)
+            }
+
+            fn signal_held(&mut self, fence: crate::fence::FenceRef, value: u64) {
+                crate::fence::set(fence.as_this(), value);
+                self.trace.push(format!("sig:{value}"));
+            }
+
+            fn pix_held(&mut self, _q: &Queue, op: PixOp) {
+                self.trace.push(format!("pix:{op:?}"));
+            }
+
+            fn wait_late_room(&mut self, _host_cap: usize) {
+                assert!(RELEASING.try_lock().is_ok());
+                self.waits += 1;
+                self.trace.push(format!("wait:{}", self.waits));
+            }
+        }
+
+        let mut ops = PresentOps {
+            trace: Vec::new(),
+            waits: 0,
+        };
+        release_held_at_present_with(true, &mut ops);
+        // Simulate present advancing the frame only after drain completes.
+        ops.trace.push("frame_inc".to_owned());
+
+        assert_eq!(
+            ops.trace,
+            vec![
+                "run:10:forced=false",
+                "wait:1",
+                "sig:1",
+                "run:11:forced=false",
+                "wait:2",
+                "run:20:forced=true",
+                "wait:3",
+                "sig:2",
+                "pix:SetMarker(\"ForcedMid\")",
+                "run:21:forced=true",
+                "wait:4",
+                "frame_inc",
+            ]
+        );
+        assert_eq!(crate::fence::value(f_ready), 1);
+        assert_eq!(crate::fence::value(f_forced), 2);
+        assert!(lock(&WAITING).is_empty());
+
+        assert_eq!(test_release_com(q_ready), 0);
+        assert_eq!(test_release_com(q_blocked), 0);
+        assert_eq!(test_release_com(unmet), 0);
+        assert_eq!(test_release_com(f_ready), 0);
+        assert_eq!(test_release_com(f_forced), 0);
+    }
+
+    #[test]
+    fn recheck_injected_at_unlock_and_sustained_refill_fairness_over_two_queues() {
+        let _serial = QUEUE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        RECHECK.store(false, Ordering::SeqCst);
+
+        // Part 1: RECHECK injected while RELEASING is held triggers a clean rescan
+        // after unlock without dropping the newly enqueued work.
+        let q = test_make_queue(0);
+        let f_recheck = test_make_fence(0);
+        test_enqueue_held(q, vec![Held::Run(Vec::new(), vec![1], [0, 0])]);
+
+        // Inject a second item + RECHECK while RELEASING is held (onto a peer
+        // queue `q_peer` since `q.held` is locked during `run_held`).
+        let q_peer = test_make_queue(0);
+        struct PeerRecheckOps {
+            q_peer: This,
+            f_recheck: This,
+            injected: bool,
+            runs: Vec<usize>,
+        }
+        impl DrainOps for PeerRecheckOps {
+            fn run_held(
+                &mut self,
+                _q: &Queue,
+                _all: bool,
+                _held: &mut Vec<Held>,
+                _lists: Vec<crate::list::Detached>,
+                order: Vec<usize>,
+                _after: [u64; 2],
+                _evicted: &mut crate::host::RecycledBindBuffers,
+            ) -> Option<usize> {
+                self.runs.push(order[0]);
+                if !self.injected {
+                    self.injected = true;
+                    // Simulate a speculative producer adding work to `q_peer` and
+                    // setting RECHECK while RELEASING is held.
+                    test_enqueue_held(
+                        self.q_peer,
+                        vec![Held::Signal(
+                            crate::fence::FenceRef::retain(self.f_recheck),
+                            42,
+                        )],
+                    );
+                    RECHECK.store(true, Ordering::SeqCst);
+                }
+                None
+            }
+
+            fn signal_held(&mut self, fence: crate::fence::FenceRef, value: u64) {
+                crate::fence::set(fence.as_this(), value);
+            }
+
+            fn pix_held(&mut self, _q: &Queue, _op: PixOp) {}
+            fn wait_late_room(&mut self, _host_cap: usize) {}
+        }
+
+        let mut peer_ops = PeerRecheckOps {
+            q_peer,
+            f_recheck,
+            injected: false,
+            runs: Vec::new(),
+        };
+        release_held_with(false, Releaser::Fence, &mut peer_ops);
+        assert_eq!(peer_ops.runs, vec![1]);
+        assert_eq!(crate::fence::value(f_recheck), 42);
+        assert!(lock(&WAITING).is_empty());
+        assert_eq!(test_release_com(q), 0);
+        assert_eq!(test_release_com(q_peer), 0);
+        assert_eq!(test_release_com(f_recheck), 0);
+
+        // Part 2: Sustained refill on q1 across Full waits must not starve q2.
+        let q1 = test_make_queue(0);
+        let q2 = test_make_queue(2);
+        test_enqueue_held(q1, vec![Held::Run(Vec::new(), vec![100], [0, 0])]);
+        test_enqueue_held(q2, vec![Held::Run(Vec::new(), vec![200], [0, 0])]);
+
+        struct FairnessOps {
+            q1: This,
+            refills_left: usize,
+            next_id: usize,
+            served: Vec<usize>,
+        }
+        impl DrainOps for FairnessOps {
+            fn run_held(
+                &mut self,
+                _q: &Queue,
+                _all: bool,
+                _held: &mut Vec<Held>,
+                _lists: Vec<crate::list::Detached>,
+                order: Vec<usize>,
+                _after: [u64; 2],
+                _evicted: &mut crate::host::RecycledBindBuffers,
+            ) -> Option<usize> {
+                self.served.push(order[0]);
+                Some(640)
+            }
+            fn signal_held(&mut self, _: crate::fence::FenceRef, _: u64) {}
+            fn pix_held(&mut self, _: &Queue, _: PixOp) {}
+            fn wait_late_room(&mut self, _: usize) {
+                if self.refills_left > 0 {
+                    self.refills_left -= 1;
+                    self.next_id += 1;
+                    test_enqueue_held(
+                        self.q1,
+                        vec![Held::Run(Vec::new(), vec![self.next_id], [0, 0])],
+                    );
+                }
+            }
+        }
+
+        let mut fair_ops = FairnessOps {
+            q1,
+            refills_left: 3,
+            next_id: 100,
+            served: Vec::new(),
+        };
+        release_held_with(false, Releaser::Fence, &mut fair_ops);
+        assert_eq!(fair_ops.served[0], 100);
+        assert_eq!(
+            fair_ops.served[1], 200,
+            "q2 must be serviced on the very next restart instead of starving behind q1 refills"
+        );
+        assert_eq!(fair_ops.served.len(), 5);
+        assert!(lock(&WAITING).is_empty());
+        assert_eq!(test_release_com(q1), 0);
+        assert_eq!(test_release_com(q2), 0);
+    }
+
+    #[test]
+    fn prefix_value_after_maxima_and_tracked_detached_list_safety() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        #[derive(Clone, Copy, Debug)]
+        struct FakeWait {
+            met: Option<[u64; 2]>,
+        }
+
+        struct TrackedList {
+            id: usize,
+            consumed: bool,
+            unsubmitted_drops: Arc<AtomicUsize>,
+        }
+        impl Drop for TrackedList {
+            fn drop(&mut self) {
+                if !self.consumed {
+                    self.unsubmitted_drops.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let unsubmitted_drops = Arc::new(AtomicUsize::new(0));
+        let make_list = |id: usize| TrackedList {
+            id,
+            consumed: false,
+            unsubmitted_drops: Arc::clone(&unsubmitted_drops),
+        };
+
+        let sig_fence = test_make_fence(0);
+        let mut held: Vec<Held<FakeWait, TrackedList>> = vec![
+            Held::Value(FakeWait { met: Some([10, 4]) }),
+            Held::Value(FakeWait { met: Some([6, 9]) }),
+            Held::Run(vec![make_list(1)], vec![0], [2, 3]),
+            Held::Signal(crate::fence::FenceRef::retain(sig_fence), 55),
+            Held::Pix(PixOp::SetMarker("BetweenRuns".to_owned())),
+            Held::Run(vec![make_list(2)], vec![0], [1, 1]),
+        ];
+
+        let mut log = Vec::new();
+        // Pass 1: Value([10,4]) + Value([6,9]) -> Run(1) gets merged after [10,9],
+        // returns Full(640), stopping BEFORE Signal/Pix/Run(2).
+        let p1 = drain_queue_prefix(
+            false,
+            &mut held,
+            &mut log,
+            |_, w| w.met,
+            |_, _| unreachable!(),
+            |log, _rem, mut lists, _order, after| {
+                for l in &mut lists {
+                    l.consumed = true;
+                }
+                log.push(format!("run:{}:{}:{}", lists[0].id, after[0], after[1]));
+                Some(640)
+            },
+            |log, f, v| {
+                crate::fence::set(f.as_this(), v);
+                log.push(format!("sig:{v}"));
+            },
+            |log, op| log.push(format!("pix:{op:?}")),
+        );
+        assert!(p1.moved);
+        assert!(!p1.at_value);
+        assert_eq!(p1.wait_host_cap, Some(640));
+        assert_eq!(held.len(), 3, "suffix [Signal, Pix, Run2] must remain untouched in held");
+        assert_eq!(unsubmitted_drops.load(Ordering::Relaxed), 0);
+
+        // Pass 2: resumes from Signal -> Pix -> Run(2), zero unsubmitted drops, single delivery.
+        let p2 = drain_queue_prefix(
+            false,
+            &mut held,
+            &mut log,
+            |_, w| w.met,
+            |_, _| unreachable!(),
+            |log, _rem, mut lists, _order, after| {
+                for l in &mut lists {
+                    l.consumed = true;
+                }
+                log.push(format!("run:{}:{}:{}", lists[0].id, after[0], after[1]));
+                None
+            },
+            |log, f, v| {
+                crate::fence::set(f.as_this(), v);
+                log.push(format!("sig:{v}"));
+            },
+            |log, op| log.push(format!("pix:{op:?}")),
+        );
+        assert!(p2.moved);
+        assert!(!p2.at_value);
+        assert_eq!(p2.wait_host_cap, None);
+        assert!(held.is_empty());
+        assert_eq!(unsubmitted_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            log,
+            vec![
+                "run:1:10:9",
+                "sig:55",
+                "pix:SetMarker(\"BetweenRuns\")",
+                "run:2:1:1",
+            ]
+        );
+        assert_eq!(crate::fence::value(sig_fence), 55);
+        assert_eq!(test_release_com(sig_fence), 0);
+
+        // Unmet Value wait marks `at_value == true` and stops without popping the wait.
+        let mut unmet_held: Vec<Held<FakeWait, TrackedList>> = vec![
+            Held::Value(FakeWait { met: None }),
+            Held::Run(vec![make_list(3)], vec![0], [0, 0]),
+        ];
+        let p3 = drain_queue_prefix(
+            false,
+            &mut unmet_held,
+            &mut (),
+            |_, w| w.met,
+            |_, _| unreachable!(),
+            |_, _, _, _, _| unreachable!(),
+            |_, _, _| unreachable!(),
+            |_, _| unreachable!(),
+        );
+        assert!(!p3.moved);
+        assert!(p3.at_value);
+        assert_eq!(p3.wait_host_cap, None);
+        assert_eq!(unmet_held.len(), 2);
+        // Cleanly mark list 3 consumed before dropping test fixture.
+        if let Held::Run(mut ls, _, _) = unmet_held.pop().unwrap() {
+            ls[0].consumed = true;
+        }
+        assert_eq!(unsubmitted_drops.load(Ordering::Relaxed), 0);
     }
 
     #[test]

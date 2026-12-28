@@ -9067,8 +9067,50 @@ pub(crate) const fn host_list_cap_for(small_card: bool) -> usize {
 }
 
 #[inline]
+const fn late_room_available(title_lists: usize, host_lists: usize, host_cap: usize) -> bool {
+    title_lists < LATE_MOST && host_lists < host_cap
+}
+
+#[inline]
 const fn late_cap_reached(title_lists: usize, host_lists: usize, host_cap: usize) -> bool {
-    title_lists >= LATE_MOST || host_lists >= host_cap
+    !late_room_available(title_lists, host_lists, host_cap)
+}
+
+/// Outcome of publishing one or more late flights under `Host::submitted`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LateSend {
+    pub(super) lists: usize,
+    /// Set when the flight line reached either the title-list (`LATE_MOST`) or
+    /// host-list (`host_cap`) ceiling; carries the captured `host_cap` so the
+    /// caller can wait strictly after releasing `LINE`, `submitted`, `q.held`,
+    /// `RELEASING`, and `evicted`.
+    pub(super) wait_host_cap: Option<usize>,
+}
+
+impl LateSend {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.lists += other.lists;
+        if let Some(cap) = other.wait_host_cap {
+            self.wait_host_cap = Some(match self.wait_host_cap {
+                Some(prev) => prev.min(cap),
+                None => cap,
+            });
+        }
+    }
+}
+
+/// Waits until both flight counts drop below their captured ceilings
+/// (`LATE_MOST` title lists and `host_cap` host lists), not until the line is
+/// empty. Callers must release `LINE`, `submitted`, `q.held`, `RELEASING`, and
+/// any `RecycledBindBuffers` before calling.
+pub(crate) fn wait_late_room(host_cap: usize) {
+    let _zone = crate::submitzones::enter(crate::submitzones::Place::Most);
+    let mut most_stage = StageClock::start();
+    // Until there are fewer, not until there are none.
+    relay_wait(WHY_MOST, |line| {
+        late_room_available(line.title_lists, line.lists, host_cap)
+    });
+    most_stage.record(SubmitStage::Most);
 }
 
 /// Number of title lists represented by a non-empty flight's detached parts
@@ -9125,6 +9167,160 @@ mod late_cap_tests {
         let _ = line.fail_take("test failure", false);
         assert_eq!(line.lists, 0);
         assert_eq!(line.title_lists, 0);
+    }
+
+    #[test]
+    fn late_room_wait_enforces_both_dimensions_landing_before_and_during_sleep_and_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        use super::{LateSend, ending, late_room_available, line_failed};
+
+        // LateSend::merge preserves an intermediate full-line wait even when a
+        // subsequent split group does not trip capacity, and keeps the stricter cap.
+        let mut merged = LateSend { lists: 2, wait_host_cap: Some(640) };
+        merged.merge(LateSend { lists: 3, wait_host_cap: None });
+        assert_eq!(merged, LateSend { lists: 5, wait_host_cap: Some(640) });
+        merged.merge(LateSend { lists: 1, wait_host_cap: Some(256) });
+        assert_eq!(merged, LateSend { lists: 6, wait_host_cap: Some(256) });
+
+        // 1. Landing-before-sleep: both dimensions already below cap return immediately.
+        let state = Arc::new((Mutex::new(Line::new()), Condvar::new()));
+        {
+            let mut l = state.0.lock().unwrap();
+            l.title_lists = LATE_MOST - 1;
+            l.lists = LATE_MOST_HOST_LISTS - 1;
+        }
+        assert!(
+            ending::wait_live(
+                state.0.lock().unwrap(),
+                &state.1,
+                line_failed,
+                |l| late_room_available(l.title_lists, l.lists, LATE_MOST_HOST_LISTS),
+            )
+            .is_ok(),
+            "room already available must return Ok without blocking"
+        );
+
+        // 2. Joint cap landing-during-sleep: dropping only one dimension must NOT
+        //    resume the waiter; dropping both wakes it, and LINE is obtainable while waiting.
+        {
+            let mut l = state.0.lock().unwrap();
+            l.title_lists = LATE_MOST;
+            l.lists = LATE_MOST_HOST_LISTS;
+        }
+        let resumed = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let state = Arc::clone(&state);
+            let resumed = Arc::clone(&resumed);
+            std::thread::spawn(move || {
+                let g = ending::wait_live(
+                    state.0.lock().unwrap(),
+                    &state.1,
+                    line_failed,
+                    |l| late_room_available(l.title_lists, l.lists, LATE_MOST_HOST_LISTS),
+                );
+                assert!(g.is_ok(), "must wake cleanly once both dimensions drop below cap");
+                resumed.store(true, Ordering::Release);
+            })
+        };
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!resumed.load(Ordering::Acquire));
+
+        // Drop only host lists below cap while title_lists stays at LATE_MOST -> stays blocked.
+        {
+            let mut l = state.0.try_lock().expect("LINE must be obtainable during capacity wait");
+            l.lists = LATE_MOST_HOST_LISTS - 1;
+        }
+        state.1.notify_all();
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !resumed.load(Ordering::Acquire),
+            "dropping only host lists below cap must not satisfy title_lists < LATE_MOST"
+        );
+
+        // Drop only title_lists below cap while host lists is at cap -> stays blocked.
+        {
+            let mut l = state.0.lock().unwrap();
+            l.title_lists = LATE_MOST - 1;
+            l.lists = LATE_MOST_HOST_LISTS;
+        }
+        state.1.notify_all();
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !resumed.load(Ordering::Acquire),
+            "dropping only title_lists below cap must not satisfy lists < host_cap"
+        );
+
+        // Drop both below cap -> waiter resumes promptly.
+        {
+            let mut l = state.0.lock().unwrap();
+            l.title_lists = LATE_MOST - 1;
+            l.lists = LATE_MOST_HOST_LISTS - 1;
+        }
+        state.1.notify_all();
+        waiter.join().unwrap();
+        assert!(resumed.load(Ordering::Acquire));
+
+        // 3. Independent small-card host_cap (256) limit blocks with low title_lists.
+        let small_cap = host_list_cap_for(true);
+        {
+            let mut l = state.0.lock().unwrap();
+            l.title_lists = 12;
+            l.lists = small_cap;
+        }
+        let resumed_small = Arc::new(AtomicBool::new(false));
+        let small_waiter = {
+            let state = Arc::clone(&state);
+            let resumed_small = Arc::clone(&resumed_small);
+            std::thread::spawn(move || {
+                let g = ending::wait_live(
+                    state.0.lock().unwrap(),
+                    &state.1,
+                    line_failed,
+                    |l| late_room_available(l.title_lists, l.lists, small_cap),
+                );
+                assert!(g.is_ok());
+                resumed_small.store(true, Ordering::Release);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!resumed_small.load(Ordering::Acquire));
+        {
+            let mut l = state.0.lock().unwrap();
+            l.lists = small_cap - 1;
+        }
+        state.1.notify_all();
+        small_waiter.join().unwrap();
+        assert!(resumed_small.load(Ordering::Acquire));
+
+        // 4. Relay failure wakes waiter with Err even though fail_now zeroes both counters.
+        {
+            let mut l = state.0.lock().unwrap();
+            l.title_lists = LATE_MOST;
+            l.lists = LATE_MOST_HOST_LISTS;
+        }
+        let fail_waiter = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                let res = ending::wait_live(
+                    state.0.lock().unwrap(),
+                    &state.1,
+                    line_failed,
+                    |l| late_room_available(l.title_lists, l.lists, LATE_MOST_HOST_LISTS),
+                );
+                assert!(res.is_err(), "failed line must never report capacity room available");
+            })
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            let mut l = state.0.lock().unwrap();
+            l.fail_now("simulated relay device removal", true);
+        }
+        state.1.notify_all();
+        fail_waiter.join().unwrap();
     }
 }
 
@@ -16664,6 +16860,12 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
+    ///
+    /// Releases `self.submitted` before returning. When the flight line hit
+    /// either the title-list or host-list ceiling, returns `Some(host_cap)`
+    /// so the caller can release its own locks (`q.held`, `RELEASING`) and
+    /// `evicted` before calling [`wait_late_room`].
+    #[must_use]
     pub(crate) fn execute_late(
         &self,
         lists: Vec<crate::list::Detached>,
@@ -16671,33 +16873,39 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         evicted: &mut RecycledBindBuffers,
-    ) {
+    ) -> Option<usize> {
         if order.is_empty() {
             crate::list::recycle_into(lists, &order, evicted);
-            return;
+            return None;
         }
         self.send_late(evicted, |submitted, evicted| {
             self.execute_late_locked(submitted, evicted, lists, order, queue, after)
-        });
+        })
+        .wait_host_cap
     }
 
     /// Keep a split submission atomic under `self.submitted` so no other
     /// submission path can interleave between groups or invalidate the `LINE`
-    /// snapshot.
-    fn send_late(
+    /// snapshot. Drops `self.submitted` before returning so any full-line
+    /// capacity wait runs strictly unlocked.
+    pub(super) fn send_late(
         &self,
         evicted: &mut RecycledBindBuffers,
-        send: impl FnOnce(&mut [u64; 2], &mut RecycledBindBuffers) -> usize,
-    ) {
+        send: impl FnOnce(&mut [u64; 2], &mut RecycledBindBuffers) -> LateSend,
+    ) -> LateSend {
         self.sweep(true);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = send(&mut submitted, evicted);
+        let sent = send(&mut submitted, evicted);
         drop(submitted);
+        sent
     }
 
     /// [`Host::execute_late`] with `self.submitted` already held by the caller
     /// (used by [`sendprep::execute`] so a split submission's groups are planned
     /// and sent atomically without interleaving from other submission paths).
+    /// Publishes the flight under `LINE` and returns without waiting on full
+    /// capacity so `self.submitted` (and any outer queue locks) can be dropped
+    /// first.
     pub(super) fn execute_late_locked(
         &self,
         submitted: &mut [u64; 2],
@@ -16706,7 +16914,7 @@ impl Host {
         order: Vec<usize>,
         queue: usize,
         after: [u64; 2],
-    ) -> usize {
+    ) -> LateSend {
         if ending::latched() {
             // Quarantine detached lists without recycling or dropping (`#2246`).
             let mut line = line();
@@ -16731,7 +16939,7 @@ impl Host {
         }
         if order.is_empty() {
             crate::list::recycle_into(lists, &order, evicted);
-            return 0;
+            return LateSend::default();
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -16748,7 +16956,7 @@ impl Host {
             } else {
                 std::mem::forget(lists);
             }
-            return 0;
+            return LateSend::default();
         };
         let host_cap = host_list_cap_for(crate::cardmem::small_card());
         let most = {
@@ -16817,19 +17025,16 @@ impl Host {
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
-        crate::submitzones::to(crate::submitzones::Place::Most);
-        let mut most_stage = StageClock::start();
-        if most {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.title_lists < LATE_MOST && line.lists < host_cap);
-        } else {
+        if !most {
             LINE_MOVED.notify_one();
         }
-        most_stage.record(SubmitStage::Most);
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        n_lists
+        LateSend {
+            lists: n_lists,
+            wait_host_cap: most.then_some(host_cap),
+        }
     }
 
     /// Runs `list`, a closed list of frame generation's

@@ -324,13 +324,42 @@ fn reaches_min_weight(hosts: &[&super::HostList]) -> bool {
 
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
+/// Any full-line capacity wait runs strictly after `host.submitted` and
+/// `evicted` are released.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     crate::list::wait_before_submit(lists);
-    let mut evicted = super::RecycledBindBuffers::default();
-    host.send_late(&mut evicted, |submitted, evicted| {
-        execute_locked(host, submitted, evicted, lists, queue)
-    });
+    execute_with_late(
+        |evicted, send| host.send_late(evicted, send),
+        |submitted, evicted| execute_locked(host, submitted, evicted, lists, queue),
+        super::wait_late_room,
+    );
+}
+
+fn execute_with_late<E: Default>(
+    send_late: impl FnOnce(
+        &mut E,
+        &mut dyn FnMut(&mut [u64; 2], &mut E) -> super::LateSend,
+    ) -> super::LateSend,
+    mut body: impl FnMut(&mut [u64; 2], &mut E) -> super::LateSend,
+    wait_room: impl FnOnce(usize),
+) {
+    let mut evicted = E::default();
+    let sent = send_late(&mut evicted, &mut body);
     drop(evicted);
+    if let Some(host_cap) = sent.wait_host_cap {
+        wait_room(host_cap);
+    }
+}
+
+fn send_split_groups(
+    bounds: &[usize],
+    mut send_group: impl FnMut(std::ops::Range<usize>) -> super::LateSend,
+) -> super::LateSend {
+    let mut total = super::LateSend::default();
+    for pair in bounds.windows(2) {
+        total.merge(send_group(pair[0]..pair[1]));
+    }
+    total
 }
 
 fn execute_locked(
@@ -339,7 +368,7 @@ fn execute_locked(
     evicted: &mut super::RecycledBindBuffers,
     lists: &[This],
     queue: usize,
-) -> usize {
+) -> super::LateSend {
     let n = lists.len();
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         let (taken, order) = crate::list::detach(lists);
@@ -361,12 +390,10 @@ fn execute_locked(
         .collect();
     drop(hosts);
     let bounds = plan_bounds(&sums);
-    let mut total_lists = 0;
-    for pair in bounds.windows(2) {
-        let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        total_lists += host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
-    }
-    total_lists
+    send_split_groups(&bounds, |range| {
+        let (taken, order) = crate::list::detach(&lists[range]);
+        host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2])
+    })
 }
 
 #[cfg(test)]
@@ -471,5 +498,99 @@ mod tests {
         let grouped: Vec<Vec<u32>> = flat.iter_groups().map(|g| g.to_vec()).collect();
         let expected: Vec<Vec<u32>> = source.iter().map(|g| g.to_vec()).collect();
         assert_eq!(grouped, expected);
+    }
+
+    #[test]
+    fn split_send_keeps_submitted_atomic_across_groups_and_waits_only_after_unlock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Default for DropFlag {
+            fn default() -> Self {
+                Self(Arc::new(AtomicBool::new(false)))
+            }
+        }
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let submitted_lock = Mutex::new([0u64; 2]);
+        let sums: Vec<Summary> = (0..8)
+            .map(|_| Summary { weight: 20, ..Default::default() })
+            .collect();
+        let bounds = plan_bounds(&sums);
+        assert_eq!(bounds, vec![0, 4, 8]);
+
+        let mut seen_ranges = Vec::new();
+        let mut waited_caps = Vec::new();
+        let evicted_flag: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+
+        super::execute_with_late(
+            |evicted: &mut DropFlag, send| {
+                let _ = evicted_flag.set(Arc::clone(&evicted.0));
+                let mut guard = submitted_lock.lock().unwrap();
+                let sent = send(&mut guard, evicted);
+                drop(guard);
+                sent
+            },
+            |submitted, evicted| {
+                super::send_split_groups(&bounds, |range| {
+                    // `submitted` must stay held continuously across every split group.
+                    assert!(
+                        submitted_lock.try_lock().is_err(),
+                        "submitted must remain locked across split group {range:?}"
+                    );
+                    assert!(
+                        !evicted.0.load(Ordering::Acquire),
+                        "evicted must stay live while inside locked split send"
+                    );
+                    submitted[0] += range.len() as u64;
+                    let group_idx = seen_ranges.len();
+                    seen_ranges.push(range.clone());
+                    // First group trips full capacity (640); second group returns None.
+                    // The intermediate wait_host_cap MUST NOT be lost.
+                    super::super::LateSend {
+                        lists: range.len(),
+                        wait_host_cap: (group_idx == 0).then_some(640),
+                    }
+                })
+            },
+            |host_cap| {
+                // Both `submitted` AND `evicted` must be released before waiting.
+                assert!(
+                    submitted_lock.try_lock().is_ok(),
+                    "submitted must be released before wait_late_room"
+                );
+                assert!(
+                    evicted_flag.get().unwrap().load(Ordering::Acquire),
+                    "evicted must be dropped before wait_late_room"
+                );
+                waited_caps.push(host_cap);
+            },
+        );
+
+        assert_eq!(seen_ranges, vec![0..4, 4..8]);
+        assert_eq!(*submitted_lock.lock().unwrap(), [8, 0]);
+        assert_eq!(waited_caps, vec![640]);
+
+        // When no split group hits capacity, wait_room must not run at all.
+        let mut unexpected_wait = false;
+        super::execute_with_late(
+            |evicted: &mut DropFlag, send| {
+                let mut guard = submitted_lock.lock().unwrap();
+                send(&mut guard, evicted)
+            },
+            |_submitted, _evicted| {
+                super::send_split_groups(&bounds, |range| super::super::LateSend {
+                    lists: range.len(),
+                    wait_host_cap: None,
+                })
+            },
+            |_| unexpected_wait = true,
+        );
+        assert!(!unexpected_wait);
     }
 }
