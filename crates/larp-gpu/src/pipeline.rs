@@ -480,23 +480,24 @@ impl Shader {
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
-    /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
-    /// a program that does not translate, and for one whose code is a
-    /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// (`larp_shader::emit::translate_quad_masked`). None for other stages or
+    /// for a program that does not translate. When a replaced pixel shader is
+    /// drawn with a quad sample mask (e.g. under-tree foliage shadow dither),
+    /// falls back to translating `&self.container` with `quad_masked = true`
+    /// while non-quad-masked draws continue using the replacement.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         timed_boxed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" {
                     return None;
+                }
+                let base = self.translated()?;
+                if base.replaced {
+                    tracing::debug!(
+                        hash = %self.hash,
+                        "quad mask variant: falling back to quad-masked translation for replaced pixel program"
+                    );
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
                 let done = translate(&self.container, true);
@@ -1750,5 +1751,104 @@ mod dxil_eviction_tests {
             }
         });
         assert_eq!(calls.into_inner(), 1);
+    }
+
+    /// Minimal valid console pixel DXBC container (`s_endpgm`, `FSSM` PS record at `0x30`)
+    /// so `translate(&container, true)` produces a real quad-masked DXIL translation.
+    fn minimal_ps_container() -> Vec<u8> {
+        fn w32(b: &mut [u8], at: usize, v: u32) {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn w64(b: &mut [u8], at: usize, v: u64) {
+            b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        const PS_RECORD: usize = 0x68;
+        const STAGE_DATA: usize = PS_RECORD + 0x54;
+        const PATCH_BYTES: usize = 4 + 10 * 10 * 4;
+        const CODE: usize = STAGE_DATA + 0x14c + 8 * PATCH_BYTES;
+        let mut payload = vec![0u8; CODE];
+        w64(&mut payload, 0, 6);
+        for slot in [0x08, 0x10, 0x18, 0x20, 0x28, 0x48, 0x60] {
+            w64(&mut payload, slot, 0xDEAD_BEEF_DEAD_BEEF);
+        }
+        w64(&mut payload, 0x30, PS_RECORD as u64);
+        w64(&mut payload, PS_RECORD, CODE as u64);
+        w64(&mut payload, PS_RECORD + 8, 4); // 1 dword: s_endpgm
+        w32(&mut payload, PS_RECORD + 0x14, 1 << 5); // Wave32
+        w32(&mut payload, PS_RECORD + 0x50, 4); // 4 VGPRs
+        // Export patch table: patch_size = 0, 8 MRT offsets = u32::MAX (none).
+        for mrt in 0..8 {
+            w32(&mut payload, STAGE_DATA + 0x14c + mrt * PATCH_BYTES, u32::MAX);
+        }
+        payload.extend_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&0x101u32.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+        let mut compressed = vec![0u8; zlib_rs::compress_bound(fssm.len())];
+        let (packed, status) = zlib_rs::compress_slice(&mut compressed, &fssm, Default::default());
+        assert_eq!(status, zlib_rs::ReturnCode::Ok);
+
+        const DXIL_PART: usize = 36;
+        const PART_DATA: usize = DXIL_PART + 8;
+        const XDAT: usize = PART_DATA + 24;
+        const NATIVE_BLOB: usize = XDAT + 24;
+
+        let mut container = vec![0u8; NATIVE_BLOB];
+        container[..4].copy_from_slice(b"DXBC");
+        w32(&mut container, 20, 1);
+        w32(&mut container, 28, 1);
+        w32(&mut container, 32, DXIL_PART as u32);
+        container[DXIL_PART..DXIL_PART + 4].copy_from_slice(b"DXIL");
+        w32(&mut container, PART_DATA, 0x00066); // Pixel SM 6.6
+        container[PART_DATA + 8..PART_DATA + 12].copy_from_slice(b"DXIL");
+        w32(&mut container, PART_DATA + 12, 0x106);
+        container[XDAT..XDAT + 4].copy_from_slice(b"XDAT");
+        w32(&mut container, XDAT + 4, 1);
+        w32(&mut container, XDAT + 8, 0x24);
+        w32(&mut container, XDAT + 12, 0x0d);
+        w32(&mut container, XDAT + 16, (NATIVE_BLOB - PART_DATA) as u32);
+        w32(&mut container, XDAT + 20, (24 + packed.len()) as u32);
+        container.extend_from_slice(b"XBCH");
+        container.extend_from_slice(&3u32.to_le_bytes());
+        container.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+        container.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+        container.extend_from_slice(packed);
+
+        let size = container.len().next_multiple_of(4);
+        container.resize(size, 0);
+        w32(&mut container, 24, size as u32);
+        w32(&mut container, DXIL_PART + 4, (size - PART_DATA) as u32);
+        w32(&mut container, PART_DATA + 4, ((size - PART_DATA) / 4) as u32);
+        container
+    }
+
+    #[test]
+    fn replaced_pixel_shader_quad_translated_falls_back_to_container_translation() {
+        let container = minimal_ps_container();
+        let replaced_dxil = vec![0x44, 0x58, 0x42, 0x43, 0xAA, 0xBB, 0xCC, 0xDD];
+        let shader = make_shader("pixel", "43e24028d4a1faef", &container, replaced_dxil.clone(), true, true);
+
+        // Non-quad-masked draws continue using the replacement pixel shader.
+        let base = shader.translated().expect("base replacement present");
+        assert!(base.replaced);
+        assert_eq!(&*shader.dxil(base, false).unwrap(), &replaced_dxil[..]);
+
+        // Quad-masked draws fall back to translating `&self.container` with `quad_masked = true`.
+        let quad = shader
+            .quad_translated()
+            .expect("replaced pixel shader must produce quad-masked fallback translation");
+        assert!(!quad.replaced, "quad-masked fallback must come from translator, not replacement");
+        let quad_bytes = shader.dxil(quad, true).expect("quad-masked DXIL bytes");
+        assert_ne!(&*quad_bytes, &replaced_dxil[..]);
+        assert!(
+            quad.host.user_data.iter().any(|u| matches!(
+                u.root,
+                larp_shader::RootType::Other(k) if k == larp_shader::emit::USER_QUAD_MASK
+            )),
+            "quad-masked fallback must request USER_QUAD_MASK: {:?}",
+            quad.host.user_data
+        );
     }
 }
