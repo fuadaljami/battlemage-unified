@@ -504,12 +504,13 @@ enum Ended {
     /// Whole host descriptor heap (or free-threaded host object) retained
     /// across all active command-list recordings (`Live`), then handed to
     /// `crate::host::retire` for in-flight GPU submission completion.
-    Host(Option<Box<dyn std::any::Any>>),
+    Host(Option<Box<dyn std::any::Any + Send>>),
     /// Callback fired outside `ORDER` once every `Live` list active at
     /// registration has ended ([`after_live_lists`]).
     Freed(#[allow(dead_code)] Freed),
 }
-// SAFETY: D3D12 resources are free-threaded.
+// SAFETY: `Ended::Host` requires `Send`, `Ended::Freed` requires `Send`, and
+// `Ended::Kept`/`Ended::Set` hold only free-threaded D3D12 handles/Arcs.
 unsafe impl Send for Ended {}
 
 impl Drop for Ended {
@@ -550,7 +551,7 @@ impl Drop for Ended {
 /// Retires a whole free-threaded host object (such as a `HostHeap`) across both
 /// active command-list recordings (`Live`) and in-flight GPU submissions
 /// (`crate::host::retire`). Must be called outside registry and stripe locks.
-pub(crate) fn retire_after_live<T: 'static>(object: T) {
+pub(crate) fn retire_after_live<T: Send + 'static>(object: T) {
     retire(Ended::Host(Some(Box::new(object))));
 }
 
@@ -3291,6 +3292,31 @@ mod tests {
         let recorded = log.lock().unwrap().clone();
         let expected: Vec<usize> = (0..(REAPED_FROM + 4)).collect();
         assert_eq!(recorded, expected);
+    }
+
+    #[test]
+    fn retire_after_live_and_ended_enforce_send_bounds() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Ended>();
+        assert_send::<crate::descriptor::host::HostHeap>();
+        assert_send::<Box<dyn std::any::Any + Send>>();
+
+        // Verify a Send payload passed through `retire_after_live` survives until
+        // active `Live` lists end and then hands off cleanly to `host::retire`.
+        let _serial = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = Arc::new(AtomicU64::new(0));
+        struct SendGuard(Arc<AtomicU64>);
+        impl Drop for SendGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let mut live = Live::default();
+        live.begin();
+        retire_after_live(SendGuard(Arc::clone(&dropped)));
+        assert_eq!(dropped.load(Relaxed), 0);
+        live.end();
+        assert_eq!(dropped.load(Relaxed), 1);
     }
 
 }

@@ -544,7 +544,9 @@ impl Buffer {
 /// original title argument allocation bounds `[buffer_start, buffer_end)`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Records {
+    #[allow(dead_code)]
     pub buffer_start: u64,
+    #[allow(dead_code)]
     pub buffer_end: u64,
     pub address: u64,
     pub bytes: u64,

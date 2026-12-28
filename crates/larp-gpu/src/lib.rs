@@ -247,3 +247,9 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// Stops and joins background GPU worker threads (such as sparse-heap mip
+/// compaction) before process/allocator teardown.
+pub fn shutdown() {
+    crate::mips::stop_compaction_worker();
+}

@@ -115,6 +115,7 @@ struct Ring {
     data: Box<[[f32; 2]]>,
     start: usize,
     len: usize,
+    generation: super::feedback::Feedback,
     /// For the log: mixer frames seen, frames dropped, peak before gain.
     frames: u64,
     dropped: u64,
@@ -127,6 +128,7 @@ impl Ring {
             data: vec![[0.0; 2]; capacity].into_boxed_slice(),
             start: 0,
             len: 0,
+            generation: super::feedback::Feedback::current(),
             frames: 0,
             dropped: 0,
             peak: 0.0,
@@ -180,6 +182,14 @@ impl Ring {
         self.start = 0;
         self.len = 0;
     }
+
+    fn sync_generation(&mut self, now: super::feedback::Feedback) -> bool {
+        if self.generation != now {
+            self.clear();
+            self.generation = now;
+        }
+        now.enabled()
+    }
 }
 
 static RING_STATE: Mutex<Option<Ring>> = Mutex::new(None);
@@ -191,13 +201,23 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
 }
 
 pub(super) fn clear_pending() {
+    let now = super::feedback::Feedback::current();
     if let Some(ring) = lock().as_mut() {
         ring.clear();
+        ring.generation = now;
     }
 }
 
 fn push_capture(left: &[f32], right: &[f32]) {
-    if !super::feedback::Feedback::current().enabled() {
+    let captured = super::feedback::Feedback::current();
+    if !captured.enabled() {
+        return;
+    }
+    push_capture_for_generation(captured, left, right);
+}
+
+fn push_capture_for_generation(captured: super::feedback::Feedback, left: &[f32], right: &[f32]) {
+    if !captured.enabled() {
         return;
     }
     // Losing a haptic frame is preferable to stalling the audio mixer.
@@ -210,6 +230,10 @@ fn push_capture(left: &[f32], right: &[f32]) {
         }
     };
     if let Some(ring) = state.as_mut() {
+        let now = super::feedback::Feedback::current();
+        if !ring.sync_generation(now) || now != captured {
+            return;
+        }
         ring.push(left, right);
     }
 }
@@ -795,8 +819,13 @@ mod player {
                     let Some(ring) = guard.as_mut() else {
                         return Ok(());
                     };
-                    ring.trim(BACKLOG);
-                    let got = ring.pop_into(&mut frames[..want]);
+                    let now = super::super::feedback::Feedback::current();
+                    let got = if ring.sync_generation(now) {
+                        ring.trim(BACKLOG);
+                        ring.pop_into(&mut frames[..want])
+                    } else {
+                        0
+                    };
                     let stats = report.then(|| {
                         (
                             std::mem::take(&mut ring.frames),
@@ -1001,6 +1030,76 @@ mod tests {
         for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
             assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
         }
+    }
+
+    #[test]
+    fn mute_during_capture_and_immediate_unmute_discard_stale_haptics_samples() {
+        use super::super::feedback::{self, Feedback};
+
+        struct RestoreFeedback;
+        impl Drop for RestoreFeedback {
+            fn drop(&mut self) {
+                feedback::set_feedback_strength(10);
+                *lock() = None;
+            }
+        }
+        let _restore = RestoreFeedback;
+
+        feedback::set_feedback_strength(10);
+        let gen0 = Feedback::current();
+        assert!(gen0.enabled());
+        *lock() = Some(Ring::new(16));
+
+        // 1. Producer captures generation `gen0`, then pauses while mute -> immediate unmute happens.
+        push_capture_for_generation(gen0, &[0.5, 0.5], &[0.5, 0.5]);
+        assert_eq!(lock().as_ref().unwrap().len, 2);
+
+        // Mute clears pending samples and advances generation.
+        feedback::set_feedback_strength(0);
+        assert_eq!(lock().as_ref().unwrap().len, 0);
+
+        // Stale producer captured at `gen0` trying to publish while muted is rejected.
+        push_capture_for_generation(gen0, &[0.9, 0.9], &[0.9, 0.9]);
+        assert_eq!(lock().as_ref().unwrap().len, 0);
+
+        // 2. Immediate unmute advances generation again (`gen2 != gen0`):
+        //    - stale producer captured at `gen0` is STILL rejected under ring lock;
+        //    - stale samples left in a ring stamped with an older generation are discarded on consumer read.
+        feedback::set_feedback_strength(10);
+        let gen2 = Feedback::current();
+        assert!(gen2.enabled() && gen2 != gen0);
+        push_capture_for_generation(gen0, &[0.8, 0.8], &[0.8, 0.8]);
+        assert_eq!(
+            lock().as_ref().unwrap().len,
+            0,
+            "stale pre-mute capture must be discarded even after immediate unmute"
+        );
+
+        // Simulate stale pre-mute samples sitting in ring with an outdated generation:
+        // consumer's `sync_generation(gen2)` must discard them before popping.
+        {
+            let mut guard = lock();
+            let ring = guard.as_mut().unwrap();
+            ring.generation = gen0;
+            ring.push(&[0.7, 0.7], &[0.7, 0.7]);
+            assert_eq!(ring.len, 2);
+            assert!(ring.sync_generation(gen2));
+            let mut out = [[0.0; 2]; 4];
+            assert_eq!(ring.pop_into(&mut out), 0, "stale queued audio must be discarded across mute->unmute");
+        }
+
+        // Fresh capture at `gen2` publishes and pops cleanly.
+        push_capture_for_generation(gen2, &[0.25, -0.25], &[0.5, -0.5]);
+        let mut out = [[0.0; 2]; 4];
+        let got = {
+            let mut guard = lock();
+            let ring = guard.as_mut().unwrap();
+            assert!(ring.sync_generation(Feedback::current()));
+            ring.pop_into(&mut out)
+        };
+        assert_eq!(got, 2);
+        assert_eq!(out[0], [0.25, 0.5]);
+        assert_eq!(out[1], [-0.25, -0.5]);
     }
 
     #[test]

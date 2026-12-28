@@ -173,22 +173,38 @@ impl Version {
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+    let root = dir.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "save container has no root")
+    })?;
+    layout::validate_container_path(root, dir, false)?;
     let mut committed = Vec::new();
     let mut highest = 0;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        let entry_path = entry.path();
         let file = entry.file_name();
         let file = file.to_string_lossy();
+        let meta = match std::fs::symlink_metadata(&entry_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if linked(&meta) {
+            continue;
+        }
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type()?.is_dir() { committed.push(n); }
-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
-            let _ = std::fs::remove_dir_all(entry.path());
+            if meta.is_dir() {
+                committed.push(n);
+            }
+        } else if file.strip_suffix(".new").and_then(version_number).is_some() && meta.is_dir() {
+            let _ = std::fs::remove_dir_all(&entry_path);
         }
     }
     committed.sort_unstable_by(|a, b| b.cmp(a));
     for (i, number) in committed.iter().enumerate() {
         let path = dir.join(format!("v{number}"));
+        layout::validate_container_path(root, &path, false)?;
         let Some(layout::Manifest {
             name,
             display,
@@ -199,7 +215,10 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         };
         for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            let old_path = dir.join(format!("v{old}"));
+            if layout::validate_container_path(root, &old_path, false).is_ok() {
+                let _ = std::fs::remove_dir_all(&old_path);
+            }
         }
         return Ok(Some(Version {
             dir: path,
@@ -245,11 +264,19 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
+    let root = dir.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "save container has no root")
+    })?;
+    layout::validate_container_path(root, dir, true)?;
     let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
+    let target = dir.join(format!("v{number}"));
+    layout::validate_container_path(root, &staged, true)?;
+    layout::validate_container_path(root, &target, true)?;
+    if std::fs::symlink_metadata(&staged).is_ok() {
         std::fs::remove_dir_all(&staged)?;
     }
     std::fs::create_dir_all(&staged)?;
+    layout::validate_container_path(root, &staged, false)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
         file.write_all(data)?;
@@ -269,7 +296,8 @@ fn commit(
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     step();
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    layout::validate_container_path(root, &target, true)?;
+    std::fs::rename(&staged, &target)?;
     step();
     Ok(())
 }
@@ -566,6 +594,12 @@ impl Update {
         _turn: order::Turn<'_>,
         space: impl FnOnce(&Path) -> Result<(u64, Option<u64>), HRESULT>,
     ) -> HRESULT {
+        let Some(root) = self.dir.parent() else {
+            return save_status("submit", &self.name, NO_ACCESS, "save container has no root");
+        };
+        if let Err(e) = layout::validate_container_path(root, &self.dir, true) {
+            return io_error("submit", &self.name, &self.dir, &e);
+        }
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -637,7 +671,9 @@ impl Update {
         // A game save committed: the weather fix counts them (`crate::weather`).
         crate::weather::saved(&self.name);
         // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current {
+        if let Some(old) = &current
+            && layout::validate_container_path(root, &old.dir, false).is_ok()
+        {
             let _ = std::fs::remove_dir_all(&old.dir);
             step();
         }
@@ -973,23 +1009,108 @@ fn locked_precommit_container_fails_closed_for_quota_and_submit() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn direct_read_submit_and_delete_reject_reparse_linked_container_leaving_outside_sentinel_untouched() {
+    use std::process::Command;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("larp-h2-reparse-{}-{unique}", std::process::id()));
+    let root = base.join("saves");
+    let outside = base.join("outside_target");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // Populate `outside` with a valid committed version and an untouched sentinel file.
+    commit(
+        &outside,
+        1,
+        "linked_slot",
+        "Linked",
+        &[("checkpoint", Source::Data(b"outside-secret"))],
+    )
+    .unwrap();
+    let sentinel = outside.join("sentinel.txt");
+    std::fs::write(&sentinel, b"do-not-touch").unwrap();
+
+    // Create a Windows directory junction inside `root` pointing to `outside`.
+    let link_dir = container_dir(&root, "linked_slot");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link_dir)
+        .arg(&outside)
+        .status()
+        .expect("spawn cmd mklink /J");
+    assert!(status.success(), "mklink /J must succeed on Windows temp dir");
+
+    let provider = Provider { root: root.clone() };
+    let container = provider.container("linked_slot");
+
+    // Direct read must reject the linked container.
+    assert_eq!(read(&container, None), Err(NO_ACCESS));
+
+    // Direct update/submit must reject the linked container and never stage or write inside `outside`.
+    let update = Update {
+        name: container.name.clone(),
+        dir: container.dir.clone(),
+        display: Some("Overwritten".into()),
+        changes: vec![("checkpoint".into(), Some(b"new-data".to_vec()))],
+    };
+    assert_eq!(update.submit(), NO_ACCESS);
+    assert!(!outside.join("v2").exists(), "submit must not create v2 in linked target");
+    assert!(!outside.join("v2.new").exists(), "submit must not stage in linked target");
+
+    // Direct delete must reject the linked container and preserve `outside`.
+    assert_eq!(delete(&root, "linked_slot"), NO_ACCESS);
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do-not-touch");
+
+    // A genuinely absent new container under the same root still creates and reads cleanly.
+    let fresh = provider.container("fresh_slot");
+    let fresh_update = Update {
+        name: fresh.name.clone(),
+        dir: fresh.dir.clone(),
+        display: Some("Fresh".into()),
+        changes: vec![("blob".into(), Some(b"ok".to_vec()))],
+    };
+    assert_eq!(fresh_update.submit(), S_OK);
+    assert_eq!(read(&fresh, None).unwrap(), vec![("blob".into(), b"ok".to_vec())]);
+
+    let _ = std::fs::remove_dir(&link_dir);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
     let dir = container_dir(root, name);
+    match layout::validate_container_path(root, &dir, false) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return S_OK,
+        Err(e) => return io_error("delete", name, &dir, &e),
+    }
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
         Err(e) => return io_error("delete", name, &dir, &e),
     }
     let gone = dir.with_extension("gone");
-    let _ = std::fs::remove_dir_all(&gone);
+    if let Err(e) = layout::validate_container_path(root, &gone, true) {
+        return io_error("delete", name, &gone, &e);
+    }
+    if std::fs::symlink_metadata(&gone).is_ok() {
+        let _ = std::fs::remove_dir_all(&gone);
+    }
     step();
     if let Err(e) = std::fs::rename(&dir, &gone) {
         return io_error("delete", name, &dir, &e);
     }
     step();
-    let _ = std::fs::remove_dir_all(&gone);
+    if layout::validate_container_path(root, &gone, false).is_ok() {
+        let _ = std::fs::remove_dir_all(&gone);
+    }
     S_OK
 }
 

@@ -2382,10 +2382,7 @@ pub(crate) fn copy_line(frames: f64) {
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
-struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
-// SAFETY: what is retired is D3D12 objects (free-threaded) and the
-// reference-counted wrappers holding them, dropped once.
-unsafe impl Send for Retired {}
+struct Retired(#[allow(dead_code)] Box<dyn std::any::Any + Send>);
 
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
@@ -2900,7 +2897,7 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
-pub(crate) fn retire<T: 'static>(object: T) {
+pub(crate) fn retire<T: Send + 'static>(object: T) {
     #[cfg(test)]
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
@@ -7513,6 +7510,7 @@ fn append_excess<T>(dst: &mut Vec<T>, excess: SpareExcess<T>) {
 pub(crate) struct RecycledBindBuffers<R = ID3D12Resource> {
     consts: Vec<R>,
     indirect: Vec<std::sync::Arc<R>>,
+    mips_drops: crate::mips::SubmissionDrops,
 }
 
 impl<R> Default for RecycledBindBuffers<R> {
@@ -7520,6 +7518,7 @@ impl<R> Default for RecycledBindBuffers<R> {
         Self {
             consts: Vec::new(),
             indirect: Vec::new(),
+            mips_drops: crate::mips::SubmissionDrops::default(),
         }
     }
 }
@@ -14197,11 +14196,11 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64) {
+    fn texture_send(&self, number: u64, mips_drops: &mut crate::mips::SubmissionDrops) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        self.mips_send(number, mips_drops);
         let mut drain_stage = StageClock::start();
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
@@ -14348,12 +14347,13 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    fn mips_send(&self, number: u64, mips_drops: &mut crate::mips::SubmissionDrops) {
         let mut stage = StageClock::start();
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
-        crate::mips::submission();
+        // Defer trim victims and stale compaction placements until after `self.submitted` unlocks (A3).
+        mips_drops.extend(crate::mips::submission());
         let ops = crate::mips::take();
         if ops.is_empty() {
             stage.record(SubmitStage::TextureMips);
@@ -16614,7 +16614,9 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        let mut mips_drops = crate::mips::SubmissionDrops::default();
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], &mut mips_drops);
+        drop(mips_drops);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -17400,6 +17402,7 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let sent = send(&mut submitted, evicted);
         drop(submitted);
+        drop(std::mem::take(&mut evicted.mips_drops));
         sent
     }
 
@@ -17450,7 +17453,15 @@ impl Host {
         let n_lists = order.len();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit_locked(submitted, &runs, true, false, queue, after)
+            self.submit_locked(
+                submitted,
+                &runs,
+                true,
+                false,
+                queue,
+                after,
+                &mut evicted.mips_drops,
+            )
         };
         let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -17728,16 +17739,18 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        mips_drops: &mut crate::mips::SubmissionDrops,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let _zones = crate::submitzones::submission();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
+        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after, mips_drops)?;
         Some((submitted, sent))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_locked(
         &self,
         mut submitted: &mut [u64; 2],
@@ -17746,6 +17759,7 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        mips_drops: &mut crate::mips::SubmissionDrops,
     ) -> Option<Sent> {
         let mut after = after;
         let queue = if late { queue } else { crate::queues::GRAPHICS };
@@ -18169,7 +18183,7 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        self.texture_send(this_submission, mips_drops);
         stage.reset();
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and

@@ -702,7 +702,15 @@ impl Hosted {
 
     #[cfg(test)]
     pub(crate) fn for_compaction_test(heap: u64) -> Arc<Hosted> {
-        let mut h = Self::described(D3D12_RESOURCE_DESC::default(), [0; 14], 0);
+        let mut desc = D3D12_RESOURCE_DESC::default();
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = 64;
+        desc.Height = 64;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        let mut h = Self::described(desc, [0; 14], 0);
         h.ready = AtomicBool::new(true);
         h.sent = AtomicU64::new(1);
         h.heap = AtomicU64::new(heap);

@@ -2062,10 +2062,85 @@ fn has_cache_scope_evidence(dir: &Path) -> bool {
     false
 }
 
+fn normalize_path_for_compare(p: &Path) -> String {
+    let raw = p.to_string_lossy().replace('/', "\\");
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or(raw);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// Resolves the deepest existing ancestor via `fs::canonicalize` and re-appends
+/// any not-yet-created suffix so lexical aliases and junctions compare cleanly.
+fn resolve_canonical_prefix(abs: &Path) -> Result<PathBuf, String> {
+    let mut existing = abs.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(&existing) {
+            Ok(mut canon) => {
+                for part in tail.into_iter().rev() {
+                    canon.push(part);
+                }
+                return Ok(canon);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+                    return Ok(abs.to_path_buf());
+                };
+                tail.push(name);
+                if !existing.pop() {
+                    return Ok(abs.to_path_buf());
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to canonicalize cache path {}: {e}",
+                    existing.display()
+                ));
+            }
+        }
+    }
+}
+
+/// Rejects any existing symlink/reparse point or non-directory ancestor along `abs`.
+fn reject_reparse_ancestors(abs: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp.as_os_str());
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_reparse_point(&meta) || !meta.is_dir() {
+                    return Err(format!(
+                        "Refusing to clean cache folder {}: path component {} is a symlink/reparse point or not a directory",
+                        abs.display(),
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect cache path component {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates that a cache or custom pipelines directory is safe to clean or prune (#1531):
 /// rejects filesystem roots (`C:\`, `/`), Windows system folders (`Windows`, `System32`,
-/// `Program Files`, `Program Files (x86)`, `ProgramData`, `Users` root), reparse points,
-/// and directories equal to or containing `game_dir`.
+/// `Program Files`, `Program Files (x86)`, `ProgramData`, `Users` root), any symlink or
+/// reparse point along the path or its ancestors, and directories equal to or containing
+/// `game_dir` (comparing both absolute and canonicalized paths, L2).
 pub fn validate_safe_cache_dir(dir: &Path, game_dir: Option<&Path>) -> Result<(), String> {
     use std::path::Component;
 
@@ -2100,31 +2175,22 @@ pub fn validate_safe_cache_dir(dir: &Path, game_dir: Option<&Path>) -> Result<()
         ));
     }
 
-    if let Ok(meta) = fs::symlink_metadata(&abs) {
-        if is_reparse_point(&meta) || !meta.is_dir() {
-            return Err(format!(
-                "Cache folder is a symlink/reparse point or not a directory: {}",
-                abs.display()
-            ));
-        }
-    }
+    reject_reparse_ancestors(&abs)?;
+    let canon_abs = resolve_canonical_prefix(&abs)?;
 
     if let Some(game) = game_dir {
         let game_abs = std::path::absolute(game).unwrap_or_else(|_| game.to_path_buf());
-        let norm = |p: &Path| {
-            p.to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase()
-        };
-        let a = norm(&abs);
-        let g = norm(&game_abs);
-        if a == g || g.starts_with(&format!("{a}\\")) {
-            return Err(format!(
-                "Refusing to clean cache folder {} because it matches or contains the game directory {}",
-                abs.display(),
-                game_abs.display()
-            ));
+        let canon_game = resolve_canonical_prefix(&game_abs).unwrap_or_else(|_| game_abs.clone());
+        for (cand, target) in [(&abs, &game_abs), (&canon_abs, &canon_game)] {
+            let a = normalize_path_for_compare(cand);
+            let g = normalize_path_for_compare(target);
+            if a == g || g.starts_with(&format!("{a}\\")) {
+                return Err(format!(
+                    "Refusing to clean cache folder {} because it matches or contains the game directory {}",
+                    abs.display(),
+                    game_abs.display()
+                ));
+            }
         }
     }
 
@@ -2709,6 +2775,7 @@ fn scan_stale_cache_in(pipelines_dir: Option<&Path>) -> StaleCacheStats {
 /// `created-pipelines.bin`, `drawn-pipelines.txt`, `shaders/`, and `data/`.
 pub fn prune_old_cache_at(
     resolved_pipelines_dir: Option<&Path>,
+    game_dir: Option<&Path>,
     clear_quarantine: bool,
 ) -> Result<CleanCacheResult, String> {
     let Some(pipelines_dir) = resolved_pipelines_dir else {
@@ -2717,7 +2784,7 @@ pub fn prune_old_cache_at(
             freed_bytes: 0,
         });
     };
-    validate_safe_cache_dir(pipelines_dir, None)?;
+    validate_safe_cache_dir(pipelines_dir, game_dir)?;
 
     let pipe_meta = match fs::symlink_metadata(pipelines_dir) {
         Ok(m) => m,
@@ -2871,7 +2938,7 @@ fn prune_old_cache_inner(
     let resolved = pipeline_cache_dir
         .map(Path::to_path_buf)
         .or_else(|| cache_dir.map(|c| c.join("pipelines")));
-    prune_old_cache_at(resolved.as_deref(), clear_quarantine)
+    prune_old_cache_at(resolved.as_deref(), None, clear_quarantine)
 }
 
 /// Removes ONLY compiled shader/pipeline cache artifacts inside `cache_dir`
@@ -2888,12 +2955,13 @@ fn prune_old_cache_inner(
 pub fn clean_compiled_cache_at(
     cache_dir: Option<&Path>,
     resolved_pipelines_dir: Option<&Path>,
+    game_dir: Option<&Path>,
 ) -> Result<CleanCacheResult, String> {
     let mut removed_files = 0u64;
     let mut freed_bytes = 0u64;
 
     if let Some(root) = cache_dir {
-        validate_safe_cache_dir(root, None)?;
+        validate_safe_cache_dir(root, game_dir)?;
         match fs::symlink_metadata(root) {
             Ok(root_meta) => {
                 if is_reparse_point(&root_meta) || !root_meta.is_dir() {
@@ -2912,7 +2980,7 @@ pub fn clean_compiled_cache_at(
     }
 
     if let Some(pipelines_dir) = resolved_pipelines_dir {
-        validate_safe_cache_dir(pipelines_dir, None)?;
+        validate_safe_cache_dir(pipelines_dir, game_dir)?;
         let usual_pipelines = is_usual_pipelines_dir(cache_dir, pipelines_dir);
         if let Ok(pipe_meta) = fs::symlink_metadata(pipelines_dir)
             && pipe_meta.is_dir()
@@ -2970,7 +3038,7 @@ pub fn clean_compiled_cache(
     let resolved = pipeline_cache_dir
         .map(Path::to_path_buf)
         .or_else(|| cache_dir.map(|c| c.join("pipelines")));
-    clean_compiled_cache_at(cache_dir, resolved.as_deref())
+    clean_compiled_cache_at(cache_dir, resolved.as_deref(), None)
 }
 
 /// Opens a backend-validated folder using `explorer.exe` with an argument array.
@@ -6512,5 +6580,77 @@ ERROR host GPU device removed: 0x887A0006 DXGI_ERROR_DEVICE_HUNG
         assert_eq!(diag.kind, "commit_limit_exhausted");
         assert_eq!(diag.reason_code.as_deref(), Some("ERROR_COMMITMENT_LIMIT"));
         assert!(diag.fix.contains("16 GB") && diag.fix.contains("32 GB"));
+    }
+
+    #[test]
+    fn clean_and_prune_reject_game_dir_parent_and_reparse_ancestor_but_allow_dedicated_cache() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-l2-cache-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let parent = base.join("Games");
+        let game = parent.join("MyTitle");
+        let dedicated = base.join("DedicatedCache");
+        let dedicated_pipes = dedicated.join("pipelines");
+
+        fs::create_dir_all(game.join("shaders")).unwrap();
+        fs::write(game.join("shaders").join("game_shader.bin"), b"keep-game").unwrap();
+        fs::write(game.join("warm-bad.txt"), b"keep-bad\n").unwrap();
+
+        fs::create_dir_all(parent.join("shaders")).unwrap();
+        fs::write(parent.join("shaders").join("parent_shader.bin"), b"keep-parent").unwrap();
+        fs::write(parent.join("warm-bad.txt"), b"keep-parent-bad\n").unwrap();
+
+        fs::create_dir_all(dedicated.join("shaders")).unwrap();
+        fs::write(dedicated.join("shaders").join("cached.dxil"), b"clean-me").unwrap();
+        fs::create_dir_all(&dedicated_pipes).unwrap();
+        fs::write(dedicated_pipes.join("warm-bad.txt"), b"prune-me\n").unwrap();
+
+        // 1. Game directory itself must be rejected by BOTH clean and prune.
+        assert!(clean_compiled_cache_at(Some(&game), Some(&game), Some(&game)).is_err());
+        assert!(prune_old_cache_at(Some(&game), Some(&game), true).is_err());
+        assert!(game.join("shaders").join("game_shader.bin").is_file());
+        assert!(game.join("warm-bad.txt").is_file());
+
+        // 2. Parent of game directory must be rejected by BOTH clean and prune.
+        assert!(clean_compiled_cache_at(Some(&parent), Some(&parent), Some(&game)).is_err());
+        assert!(prune_old_cache_at(Some(&parent), Some(&parent), true).is_err());
+        assert!(parent.join("shaders").join("parent_shader.bin").is_file());
+        assert!(parent.join("warm-bad.txt").is_file());
+
+        // 3. Symlink/reparse ancestor pointing to another folder must be rejected.
+        #[cfg(windows)]
+        {
+            let alias_root = base.join("AliasRoot");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&alias_root)
+                .arg(&parent)
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success());
+            let aliased_child = alias_root.join("MyTitle");
+            assert!(clean_compiled_cache_at(Some(&aliased_child), None, Some(&game)).is_err());
+            assert!(prune_old_cache_at(Some(&aliased_child), Some(&game), true).is_err());
+            assert!(game.join("shaders").join("game_shader.bin").is_file());
+            let _ = fs::remove_dir(&alias_root);
+        }
+
+        // 4. Valid dedicated cache directory succeeds for BOTH prune and clean.
+        let pruned = prune_old_cache_at(Some(&dedicated_pipes), Some(&game), true).unwrap();
+        assert_eq!(pruned.removed_files, 1);
+        assert!(!dedicated_pipes.join("warm-bad.txt").exists());
+
+        let cleaned =
+            clean_compiled_cache_at(Some(&dedicated), Some(&dedicated_pipes), Some(&game)).unwrap();
+        assert_eq!(cleaned.removed_files, 1);
+        assert!(!dedicated.join("shaders").join("cached.dxil").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -45,6 +45,9 @@ static WAKE: LazyLock<(Mutex<WakeState>, Condvar)> =
     LazyLock::new(|| (Mutex::new(WakeState::default()), Condvar::new()));
 static WORKER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+/// Permanently latched once `stop()` or fatal teardown runs; never cleared
+/// outside explicit `#[cfg(test)]` resets.
+static WORKER_STOPPING: AtomicBool = AtomicBool::new(false);
 
 struct Member {
     handle: u64,
@@ -61,7 +64,7 @@ struct Group {
     handles: Vec<Member>,
 }
 
-struct Placement {
+pub(super) struct Placement {
     source: Group,
     destination: Arc<Hosted>,
     count: u32,
@@ -84,11 +87,10 @@ pub(super) fn select_compact_drop_heaps(
 }
 
 fn movable(r: &Record, hosted: &Arc<Hosted>) -> bool {
-    r.changes.is_empty()
-        && hosted.settled()
-        && r.loaded
-            .as_ref()
-            .is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent)
+    // Reject any loaded texture (and its entire alias group) so `level_image`
+    // direct readback can never observe an uncopied `COPY_DEST` relocation
+    // destination between `MIPS` unlock and `Host::mips_send` submission (A1).
+    r.changes.is_empty() && hosted.settled() && r.loaded.is_none()
 }
 
 fn users_all_shown(store: &Store, g: &Group) -> bool {
@@ -158,13 +160,18 @@ fn publish_group(
 
 /// Submission-thread entry point (`Host::mips_send` -> `mips::submission()`).
 /// Enforces strict lock order: `submission -> GATE.try_lock -> READY.try_lock -> MIPS.try_lock`.
-pub(super) fn submit(frame: u64) {
+/// Returns stale `Placement`s so the caller drops them strictly AFTER releasing
+/// the submission mutex (A3).
+pub(super) fn submit(frame: u64) -> Vec<Placement> {
+    if worker_stopping() {
+        return Vec::new();
+    }
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures) else {
-        return;
+        return Vec::new();
     };
     let Ok(mut gate) = GATE.try_lock() else {
-        return;
+        return Vec::new();
     };
     if POOLED_FREED.swap(false, Relaxed) {
         gate.notify_freed();
@@ -175,7 +182,7 @@ pub(super) fn submit(frame: u64) {
     }
     let finished = crate::host::finished();
     if !gate.ready(frame, finished, card_over) {
-        return;
+        return Vec::new();
     }
 
     let (published, moved, bytes, stale, ahead) =
@@ -185,17 +192,17 @@ pub(super) fn submit(frame: u64) {
         let flight = crate::host::started();
         gate.scanned(frame, flight, moved);
         drop(gate);
-        drop(stale);
         push_ahead(ahead);
         if moved > 0 {
             COMPACTED[0].fetch_add(moved as u64, Relaxed);
             COMPACTED[1].fetch_add(bytes, Relaxed);
         }
-        return;
+        return stale;
     }
     drop(gate);
     // `READY` was empty (or contended); if empty, wake the single bounded worker.
     wake_worker(frame, card_over);
+    Vec::new()
 }
 
 /// Attempts to publish any prepared batch from `ready` into `mips_lock` without
@@ -243,7 +250,7 @@ fn publish_ready_with(
 }
 
 fn ensure_worker_started() {
-    if WORKER_STARTED.load(Ordering::Acquire) {
+    if worker_stopping() || WORKER_STARTED.load(Ordering::Acquire) {
         return;
     }
     let mut slot = WORKER_THREAD.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,7 +260,7 @@ fn ensure_worker_started() {
     }
     {
         let mut state = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopping {
+        if state.stopping || worker_stopping() {
             return;
         }
         state.pending = None;
@@ -273,6 +280,9 @@ fn ensure_worker_started() {
 }
 
 fn wake_worker(frame: u64, card_over: bool) {
+    if worker_stopping() {
+        return;
+    }
     // Skip waking if a prepared batch is already waiting for submission.
     if let Ok(ready) = READY.try_lock() {
         if !ready.is_empty() {
@@ -283,7 +293,7 @@ fn wake_worker(frame: u64, card_over: bool) {
     }
     ensure_worker_started();
     let mut state = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
-    if state.stopping {
+    if state.stopping || worker_stopping() {
         return;
     }
     // Coalesce into at most one pending wake (latest frame & pressure).
@@ -291,9 +301,16 @@ fn wake_worker(frame: u64, card_over: bool) {
     WAKE.1.notify_one();
 }
 
+/// Lock-free one-way admission seal for fatal run-ending paths (`ending::raise`).
+pub(super) fn seal() {
+    WORKER_STOPPING.store(true, Ordering::Release);
+}
+
 /// Stops and joins the background compaction worker cleanly before device or
 /// allocator teardown, dropping any unpublished destinations outside all locks.
+/// Permanently seals worker admission (never reopened outside `#[cfg(test)]`).
 pub(super) fn stop() {
+    WORKER_STOPPING.store(true, Ordering::Release);
     {
         let mut state = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
         state.stopping = true;
@@ -314,12 +331,17 @@ pub(super) fn stop() {
     };
     drop(leftover);
     WORKER_EMPTY_FRAME.store(u64::MAX, Ordering::Release);
-    // Reset `stopping` after join so subsequent Host instances (e.g. tests) can start cleanly.
+}
+
+#[cfg(test)]
+pub(super) fn reset_for_test() {
+    stop();
     WAKE.0.lock().unwrap_or_else(|e| e.into_inner()).stopping = false;
+    WORKER_STOPPING.store(false, Ordering::Release);
 }
 
 fn worker_stopping() -> bool {
-    WAKE.0.lock().unwrap_or_else(|e| e.into_inner()).stopping
+    WORKER_STOPPING.load(Ordering::Acquire) || crate::host::ending_latched()
 }
 
 fn worker_loop() {
@@ -654,8 +676,8 @@ mod tests {
         let name = Name { path: 1, index: 2, first: 0 };
         let mut m = Mips::default();
         let mut evicted = Vec::new();
-        let h1 = insert(&mut m, make_record(src.clone(), shape.clone(), Some(name), true), &mut evicted);
-        let h2 = insert(&mut m, make_record(src.clone(), shape.clone(), Some(name), true), &mut evicted);
+        let h1 = insert(&mut m, make_record(src.clone(), shape.clone(), Some(name), false), &mut evicted);
+        let h2 = insert(&mut m, make_record(src.clone(), shape.clone(), Some(name), false), &mut evicted);
         m.store.by_name.insert(
             name,
             Stored {
@@ -670,15 +692,13 @@ mod tests {
         let e1 = record(&mut m, h1).unwrap().mutation_epoch;
         let e2 = record(&mut m, h2).unwrap().mutation_epoch;
 
-        // Simulate a transient loaded-object open+close on alias `h2`:
-        // `objects` returns to 0, but `mutation_epoch` moved forward.
+        // Simulate a transient eligibility-affecting mutation on alias `h2`:
+        // visible state returns to movable, but `mutation_epoch` moved forward.
         {
             let r2 = record(&mut m, h2).unwrap();
-            r2.loaded.as_mut().unwrap().objects += 1;
             r2.bump_mutation_epoch();
-            r2.loaded.as_mut().unwrap().objects -= 1;
             r2.bump_mutation_epoch();
-            assert_eq!(r2.loaded.as_ref().unwrap().objects, 0);
+            assert!(movable(r2, &src));
         }
 
         let ready = Mutex::new(vec![Placement {
@@ -742,5 +762,115 @@ mod tests {
         assert!(Arc::ptr_eq(&record(m, h1).unwrap().shown.as_ref().unwrap().2, &dst));
         assert!(Arc::ptr_eq(&record(m, h2).unwrap().shown.as_ref().unwrap().2, &dst));
         assert!(Arc::ptr_eq(&m.store.by_name.get(&name).unwrap().hosted, &dst));
+    }
+
+    #[test]
+    fn loaded_record_and_shared_alias_group_are_excluded_from_compaction() {
+        let shape = test_shape();
+        let src_loaded = Hosted::for_compaction_test(10);
+        let src_clean = Hosted::for_compaction_test(20);
+        let dst = Hosted::for_compaction_test(30);
+        let name = Name { path: 9, index: 4, first: 0 };
+
+        let mut m = Mips::default();
+        let mut evicted = Vec::new();
+        // Shared alias group: h1 is not loaded, h2 is loaded (objects=0, unsent=None, sent=true).
+        let h1 = insert(&mut m, make_record(src_loaded.clone(), shape.clone(), Some(name), false), &mut evicted);
+        let h2 = insert(&mut m, make_record(src_loaded.clone(), shape.clone(), Some(name), true), &mut evicted);
+        m.store.by_name.insert(
+            name,
+            Stored {
+                hosted: src_loaded.clone(),
+                key: [0; 14],
+                users: 2,
+                since: 0,
+                bytes: 4096,
+                hashes: None,
+            },
+        );
+        // Clean unloaded texture on another sparse heap remains eligible.
+        let h_clean = insert(&mut m, make_record(src_clean.clone(), shape.clone(), None, false), &mut evicted);
+
+        // Selection excludes the entire alias group when any alias is loaded.
+        let order = snapshot_candidates(&mut m, &[10, 20], 1, &mut evicted);
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].handles.len(), 1);
+        assert_eq!(order[0].handles[0].handle, h_clean);
+
+        // Revalidation also rejects a pre-built placement if any alias is loaded.
+        let e1 = record(&mut m, h1).unwrap().mutation_epoch;
+        let e2 = record(&mut m, h2).unwrap().mutation_epoch;
+        let ready = Mutex::new(vec![Placement {
+            source: Group {
+                rank: 0,
+                hosted: src_loaded.clone(),
+                name: Some(name),
+                handles: vec![
+                    Member { handle: h1, next_change: 0, mutation_epoch: e1, first: 0, shape: shape.clone() },
+                    Member { handle: h2, next_change: 0, mutation_epoch: e2, first: 0, shape: shape.clone() },
+                ],
+            },
+            destination: dst.clone(),
+            count: 2,
+            bytes: 4096,
+        }]);
+        let mips_lock = Mutex::new(Some(m));
+        let (took, moved, _, stale, _) =
+            publish_ready_with(&ready, &mips_lock, |_, _, _, _, _, _, _| {
+                panic!("loaded alias group must never publish");
+            });
+        assert!(took);
+        assert_eq!(moved, 0);
+        assert_eq!(stale.len(), 1);
+    }
+
+    #[test]
+    fn stop_joins_worker_clears_ready_and_permanently_seals_admission() {
+        static STOP_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = STOP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+
+        let shape = test_shape();
+        let src = Hosted::for_compaction_test(10);
+        let dst = Hosted::for_compaction_test(20);
+        {
+            let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+            ready.push(Placement {
+                source: Group {
+                    rank: 0,
+                    hosted: src.clone(),
+                    name: None,
+                    handles: vec![Member {
+                        handle: 1,
+                        next_change: 0,
+                        mutation_epoch: 1,
+                        first: 0,
+                        shape,
+                    }],
+                },
+                destination: dst,
+                count: 1,
+                bytes: 4096,
+            });
+        }
+
+        ensure_worker_started();
+        assert!(WORKER_STARTED.load(Ordering::Acquire));
+
+        stop();
+        assert!(!WORKER_STARTED.load(Ordering::Acquire));
+        assert!(worker_stopping(), "stop() must keep admission permanently sealed");
+        assert!(READY.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // Subsequent wake/start/submit attempts after stop() must remain sealed.
+        wake_worker(42, true);
+        ensure_worker_started();
+        assert!(!WORKER_STARTED.load(Ordering::Acquire));
+        assert!(WAKE.0.lock().unwrap_or_else(|e| e.into_inner()).pending.is_none());
+        assert!(submit(42).is_empty());
+
+        // Explicit test-only reset restores clean state for sibling tests.
+        reset_for_test();
+        assert!(!worker_stopping());
     }
 }

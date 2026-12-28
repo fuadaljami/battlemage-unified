@@ -13,6 +13,8 @@ static GENERATION: AtomicU32 = AtomicU32::new(0);
 pub(super) struct Feedback(u32);
 
 impl Feedback {
+    pub(super) const INITIAL: Self = Self(0);
+
     pub(super) fn current() -> Self {
         Self(GENERATION.load(Ordering::Acquire))
     }

@@ -1284,6 +1284,7 @@ impl GameRunner {
         });
 
         let runner_wait = self.clone();
+        let resolved_game_dir = resolved.game_dir.as_deref().map(PathBuf::from);
         thread::spawn(move || {
             wait_for_warm_end(
                 child,
@@ -1295,6 +1296,7 @@ impl GameRunner {
                 stdout_handle,
                 stderr_handle,
                 resolved_pipelines_dir,
+                resolved_game_dir,
                 warm_bad_before,
                 shaders_only_flag,
                 drawn_only_flag,
@@ -2048,6 +2050,7 @@ fn wait_for_warm_end(
     stdout_handle: Option<thread::JoinHandle<WarmStdoutSummary>>,
     stderr_handle: Option<thread::JoinHandle<Option<String>>>,
     resolved_pipelines_dir: Option<PathBuf>,
+    resolved_game_dir: Option<PathBuf>,
     warm_bad_before: usize,
     shaders_only: bool,
     drawn_only: bool,
@@ -2092,7 +2095,11 @@ fn wait_for_warm_end(
     );
 
     if should_prune {
-        match crate::doctor::prune_old_cache_at(resolved_pipelines_dir.as_deref(), false) {
+        match crate::doctor::prune_old_cache_at(
+            resolved_pipelines_dir.as_deref(),
+            resolved_game_dir.as_deref(),
+            false,
+        ) {
             Ok(res) if res.freed_bytes > 0 => {
                 let mb = (res.freed_bytes as f64) / (1024.0 * 1024.0);
                 let label = if mb >= 10.0 {

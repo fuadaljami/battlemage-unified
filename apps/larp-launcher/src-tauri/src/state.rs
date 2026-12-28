@@ -465,6 +465,35 @@ pub fn save_state(base_dir: &Path, state: &LauncherState) -> Result<(), String> 
 const REPLACE_RETRY_COUNT: usize = 20;
 const REPLACE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// Windows Win32 sharing/lock violation raw OS error codes (`ERROR_SHARING_VIOLATION`,
+/// `ERROR_LOCK_VIOLATION`) treated as transient alongside `PermissionDenied`.
+const WIN32_ERROR_SHARING_VIOLATION: i32 = 32;
+const WIN32_ERROR_LOCK_VIOLATION: i32 = 33;
+
+/// Converts a Windows HRESULT (from `windows::core::Error::code().0`) into a
+/// `std::io::Error`. Decodes `FACILITY_WIN32` (`7`) failure HRESULTs (such as
+/// `0x80070005`, `0x80070020`, `0x80070021`) into their Win32 raw OS error codes
+/// (`5`, `32`, `33`) so `std::io::ErrorKind::PermissionDenied` and sharing/lock
+/// checks match, while retaining non-Win32 HRESULTs intact (L1).
+fn hresult_to_io_error(hr: i32) -> std::io::Error {
+    let bits = hr as u32;
+    let is_failure = (bits & 0x8000_0000) != 0;
+    let facility = (bits >> 16) & 0x1FFF;
+    if is_failure && facility == 7 {
+        std::io::Error::from_raw_os_error((bits & 0xFFFF) as i32)
+    } else {
+        std::io::Error::from_raw_os_error(hr)
+    }
+}
+
+fn is_retryable_replace_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(WIN32_ERROR_SHARING_VIOLATION | WIN32_ERROR_LOCK_VIOLATION)
+        )
+}
+
 fn retry_replace_with<F, S>(mut replace: F, mut sleep: S) -> std::io::Result<()>
 where
     F: FnMut() -> std::io::Result<()>,
@@ -474,7 +503,7 @@ where
     loop {
         match replace() {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+            Err(e) if is_retryable_replace_error(&e) && retries > 0 => {
                 retries -= 1;
                 sleep(REPLACE_RETRY_DELAY);
             }
@@ -552,7 +581,7 @@ pub fn atomic_write_merged(
         let tmp_path = stage_temp_file(parent, target, &bytes)?;
         match replace_file(&tmp_path, target) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
+            Err(e) if is_retryable_replace_error(&e) && retries > 0 => {
                 let _ = fs::remove_file(&tmp_path);
                 retries -= 1;
                 std::thread::sleep(REPLACE_RETRY_DELAY);
@@ -586,7 +615,7 @@ fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
     }
-    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
+    .map_err(|e| hresult_to_io_error(e.code().0))
 }
 
 #[cfg(not(windows))]
@@ -992,5 +1021,83 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(exhausted, REPLACE_RETRY_COUNT);
+    }
+
+    #[test]
+    fn hresult_conversion_decodes_facility_win32_and_classifies_retryable_errors() {
+        // E_ACCESSDENIED (0x80070005) -> Win32 5 (PermissionDenied), retryable.
+        let access_denied = hresult_to_io_error(0x8007_0005_u32 as i32);
+        assert_eq!(access_denied.raw_os_error(), Some(5));
+        #[cfg(windows)]
+        assert_eq!(access_denied.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(is_retryable_replace_error(&access_denied));
+
+        // ERROR_SHARING_VIOLATION (0x80070020) -> Win32 32, retryable.
+        let sharing = hresult_to_io_error(0x8007_0020_u32 as i32);
+        assert_eq!(sharing.raw_os_error(), Some(32));
+        assert!(is_retryable_replace_error(&sharing));
+
+        // ERROR_LOCK_VIOLATION (0x80070021) -> Win32 33, retryable.
+        let lock = hresult_to_io_error(0x8007_0021_u32 as i32);
+        assert_eq!(lock.raw_os_error(), Some(33));
+        assert!(is_retryable_replace_error(&lock));
+
+        // Non-Win32 HRESULT (E_FAIL = 0x80004005, facility 0) -> retained verbatim, not retryable.
+        let e_fail = hresult_to_io_error(0x8000_4005_u32 as i32);
+        assert_eq!(e_fail.raw_os_error(), Some(0x8000_4005_u32 as i32));
+        assert!(!is_retryable_replace_error(&e_fail));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_merged_retries_across_locked_windows_destination_and_preserves_concurrent_edit() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("locked-dest");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("settings.ini");
+        fs::write(&target, "a=1\nb=1\n").unwrap();
+
+        // Hold an exclusive handle (share_mode = 0) on `target` briefly, then write an
+        // unrelated key `b=2` and release so `atomic_write_merged` retries and re-merges.
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+
+        let releaser = std::thread::spawn(move || {
+            use std::io::{Seek, SeekFrom};
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let mut f = held;
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.set_len(0).unwrap();
+            f.write_all(b"a=1\nb=2\n").unwrap();
+            f.sync_all().unwrap();
+            drop(f);
+        });
+
+        let mut attempts = 0usize;
+        atomic_write_merged(&target, || {
+            attempts += 1;
+            // While exclusively held on Windows, read may fail with sharing violation;
+            // wait/fallback to initial bytes until lock releases, then merge `a=9` onto latest `b`.
+            let current = match fs::read_to_string(&target) {
+                Ok(s) => s,
+                Err(_) => "a=1\nb=1\n".to_owned(),
+            };
+            let b_val = current
+                .lines()
+                .find_map(|l| l.strip_prefix("b="))
+                .unwrap_or("1");
+            Ok(format!("a=9\nb={b_val}\n").into_bytes())
+        })
+        .expect("atomic_write_merged must retry and succeed once destination lock clears");
+
+        releaser.join().unwrap();
+        assert!(attempts >= 2, "expected at least one retry while destination was locked, got {attempts}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "a=9\nb=2\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

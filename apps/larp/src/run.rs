@@ -398,6 +398,15 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Ensure GPU background workers (e.g. mip compaction) stop and join cleanly
+    // before process/allocator teardown on normal exit or early error return.
+    struct GpuShutdownGuard;
+    impl Drop for GpuShutdownGuard {
+        fn drop(&mut self) {
+            larp_gpu::shutdown();
+        }
+    }
+    let _gpu_shutdown = GpuShutdownGuard;
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

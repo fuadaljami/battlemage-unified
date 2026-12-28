@@ -8,8 +8,6 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-mod water;
-
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3916,6 +3914,14 @@ impl State {
         }
     }
 
+    /// Acquires this list's `stage::Live` serial before any piece, heap, slot,
+    /// root view, or indirect argument lookup/refresh, independent of whether
+    /// descriptor heaps are bound (D2).
+    #[inline]
+    pub(crate) fn begin_piece_use(&mut self) -> u64 {
+        self.live.begin()
+    }
+
     /// For a shader that reads title memory by address
     /// ([`crate::memory`]): its directory, fault notes and view slots,
     /// with the pages of the root views the list has set made ready.
@@ -3925,9 +3931,7 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> Option<crate::memory::Ready> {
-        if self.heaps[0] != 0 {
-            self.live.begin();
-        }
+        self.begin_piece_use();
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
@@ -4023,6 +4027,10 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        // Acquire a `stage::Live` serial BEFORE any piece lookup or cached
+        // vertex/index buffer reuse, independent of whether descriptor heaps
+        // are bound (D2).
+        self.begin_piece_use();
         let l = list.list_state();
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -4326,12 +4334,11 @@ impl State {
             list.leave_mesh();
         }
         self.rested(list);
-        // Register direct-index users as live BEFORE any bound heap/slot lookup
-        // so deferred freed buffer slots (R2) and whole-heap retirement (S2)
-        // cover arbitrarily delayed recordings without blocking submission.
-        if self.heaps != [0; 2] {
-            self.live.begin();
-        }
+        // Register this recording list as live BEFORE any heap/slot, root
+        // view, constant, or piece lookup so deferred freed buffer slots (R2),
+        // whole-heap retirement (S2), and piece recycling (D2) cover
+        // arbitrarily delayed recordings even without bound descriptor heaps.
+        self.begin_piece_use();
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -4816,9 +4823,7 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
-        if self.heaps != [0; 2] {
-            self.live.begin();
-        }
+        self.live.begin();
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[1].0 == id
@@ -4876,9 +4881,7 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
-        if self.heaps != [0; 2] {
-            self.live.begin();
-        }
+        self.live.begin();
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[0].0 == id
@@ -7989,7 +7992,7 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -8024,6 +8027,7 @@ impl State {
                 once!(slot, "rectangles: scratch size exceeds u32, not drawn");
                 return false;
             }
+            self.live.begin();
             if v.address == 0
                 || stride == 0
                 || !vertices_fit(first, count, stride, u64::from(v.size))
@@ -8250,6 +8254,9 @@ impl State {
             list.leave_mesh();
             Keeping(None)
         };
+        // Acquire a `stage::Live` serial BEFORE any indirect argument/counter
+        // piece lookup or refresh, independent of descriptor heap state (D2).
+        self.begin_piece_use();
         let len = records.bytes;
         let Some(args) = self.memo.find(records.address, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -8272,29 +8279,7 @@ impl State {
             why("no host signature");
             return false;
         };
-        // Full-res water resolve (`9a33a94e28209a2f`) `-64B` redirect (Astra Gate #4B).
-        let water = if kind == DISPATCH && max == 1 && records.counter.is_none() {
-            self.water_arguments(p, &records, args.span())
-        } else {
-            None
-        };
-        let (arguments, args) = if let Some(ref w) = water {
-            // Re-resolve and verify `R` lies within host resource bounds & alignment.
-            let Some(r_args) = self.memo.find(w.address, len, Asker::Indirect) else {
-                why("water redirected arguments outside title buffers");
-                return false;
-            };
-            let r_off = r_args.offset(w.address);
-            if !r_off.is_multiple_of(4)
-                || r_off.checked_add(len).is_none_or(|end| end > r_args.span().1)
-            {
-                why("water redirected arguments out of shadow bounds or unaligned");
-                return false;
-            }
-            (w.address, r_args)
-        } else {
-            (records.address, args)
-        };
+        let arguments = records.address;
         let offset = args.offset(arguments);
         if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at)))
         {
@@ -8310,24 +8295,12 @@ impl State {
         } else {
             None
         };
-        let water_needs_split = water.as_ref().is_some_and(|w| w.needs_split);
-        if water.as_ref().is_some_and(|w| w.needs_split && !w.split_supported) {
-            why("water redirected grid exceeds split capacity");
-            return false;
-        }
-        // Override unlisted-bounded exemption ONLY for a proven redirected large grid.
         let exempt = based
-            .filter(|_| !water_needs_split)
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        if water_needs_split && parts.is_none() {
-            // Never execute an oversized unsplit fallback or silently truncate.
-            why("water redirected large grid lacks group_base or split signature");
-            return false;
-        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {

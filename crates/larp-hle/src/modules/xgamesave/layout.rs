@@ -48,6 +48,67 @@ pub(super) fn linked(meta: &std::fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
+/// Validates `target` and every component from the trusted save `root` down to
+/// `target`. Rejects path traversal, non-directory components, symlinks/reparse
+/// points, and unexpected metadata errors. When `allow_missing_leaf` is true, a
+/// genuinely `NotFound` new directory at or below `root` is permitted before
+/// creation; when false, `NotFound` is returned to the caller.
+pub(super) fn validate_container_path(
+    root: &Path,
+    target: &Path,
+    allow_missing_leaf: bool,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| Error::new(ErrorKind::PermissionDenied, "save path escapes trusted root"))?;
+    for comp in rel.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "invalid component in save container path",
+            ));
+        }
+    }
+
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if !meta.is_dir() || linked(&meta) {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "save root is not a real directory",
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return if allow_missing_leaf { Ok(()) } else { Err(e) };
+        }
+        Err(e) => return Err(e),
+    }
+
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if !meta.is_dir() || linked(&meta) {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        "save container path contains a symlink, reparse point, or non-directory",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return if allow_missing_leaf { Ok(()) } else { Err(e) };
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 // `decode()` alone accepts unrelated names such as "my notes". Only the
 // reversible encoding emitted by the legacy writer denotes a save or blob.
 pub(super) fn legacy_name(file: &str) -> Option<String> {

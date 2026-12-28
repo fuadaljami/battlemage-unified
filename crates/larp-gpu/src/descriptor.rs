@@ -84,7 +84,7 @@ pub(crate) struct Heap {
     pending: std::sync::Mutex<Vec<u32>>,
     generation: u64,
     #[cfg(test)]
-    test_host: Option<Box<dyn std::any::Any>>,
+    test_host: Option<Box<dyn std::any::Any + Send>>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -2267,8 +2267,8 @@ mod tests {
         let mut live = super::stage::Live::default();
         assert_ne!(live.begin(), 0);
 
-        // Drop Heap on the all-vendor path (offline test has !is_intel()).
-        assert!(!crate::host::is_intel());
+        // Drop Heap on the unconditional all-vendor path (works identically
+        // whether or not a prior live GPU test initialized an Intel Host).
         drop(heap);
 
         // Unregistered from SHADER_HEAPS immediately, while HostHeap + kept

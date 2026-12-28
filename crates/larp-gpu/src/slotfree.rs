@@ -183,7 +183,8 @@ pub fn placed(push: usize) {
 /// The title freed the view slot at `slot` (its record's address), and the
 /// layer has been told: the record reads as no view from here on, and the
 /// slot goes back to the title's pool when no list in flight can name it
-/// (module comment). The slots that can go back now do.
+/// (module comment). Draining runs strictly on the serialized submission path
+/// ([`send`]) so no stale `live_window()` snapshot can release a newer slot.
 pub fn defer(slot: u64) {
     // Publish the per-heap freed-buffer pending bit under the slot's maker
     // stripe BEFORE clearing the record tag word, holding the stripe across
@@ -192,33 +193,19 @@ pub fn defer(slot: u64) {
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
-    let push = PUSH.load(Relaxed);
-    let oldest_live = if push != 0 {
-        crate::descriptor::stage::live_window().1
-    } else {
-        u64::MAX
-    };
-    let (ready, pressure, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = crate::frame::current();
-        q.push(slot, buffer, frame);
-        MOST.fetch_max(q.entries.len() as u64, Relaxed);
-        let out = if push != 0 {
-            q.drain(frame, crate::host::finished(), oldest_live)
-        } else {
-            (Vec::new(), 0, 0)
-        };
-        HAS_WAITING.store(!q.entries.is_empty(), Release);
-        out
-    };
-    if push != 0 {
-        finish_send(push, ready, pressure, waited_frames);
-    }
+    enqueue_deferred(slot, buffer, crate::frame::current());
+}
+
+fn enqueue_deferred(slot: u64, buffer: Option<crate::descriptor::FreedBufferSlot>, frame: u64) {
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    q.push(slot, buffer, frame);
+    MOST.fetch_max(q.entries.len() as u64, Relaxed);
+    HAS_WAITING.store(true, Release);
 }
 
 /// Pushes the slots whose wait is over (module comment), each after the
-/// layer's hold on its host slot is ended; from [`defer`] and once a
-/// submission (`Host::submit`). The holds are ended outside the queue's
+/// layer's hold on its host slot is ended; called once per serialized
+/// submission (`Host::submit_locked`). The holds are ended outside the queue's
 /// lock: ending one takes the registry's lock and makes the host slot.
 pub(crate) fn send() {
     let push = PUSH.load(Relaxed);
@@ -619,6 +606,89 @@ mod tests {
         let (_, oldest_live3) = stage::live_window();
         assert_eq!(q.drain(16, 31, oldest_live3).0, vec![(slot, Some(target2))]);
         newer.end();
+    }
+
+    #[test]
+    fn paused_defer_interleaving_cannot_drain_slot_covered_by_newer_live_list() {
+        use crate::descriptor::{FreedBufferSlot, stage};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _serial = stage::LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Save and restore global QUEUE/HAS_WAITING/PUSH so this test is isolated.
+        struct QueueGuard {
+            prev_queue: Queue,
+            prev_has: bool,
+            prev_push: usize,
+        }
+        impl Drop for QueueGuard {
+            fn drop(&mut self) {
+                PUSH.store(self.prev_push, SeqCst);
+                let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                *q = std::mem::replace(&mut self.prev_queue, Queue::new());
+                HAS_WAITING.store(self.prev_has, SeqCst);
+            }
+        }
+        let _guard = {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_queue = std::mem::replace(&mut *q, Queue::new());
+            let prev_has = HAS_WAITING.swap(false, SeqCst);
+            let prev_push = PUSH.swap(0, SeqCst);
+            QueueGuard { prev_queue, prev_has, prev_push }
+        };
+
+        // 1. Thread A begins defer while the system is idle (`oldest_live == u64::MAX`),
+        //    then stalls before locking `QUEUE`.
+        let (_, idle_oldest) = stage::live_window();
+        assert_eq!(idle_oldest, u64::MAX);
+
+        // 2. Thread B opens live list `S`, records a use of slot `B`, and `B` is deferred.
+        let mut live_s = stage::Live::default();
+        let serial_s = live_s.begin();
+        let target_b = FreedBufferSlot { heap_gen: 11, index: 99, slot_gen: 3 };
+        let slot_b = 0x3000u64;
+        enqueue_deferred(slot_b, Some(target_b), 1);
+
+        // 3. Unrelated frames age `B` and stamp it with `S`'s serial; the stamped fence
+        //    (`started + 1 = 41`) completes (`finished = 50`) while `S` remains open.
+        {
+            let (live_serial, _) = stage::live_window();
+            assert!(live_serial >= serial_s);
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            q.stamp(1 + FRAMES, 40, FRAMES, live_serial);
+            assert_eq!(q.stamped, 1);
+        }
+
+        // 4. Thread A resumes its paused `defer()` with a real dummy slot word.
+        //    Because `defer()` never drains opportunistically, `B` MUST remain queued
+        //    even though `B`'s fence (41) is already satisfied and Thread A originally
+        //    observed `idle_oldest == u64::MAX`.
+        let mut slot_a_word: u32 = 0xDEAD_BEEF;
+        let slot_a = (&mut slot_a_word as *mut u32) as u64;
+        defer(slot_a);
+        assert_eq!(slot_a_word, 0, "defer must still clear the freed record tag word");
+
+        {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(q.entries.len(), 2, "defer must not drain B while S is live");
+            assert_eq!(q.entries.front().map(|w| w.slot), Some(slot_b));
+            // Serialized send-path drain with a fresh live window also keeps B queued while S is live.
+            let (_, oldest_live) = stage::live_window();
+            assert!(oldest_live <= serial_s);
+            let (ready, _, _) = q.drain(10, 50, oldest_live);
+            assert!(ready.is_empty(), "B must stay queued until S ends");
+        }
+
+        // 5. Once `S` ends, the serialized drain releases `B`.
+        live_s.end();
+        {
+            let (_, oldest_live) = stage::live_window();
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let (ready, _, _) = q.drain(10, 50, oldest_live);
+            assert_eq!(ready, vec![(slot_b, Some(target_b))]);
+            assert_eq!(q.entries.len(), 1);
+            assert_eq!(q.entries.front().map(|w| w.slot), Some(slot_a));
+        }
     }
 
     #[test]

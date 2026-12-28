@@ -567,10 +567,11 @@ pub fn warm_offline(
                     let is_bad = super::make::is_bad_key(p.key());
                     let is_left_out = super::make::left_out(p.shaders()).is_some();
                     let has_gc7 = p.shaders().iter().any(|s| gc7_suppress_warm_skip(&s.hash, s.stage));
-                    let expected_on_disk = (!is_bad && !is_left_out && !has_gc7)
+                    let blobs_enabled = super::blobs::enabled_for(is_compute_pipeline(p));
+                    let expected_on_disk = (blobs_enabled && !is_bad && !is_left_out && !has_gc7)
                         .then(|| super::manifest::expected(p.key()).map(|name| super::blobs::on_disk(&name)))
                         .flatten();
-                    pipeline_warm_skips(mode, is_bad, is_left_out, has_gc7, expected_on_disk)
+                    pipeline_warm_skips(mode, blobs_enabled, is_bad, is_left_out, has_gc7, expected_on_disk)
                 },
             )
         } else {
@@ -783,15 +784,23 @@ fn load_catalog(
     Ok((shaders, pipelines, without_shader))
 }
 
+/// Whether `p` is a compute pipeline (no graphics state and not a quad variant).
+fn is_compute_pipeline(p: &Pending) -> bool {
+    p.base().is_none() && p.graphics.is_none()
+}
+
 /// Returns whether a pipeline will take the `Warm::Skip` fast path in Stage 2.
+/// Filters by pipeline kind (`blobs_enabled`, e.g. `LARP_PIPELINE_BLOBS=compute`)
+/// so preexisting graphics blobs never skew compute-only offline warm skips (P2).
 fn pipeline_warm_skips(
     mode: super::manifest::Mode,
+    blobs_enabled: bool,
     is_bad: bool,
     is_left_out: bool,
     has_gc7: bool,
     expected_on_disk: Option<bool>,
 ) -> bool {
-    if is_bad || is_left_out || has_gc7 {
+    if !blobs_enabled || is_bad || is_left_out || has_gc7 {
         return false;
     }
     let (listed, on_disk) = match expected_on_disk {
@@ -800,6 +809,22 @@ fn pipeline_warm_skips(
     };
     super::manifest::warm_decision(mode, true, listed, on_disk)
         == super::manifest::Warm::Skip
+}
+
+/// Computes the Stage 2 manifest decision for a pipeline under the active
+/// `blobs_enabled` kind policy.
+fn stage2_warm_decision(
+    mode: super::manifest::Mode,
+    blobs_enabled: bool,
+    listed: bool,
+    on_disk: bool,
+) -> super::manifest::Warm {
+    super::manifest::warm_decision(mode, blobs_enabled, listed && blobs_enabled, on_disk && blobs_enabled)
+}
+
+/// Whether post-create manifest/blob notes should be recorded for this kind.
+fn should_note_warm_manifest(blobs_enabled: bool) -> bool {
+    blobs_enabled
 }
 
 /// Computes the set of shader identities that can be skipped in Stage 1 because
@@ -1008,11 +1033,19 @@ fn warm_one_pipeline(p: &Pending) -> PipelineOutcome {
         return PipelineOutcome::Failed;
     }
 
-    let expected = super::manifest::expected(p.key());
+    let (graphics, quad) = match p.base() {
+        None => (p.graphics.as_deref(), false),
+        Some(base) => (base.graphics.as_deref(), true),
+    };
+    let blobs_enabled = super::blobs::enabled_for(graphics.is_none());
+
+    let expected = blobs_enabled
+        .then(|| super::manifest::expected(p.key()))
+        .flatten();
     let has_gc7 = p.shaders().iter().any(|s| gc7_suppress_warm_skip(&s.hash, s.stage));
-    let decision = super::manifest::warm_decision(
+    let decision = stage2_warm_decision(
         super::manifest::mode(),
-        true,
+        blobs_enabled,
         expected.is_some(),
         expected.as_deref().is_some_and(super::blobs::on_disk),
     );
@@ -1020,16 +1053,15 @@ fn warm_one_pipeline(p: &Pending) -> PipelineOutcome {
         return PipelineOutcome::Cached;
     }
 
-    let (graphics, quad) = match p.base() {
-        None => (p.graphics.as_deref(), false),
-        Some(base) => (base.graphics.as_deref(), true),
-    };
-
     super::make::forget_described();
-    let (made, passed) = super::blobs::unless_on_disk_any(|| {
-        super::host::HostPipeline::new(p.shaders(), graphics, quad)
-    });
-    let name = super::blobs::take_last_name();
+    let (made, passed) = if blobs_enabled {
+        super::blobs::unless_on_disk_any(|| {
+            super::host::HostPipeline::new(p.shaders(), graphics, quad)
+        })
+    } else {
+        (super::host::HostPipeline::new(p.shaders(), graphics, quad), false)
+    };
+    let name = super::blobs::take_last_name().filter(|_| blobs_enabled);
     let checked = match (decision, expected.as_deref()) {
         (super::manifest::Warm::Verify, Some(expected)) => {
             super::manifest::verified(p.key(), expected, name.as_deref())
@@ -1037,19 +1069,24 @@ fn warm_one_pipeline(p: &Pending) -> PipelineOutcome {
         _ => true,
     };
 
+    let run_own = super::samplers::take_run_own();
     if passed {
-        super::manifest::note(p.key(), name, super::samplers::take_run_own());
+        if should_note_warm_manifest(blobs_enabled) {
+            super::manifest::note(p.key(), name, run_own);
+        }
         return PipelineOutcome::Cached;
     }
     if let Some(pso) = made {
-        super::manifest::note(p.key(), name, super::samplers::take_run_own());
+        if should_note_warm_manifest(blobs_enabled) {
+            super::manifest::note(p.key(), name, run_own);
+        }
         drop(pso);
         return PipelineOutcome::Compiled;
     }
     if offline_cancelled() {
         return PipelineOutcome::Cancelled;
     }
-    if !checked {
+    if !checked && blobs_enabled {
         super::manifest::forget(p.key());
     }
     PipelineOutcome::Failed
@@ -2049,7 +2086,7 @@ mod tests {
         let skippable_on = skippable_stage1_shaders(
             &pipelines,
             |p| p.shaders.iter().copied(),
-            |p| pipeline_warm_skips(Mode::On, p.is_bad, p.is_left_out, p.has_gc7, p.expected_on_disk),
+            |p| pipeline_warm_skips(Mode::On, true, p.is_bad, p.is_left_out, p.has_gc7, p.expected_on_disk),
         );
         assert_eq!(skippable_on, HashSet::from([1usize]));
         assert!(!skippable_on.contains(&2), "shared shader needed by uncached pipeline must not skip");
@@ -2062,7 +2099,7 @@ mod tests {
             let skippable = skippable_stage1_shaders(
                 &pipelines,
                 |p| p.shaders.iter().copied(),
-                |p| pipeline_warm_skips(mode, p.is_bad, p.is_left_out, p.has_gc7, p.expected_on_disk),
+                |p| pipeline_warm_skips(mode, true, p.is_bad, p.is_left_out, p.has_gc7, p.expected_on_disk),
             );
             assert!(skippable.is_empty(), "mode {mode:?} must never skip Stage 1 shaders");
         }
@@ -2073,5 +2110,54 @@ mod tests {
 
         let p_mixed = shader_stage_progress(10, 6, 4, 1, 2);
         assert_eq!((p_mixed.done, p_mixed.total, p_mixed.cached, p_mixed.built, p_mixed.failed), (10, 10, 8, 1, 1));
+    }
+
+    #[test]
+    fn compute_only_blob_mode_ignores_preexisting_graphics_hits_in_stage1_stage2_and_manifest_notes() {
+        use super::super::blobs::BlobMode;
+        use super::super::manifest::{Mode, Warm};
+
+        struct KindPipeline {
+            shaders: &'static [usize],
+            is_compute: bool,
+            expected_on_disk: Option<bool>,
+        }
+
+        // Preexisting `all` cache has BOTH a graphics blob (shader 10) and a compute blob (shader 20) on disk.
+        let pipelines = [
+            KindPipeline { shaders: &[10], is_compute: false, expected_on_disk: Some(true) },
+            KindPipeline { shaders: &[20], is_compute: true, expected_on_disk: Some(true) },
+        ];
+
+        // Under `all`, both graphics and compute pipelines skip Stage 1 and Stage 2 and note manifest entries.
+        let all_skips = skippable_stage1_shaders(
+            &pipelines,
+            |p| p.shaders.iter().copied(),
+            |p| {
+                let enabled = BlobMode::All.enabled_for(p.is_compute);
+                pipeline_warm_skips(Mode::On, enabled, false, false, false, p.expected_on_disk)
+            },
+        );
+        assert_eq!(all_skips, HashSet::from([10usize, 20usize]));
+
+        // Switching `all -> compute`: preexisting graphics blob on disk MUST NOT skip Stage 1,
+        // MUST NOT take Warm::Skip in Stage 2, and MUST NOT update manifest notes.
+        let compute_only_skips = skippable_stage1_shaders(
+            &pipelines,
+            |p| p.shaders.iter().copied(),
+            |p| {
+                let enabled = BlobMode::ComputeOnly.enabled_for(p.is_compute);
+                pipeline_warm_skips(Mode::On, enabled, false, false, false, p.expected_on_disk)
+            },
+        );
+        assert_eq!(compute_only_skips, HashSet::from([20usize]));
+        assert!(!compute_only_skips.contains(&10), "graphics shader must not skip under compute-only mode");
+
+        let gfx_enabled = BlobMode::ComputeOnly.enabled_for(false);
+        let cmp_enabled = BlobMode::ComputeOnly.enabled_for(true);
+        assert_eq!(stage2_warm_decision(Mode::On, gfx_enabled, true, true), Warm::Normal);
+        assert_eq!(stage2_warm_decision(Mode::On, cmp_enabled, true, true), Warm::Skip);
+        assert!(!should_note_warm_manifest(gfx_enabled));
+        assert!(should_note_warm_manifest(cmp_enabled));
     }
 }

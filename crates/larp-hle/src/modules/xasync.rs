@@ -486,11 +486,84 @@ struct TermState {
     running_callbacks: usize,
 }
 
+#[derive(Default)]
+struct MonitorState {
+    active: usize,
+}
+
+struct MonitorRegistration {
+    token: u64,
+    context: usize,
+    callback: usize,
+    revoked: AtomicBool,
+    state: Mutex<MonitorState>,
+    idle: Condvar,
+}
+
+struct MonitorLease<'a> {
+    reg: &'a MonitorRegistration,
+}
+
+thread_local! {
+    static ACTIVE_MONITORS: RefCell<Vec<*const MonitorRegistration>> = const { RefCell::new(Vec::new()) };
+}
+
+impl MonitorRegistration {
+    fn new(token: u64, context: usize, callback: usize) -> Arc<Self> {
+        Arc::new(Self {
+            token,
+            context,
+            callback,
+            revoked: AtomicBool::new(false),
+            state: Mutex::new(MonitorState::default()),
+            idle: Condvar::new(),
+        })
+    }
+
+    fn try_enter(&self) -> Option<MonitorLease<'_>> {
+        let mut state = lock(&self.state);
+        if self.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        state.active += 1;
+        ACTIVE_MONITORS.with_borrow_mut(|stack| stack.push(std::ptr::from_ref(self)));
+        Some(MonitorLease { reg: self })
+    }
+
+    fn revoke_and_wait(&self) {
+        let mut state = lock(&self.state);
+        self.revoked.store(true, Ordering::Release);
+        let self_call = ACTIVE_MONITORS
+            .with_borrow(|stack| stack.contains(&std::ptr::from_ref(self)));
+        if self_call {
+            return;
+        }
+        while state.active > 0 {
+            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for MonitorLease<'_> {
+    fn drop(&mut self) {
+        ACTIVE_MONITORS.with_borrow_mut(|stack| {
+            if let Some(pos) = stack.iter().rposition(|&p| p == std::ptr::from_ref(self.reg)) {
+                stack.remove(pos);
+            }
+        });
+        let mut state = lock(&self.reg.state);
+        state.active -= 1;
+        if state.active == 0 {
+            self.reg.idle.notify_all();
+        }
+    }
+}
+
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
-    monitors: Mutex<Vec<(u64, usize, usize)>>,
+    monitors: Mutex<Vec<Arc<MonitorRegistration>>>,
     accounting: Arc<QueueAccounting>,
 }
 
@@ -565,16 +638,20 @@ impl Queue {
             return Err(task);
         };
         self.ports[port as usize].submit(task)?;
-        // Copied out: a monitor may unregister itself.
+        // Snapshot shared registrations; each entry rechecks `revoked` under
+        // lock and holds an in-flight lease across its callback (H1).
         let monitors = lock(&self.monitors).clone();
         if monitors.is_empty() {
             return Ok(());
         }
         in_callback(Arc::as_ptr(&self.accounting), std::ptr::null(), || {
-            for (_, context, callback) in monitors {
+            for monitor in monitors {
+                let Some(_lease) = monitor.try_enter() else {
+                    continue;
+                };
                 // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
-                let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
-                callback(context as *mut c_void, Arc::as_ptr(self), port);
+                let callback: MonitorCallback = unsafe { std::mem::transmute(monitor.callback) };
+                callback(monitor.context as *mut c_void, Arc::as_ptr(self), port);
             }
         });
         Ok(())
@@ -843,7 +920,11 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    lock(&queue.monitors).push(MonitorRegistration::new(
+        id,
+        context as usize,
+        callback as usize,
+    ));
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -851,7 +932,16 @@ pub fn XTaskQueueRegisterMonitor(
 
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        let removed = {
+            let mut monitors = lock(&queue.monitors);
+            monitors
+                .iter()
+                .position(|m| m.token == token)
+                .map(|idx| monitors.remove(idx))
+        };
+        if let Some(reg) = removed {
+            reg.revoke_and_wait();
+        }
     }
 }
 
@@ -2859,5 +2949,179 @@ mod tests {
             assert!(call(caller).is_none());
             assert!(retained.upgrade().is_none());
         }
+    }
+
+    #[test]
+    fn monitor_sibling_unregistration_during_notification_prevents_sibling_invocation() {
+        struct SiblingCtx {
+            sibling_token: AtomicU64,
+            a_calls: AtomicUsize,
+            b_calls: AtomicUsize,
+        }
+        extern "system" fn monitor_a(ctx: *mut c_void, queue: *const Queue, _port: u32) {
+            let ctx = unsafe { &*ctx.cast::<SiblingCtx>() };
+            ctx.a_calls.fetch_add(1, Ordering::SeqCst);
+            let b_tok = ctx.sibling_token.load(Ordering::Acquire);
+            if b_tok != 0 {
+                XTaskQueueUnregisterMonitor(queue, b_tok);
+            }
+        }
+        extern "system" fn monitor_b(ctx: *mut c_void, _queue: *const Queue, _port: u32) {
+            let ctx = unsafe { &*ctx.cast::<SiblingCtx>() };
+            ctx.b_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "system" fn noop(_ctx: *mut c_void, _canceled: bool) {}
+
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+        let ctx = SiblingCtx {
+            sibling_token: AtomicU64::new(0),
+            a_calls: AtomicUsize::new(0),
+            b_calls: AtomicUsize::new(0),
+        };
+        let mut tok_a = 0u64;
+        let mut tok_b = 0u64;
+        assert_eq!(
+            XTaskQueueRegisterMonitor(q, std::ptr::from_ref(&ctx).cast_mut().cast(), Some(monitor_a), &mut tok_a),
+            S_OK
+        );
+        assert_eq!(
+            XTaskQueueRegisterMonitor(q, std::ptr::from_ref(&ctx).cast_mut().cast(), Some(monitor_b), &mut tok_b),
+            S_OK
+        );
+        ctx.sibling_token.store(tok_b, Ordering::Release);
+
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(noop)), S_OK);
+        assert_eq!(ctx.a_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ctx.b_calls.load(Ordering::SeqCst),
+            0,
+            "monitor B revoked by monitor A during notification must not run"
+        );
+        XTaskQueueUnregisterMonitor(q, tok_a);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn monitor_self_unregister_does_not_deadlock_and_stops_future_calls() {
+        struct SelfCtx {
+            token: AtomicU64,
+            calls: AtomicUsize,
+        }
+        extern "system" fn monitor_self(ctx: *mut c_void, queue: *const Queue, _port: u32) {
+            let ctx = unsafe { &*ctx.cast::<SelfCtx>() };
+            ctx.calls.fetch_add(1, Ordering::SeqCst);
+            let tok = ctx.token.load(Ordering::Acquire);
+            XTaskQueueUnregisterMonitor(queue, tok);
+        }
+        extern "system" fn noop(_ctx: *mut c_void, _canceled: bool) {}
+
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+        let ctx = SelfCtx {
+            token: AtomicU64::new(0),
+            calls: AtomicUsize::new(0),
+        };
+        let mut tok = 0u64;
+        assert_eq!(
+            XTaskQueueRegisterMonitor(q, std::ptr::from_ref(&ctx).cast_mut().cast(), Some(monitor_self), &mut tok),
+            S_OK
+        );
+        ctx.token.store(tok, Ordering::Release);
+
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(noop)), S_OK);
+        assert_eq!(XTaskQueueSubmitDelayedCallback(q, WORK, 0, std::ptr::null_mut(), Some(noop)), S_OK);
+        assert_eq!(ctx.calls.load(Ordering::SeqCst), 1);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn monitor_unregister_waits_for_concurrent_in_flight_callback_before_returning() {
+        struct ConcurrentCtx {
+            entered: (Mutex<bool>, Condvar),
+            release: (Mutex<bool>, Condvar),
+            finished: AtomicBool,
+        }
+        extern "system" fn slow_monitor(ctx: *mut c_void, _queue: *const Queue, _port: u32) {
+            let ctx = unsafe { &*ctx.cast::<ConcurrentCtx>() };
+            {
+                let (m, cv) = &ctx.entered;
+                *lock(m) = true;
+                cv.notify_all();
+            }
+            {
+                let (m, cv) = &ctx.release;
+                let mut go = lock(m);
+                while !*go {
+                    go = cv.wait(go).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            ctx.finished.store(true, Ordering::Release);
+        }
+        extern "system" fn noop(_ctx: *mut c_void, _canceled: bool) {}
+
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+        let ctx = Arc::new(ConcurrentCtx {
+            entered: (Mutex::new(false), Condvar::new()),
+            release: (Mutex::new(false), Condvar::new()),
+            finished: AtomicBool::new(false),
+        });
+        let mut tok = 0u64;
+        assert_eq!(
+            XTaskQueueRegisterMonitor(
+                q,
+                Arc::as_ptr(&ctx).cast_mut().cast(),
+                Some(slow_monitor),
+                &mut tok
+            ),
+            S_OK
+        );
+
+        let q_addr = q as usize;
+        let submitter = std::thread::spawn(move || {
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(q_addr as *const Queue, WORK, 0, std::ptr::null_mut(), Some(noop)),
+                S_OK
+            );
+        });
+
+        // Wait until `slow_monitor` is active on `submitter`.
+        {
+            let (m, cv) = &ctx.entered;
+            let mut entered = lock(m);
+            while !*entered {
+                entered = cv.wait(entered).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        // Start unregistering on a second thread: it must wait until `slow_monitor` exits.
+        let unreg_done = Arc::new(AtomicBool::new(false));
+        let unreg_done_w = Arc::clone(&unreg_done);
+        let ctx_w = Arc::clone(&ctx);
+        let unregistrar = std::thread::spawn(move || {
+            XTaskQueueUnregisterMonitor(q_addr as *const Queue, tok);
+            assert!(
+                ctx_w.finished.load(Ordering::Acquire),
+                "unregister must not return while callback is still in flight"
+            );
+            unreg_done_w.store(true, Ordering::Release);
+        });
+
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            !unreg_done.load(Ordering::Acquire),
+            "unregister must block until active monitor lease finishes"
+        );
+
+        {
+            let (m, cv) = &ctx.release;
+            *lock(m) = true;
+            cv.notify_all();
+        }
+        submitter.join().unwrap();
+        unregistrar.join().unwrap();
+        assert!(unreg_done.load(Ordering::Acquire));
+        XTaskQueueCloseHandle(q);
     }
 }

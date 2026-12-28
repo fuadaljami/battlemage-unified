@@ -72,6 +72,7 @@ pub(super) fn shutdown_event() -> Option<windows::Win32::Foundation::HANDLE> {
 /// Sets the latch (once; whether this call set it) and the shutdown event.
 /// Takes no lock and never panics.
 pub(super) fn raise() -> bool {
+    crate::mips::seal_compaction_worker();
     let first = !FATAL.swap(true, Ordering::SeqCst);
     if let Some(event) = shutdown_event() {
         // SAFETY: our own event, never closed.

@@ -1009,6 +1009,7 @@ async fn clean_compiled_cache(app: State<'_, AppState>) -> Reply<CleanCacheResul
         doctor::clean_compiled_cache_at(
             resolved.cache_dir.as_deref().map(Path::new),
             pipe_dir.as_deref(),
+            resolved.game_dir.as_deref().map(Path::new),
         )
     })
     .await
@@ -1027,7 +1028,11 @@ async fn prune_old_cache(app: State<'_, AppState>) -> Reply<CleanCacheResult> {
         let state_val = st.snapshot_state();
         let resolved = resolve_paths(&state_val.paths);
         let pipe_dir = resolve_launcher_pipelines_dir(&st, &resolved, &state_val.launch.custom_env)?;
-        doctor::prune_old_cache_at(pipe_dir.as_deref(), true)
+        doctor::prune_old_cache_at(
+            pipe_dir.as_deref(),
+            resolved.game_dir.as_deref().map(Path::new),
+            true,
+        )
     })
     .await
 }

@@ -2164,6 +2164,61 @@ mod held_tests {
             assert_eq!(place().0, first);
         }
     }
+
+    #[test]
+    fn delayed_heapless_vbib_and_indirect_lists_protect_pieces_across_free_and_unrelated_submissions() {
+        let guard = PiecesTestGuard::enter(50, 50);
+        let (vbib_addr, vbib_span) = place();
+        let (indirect_addr, indirect_span) = place();
+
+        // Both draw states have NO descriptor heaps bound (`heaps == [0; 2]`),
+        // matching heapless VB/IB binds and pre-bind indirect argument lookups.
+        let mut heapless_vbib = crate::draw::State::default();
+        assert_ne!(heapless_vbib.begin_piece_use(), 0);
+        let mut indirect_list = crate::draw::State::default();
+        assert_ne!(indirect_list.begin_piece_use(), 0);
+
+        // Free both pieces while both delayed lists are still recording.
+        release_piece(vbib_addr);
+        release_piece(indirect_addr);
+
+        // Unrelated submissions start and complete while both lists remain open.
+        for sub in 51..=55 {
+            guard.retire.set_started(sub);
+            guard.retire.finish_and_bury(sub);
+            assert!(take().is_empty());
+            let (probe, _) = place();
+            assert_ne!(probe, vbib_addr, "heapless VB/IB piece must not recycle while list is live");
+            assert_ne!(probe, indirect_addr, "indirect piece must not recycle while list is live");
+            release_piece(probe);
+        }
+        assert!(vbib_span.upgrade().is_some());
+        assert!(indirect_span.upgrade().is_some());
+
+        // Ending the indirect list first still keeps pieces held while the earlier
+        // heapless VB/IB list remains live.
+        indirect_list.tables_done();
+        guard.retire.set_started(56);
+        guard.retire.finish_and_bury(56);
+        assert!(take().is_empty());
+        assert!(vbib_span.upgrade().is_some());
+        assert!(indirect_span.upgrade().is_some());
+
+        // Ending the heapless VB/IB list latches submission 57; once 57 finishes,
+        // both spans drop and both freed unit ranges can be safely reused.
+        guard.retire.set_started(57);
+        heapless_vbib.tables_done();
+        assert!(take().is_empty());
+        assert!(vbib_span.upgrade().is_some(), "must wait for post-live submission 57");
+        assert!(indirect_span.upgrade().is_some(), "must wait for post-live submission 57");
+
+        guard.retire.finish_and_bury(57);
+        assert!(take().is_empty());
+        assert!(wait_weak_gone(&vbib_span));
+        assert!(wait_weak_gone(&indirect_span));
+        assert_eq!(place().0, vbib_addr);
+        assert_eq!(place().0, indirect_addr);
+    }
 }
 
 #[cfg(test)]

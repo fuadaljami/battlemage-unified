@@ -170,6 +170,42 @@ pub fn version(library: ffx::Library) -> Option<String> {
     })
 }
 
+/// Serialized per-context SDK handle and history-restart state (P1).
+struct RuntimeState<C = ffx::Context> {
+    context: C,
+    history_rules: crate::historyrules::HistoryRules,
+}
+
+impl<C> RuntimeState<C> {
+    fn new(context: C) -> Self {
+        Self {
+            context,
+            history_rules: crate::historyrules::HistoryRules::default(),
+        }
+    }
+}
+
+/// Runs `preview -> dispatch -> commit-on-OK` atomically under one per-context
+/// mutex so concurrent lists sharing a context can never commit history out of
+/// SDK dispatch order (P1).
+fn dispatch_with_history<C>(
+    state: &Mutex<RuntimeState<C>>,
+    jitter: [f32; 2],
+    reset: &mut u8,
+    run_dispatch: impl FnOnce(&mut C, u8) -> u32,
+) -> u32 {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = guard.history_rules.preview(jitter, *reset != 0);
+    if pending.why().is_some() {
+        *reset = 1;
+    }
+    let result = run_dispatch(&mut guard.context, *reset);
+    if result == ffx::OK {
+        guard.history_rules.commit(pending);
+    }
+    result
+}
+
 /// The runtime's context. Destroyed when the last share goes: the title's
 /// context's, and each host list's that recorded a dispatch of it
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
@@ -177,10 +213,9 @@ pub fn version(library: ffx::Library) -> Option<String> {
 struct Runtime {
     /// The runtime that made it.
     library: ffx::Library,
-    /// One caller at a time (`crate::ffx::Api`).
-    context: Mutex<ffx::Context>,
-    /// Embedded per-context history restart tracker (gap + frozen jitter).
-    history_rules: Mutex<crate::historyrules::HistoryRules>,
+    /// One caller at a time (`crate::ffx::Api`), serialized with embedded
+    /// per-context history rules (gap + frozen jitter).
+    state: Mutex<RuntimeState>,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -191,9 +226,9 @@ unsafe impl Sync for Runtime {}
 impl Drop for Runtime {
     fn drop(&mut self) {
         let Some(api) = ffx::api(self.library) else { return };
-        let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
-        let result = unsafe { (api.destroy)(context, std::ptr::null()) };
+        let result = unsafe { (api.destroy)(&mut state.context, std::ptr::null()) };
         if result != ffx::OK {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
@@ -350,8 +385,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         Context {
             runtime: Some(Arc::new(Runtime {
                 library,
-                context: Mutex::new(context),
-                history_rules: Mutex::new(crate::historyrules::HistoryRules::default()),
+                state: Mutex::new(RuntimeState::new(context)),
             })),
         },
         ffx::OK,
@@ -378,9 +412,9 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     // SAFETY: the title's description of `size` bytes, into ours of 40.
     unsafe { std::ptr::copy_nonoverlapping(desc.cast_const(), copy.as_mut_ptr().cast::<u8>(), size) };
     copy[1] = 0;
-    let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
-    Some(unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) })
+    Some(unsafe { (api.query)(&mut state.context, copy.as_mut_ptr().cast()) })
 }
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
@@ -461,7 +495,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
-        let mut pending_history = None;
         if missing.is_empty() {
             crate::mip_bias::set_scale(
                 title.render[0],
@@ -489,17 +522,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     d.pre_exposure = pre_exposure;
                 }
             }
-            let rules = runtime.history_rules.lock().unwrap_or_else(|e| e.into_inner());
-            let pending = rules.preview(d.jitter, d.reset != 0);
-            drop(rules);
-            if pending.why().is_some() {
-                d.reset = 1;
-            }
-            pending_history = Some(pending);
-            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            let jitter = d.jitter;
+            let mut reset = d.reset;
+            let code = dispatch_with_history(&runtime.state, jitter, &mut reset, |context, eff_reset| {
+                d.reset = eff_reset;
+                // SAFETY: the runtime's context, an open host list and live
+                // host resources.
+                unsafe { (api.dispatch)(context, &d.header) }
+            });
+            result = Some(code);
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -523,13 +554,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             once_failed("dispatching", result);
             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
-        }
-        if let Some(pending) = pending_history {
-            runtime
-                .history_rules
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .commit(pending);
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
@@ -606,5 +630,98 @@ mod tests {
         assert_eq!(parse_pre_exposure(Some("NaN")), None);
         assert_eq!(parse_pre_exposure(Some("inf")), None);
         assert_eq!(parse_pre_exposure(Some("invalid")), None);
+    }
+
+    #[test]
+    fn dispatch_with_history_serializes_preview_dispatch_commit_across_success_and_failure() {
+        use super::{RuntimeState, dispatch_with_history};
+        use crate::ffx;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let shared = Arc::new(Mutex::new(RuntimeState::new(Vec::<(&'static str, u8)>::new())));
+        let entered_a = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_a = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let shared_a = Arc::clone(&shared);
+        let entered_a_w = Arc::clone(&entered_a);
+        let release_a_w = Arc::clone(&release_a);
+        let thread_a = std::thread::spawn(move || {
+            let mut reset = 0u8;
+            let code = dispatch_with_history(&shared_a, [0.25, -0.25], &mut reset, |log, eff_reset| {
+                log.push(("A", eff_reset));
+                {
+                    let (m, cv) = &*entered_a_w;
+                    *m.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (m, cv) = &*release_a_w;
+                let mut go = m.lock().unwrap();
+                while !*go {
+                    go = cv.wait(go).unwrap();
+                }
+                ffx::OK
+            });
+            assert_eq!(code, ffx::OK);
+            assert_eq!(reset, 0, "first dispatch A has no prior history to force a reset");
+        });
+
+        // Wait until A is inside SDK dispatch.
+        {
+            let (m, cv) = &*entered_a;
+            let mut in_a = m.lock().unwrap();
+            while !*in_a {
+                in_a = cv.wait(in_a).unwrap();
+            }
+        }
+
+        // Launch B with the SAME jitter as A while A is paused inside dispatch;
+        // B must block until A finishes AND commits, so B observes A's committed
+        // jitter (forcing eff_reset = 1). B returns ffx::ERROR so it must NOT commit.
+        let shared_b = Arc::clone(&shared);
+        let thread_b = std::thread::spawn(move || {
+            let mut reset = 0u8;
+            let code = dispatch_with_history(&shared_b, [0.25, -0.25], &mut reset, |log, eff_reset| {
+                log.push(("B-fail", eff_reset));
+                ffx::ERROR
+            });
+            assert_eq!(code, ffx::ERROR);
+            assert_eq!(reset, 1, "B must see A's committed jitter after A finishes");
+        });
+
+        // Give B time to block on the runtime mutex, then release A.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        {
+            let (m, cv) = &*release_a;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        thread_a.join().unwrap();
+        thread_b.join().unwrap();
+
+        // Dispatch C with a DIFFERENT jitter after failed B: succeeds without forced reset.
+        let mut reset_c = 0u8;
+        let code_c = dispatch_with_history(&shared, [0.5, 0.5], &mut reset_c, |log, eff_reset| {
+            log.push(("C-ok", eff_reset));
+            ffx::OK
+        });
+        assert_eq!(code_c, ffx::OK);
+        assert_eq!(reset_c, 0);
+
+        // Dispatch D with B's failed jitter [0.25, -0.25]: since C committed [0.5, 0.5]
+        // and failed B did not commit, D does not trigger frozen-jitter reset.
+        let mut reset_d = 0u8;
+        let code_d = dispatch_with_history(&shared, [0.25, -0.25], &mut reset_d, |log, eff_reset| {
+            log.push(("D-ok", eff_reset));
+            ffx::OK
+        });
+        assert_eq!(code_d, ffx::OK);
+        assert_eq!(reset_d, 0);
+
+        // Verify strict SDK dispatch + reset order.
+        let guard = shared.lock().unwrap();
+        assert_eq!(
+            guard.context,
+            vec![("A", 0), ("B-fail", 1), ("C-ok", 0), ("D-ok", 0)]
+        );
     }
 }

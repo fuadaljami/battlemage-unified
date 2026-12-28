@@ -2722,27 +2722,49 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// Trim victims and stale compaction placements returned from [`submission`] so
+/// the caller drops them strictly AFTER releasing the submission mutex (A3).
+#[derive(Default)]
+pub(crate) struct SubmissionDrops {
+    evicted: Vec<Arc<Hosted>>,
+    stale: Vec<maintenance::Placement>,
+}
+
+impl SubmissionDrops {
+    pub(crate) fn extend(&mut self, mut other: Self) {
+        self.evicted.append(&mut other.evicted);
+        self.stale.append(&mut other.stale);
+    }
+}
+
 /// The store's look at the card's memory once per frame (`Host::mips_send`):
 /// avoids acquiring the global `MIPS` mutex on every split submission within
 /// the same frame. Trimming continues even while compaction waits for copies.
-pub(crate) fn submission() {
+/// Returns trim victims and stale compaction placements to be dropped AFTER the
+/// submission mutex is released.
+pub(crate) fn submission() -> SubmissionDrops {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
-        return;
+        return SubmissionDrops::default();
     }
     let mut evicted = Vec::new();
     {
         let _zone = larp_tracy::zone!("mips: trim before copies");
         with_mips(|m| m.store.trim(&mut evicted));
     }
-    drop(evicted);
-    maintenance::submit(frame);
+    let stale = maintenance::submit(frame);
     check_places(frame);
+    SubmissionDrops { evicted, stale }
+}
+
+/// Lock-free one-way admission seal for fatal run-ending paths (`ending::raise`).
+pub(crate) fn seal_compaction_worker() {
+    maintenance::seal();
 }
 
 /// Stops and joins the background compaction worker cleanly before device or
-/// allocator teardown (`Host::drop`).
+/// allocator teardown (`Host::drop` / `larp_gpu::shutdown`).
 pub(crate) fn stop_compaction_worker() {
     maintenance::stop();
 }
@@ -2788,6 +2810,11 @@ fn check_places(frame: u64) {
     push_ahead(ahead);
 }
 
+/// Whether a record is eligible for synchronous Card/ASIDE relocation (`change_places`).
+fn change_places_movable(r: &Record, hosted: &Arc<Hosted>) -> bool {
+    r.changes.is_empty() && hosted.settled() && r.loaded.is_none()
+}
+
 /// Moves settled sampled-only textures between Card and L0 `ASIDE` via `texheap::move_to`,
 /// sharing `compact()`'s exact GPU copy + barrier + descriptor-rebind + fenced release path.
 fn change_places(m: &mut Mips, plan: PlacesPlan, ahead: &mut Vec<Weak<Hosted>>) -> usize {
@@ -2808,9 +2835,9 @@ fn change_places(m: &mut Mips, plan: PlacesPlan, ahead: &mut Vec<Weak<Hosted>>) 
             continue;
         }
         let key = Arc::as_ptr(hosted);
-        let movable = r.changes.is_empty()
-            && hosted.settled()
-            && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent);
+        // Reject any loaded texture (and its entire alias group) so `level_image`
+        // direct readback can never observe an uncopied `COPY_DEST` relocation (A1).
+        let movable = change_places_movable(r, hosted);
         if !movable {
             blocked.insert(key);
             continue;
@@ -4600,6 +4627,50 @@ mod bare_object_tests {
         with_mips(|m| free(m, h3));
         assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), base);
         assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn change_places_movable_rejects_loaded_records_even_when_sent_and_idle() {
+        let hosted = Hosted::for_compaction_test(10);
+        let mut rec = Record {
+            range: Range {
+                kind: Kind::Whole,
+                texinfo: 0,
+                class: 0,
+                desc: [0; 14],
+                first: 0,
+                size: 0,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: [0; 14],
+            shown: None,
+            shown_name: None,
+            shown_whole: true,
+            shown_hashes: None,
+            target: 0,
+            changes: VecDeque::new(),
+            next_change: 0,
+            mutation_epoch: next_mutation_epoch(),
+            short: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        };
+        assert!(change_places_movable(&rec, &hosted));
+        rec.loaded = Some(Box::new(Loading {
+            field: true,
+            told: true,
+            objects: 0,
+            row_prefix: None,
+            unsent: None,
+            sent: true,
+        }));
+        assert!(
+            !change_places_movable(&rec, &hosted),
+            "loaded record must be excluded from synchronous change_places relocation (A1)"
+        );
     }
 }
 

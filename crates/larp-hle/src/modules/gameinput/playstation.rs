@@ -234,12 +234,19 @@ fn clear_effects() {
 
 /// Clears hooked and level-driven adaptive triggers without disturbing the lightbar.
 pub(super) fn clear_triggers() {
+    let now = super::feedback::Feedback::current();
     *HOOKED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = GatedTriggers {
+        generation: now,
+        triggers: Triggers::default(),
+    };
     *LEVELS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = GatedTriggers {
+        generation: now,
+        triggers: Triggers::default(),
+    };
 }
 
 /// Optional DualSense lightbar override via `LARP_DS_LIGHTBAR`
@@ -349,19 +356,73 @@ fn zone_effect(mode: u8, force: u8, frequency: u8) -> Trigger {
     effect
 }
 
-static HOOKED: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
-    left: [0; 11],
-    right: [0; 11],
-});
-static LEVELS: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
-    left: [0; 11],
-    right: [0; 11],
-});
+#[derive(Clone, Copy)]
+struct GatedTriggers {
+    generation: super::feedback::Feedback,
+    triggers: Triggers,
+}
 
-fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
-    *slot
+impl GatedTriggers {
+    const fn zero() -> Self {
+        Self {
+            generation: super::feedback::Feedback::INITIAL,
+            triggers: Triggers {
+                left: [0; 11],
+                right: [0; 11],
+            },
+        }
+    }
+}
+
+static HOOKED: std::sync::Mutex<GatedTriggers> = std::sync::Mutex::new(GatedTriggers::zero());
+static LEVELS: std::sync::Mutex<GatedTriggers> = std::sync::Mutex::new(GatedTriggers::zero());
+
+fn lock_triggers(
+    slot: &'static std::sync::Mutex<GatedTriggers>,
+    now: super::feedback::Feedback,
+) -> Triggers {
+    if !now.enabled() {
+        return Triggers::default();
+    }
+    let guard = slot
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.generation == now {
+        guard.triggers
+    } else {
+        Triggers::default()
+    }
+}
+
+/// Publishes captured hooked triggers under `HOOKED` lock only if feedback is
+/// still enabled at the same generation `captured`; otherwise clears stale
+/// trigger state without disturbing the lightbar (H3).
+fn publish_hooked_triggers(
+    captured: super::feedback::Feedback,
+    left: Option<Trigger>,
+    right: Option<Trigger>,
+) {
+    let mut guard = HOOKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = super::feedback::Feedback::current();
+    if !now.enabled() || now != captured {
+        *guard = GatedTriggers {
+            generation: now,
+            triggers: Triggers::default(),
+        };
+        return;
+    }
+    if guard.generation != now {
+        guard.generation = now;
+        guard.triggers = Triggers::default();
+    }
+    if let Some(bytes) = left {
+        guard.triggers.left = bytes;
+    }
+    if let Some(bytes) = right {
+        guard.triggers.right = bytes;
+    }
 }
 
 /// Live PS5-style trigger effect intensity (`0xFF` = not overridden live; falls
@@ -400,7 +461,8 @@ pub(super) fn set_live_trigger_intensity(spec: &str) {
 /// built any this frame, otherwise the trigger levels GameInput's
 /// `SetRumble` carries, scaled by the active [`trigger_intensity`].
 pub(super) fn triggers() -> Triggers {
-    if RELEASING.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
+    let now = super::feedback::Feedback::current();
+    if RELEASING.load(std::sync::atomic::Ordering::Acquire) || !enabled() || !now.enabled() {
         return Triggers::default();
     }
     // Debug sanity modes (`LARP_DS_TRIGGERS=2` test, `3` demo) bypass intensity
@@ -414,7 +476,7 @@ pub(super) fn triggers() -> Triggers {
     if intensity == super::ps5_trigger::Intensity::Off {
         return Triggers::default();
     }
-    let raw = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
+    let raw = per_trigger(lock_triggers(&HOOKED, now), lock_triggers(&LEVELS, now));
     Triggers {
         left: super::ps5_trigger::scale_encoded(raw.left, intensity),
         right: super::ps5_trigger::scale_encoded(raw.right, intensity),
@@ -457,18 +519,25 @@ pub(super) fn set_levels(left: f32, right: f32) {
     if RELEASING.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let (left, right) = if super::feedback::Feedback::current().enabled() {
-        (left, right)
-    } else {
-        (0.0, 0.0)
-    };
+    let captured = super::feedback::Feedback::current();
     let mut levels = LEVELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *levels = Triggers {
-        left: vibration(left),
-        right: vibration(right),
-    };
+    let now = super::feedback::Feedback::current();
+    if now.enabled() && now == captured {
+        *levels = GatedTriggers {
+            generation: now,
+            triggers: Triggers {
+                left: vibration(left),
+                right: vibration(right),
+            },
+        };
+    } else {
+        *levels = GatedTriggers {
+            generation: now,
+            triggers: Triggers::default(),
+        };
+    }
 }
 
 /// `LARP_DS_TRIGGER_RUMBLE=wall`, as [`larp_core::switch::word`] reads it.
@@ -715,7 +784,9 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
     let in_image = |address: usize, size: usize| {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
-    let mut found = lock_triggers(&HOOKED);
+    let captured = super::feedback::Feedback::current();
+    let mut left_update: Option<Trigger> = None;
+    let mut right_update: Option<Trigger> = None;
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
@@ -744,6 +815,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         note_target(ty, target);
         // Targets: 0 and 1 the rumble motors (they reach the pad as rumble
         // already), 2 L2, 3 R2, 4 the light bar (lobomfz/VIctory-xmem#273).
+        // Preserve lightbar updates even when vibration/haptics feedback is muted.
         if target == 4 {
             let colour = match ty {
                 1 => Some([values[0], values[1], values[2]]),
@@ -757,9 +829,12 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             }
             continue;
         }
+        if !captured.enabled() {
+            continue;
+        }
         let slot = match target {
-            2 => &mut found.left,
-            3 => &mut found.right,
+            2 => &mut left_update,
+            3 => &mut right_update,
             _ => continue,
         };
         let Some(effect) = super::ps5_trigger::decode(ty, &values) else {
@@ -767,11 +842,11 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         };
         // A release is no effect: the pad loop sends the pad its release.
         let bytes = super::ps5_trigger::encode(effect);
-        *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
+        *slot = Some(if bytes[0] == 0x05 { [0; 11] } else { bytes });
     }
-    *HOOKED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+    if left_update.is_some() || right_update.is_some() {
+        publish_hooked_triggers(captured, left_update, right_update);
+    }
 }
 
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
@@ -2975,9 +3050,12 @@ mod tests {
         });
         *HOOKED
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers {
-            left: [0; 11],
-            right: weapon,
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = GatedTriggers {
+            generation: super::super::feedback::Feedback::current(),
+            triggers: Triggers {
+                left: [0; 11],
+                right: weapon,
+            },
         };
 
         set_live_trigger_intensity("strong");
@@ -3045,7 +3123,10 @@ mod tests {
         host::insert_test_pad(9001, true);
         *HOOKED
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = active;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = GatedTriggers {
+            generation: super::super::feedback::Feedback::current(),
+            triggers: active,
+        };
         *TITLE_LIGHTBAR
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -3074,7 +3155,10 @@ mod tests {
         host::insert_test_pad(9002, true);
         *HOOKED
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = active;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = GatedTriggers {
+            generation: super::super::feedback::Feedback::current(),
+            triggers: active,
+        };
         let disconnector = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(15));
             let rel = release_report(Sony::DualSense, false, 48, true);
@@ -3095,6 +3179,74 @@ mod tests {
         // Late `set_levels` during shutdown must not repopulate trigger state.
         set_levels(1.0, 1.0);
         assert_eq!(triggers(), Triggers::default());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn feedback_mute_returns_neutral_triggers_discards_stale_captures_and_preserves_lightbar() {
+        use std::sync::atomic::Ordering;
+
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::feedback::set_feedback_strength(10);
+                CONNECTED_NOW.store(false, Ordering::Release);
+                LIVE_TRIGGER_INTENSITY.store(0xFF, Ordering::Release);
+                clear_effects();
+            }
+        }
+        let _reset = Reset;
+
+        super::super::feedback::set_feedback_strength(10);
+        CONNECTED_NOW.store(true, Ordering::Release);
+        set_live_trigger_intensity("strong");
+
+        let weapon = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
+            start: 2,
+            end: 6,
+            strength: 8,
+        });
+        let gen0 = super::super::feedback::Feedback::current();
+        publish_hooked_triggers(gen0, None, Some(weapon));
+        *TITLE_LIGHTBAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(title_presets::LIGHTBAR_RED);
+        assert_eq!(triggers().right, weapon);
+        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
+
+        // Mute feedback: triggers must become neutral immediately, while lightbar is preserved.
+        super::super::feedback::set_feedback_strength(0);
+        assert_eq!(triggers(), Triggers::default());
+        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
+
+        // Lightbar updates continue working while feedback is muted.
+        *TITLE_LIGHTBAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(title_presets::LIGHTBAR_AMBER);
+        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_AMBER));
+
+        // Stale capture from `gen0` arriving while muted is rejected; triggers remain neutral.
+        publish_hooked_triggers(gen0, Some(weapon), Some(weapon));
+        set_levels(1.0, 1.0);
+        assert_eq!(triggers(), Triggers::default());
+
+        // Immediate unmute: stale pre-mute `gen0` capture still rejected; old hooked triggers do not replay.
+        super::super::feedback::set_feedback_strength(10);
+        let gen2 = super::super::feedback::Feedback::current();
+        assert!(gen2.enabled() && gen2 != gen0);
+        publish_hooked_triggers(gen0, Some(weapon), Some(weapon));
+        assert_eq!(triggers(), Triggers::default());
+        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_AMBER));
+
+        // Fresh post-unmute capture at `gen2` succeeds.
+        publish_hooked_triggers(gen2, None, Some(weapon));
+        assert_eq!(triggers().right, weapon);
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then
