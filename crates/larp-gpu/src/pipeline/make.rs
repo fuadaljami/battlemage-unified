@@ -262,6 +262,10 @@ impl Attempt {
     }
 }
 
+/// Sentinel for [`Pending::dropped_frame`]: no draw or dispatch has been
+/// dropped by the wait budget for this pipeline yet.
+const NO_DROPPED_FRAME: u64 = u64::MAX;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -289,11 +293,13 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// First frame in which a budgeted wait dropped a draw or dispatch with
+    /// this pipeline ([`NO_DROPPED_FRAME`] if none yet). Repeated asks in that
+    /// same frame stay on the budgeted path so all unique PSOs of the frame
+    /// queue onto background workers in parallel; any later frame waits in
+    /// full (`DefaultPath`), so a one-time draw unknown to [`Pending::lasting`]
+    /// can only be lost within one frame, not forever (#335).
+    dropped_frame: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -508,7 +514,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             base: None,
             completed_epoch: AtomicU64::new(0),
             oom_failures: AtomicU32::new(0),
@@ -538,7 +544,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
             base: Some(base.clone()),
             completed_epoch: AtomicU64::new(0),
             oom_failures: AtomicU32::new(0),
@@ -1460,10 +1466,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         if let StartOutcome::InFlight(epoch) = start_request(p, REQUESTED, crate::host::now_ms()) {
+            let df = p.dropped_frame.load(Ordering::Relaxed);
+            let dropped_earlier_frame = dropped_in_earlier_frame(df, frame);
             match budgeted_wait(
                 p.lasting(),
                 p.base.is_some(),
-                p.dropped_once.load(Ordering::Relaxed),
+                dropped_earlier_frame,
                 pipeline_wait_budget(),
                 quad_variant_waits(),
             ) {
@@ -1476,10 +1484,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 BudgetedWait::Wait(budget) => {
                     wait_budgeted(p, frame, budget, epoch);
                     if !p.attempt_completed(epoch) {
-                        // This pipeline has now lost a draw to the budget once;
-                        // the next ask waits in full (below), so an unknown
-                        // one-time draw can only be lost once, never forever.
-                        p.dropped_once.store(true, Ordering::Relaxed);
+                        // Record the first frame where this pipeline lost a draw to
+                        // the budget: repeated asks in the same frame stay on the
+                        // budgeted path so all unique PSOs queue in parallel, while
+                        // any later frame waits in full (below).
+                        let _ = p.dropped_frame.compare_exchange(
+                            NO_DROPPED_FRAME,
+                            frame,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
                     }
                 }
                 BudgetedWait::DefaultPath => {
@@ -1797,6 +1811,13 @@ enum BudgetedWait {
     DefaultPath,
 }
 
+/// Whether `dropped_frame` records a budget-dropped draw from a different
+/// (earlier) frame than `frame`. Same-frame re-draws return `false` so every
+/// unique PSO asked in that frame can queue onto background workers in parallel.
+fn dropped_in_earlier_frame(dropped_frame: u64, frame: u64) -> bool {
+    dropped_frame != NO_DROPPED_FRAME && dropped_frame != frame
+}
+
 /// A quad mask variant that is not lasting is never waited for unless
 /// `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
 /// wait budget: its draw has the base pipeline meanwhile
@@ -1806,7 +1827,7 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    dropped_earlier_frame: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -1818,7 +1839,7 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if !lasting && !dropped_earlier_frame => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
 }
@@ -5681,13 +5702,16 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_frame_guard() {
         let b = Some(Duration::from_millis(8));
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                for dropped_earlier_frame in [false, true] {
+                    assert_eq!(
+                        budgeted_wait(lasting, is_quad, dropped_earlier_frame, None, true),
+                        BudgetedWait::DefaultPath
+                    );
                 }
             }
         }
@@ -5697,12 +5721,48 @@ mod tests {
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
         assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
         assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        // Normal non-lasting pipelines spend budget until dropped in an earlier frame.
         assert_eq!(
             budgeted_wait(false, false, false, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn same_frame_redraws_stay_budgeted_while_next_frame_waits_in_full() {
+        let b = Some(Duration::from_millis(8));
+        let frame = 100u64;
+        let dropped_frame = AtomicU64::new(NO_DROPPED_FRAME);
+
+        // Before any drop: budgeted wait.
+        let df = dropped_frame.load(Ordering::Relaxed);
+        assert!(!dropped_in_earlier_frame(df, frame));
+        assert_eq!(
+            budgeted_wait(false, false, dropped_in_earlier_frame(df, frame), b, false),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+
+        // First drop in `frame` records `frame`; repeated asks in the same frame stay budgeted.
+        let _ = dropped_frame.compare_exchange(NO_DROPPED_FRAME, frame, Ordering::Relaxed, Ordering::Relaxed);
+        let df = dropped_frame.load(Ordering::Relaxed);
+        assert_eq!(df, frame);
+        assert!(!dropped_in_earlier_frame(df, frame));
+        assert_eq!(
+            budgeted_wait(false, false, dropped_in_earlier_frame(df, frame), b, false),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+
+        // Subsequent frame escalates to DefaultPath and preserves the original dropped frame.
+        let next_frame = frame + 1;
+        let _ = dropped_frame.compare_exchange(NO_DROPPED_FRAME, next_frame, Ordering::Relaxed, Ordering::Relaxed);
+        let df = dropped_frame.load(Ordering::Relaxed);
+        assert_eq!(df, frame);
+        assert!(dropped_in_earlier_frame(df, next_frame));
+        assert_eq!(
+            budgeted_wait(false, false, dropped_in_earlier_frame(df, next_frame), b, false),
+            BudgetedWait::DefaultPath
+        );
     }
 
     #[test]
