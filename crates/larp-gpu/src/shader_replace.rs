@@ -1614,12 +1614,16 @@ pub(crate) fn compute_dxil_meta(dxil: &[u8]) -> Option<ComputeDxilMeta> {
                     .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
             };
             let info = word(0)? as usize;
-            if info < 48 || psv.len() < 4 + info {
+            if psv.len() < 4 + info {
                 return None;
             }
-            let stage = psv[4 + 24];
-            let threads = (word(4 + 36)?, word(4 + 40)?, word(4 + 44)?);
-            Some((Some(threads), Some(stage)))
+            let stage = (info >= 25).then(|| psv[4 + 24]);
+            let threads = if info >= 48 {
+                Some((word(4 + 36)?, word(4 + 40)?, word(4 + 44)?))
+            } else {
+                None
+            };
+            Some((threads, stage))
         })
         .unwrap_or((None, None));
     Some(ComputeDxilMeta {
@@ -3577,6 +3581,48 @@ mod shadow_ray_tile_sync_tests {
         assert!(compute_psv_stage_refusal("compute", &vertex_psv).is_some());
         // Non-compute stages are unaffected.
         assert!(compute_psv_stage_refusal("pixel", &pixel_psv).is_none());
+    }
+
+    #[test]
+    fn compute_psv_stage_refusal_decodes_36_byte_psv1_without_numthreads() {
+        use super::{compute_dxil_meta, compute_psv_stage_refusal};
+
+        let mut dxil_part = vec![0u8; 28];
+        let ver = (5u32 << 16) | (6u32 << 4) | 6u32; // Compute SM 6.6
+        dxil_part[0..4].copy_from_slice(&ver.to_le_bytes());
+        dxil_part[4..8].copy_from_slice(&7u32.to_le_bytes());
+        dxil_part[8..12].copy_from_slice(b"DXIL");
+        dxil_part[12..16].copy_from_slice(&0x106u32.to_le_bytes());
+        dxil_part[16..20].copy_from_slice(&16u32.to_le_bytes());
+        dxil_part[20..24].copy_from_slice(&4u32.to_le_bytes());
+        dxil_part[24..28].copy_from_slice(&[0x42, 0x43, 0xC0, 0xDE]);
+
+        // 36-byte PSVRuntimeInfo1 with stage = 0 (Pixel) and 0 resource bindings.
+        let mut psv = vec![0u8; 4 + 36 + 4];
+        psv[0..4].copy_from_slice(&36u32.to_le_bytes());
+        psv[4 + 24] = 0; // Pixel stage
+        psv[4 + 36..4 + 40].copy_from_slice(&0u32.to_le_bytes()); // 0 resource bindings
+
+        let parts: [(&[u8; 4], Vec<u8>); 2] = [(b"DXIL", dxil_part), (b"PSV0", psv)];
+        let header_len = 32 + parts.len() * 4;
+        let mut dxil = vec![0u8; header_len];
+        dxil[0..4].copy_from_slice(b"DXBC");
+        dxil[20..24].copy_from_slice(&1u32.to_le_bytes());
+        dxil[28..32].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+        for (i, (cc, data)) in parts.into_iter().enumerate() {
+            let off = dxil.len() as u32;
+            dxil[32 + i * 4..36 + i * 4].copy_from_slice(&off.to_le_bytes());
+            dxil.extend_from_slice(cc);
+            dxil.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            dxil.extend_from_slice(&data);
+        }
+        let total = dxil.len() as u32;
+        dxil[24..28].copy_from_slice(&total.to_le_bytes());
+
+        let meta = compute_dxil_meta(&dxil).expect("compute meta from 36-byte PSV1");
+        assert_eq!(meta.psv_stage, Some(0));
+        assert_eq!(meta.numthreads, None);
+        assert!(compute_psv_stage_refusal("compute", &dxil).is_some());
     }
 
     #[test]

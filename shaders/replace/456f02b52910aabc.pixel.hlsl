@@ -11,11 +11,11 @@
 // - OSG1: SV_Target0 (reg 0, xyzw)
 //
 // Optimizations vs translated DXIL (757 IR insts -> clean native HLSL 6.6):
-// - Early discard whenever |cocBias| <= 0.5 (mathematically guarantees alpha == 0 for all physCoc),
-//   skipping dofBuf, cb1, depthTex, all CoC math, all 4 bokeh taps, and ROP RMW blending.
+// - Early return of float4(0,0,0,0) whenever |cocBias| <= 0.5 (mathematically guarantees alpha == 0
+//   for all physCoc), skipping dofBuf, cb1, depthTex, all CoC math, and all 4 bokeh taps.
 // - Near-field fast path (cocBias < -0.5): since |physCoc| >= 0 > cocBias, min(cocBias, |physCoc|) == cocBias
 //   unconditionally, skipping depthTex and all physCoc computation (and dofBuf when jitterScale == 0).
-// - Discards alpha == 0 pixels instead of returning (0,0,0,0), avoiding 16 B/px RGBA16F ROP RMW.
+// - Returns float4(0,0,0,0) early when alpha == 0 while preserving exact pixel-write semantics for all blend/depth states.
 // - Checks uniform jitterScale == 0 before computing maxCoc / loading jitterUVScale / blue-noise.
 // - Vectorizes dofParams (Load3) and cb1 pairs (Load4 at +168 and +220), and cancels 1/6 in B-spline offsets.
 
@@ -84,12 +84,12 @@ float4 main(PSInput input) : SV_Target0
     float cocBias = cocTex.SampleLevel(s0, uv, 0.0f).x - 1.0f;
 
     // Win 1A: Whenever |cocBias| <= 0.5, |min(cocBias, |physCoc|)| <= 0.5 is guaranteed for all
-    // possible physCoc, so alpha == 0 unconditionally. Discard immediately before any CBV/buffer/depth
-    // loads, CoC math, bokeh taps, or RGBA16F ROP read-modify-write.
+    // possible physCoc, so alpha == 0 unconditionally. Return float4(0,0,0,0) immediately before
+    // any CBV/buffer/depth loads, CoC math, or bokeh taps while preserving exact pixel-write
+    // semantics for all blend/depth states.
     [branch]
     if (abs(cocBias) <= 0.5f)
     {
-        discard;
         return float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
@@ -118,11 +118,10 @@ float4 main(PSInput input) : SV_Target0
         const float aperInv   = dofParams.y;
         const float focusDist = dofParams.z;
 
-        // If focalLen >= focusDist, physCoc == 0 -> min(cocBias, 0) == 0 -> alpha == 0 -> discard.
+        // If focalLen >= focusDist, physCoc == 0 -> min(cocBias, 0) == 0 -> alpha == 0 -> return 0.
         [branch]
         if (focalLen >= focusDist)
         {
-            discard;
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
 

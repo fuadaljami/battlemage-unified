@@ -43,10 +43,10 @@ mod keep_old;
 mod dot;
 #[cfg(test)]
 pub(super) use int_image_load_tests::{
-    dxil_binops, dxil_entry_binops, dxil_raw_buffer_loads, dxil_selects,
+    dxil_binops, dxil_entry_binops, dxil_has_op, dxil_raw_buffer_loads, dxil_selects,
 };
 #[cfg(all(test, windows))]
-pub(super) use int_image_load_tests::{dxil_call_tail, dxil_has_op, dxil_wave_tag};
+pub(super) use int_image_load_tests::{dxil_call_tail, dxil_wave_tag};
 
 type Why = &'static str;
 
@@ -9287,6 +9287,20 @@ impl<'a> Lower<'a> {
         self.gone_site(k)
     }
 
+    fn finish_guarded_split(&mut self, site: usize, old: usize, cont: usize) {
+        if self.cur == old {
+            self.cur = cont;
+        }
+        self.tail[site] = Some(cont);
+        for (_, incoming) in self.counters.values_mut() {
+            for (_, pred) in incoming.iter_mut() {
+                if *pred == old {
+                    *pred = cont;
+                }
+            }
+        }
+    }
+
     /// [`Self::gone`] behind branch `k` of `left`.
     fn gone_site(&mut self, k: usize) -> Result<Option<Gone>, Why> {
         if let Some(&r) = self.gone.get(&k) {
@@ -9349,10 +9363,7 @@ impl<'a> Lower<'a> {
                 // Elect a single writer per exact 32-lane wave so lanes never race on `lds[own]`.
                 let first = self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
                 let cont = self.s.m.split_block_for_guarded_store(at, first, ptr, mine);
-                if self.cur == at {
-                    self.cur = cont;
-                }
-                self.tail[site] = Some(cont);
+                self.finish_guarded_split(site, at, cont);
                 at = cont;
                 self.group_sync(at);
                 let mut acc = self.s.m.i32(0);
@@ -9389,10 +9400,7 @@ impl<'a> Lower<'a> {
                 let flat = self.s.op(at, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
                 let is_zero = self.s.m.cmp(at, pred::EQ, flat, zero);
                 let cont = self.s.m.split_block_for_guarded_store(at, is_zero, ptr, zero);
-                if self.cur == at {
-                    self.cur = cont;
-                }
-                self.tail[site] = Some(cont);
+                self.finish_guarded_split(site, at, cont);
                 at = cont;
 
                 self.group_sync(at);
@@ -9400,10 +9408,7 @@ impl<'a> Lower<'a> {
                 let first = self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
                 self.s.flags |= flags::WAVE_OPS;
                 let cont = self.s.m.split_block_for_guarded_atomic_or(at, first, ptr, mine);
-                if self.cur == at {
-                    self.cur = cont;
-                }
-                self.tail[site] = Some(cont);
+                self.finish_guarded_split(site, at, cont);
                 at = cont;
 
                 self.group_sync(at);
@@ -21883,7 +21888,6 @@ mod int_image_load_tests {
         out
     }
 
-    #[cfg(windows)]
     pub(in crate::emit) fn dxil_has_op(dxil: &[u8], prefix: &[u8]) -> bool {
         let mut found = false;
         dxil_records(dxil, |blk, code, ops| {
@@ -29840,5 +29844,190 @@ mod gate6_xe2_idiom_tests {
             !super::dxil_has_op(&w64.dxil, b"dx.op.waveReadLaneFirst.i32"),
             "Wave64 gone() must not use waveReadLaneFirst"
         );
+    }
+
+    #[test]
+    fn gone_guarded_split_remaps_deferred_loop_counter_phis() {
+        use crate::native::ComputeIo;
+        use std::collections::{HashMap, HashSet};
+
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        let vop1 = |op: u32, vdst: u8, src0: u16| -> u32 {
+            0x7E00_0000 | (u32::from(vdst) << 17) | (op << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let sop1 = |op: u32, sdst: u8, ssrc0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(ssrc0)
+        };
+        let s_mov_b32 = |sdst: u8, imm: u8| -> u32 { 0xBE80_0300 | (u32::from(sdst) << 16) | u32::from(imm) };
+        let s_sub_u32 = |sdst: u8, ssrc0: u8, ssrc1: u8| -> u32 {
+            0x8080_0000 | (u32::from(sdst) << 16) | (u32::from(ssrc1) << 8) | u32::from(ssrc0)
+        };
+        let s_cmp_eq_u32 = |ssrc0: u8, ssrc1: u8| -> u32 {
+            0xBF00_0000 | (0x06 << 16) | (u32::from(ssrc1) << 8) | u32::from(ssrc0)
+        };
+        let s_load_dwordx4 = |sdst: u8, sbase: u8| -> [u32; 2] {
+            [
+                (0x3Du32 << 26) | (0x02 << 18) | (u32::from(sdst) << 6) | u32::from(sbase >> 1),
+                125u32 << 25,
+            ]
+        };
+        let buffer_store_dword = |vdata: u8, srsrc: u8| -> [u32; 2] {
+            [
+                (0x38u32 << 26) | (0x1Cu32 << 18),
+                (128u32 << 24) | (u32::from(srsrc >> 2) << 16) | (u32::from(vdata) << 8),
+            ]
+        };
+        let s_cbranch_execz = |rel: i16| -> u32 { 0xBF88_0000 | u32::from(rel as u16) };
+        let s_cbranch_scc0 = |rel: i16| -> u32 { 0xBF84_0000 | u32::from(rel as u16) };
+
+        let assert_phi_preds_valid = |dxil: &[u8], label: &str| {
+            let mut cur_bb = 0usize;
+            let mut preds: HashMap<usize, HashSet<usize>> = HashMap::new();
+            let mut phi_edges: Vec<(usize, usize)> = Vec::new();
+            super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| {
+                if blk != Some(12) {
+                    return;
+                }
+                match code {
+                    16 => {
+                        for pair in ops[1..].chunks_exact(2) {
+                            phi_edges.push((cur_bb, pair[1] as usize));
+                        }
+                    }
+                    10 => {
+                        cur_bb += 1;
+                    }
+                    11 => {
+                        if let Some(&t) = ops.first() {
+                            preds.entry(t as usize).or_default().insert(cur_bb);
+                        }
+                        if ops.len() >= 2 {
+                            preds.entry(ops[1] as usize).or_default().insert(cur_bb);
+                        }
+                        cur_bb += 1;
+                    }
+                    _ => {}
+                }
+            });
+            assert!(
+                phi_edges.len() >= 2,
+                "{label}: expected loop-counter PHI with >= 2 incoming edges in lowered DXIL, got {}",
+                phi_edges.len()
+            );
+            for (phi_bb, pred_bb) in phi_edges {
+                let actual = preds.get(&phi_bb);
+                assert!(
+                    actual.is_some_and(|p| p.contains(&pred_bb)),
+                    "{label}: PHI in bb{phi_bb} references non-predecessor bb{pred_bb} (actual preds: {actual:?})"
+                );
+            }
+        };
+
+        let run_case = |label: &str,
+                        console_wave64: bool,
+                        host_wave32: bool,
+                        with_wave_base: bool,
+                        threads: [u32; 3]|
+         -> super::Lowered {
+            // Block P: stripped early-out directly preceding loop header H.
+            // Block H: loop containing s_barrier + buffer_store_dword so gone() splits P
+            // after enter_loop() has already recorded P in self.counters[H].
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.push(s_mov_b32(12, 0x82)); // s12 = 2
+            if with_wave_base {
+                // v_mbcnt_lo_u32_b32 v1, -1, 0 -> activates halves + wave_base prologue
+                words.push(0xD765_0001u32);
+                words.push(193 | (128 << 9));
+            } else {
+                words.push(vop1(0x01, 1, 0)); // v_mov_b32 v1, s0
+            }
+            words.push(vopc(0xC5, 1, 128)); // v_cmp_ne_u32 vcc, 0, v1
+            let saveexec_op = if console_wave64 { 0x24 } else { 0x3C };
+            words.push(sop1(saveexec_op, 20, 106)); // s_and_saveexec_b{64,32}
+            // Jump past the 6-dword loop body (H) directly to S_ENDPGM.
+            words.push(s_cbranch_execz(6));
+            // Loop header H (6 dwords):
+            words.push(S_BARRIER);
+            words.extend_from_slice(&buffer_store_dword(1, 8));
+            words.push(s_sub_u32(12, 12, 0x81)); // s12 -= 1
+            words.push(s_cmp_eq_u32(12, 0x80)); // s12 == 0
+            words.push(s_cbranch_scc0(-6)); // back to S_BARRIER
+            words.push(S_ENDPGM);
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: console_wave64,
+                vgprs: 4,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+
+            let _g = HostGuard::set(false, false, false, false, 32, host_wave32, 0, None);
+            let out = crate::ir::with_gone(true, || {
+                let raw = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+                let p = crate::ir::without_early_outs(&raw).expect("strip early-out");
+                assert!(!crate::ir::left(&p).is_empty(), "{label}: early-out must be recorded in left");
+                let st = crate::structure::structure(&p).expect("st");
+                let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+                let io = crate::io::raise(&p, &native).expect("io");
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower gone loop")
+            });
+            assert_phi_preds_valid(&out.dxil, label);
+            out
+        };
+
+        // Wave32 no-wave_base (else branch: guarded store + guarded atomic OR).
+        let w32_plain = run_case("wave32-no-wave-base", false, true, false, [64, 1, 1]);
+        assert!(w32_plain.gone_single_slot_guarded);
+        // Wave32 with wave_base / halves (halves branch: guarded store).
+        let w32_halves = run_case("wave32-wave-base", true, true, true, [64, 1, 1]);
+        assert!(w32_halves.wave_base_guarded);
+        // Native Wave64 (else branch: guarded store + guarded atomic OR).
+        let w64 = run_case("wave64", true, false, false, [128, 1, 1]);
+        assert!(w64.gone_single_slot_guarded);
     }
 }
