@@ -227,32 +227,81 @@ fn store() -> Option<&'static Store> {
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum BlobMode {
+    All,
+    ComputeOnly,
+    Off,
+}
+
+impl BlobMode {
+    pub(super) fn enabled_for(self, compute: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::ComputeOnly => compute,
+            Self::Off => false,
+        }
+    }
+}
+
 /// Read-only view of [`blobs_on`] for callers outside this module.
+#[allow(dead_code)]
 pub(crate) fn is_enabled() -> bool {
     blobs_on()
 }
 
-/// Whether compiled pipelines are kept on disk and loaded from there
-/// (`LARP_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
-/// without a blob and none is kept, while the lists of the title's
-/// creations are still read and written. Under Wine with Mesa RADV on
-/// RDNA2, pipelines made from their blobs drew corrupted geometry and hung
-/// the GPU where the same pipelines made anew did not (#732).
-fn blobs_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = blobs_switch(std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref());
-        if !on {
-            tracing::info!("pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew");
+/// Whether compiled pipelines of this kind (`compute` vs graphics/mesh) read
+/// and write disk/memory blobs under `LARP_PIPELINE_BLOBS`.
+pub(crate) fn enabled_for(compute: bool) -> bool {
+    blobs_mode().enabled_for(compute)
+}
+
+/// How `LARP_PIPELINE_BLOBS` scopes disk/memory blobs for this process.
+fn blobs_mode() -> BlobMode {
+    static MODE: OnceLock<BlobMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = blobs_mode_for(std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref());
+        match mode {
+            BlobMode::All => {}
+            BlobMode::ComputeOnly => {
+                tracing::info!(
+                    "pipeline blobs: compute only (LARP_PIPELINE_BLOBS=compute), graphics/mesh pipelines are made anew without CachedPSO"
+                );
+            }
+            BlobMode::Off => {
+                tracing::info!("pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew");
+            }
         }
-        on
+        mode
     })
+}
+
+/// Whether compiled pipelines are kept on disk and loaded from there
+/// (`LARP_PIPELINE_BLOBS=0` turns that off; `compute` keeps compute blobs only).
+/// Off, every pipeline is made without a blob and none is kept, while the lists
+/// of the title's creations are still read and written. Under Wine with Mesa
+/// RADV on RDNA2, pipelines made from their blobs drew corrupted geometry and
+/// hung the GPU where the same pipelines made anew did not (#732).
+fn blobs_on() -> bool {
+    blobs_mode() != BlobMode::Off
+}
+
+/// `LARP_PIPELINE_BLOBS`: `0` or `off` turns all blobs off; `compute` keeps
+/// compute blobs on and makes graphics/mesh pipelines anew without `CachedPSO`;
+/// unset or any other value keeps all blobs on.
+pub(super) fn blobs_mode_for(value: Option<&str>) -> BlobMode {
+    match value.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => BlobMode::Off,
+        Some(v) if v.eq_ignore_ascii_case("compute") => BlobMode::ComputeOnly,
+        _ => BlobMode::All,
+    }
 }
 
 /// `LARP_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
 /// other value keeps them.
+#[cfg(test)]
 fn blobs_switch(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+    blobs_mode_for(value) != BlobMode::Off
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -1064,7 +1113,7 @@ pub(crate) fn pipeline_outcome(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> CreateOutcome<ID3D12PipelineState> {
     pipeline_in_outcome(
-        store(),
+        if enabled_for(kind == "compute") { store() } else { None },
         name,
         kind,
         reclaimed,

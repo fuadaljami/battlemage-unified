@@ -494,6 +494,31 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
 }
 
 #[test]
+fn pipeline_blobs_mode_parses_all_compute_only_and_off() {
+    assert_eq!(blobs_mode_for(None), BlobMode::All);
+    assert_eq!(blobs_mode_for(Some("1")), BlobMode::All);
+    assert_eq!(blobs_mode_for(Some("")), BlobMode::All);
+    assert_eq!(blobs_mode_for(Some("all")), BlobMode::All);
+    assert_eq!(blobs_mode_for(Some("compute")), BlobMode::ComputeOnly);
+    assert_eq!(blobs_mode_for(Some(" COMPUTE ")), BlobMode::ComputeOnly);
+    assert_eq!(blobs_mode_for(Some("Compute")), BlobMode::ComputeOnly);
+    assert_eq!(blobs_mode_for(Some("0")), BlobMode::Off);
+    assert_eq!(blobs_mode_for(Some(" 0 ")), BlobMode::Off);
+    assert_eq!(blobs_mode_for(Some("off")), BlobMode::Off);
+    assert_eq!(blobs_mode_for(Some("OFF")), BlobMode::Off);
+
+    assert!(blobs_switch(Some("compute")));
+    assert!(blobs_switch(Some(" COMPUTE ")));
+
+    assert!(BlobMode::All.enabled_for(true));
+    assert!(BlobMode::All.enabled_for(false));
+    assert!(BlobMode::ComputeOnly.enabled_for(true));
+    assert!(!BlobMode::ComputeOnly.enabled_for(false));
+    assert!(!BlobMode::Off.enabled_for(true));
+    assert!(!BlobMode::Off.enabled_for(false));
+}
+
+#[test]
 fn prepare_host_skips_vkd3d_app_cache_when_blobs_are_off() {
     assert_eq!(vkd3d_app_cache_config(true, true, false, ""), None);
     assert_eq!(vkd3d_app_cache_config(true, true, false, "no_descriptor_heap"), None);

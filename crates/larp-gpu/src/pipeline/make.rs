@@ -623,11 +623,12 @@ impl Pending {
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
+        let blobs_for_kind = super::blobs::enabled_for(compute);
         let defer_compute = compute
             && defer_cached_compute_enabled()
             && HEARTBEAT.load(Ordering::Relaxed) != 0
             && waits_for_all();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let keep_drawn = !compute && blobs_for_kind && keep_drawn_pipeline(&self.key);
         // Loading draw history for the first time can publish a commit pause.
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         // A quad mask variant is kept once made, under the same commit
@@ -637,6 +638,7 @@ impl Pending {
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
         let keep_quad = !compute
+            && blobs_for_kind
             && keep_quad_variant_for(
                 self.base.is_some(),
                 commit_low,
@@ -647,7 +649,9 @@ impl Pending {
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
-        let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        let world = !compute
+            && blobs_for_kind
+            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
         // A compute pipeline deferred to its first dispatch (`LARP_DEFER_CACHED_COMPUTE`)
         // is not kept resident.
         let always_keep = (compute && !defer_compute) || keep_graphics_pipelines();
@@ -657,7 +661,7 @@ impl Pending {
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let expected = if warming && blobs_for_kind { super::manifest::expected(&self.key) } else { None };
         let has_gc7 = self
             .shaders
             .iter()
@@ -669,9 +673,10 @@ impl Pending {
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip && !has_gc7;
-        // When pipeline blobs are off (`LARP_PIPELINE_BLOBS=0`), an unasked
+        // When pipeline blobs are off for this kind (`LARP_PIPELINE_BLOBS=0`,
+        // or graphics/mesh under `LARP_PIPELINE_BLOBS=compute`), an unasked
         // blob-only pipeline would compile only to discard both blob and PSO.
-        let skip_no_blobs = warming && !super::blobs::is_enabled() && !has_gc7;
+        let skip_no_blobs = warming && !blobs_for_kind && !has_gc7;
         let warmed = warm_or_make(
             skip || skip_no_blobs,
             || {
@@ -686,7 +691,10 @@ impl Pending {
                     _ => true,
                 };
                 if made_ok || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    let run_own = super::samplers::take_run_own();
+                    if blobs_for_kind {
+                        super::manifest::note(&self.key, name, run_own);
+                    }
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
@@ -702,7 +710,10 @@ impl Pending {
                 let outcome = host();
                 if matches!(outcome, HostCreateOutcome::Made(_)) {
                     let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    let run_own = super::samplers::take_run_own();
+                    if blobs_for_kind {
+                        super::manifest::note(&self.key, name, run_own);
+                    }
                 }
                 Some(outcome)
             },
@@ -6227,6 +6238,73 @@ mod tests {
         assert_eq!(warmed_raced, Some(Some("host pipeline")));
         assert!(!r.warmed.load(Ordering::Relaxed));
         assert_eq!(passed_over_counted(skip, warmed_raced.is_none()), (false, false));
+    }
+
+    /// With `LARP_PIPELINE_BLOBS=compute`, compute pipelines keep blob loading
+    /// active while unasked graphics pipelines drop residency retention and
+    /// skip compilation until a draw actually asks for them.
+    #[test]
+    fn compute_only_blobs_keep_compute_active_and_skip_unasked_graphics() {
+        let mode = super::super::blobs::blobs_mode_for(Some("compute"));
+        assert_eq!(mode, super::super::blobs::BlobMode::ComputeOnly);
+
+        // Compute pipeline stays blob-enabled even when deferred to warming.
+        let cs = pending("compute", "compute-only cs");
+        assert!(cs.computes());
+        let cs_blobs = mode.enabled_for(cs.computes());
+        assert!(cs_blobs);
+        let cs_warming_deferred = cs.needs_blob_only(false);
+        assert!(cs_warming_deferred);
+        assert!(!(cs_warming_deferred && !cs_blobs));
+        assert!(!cs.needs_blob_only(true));
+
+        // Graphics pipeline (even marked world-load / drawn / quad) is not kept
+        // resident when blobs are disabled for graphics, so unasked warming skips.
+        let gfx = pending("pixel", "compute-only gfx");
+        gfx.world.store(true, Ordering::Relaxed);
+        let compute = gfx.computes();
+        assert!(!compute);
+        let blobs_for_kind = mode.enabled_for(compute);
+        assert!(!blobs_for_kind);
+        let keep_drawn = !compute && blobs_for_kind && true;
+        let keep_quad = !compute && blobs_for_kind && true;
+        let world = !compute && blobs_for_kind && kept_under_commit_guard(gfx.world.load(Ordering::Relaxed), false);
+        let keep_resident = keep_drawn || keep_quad || world;
+        assert!(!keep_resident);
+        let warming = gfx.needs_blob_only(keep_resident);
+        assert!(warming);
+        let skip_no_blobs = warming && !blobs_for_kind;
+        assert!(skip_no_blobs);
+
+        let mut released = false;
+        let warmed = warm_or_make(
+            skip_no_blobs,
+            || panic!("unasked graphics must not compile under LARP_PIPELINE_BLOBS=compute"),
+            || {
+                released = true;
+                gfx.release_if_unasked(keep_resident)
+            },
+            || -> Option<&str> { panic!("must not make unasked graphics pipeline") },
+        );
+        assert!(released);
+        assert_eq!(warmed, None);
+        assert!(gfx.warmed.load(Ordering::Relaxed));
+        assert_eq!(gfx.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(passed_over_counted(false, warmed.is_none()), (true, false));
+
+        // If a draw asks for that graphics pipeline, it still compiles on demand.
+        let drawn = pending("pixel", "compute-only gfx drawn");
+        let warmed_drawn = warm_or_make(
+            skip_no_blobs,
+            || panic!("must not run warm describe path"),
+            || {
+                drawn.asked.store(1, Ordering::Relaxed);
+                drawn.release_if_unasked(keep_resident)
+            },
+            || Some("compiled fresh"),
+        );
+        assert_eq!(warmed_drawn, Some(Some("compiled fresh")));
+        assert!(!drawn.warmed.load(Ordering::Relaxed));
     }
 
     /// One kept resident (the world's load, `LARP_KEEP_WORLD_LOAD`, or any
