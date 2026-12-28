@@ -56,6 +56,10 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
+    /// True when the console stream requested 16-bit depth (`118`, mapped to
+    /// 24-bit D24 `45` on PC), so `DepthBias` scales by 256 regardless of
+    /// subobject order.
+    title_depth_118: bool,
     samples: DXGI_SAMPLE_DESC,
 }
 
@@ -113,6 +117,7 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            title_depth_118: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -349,6 +354,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
+                    self.title_depth_118 = f == 118;
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
@@ -383,6 +389,18 @@ impl GraphicsState {
             .collect();
     }
 
+    /// Host rasterizer state: when the console requested 16-bit depth (`118`,
+    /// mapped to 24-bit D24 `45` on PC), scale non-zero `DepthBias` by 256
+    /// (saturating) so lamp/headlight shadow bias matches console depth steps
+    /// regardless of subobject order.
+    pub(crate) fn host_rasterizer(&self) -> D3D12_RASTERIZER_DESC {
+        let mut r = self.rasterizer;
+        if self.title_depth_118 && r.DepthBias != 0 {
+            r.DepthBias = r.DepthBias.saturating_mul(256);
+        }
+        r
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
@@ -406,7 +424,7 @@ impl GraphicsState {
             "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
             self.blend,
             self.sample_mask,
-            self.rasterizer,
+            self.host_rasterizer(),
             self.depth,
             self.strip_cut.0,
             self.topology.0,
@@ -1597,7 +1615,7 @@ impl HostPipeline {
                     ps_hash,
                 )
             });
-            let (raster, state, changed) = mesh_raster(g.rasterizer, state, leave_out);
+            let (raster, state, changed) = mesh_raster(g.host_rasterizer(), state, leave_out);
             if changed {
                 tracing::info!(
                     ?shaders,
@@ -1795,7 +1813,7 @@ impl HostPipeline {
             }),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: g.host_rasterizer(),
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: g.inputs.as_ptr(),
@@ -2809,6 +2827,55 @@ mod host_blend_tests {
         let plain = g.describe();
         let (same, state, changed) = mesh_raster(g.rasterizer, plain.clone(), true);
         assert_eq!((same, state, changed), (g.rasterizer, plain, false));
+    }
+
+    #[test]
+    fn depth_format_118_scales_depth_bias_regardless_of_subobject_order() {
+        let read_pair = |order_10_first: bool, fmt: u32, bias: i32| {
+            let mut g = GraphicsState::default();
+            let mut sub10 = [0u8; 4 + size_of::<D3D12_RASTERIZER_DESC>()];
+            sub10[..4].copy_from_slice(&10u32.to_le_bytes());
+            let mut rast = D3D12_RASTERIZER_DESC::default();
+            rast.DepthBias = bias;
+            // SAFETY: writing a POD desc into a byte buffer of exact size.
+            unsafe {
+                sub10[4..].as_mut_ptr().cast::<D3D12_RASTERIZER_DESC>().write_unaligned(rast);
+            }
+            let mut sub16 = [0u8; 8];
+            sub16[..4].copy_from_slice(&16u32.to_le_bytes());
+            sub16[4..].copy_from_slice(&fmt.to_le_bytes());
+            // SAFETY: valid whole subobject buffers.
+            unsafe {
+                if order_10_first {
+                    assert!(g.read(10, sub10.as_ptr()));
+                    assert!(g.read(16, sub16.as_ptr()));
+                } else {
+                    assert!(g.read(16, sub16.as_ptr()));
+                    assert!(g.read(10, sub10.as_ptr()));
+                }
+            }
+            g
+        };
+
+        for (bias, expected) in [(-4, -1024), (0, 0), (3, 768), (i32::MIN, i32::MIN), (i32::MAX, i32::MAX)] {
+            let a = read_pair(true, 118, bias);
+            let b = read_pair(false, 118, bias);
+            assert_eq!(a.depth_format.0, 45);
+            assert_eq!(a.host_rasterizer().DepthBias, expected);
+            assert_eq!(b.host_rasterizer().DepthBias, expected);
+            assert_eq!(a.describe(), b.describe());
+        }
+
+        // Non-118 formats (including native 45) keep DepthBias unscaled and
+        // produce a distinct blob state description when DepthBias != 0.
+        let d118 = read_pair(true, 118, -4);
+        for fmt in [45u32, 40, 55, 20] {
+            let other = read_pair(true, fmt, -4);
+            assert_eq!(other.host_rasterizer().DepthBias, -4);
+            if fmt == 45 {
+                assert_ne!(other.describe(), d118.describe());
+            }
+        }
     }
 
     /// #3990's case: one description per target, the first masked.

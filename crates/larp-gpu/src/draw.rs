@@ -8,6 +8,8 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+mod water;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8175,8 +8177,8 @@ impl State {
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
-        arguments: u64,
-        count: Option<u64>,
+        arguments: crate::indirect::Buffer,
+        count: Option<crate::indirect::Buffer>,
     ) -> bool {
         // Zero max commands executes nothing on D3D12 regardless of GPU buffers.
         if Self::is_empty_indirect(max) {
@@ -8238,18 +8240,22 @@ impl State {
             ));
             return false;
         }
+        let Some(records) = crate::indirect::records((kind, stride, max), arguments, count) else {
+            why("invalid indirect argument or counter layout/bounds");
+            return false;
+        };
         let _keeping = if kind == MESH {
             self.mesh_run_start(list)
         } else {
             list.leave_mesh();
             Keeping(None)
         };
-        let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+        let len = records.bytes;
+        let Some(args) = self.memo.find(records.address, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
         };
-        let counter = match count {
+        let counter = match records.counter {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
@@ -8266,22 +8272,62 @@ impl State {
             why("no host signature");
             return false;
         };
+        // Full-res water resolve (`9a33a94e28209a2f`) `-64B` redirect (Astra Gate #4B).
+        let water = if kind == DISPATCH && max == 1 && records.counter.is_none() {
+            self.water_arguments(p, &records, args.span())
+        } else {
+            None
+        };
+        let (arguments, args) = if let Some(ref w) = water {
+            // Re-resolve and verify `R` lies within host resource bounds & alignment.
+            let Some(r_args) = self.memo.find(w.address, len, Asker::Indirect) else {
+                why("water redirected arguments outside title buffers");
+                return false;
+            };
+            let r_off = r_args.offset(w.address);
+            if !r_off.is_multiple_of(4)
+                || r_off.checked_add(len).is_none_or(|end| end > r_args.span().1)
+            {
+                why("water redirected arguments out of shadow bounds or unaligned");
+                return false;
+            }
+            (w.address, r_args)
+        } else {
+            (records.address, args)
+        };
         let offset = args.offset(arguments);
+        if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at)))
+        {
+            why("unaligned host argument or count offset");
+            return false;
+        }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
-        let based = if kind == DISPATCH && max == 1 && count.is_none() {
+        let based = if kind == DISPATCH && max == 1 && records.counter.is_none() {
             group_base(p)
         } else {
             None
         };
+        let water_needs_split = water.as_ref().is_some_and(|w| w.needs_split);
+        if water.as_ref().is_some_and(|w| w.needs_split && !w.split_supported) {
+            why("water redirected grid exceeds split capacity");
+            return false;
+        }
+        // Override unlisted-bounded exemption ONLY for a proven redirected large grid.
         let exempt = based
+            .filter(|_| !water_needs_split)
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        if water_needs_split && parts.is_none() {
+            // Never execute an oversized unsplit fallback or silently truncate.
+            why("water redirected large grid lacks group_base or split signature");
+            return false;
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -10438,8 +10484,18 @@ mod picks_tests {
         assert!(!state.dispatch_mesh(&host_list, [0, 1, 1]));
         assert!(!state.dispatch_mesh(&host_list, [1, 0, 1]));
         assert!(!state.dispatch_mesh(&host_list, [1, 1, 0]));
-        assert!(state.execute_indirect(&host_list, (0, 16, 0), 0x1000, None));
-        assert!(state.execute_indirect(&host_list, (2, 12, 0), 0x2000, Some(0x3000)));
+        assert!(state.execute_indirect(
+            &host_list,
+            (0, 16, 0),
+            crate::indirect::Buffer { base: 0x1000, width: 64, offset: 0 },
+            None,
+        ));
+        assert!(state.execute_indirect(
+            &host_list,
+            (2, 12, 0),
+            crate::indirect::Buffer { base: 0x2000, width: 64, offset: 0 },
+            Some(crate::indirect::Buffer { base: 0x3000, width: 16, offset: 0 }),
+        ));
 
         log.assert_no_failures();
         assert!(log.ops.lock().unwrap().is_empty());

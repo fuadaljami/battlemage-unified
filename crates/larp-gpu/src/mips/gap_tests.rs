@@ -58,6 +58,7 @@ fn make_record(desc: [u32; 14], first: u32, content: Option<Content>) -> Record 
         target: first,
         changes: VecDeque::new(),
         next_change: 0,
+        mutation_epoch: next_mutation_epoch(),
         short: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,

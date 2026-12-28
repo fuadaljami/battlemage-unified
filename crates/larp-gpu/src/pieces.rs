@@ -421,15 +421,49 @@ impl State {
     }
 
     /// Live pieces whose system range meets `[a, b)`, by address.
+    /// Use the address-ordered primary map when the query would look through
+    /// far more system buckets than there are live pieces.
     fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
+        let first = a / REACH;
+        let last = (b.max(a + 1) - 1) / REACH;
+        if last > first && last - first >= self.pieces.len().saturating_mul(4) {
+            return self
+                .pieces
+                .iter()
+                .filter(|(_, p)| p.meets(a, b))
+                .map(|(&address, _)| address)
+                .collect();
+        }
         let mut found = Vec::new();
-        for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
+        for part in first..=last {
             let Some(there) = self.by_system.get(&part) else { continue };
-            found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+            // A spanning piece is already collected at the first queried bucket
+            // it meets: the query's first bucket or its own first bucket.
+            found.extend(there.iter().copied().filter(|address| {
+                self.pieces
+                    .get(address)
+                    .is_some_and(|p| (part == first || part == p.system / REACH) && p.meets(a, b))
+            }));
         }
         found.sort_unstable();
         found.dedup();
         found
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn has_meeting(&self, a: usize, b: usize) -> bool {
+        let first = a / REACH;
+        let last = (b.max(a + 1) - 1) / REACH;
+        if last > first && last - first >= self.pieces.len().saturating_mul(4) {
+            return self.pieces.values().any(|p| p.meets(a, b));
+        }
+        (first..=last).any(|part| {
+            self.by_system.get(&part).is_some_and(|there| {
+                there
+                    .iter()
+                    .any(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b)))
+            })
+        })
     }
 
     /// What waited for live lists to end and submissions to finish is free
@@ -1241,7 +1275,7 @@ pub(crate) fn ours(at: usize, len: usize, kind: Ours) {
     if RANGE[1].load(Relaxed) == 0 || !crate::pager::in_arena(at, len.max(1)) {
         return;
     }
-    let meets = state().as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
+    let meets = state().as_ref().is_some_and(|s| s.has_meeting(at, at + len.max(1)));
     if meets {
         add(OURS + kind as usize, 1);
     }
@@ -2123,5 +2157,120 @@ mod held_tests {
             assert!(wait_weak_gone(&span_weak));
             assert_eq!(place().0, first);
         }
+    }
+}
+
+#[cfg(test)]
+mod system_query_tests {
+    use super::*;
+
+    fn put(s: &mut State, address: u64, system: usize, used: usize) {
+        let p = Piece {
+            id: address,
+            slot: 0,
+            offset: 0,
+            len: used as u64,
+            system,
+            used,
+            object: 0,
+            bind: 0,
+            kind: Kind::Other,
+            written: false,
+            span: None,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        };
+        assert!(s.pieces.insert(address, p).is_none());
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    fn reference(s: &State, a: usize, b: usize) -> Vec<u64> {
+        let mut found = Vec::new();
+        for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
+            let Some(there) = s.by_system.get(&part) else { continue };
+            found.extend(
+                there
+                    .iter()
+                    .copied()
+                    .filter(|address| s.pieces.get(address).is_some_and(|p| p.meets(a, b))),
+            );
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    #[test]
+    fn system_queries_match_bucket_reference() {
+        let mut s = State::default();
+        for i in 0..250 {
+            let k = (i * 173) % 250;
+            put(&mut s, k as u64, k * 19731, (i * 10229) % (3 * REACH));
+        }
+        put(&mut s, 500, 3 * REACH - 1, 2 * REACH + 2);
+        put(&mut s, 501, 5 * REACH, 0);
+        put(&mut s, 502, usize::MAX - 2 * REACH, 2 * REACH - 1);
+        s.by_system.entry(3).or_default().extend([999, 500]);
+        for pass in 0..5 {
+            for i in 0..3000 {
+                let a = (i * 36557) % (128 * REACH);
+                let b = match i % 7 {
+                    0 => a,
+                    1 => a.saturating_sub(1),
+                    2 => a + 1,
+                    3 => a + REACH,
+                    4 => a + 8 * REACH,
+                    5 => a + 128 * REACH,
+                    _ => a + 2048 * REACH,
+                };
+                let expected = reference(&s, a, b);
+                assert_eq!(s.meeting(a, b), expected, "{a} {b}");
+                #[cfg(feature = "diagnostics")]
+                assert_eq!(s.has_meeting(a, b), !expected.is_empty());
+            }
+            for (a, b) in [
+                (0, REACH),
+                (3 * REACH - 1, 3 * REACH),
+                (3 * REACH, 5 * REACH),
+                (5 * REACH, 5 * REACH + 1),
+                (usize::MAX - 2 * REACH, usize::MAX - 1),
+                (5 * REACH, 5 * REACH),
+            ] {
+                let expected = reference(&s, a, b);
+                assert_eq!(s.meeting(a, b), expected);
+                #[cfg(feature = "diagnostics")]
+                assert_eq!(s.has_meeting(a, b), !expected.is_empty());
+            }
+            for address in pass * 50..(pass + 1) * 50 {
+                let p = s.pieces.remove(&(address as u64)).unwrap();
+                for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
+                    if let Some(there) = s.by_system.get_mut(&part) {
+                        there.retain(|&a| a != address as u64);
+                        if there.is_empty() {
+                            s.by_system.remove(&part);
+                        }
+                    }
+                }
+            }
+        }
+        let empty = State::default();
+        assert_eq!(empty.meeting(0, REACH << 20), reference(&empty, 0, REACH << 20));
+        #[cfg(feature = "diagnostics")]
+        assert!(!empty.has_meeting(0, REACH << 20));
+    }
+
+    #[test]
+    fn spanning_query_keeps_one_candidate_per_piece() {
+        let mut s = State::default();
+        put(&mut s, 1, 0, 64 * REACH);
+        for i in 0..64 {
+            put(&mut s, i + 2, (i as usize + 100) * REACH, 1);
+        }
+        let found = s.meeting(REACH, 64 * REACH);
+        assert_eq!(found, [1]);
+        assert!(found.capacity() < 64, "repeated bucket IDs filled the result buffer");
+        assert_eq!(s.meeting(0, REACH << 20), reference(&s, 0, REACH << 20));
     }
 }

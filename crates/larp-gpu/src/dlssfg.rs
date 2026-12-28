@@ -2312,8 +2312,8 @@ impl Presenting {
         self.released = 0;
         QUEUE_EACH.store(0, Release);
         QUEUE_REACHED.store(0, Release);
-        let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        while let Some((_, shown)) = waiting.pop_front() {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
@@ -2323,6 +2323,11 @@ impl Presenting {
                     self.show(host, Shown::Kept);
                 }
             }
+        }
+        // Keep the allocated VecDeque storage across title frames without
+        // disturbing any new waiters installed during `show`.
+        if self.waiting.is_empty() && self.waiting.capacity() < waiting.capacity() {
+            self.waiting = waiting;
         }
     }
 
@@ -2340,10 +2345,11 @@ impl Presenting {
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        // Keep steady 1-2 overlay plane descriptions inline so hot frames allocate nothing.
+        let described = describe_overlays(over, |plane| describe(&plane.0.texture));
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key && p.generated.len() == count && overlay_keys_match(&p.over_for, &described)
+        }) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -2359,12 +2365,15 @@ impl Presenting {
         };
         let kept = texture(&desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        // Persistent key vector is allocated only when rebuilding `Pictures`.
+        let over_for: Vec<_> = described.as_slice().iter().map(|(_, shape)| *shape).collect();
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
-        let over = over_descs
-            .into_iter()
+        let over = described
+            .as_slice()
+            .iter()
             .zip(over)
-            .map(|(mut desc, plane)| {
+            .map(|(&(mut desc, _), plane)| {
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
                 Some((texture(&desc, OVER_REST)?, plane.1))
@@ -2375,6 +2384,107 @@ impl Presenting {
             self.retire(Box::new(old));
         }
         Some(made)
+    }
+}
+
+type OverlayEntry = (D3D12_RESOURCE_DESC, (u64, u32, i32));
+
+/// Inline storage for steady 1–2 overlay plane descriptions & keys (#1497),
+/// avoiding temporary heap allocations on the steady-state frame path.
+enum OverlayDescriptions {
+    Inline { len: usize, items: [OverlayEntry; 2] },
+    Heap(Vec<OverlayEntry>),
+}
+
+impl OverlayDescriptions {
+    fn as_slice(&self) -> &[OverlayEntry] {
+        match self {
+            Self::Inline { len, items } => &items[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[cfg(test)]
+    fn spilled(&self) -> bool {
+        matches!(self, Self::Heap(_))
+    }
+}
+
+fn describe_overlays<O>(
+    over: &[O],
+    mut describe_plane: impl FnMut(&O) -> OverlayEntry,
+) -> OverlayDescriptions {
+    if over.len() <= 2 {
+        let mut items = [(D3D12_RESOURCE_DESC::default(), (0, 0, 0)); 2];
+        for (dst, plane) in items.iter_mut().zip(over) {
+            *dst = describe_plane(plane);
+        }
+        OverlayDescriptions::Inline { len: over.len(), items }
+    } else {
+        OverlayDescriptions::Heap(over.iter().map(&mut describe_plane).collect())
+    }
+}
+
+fn overlay_keys_match(old: &[(u64, u32, i32)], described: &OverlayDescriptions) -> bool {
+    old.iter().copied().eq(described.as_slice().iter().map(|(_, shape)| *shape))
+}
+
+fn refill_waiting(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant, step: Duration, each: u32) {
+    waiting.clear();
+    waiting.reserve(each.max(1) as usize);
+    for k in 1..each {
+        waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    }
+    waiting.push_back((now + step * each, Shown::Kept));
+}
+
+#[cfg(test)]
+mod overlay_and_waiting_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_descriptions_inline_two_planes_and_compare_keys() {
+        let desc = D3D12_RESOURCE_DESC {
+            Width: 1920,
+            Height: 1080,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            ..Default::default()
+        };
+        for n in 0..=5 {
+            let planes: Vec<u32> = (0..n).collect();
+            let mut calls = 0;
+            let described = describe_overlays(&planes, |&i| {
+                calls += 1;
+                (desc, (1920, 1080 + i, 28))
+            });
+            assert_eq!(calls, n as usize);
+            assert_eq!(described.spilled(), n > 2);
+            let keys: Vec<_> = (0..n).map(|i| (1920, 1080 + i, 28)).collect();
+            assert!(overlay_keys_match(&keys, &described));
+            if n > 0 {
+                assert!(!overlay_keys_match(&keys[..keys.len() - 1], &described));
+                let mut changed = keys;
+                changed[0].0 += 1;
+                assert!(!overlay_keys_match(&changed, &described));
+            }
+        }
+    }
+
+    #[test]
+    fn refill_waiting_preserves_queue_storage_across_frames() {
+        let now = Instant::now();
+        let step = Duration::from_millis(4);
+        let mut q = VecDeque::new();
+        refill_waiting(&mut q, now, step, 4);
+        let cap = q.capacity();
+        assert!(cap >= 4);
+        for each in 1..=4 {
+            refill_waiting(&mut q, now, step, each);
+            assert_eq!(q.len(), each as usize);
+            assert_eq!(q.capacity(), cap);
+            assert!(matches!(q.back(), Some((_, Shown::Kept))));
+        }
     }
 }
 
@@ -3428,10 +3538,7 @@ pub(crate) fn present(
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
-    }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    refill_waiting(&mut p.waiting, now, step, each);
     drop(presenting);
     WAITING.notify_one();
     true

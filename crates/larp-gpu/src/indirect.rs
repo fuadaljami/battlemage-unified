@@ -488,21 +488,87 @@ fn min_stride(kind: u32) -> Option<u32> {
     }
 }
 
+/// Validates that host argument and optional counter offsets are dword-aligned.
+pub(crate) fn aligned_offsets(src: u64, count: Option<u64>) -> bool {
+    src.is_multiple_of(4) && count.is_none_or(|off| off.is_multiple_of(4))
+}
+
+/// Shared by ordinary indirect execution and the scratch passes.
+fn record_bytes(
+    (kind, stride, records): (u32, u32, u32),
+    src_offset: u64,
+    count_offset: Option<u64>,
+) -> Option<u64> {
+    let min = min_stride(kind)?;
+    if stride < min || !stride.is_multiple_of(4) || !aligned_offsets(src_offset, count_offset) {
+        return None;
+    }
+    u64::from(stride).checked_mul(u64::from(records))
+}
+
 /// Validates record alignment and returns the scratch byte size `stride * records`.
 fn validate_layout(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
     count_offset: Option<u64>,
 ) -> Option<u64> {
-    let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
-        return None;
-    }
-    if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
-        return None;
-    }
-    let bytes = u64::from(stride).checked_mul(u64::from(records))?;
+    let bytes = record_bytes((kind, stride, records), src_offset, count_offset)?;
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
+}
+
+/// A title buffer before a shadow lookup can widen it to an alias or an
+/// entire allocation. Offsets are relative to this particular resource.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Buffer {
+    pub base: u64,
+    pub width: u64,
+    pub offset: u64,
+}
+
+impl Buffer {
+    fn address(self, len: u64) -> Option<u64> {
+        if self.base == 0 || self.offset.checked_add(len)? > self.width {
+            return None;
+        }
+        let at = self.base.checked_add(self.offset)?;
+        at.checked_add(len)?;
+        Some(at)
+    }
+
+    fn end(self) -> Option<u64> {
+        self.base.checked_add(self.width)
+    }
+}
+
+/// Validated indirect argument and optional counter addresses, carrying the
+/// original title argument allocation bounds `[buffer_start, buffer_end)`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Records {
+    pub buffer_start: u64,
+    pub buffer_end: u64,
+    pub address: u64,
+    pub bytes: u64,
+    pub counter: Option<u64>,
+}
+
+/// Validates full maximum indirect command record bounds against the original
+/// title buffer allocation(s) before shadow resolution.
+pub(crate) fn records(
+    spec: (u32, u32, u32),
+    arguments: Buffer,
+    count: Option<Buffer>,
+) -> Option<Records> {
+    let bytes = record_bytes(spec, arguments.offset, count.map(|b| b.offset))?;
+    Some(Records {
+        buffer_start: arguments.base,
+        buffer_end: arguments.end()?,
+        address: arguments.address(bytes)?,
+        bytes,
+        counter: match count {
+            Some(b) => Some(b.address(4)?),
+            None => None,
+        },
+    })
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,

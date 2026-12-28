@@ -1367,12 +1367,31 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     old
 }
 
+#[derive(Default, Clone, Copy)]
+struct LiveCounts {
+    bottoms: usize,
+    leases: usize,
+    spans: usize,
+    ranges: usize,
+}
+
+impl LiveCounts {
+    fn note(&mut self, top: bool, lease: bool, span: bool, range: bool) {
+        if !top {
+            self.bottoms += 1;
+            self.leases += usize::from(lease);
+            self.spans += usize::from(span);
+            self.ranges += usize::from(range);
+        }
+    }
+}
+
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
 /// item per bottom level; the hold lists and ranges contain only present values.
 #[cfg_attr(not(test), allow(dead_code))]
 fn live_parts<'a, I, B, L, S, R>(
     items: I,
-    count: usize,
+    counts: LiveCounts,
 ) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
 where
     I: IntoIterator<
@@ -1392,12 +1411,12 @@ where
     S: Clone + 'a,
     R: Clone + 'a,
 {
-    let mut table = Vec::with_capacity(count * 2);
-    let mut offsets = Vec::with_capacity(count);
-    let mut buffers = Vec::with_capacity(count);
-    let mut leases = Vec::with_capacity(count);
-    let mut spans = Vec::with_capacity(count);
-    let mut ranges = Vec::with_capacity(count);
+    let mut table = Vec::with_capacity(counts.bottoms * 2);
+    let mut offsets = Vec::with_capacity(counts.bottoms);
+    let mut buffers = Vec::with_capacity(counts.bottoms);
+    let mut leases = Vec::with_capacity(counts.leases);
+    let mut spans = Vec::with_capacity(counts.spans);
+    let mut ranges = Vec::with_capacity(counts.ranges);
     for (top, address, gpu, offset, buffer, lease, span, range) in items {
         if top {
             continue;
@@ -1469,7 +1488,7 @@ fn live_visible_parts<'a, B, L, S, R, M, O, F>(
     list: u64,
     map_items: M,
     overrides: O,
-    capacity: usize,
+    counts: LiveCounts,
     mut resolve_map: F,
 ) -> (bool, Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
 where
@@ -1481,12 +1500,12 @@ where
     O: IntoIterator<Item = (u64, (u64, u32, &'a B, Option<&'a L>, Option<&'a S>, Option<&'a R>))>,
     F: FnMut(u64, &'a Structure) -> Option<(u64, u32, &'a B, Option<&'a L>, Option<&'a S>, Option<&'a R>)>,
 {
-    let mut table = Vec::with_capacity(capacity * 2);
-    let mut offsets = Vec::with_capacity(capacity);
-    let mut buffers = Vec::with_capacity(capacity);
-    let mut leases = Vec::with_capacity(capacity);
-    let mut spans = Vec::with_capacity(capacity);
-    let mut ranges = Vec::with_capacity(capacity);
+    let mut table = Vec::with_capacity(counts.bottoms * 2);
+    let mut offsets = Vec::with_capacity(counts.bottoms);
+    let mut buffers = Vec::with_capacity(counts.bottoms);
+    let mut leases = Vec::with_capacity(counts.leases);
+    let mut spans = Vec::with_capacity(counts.spans);
+    let mut ranges = Vec::with_capacity(counts.ranges);
 
     let mut push = |address: u64,
                     gpu: u64,
@@ -1626,13 +1645,20 @@ fn resolve_visible_bottoms_for_list(
 /// empty and all bottoms in [`MAP`] were already submitted at the current [`BOTTOMS`] generation.
 fn live_for(list: u64, overrides: &BTreeMap<u64, BottomOverride>) -> Arc<Live> {
     let build_from_map = |m: Option<&BTreeMap<u64, Structure>>| {
-        let map_count = m.map_or(0, |m| m.values().filter(|s| !s.top).count());
-        let capacity = map_count + overrides.len();
+        let mut counts = LiveCounts::default();
+        if let Some(map) = m {
+            for (_, s) in map.iter() {
+                counts.note(s.top, s.lease.is_some(), s.span.is_some(), s.range.is_some());
+            }
+        }
+        for o in overrides.values() {
+            counts.note(false, o.lease.is_some(), o.span.is_some(), o.range.is_some());
+        }
         let map_iter = m.into_iter().flat_map(|m| m.iter()).map(|(&a, s)| (a, s));
         let ov_iter = overrides.iter().map(|(&a, o)| {
             (a, (o.gpu, o.offset, &o.resource, o.lease.as_ref(), o.span.as_ref(), o.range.as_ref()))
         });
-        live_visible_parts(list, map_iter, ov_iter, capacity, |list, s| {
+        live_visible_parts(list, map_iter, ov_iter, counts, |list, s| {
             match visible_version(list, &s.recorded, &s.earlier, |e| &e.recorded) {
                 Some(None) => Some((
                     s.gpu,
@@ -7274,7 +7300,44 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod live_parts_tests {
-    use super::live_parts;
+    use std::sync::Arc;
+    use super::{LiveCounts, live_parts};
+
+    #[test]
+    fn optional_holds_reserve_only_the_values_that_are_kept() {
+        let resource = 17u64;
+        let hold = Arc::new(1u64);
+        for n in [0, 1, 8, 63, 512] {
+            for mode in 0..4 {
+                let items: Vec<_> = (0..n)
+                    .map(|i| {
+                        let top = i % 7 == 0;
+                        let lease = (mode == 0 || (mode == 3 && i % 2 == 0)).then_some(&hold);
+                        let span = (mode == 1 || (mode == 3 && i % 2 != 0)).then_some(&hold);
+                        let range = (mode != 2 && i % 3 != 0).then_some(&hold);
+                        (top, i as u64, i as u64 * 2, i as u32, &resource, lease, span, range)
+                    })
+                    .collect();
+                let mut counts = LiveCounts::default();
+                for (top, _, _, _, _, lease, span, range) in &items {
+                    counts.note(*top, lease.is_some(), span.is_some(), range.is_some());
+                }
+                let expected: Vec<_> = items.iter().filter(|x| !x.0).collect();
+                let (table, offsets, buffers, leases, spans, ranges) =
+                    live_parts(items.iter().copied(), counts);
+                assert_eq!(table, expected.iter().flat_map(|x| [x.1, x.2]).collect::<Vec<_>>());
+                assert_eq!(offsets, expected.iter().map(|x| x.3).collect::<Vec<_>>());
+                assert_eq!(buffers.len(), expected.len());
+                assert_eq!(leases.len(), expected.iter().filter(|x| x.5.is_some()).count());
+                assert_eq!(spans.len(), expected.iter().filter(|x| x.6.is_some()).count());
+                assert_eq!(ranges.len(), expected.iter().filter(|x| x.7.is_some()).count());
+                assert_eq!(leases.capacity(), leases.len());
+                assert_eq!(spans.capacity(), spans.len());
+                assert_eq!(ranges.capacity(), ranges.len());
+                assert_eq!(Arc::strong_count(&hold), 1 + leases.len() + spans.len() + ranges.len());
+            }
+        }
+    }
 
     #[test]
     fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
@@ -7315,7 +7378,15 @@ mod live_parts_tests {
                 Some(&ranges[1]),
             ),
         ];
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3);
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(
+            items,
+            LiveCounts {
+                bottoms: 3,
+                leases: 1,
+                spans: 1,
+                ranges: 2,
+            },
+        );
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
         assert_eq!(offsets, [1, 2, 3]);
         assert_eq!(buffers, [2, 3, 4]);

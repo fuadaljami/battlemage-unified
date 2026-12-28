@@ -56,7 +56,7 @@
 //! is reserved by asking: a copy made and let go unused (another thread's
 //! was stored first) leaves nothing behind.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -107,9 +107,41 @@ struct Layout {
 struct Replaced {
     placement: u64,
     heaps: Vec<Option<ID3D12Heap>>,
+    /// The bytes of the placement's textures with memory of their own
+    /// ([`on_its_own`]), of which this stands for one; it has no heaps then.
+    /// `None`: a layout of heaps.
+    own: Option<u64>,
     slots: usize,
     looks: u64,
     due: u64,
+    eviction: Eviction,
+}
+
+impl Replaced {
+    /// What the view slots that show something of it are known by
+    /// ([`place_of`]).
+    fn names(&self) -> impl Iterator<Item = usize> + '_ {
+        self.heaps
+            .iter()
+            .flatten()
+            .map(raw)
+            .chain(self.own.map(|_| own_name(self.placement)))
+    }
+}
+
+/// Lifecycle of a replaced placement's title-object owners relative to view-slot
+/// looks. A look keeps the slot of a title object that still lives, so an
+/// own-memory placement ends only after a look begun after its last title
+/// object was released.
+enum Eviction {
+    /// A look begun after the last release finished (or no owner tracking needed).
+    Handed,
+    /// These title objects of the placement still live ([`State::objects`] keys).
+    Owners(HashSet<usize>),
+    /// The last title object was released: the next look begun completes it.
+    Released,
+    /// A look began after the last release: it completes when it ends.
+    Looking,
 }
 
 struct Ended {
@@ -124,7 +156,13 @@ const LOOK_AGAIN_MS: u64 = 1000;
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
+    /// Unlike `members`, retain every object at an address until its own
+    /// release, with the placement in which it was registered.
+    objects: HashMap<usize, (usize, u64)>,
     layouts: Vec<Layout>,
+    /// The placements with textures that have memory of their own
+    /// ([`on_its_own`]), and the bytes of those made for each.
+    own: BTreeMap<u64, u64>,
     replaced: Vec<Replaced>,
     /// Reservations (with their placement) whose members each have memory
     /// of their own: no heap could be made, or the card has room. Not tried
@@ -137,12 +175,91 @@ unsafe impl Send for State {}
 impl State {
     fn replace(&mut self, placement: u64, live: &[(usize, usize)]) {
         for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
-            self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, slots: 0, looks: 0, due: 0 });
+            let owners: HashSet<_> = self
+                .objects
+                .iter()
+                .filter_map(|(&object, &(address, since))| {
+                    (since <= l.placement && l.places.contains_key(&address)).then_some(object)
+                })
+                .collect();
+            let eviction = if owners.is_empty() {
+                Eviction::Handed
+            } else {
+                Eviction::Owners(owners)
+            };
+            self.replaced.push(Replaced {
+                placement: l.placement,
+                heaps: l.heaps,
+                own: None,
+                slots: 0,
+                looks: 0,
+                due: 0,
+                eviction,
+            });
         }
+        let since = self.own.split_off(&placement);
+        for (placement, bytes) in std::mem::replace(&mut self.own, since) {
+            let owners: HashSet<_> = self
+                .objects
+                .iter()
+                .filter_map(|(&object, &(_, since))| (since == placement).then_some(object))
+                .collect();
+            let eviction = if owners.is_empty() {
+                Eviction::Released
+            } else {
+                Eviction::Owners(owners)
+            };
+            if let Some(r) = self.replaced.iter_mut().find(|r| r.placement == placement && r.own.is_some()) {
+                r.own = r.own.map(|before| before + bytes);
+                (r.looks, r.due, r.eviction) = (0, 0, eviction);
+                continue;
+            }
+            self.replaced.push(Replaced {
+                placement,
+                heaps: Vec::new(),
+                own: Some(bytes),
+                slots: 0,
+                looks: 0,
+                due: 0,
+                eviction,
+            });
+        }
+    }
+
+    fn gone(&mut self, object: usize, address: usize) -> bool {
+        if self.members.get(&address).is_some_and(|m| m.object == object) {
+            self.members.remove(&address);
+        }
+        if self.objects.remove(&object).is_none() {
+            return false;
+        }
+        let mut due = false;
+        for r in &mut self.replaced {
+            if let Eviction::Owners(owners) = &mut r.eviction
+                && owners.remove(&object)
+                && owners.is_empty()
+            {
+                r.eviction = Eviction::Released;
+                r.due = 0;
+                due = true;
+            }
+        }
+        due
     }
 
     fn ended(&mut self, left: impl Fn(&Replaced) -> usize) -> Vec<Ended> {
         self.replaced.extract_if(.., |r| left(r) == 0).map(|layout| Ended { layout, left: 0 }).collect()
+    }
+
+    fn due(&mut self, now: u64) -> Vec<usize> {
+        let mut heaps = Vec::new();
+        for r in self.replaced.iter_mut().filter(|r| r.due <= now) {
+            if matches!(r.eviction, Eviction::Released) {
+                r.eviction = Eviction::Looking;
+            }
+            heaps.extend(r.names());
+        }
+        heaps
     }
 
     fn looked(
@@ -156,15 +273,28 @@ impl State {
                 r.slots += slots;
                 r.looks += 1;
                 r.due = now + LOOK_AGAIN_MS * r.looks;
+                match r.eviction {
+                    Eviction::Looking => {
+                        r.eviction = Eviction::Handed;
+                    }
+                    Eviction::Released => r.due = 0,
+                    Eviction::Owners(_) if r.looks >= LOOKS => r.due = u64::MAX,
+                    Eviction::Owners(_) | Eviction::Handed => {}
+                }
             }
         }
         let mut ended = self.ended(&left);
-        ended.extend(self.replaced.extract_if(.., |r| r.looks >= LOOKS).map(|layout| Ended { left: left(&layout), layout }));
+        ended.extend(
+            self.replaced
+                .extract_if(.., |r| r.looks >= LOOKS && matches!(r.eviction, Eviction::Handed))
+                .map(|layout| Ended { left: left(&layout), layout }),
+        );
         ended
     }
 
     fn publish(&self) {
-        OLDEST.store(self.layouts.iter().map(|l| l.placement).min().unwrap_or(u64::MAX), Relaxed);
+        let oldest = self.layouts.iter().map(|l| l.placement).chain(self.own.keys().copied()).min();
+        OLDEST.store(oldest.unwrap_or(u64::MAX), Relaxed);
         DUE.store(self.replaced.iter().map(|r| r.due).min().unwrap_or(u64::MAX), Relaxed);
     }
 }
@@ -200,27 +330,41 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
+/// Called before anything can find the object: its host copy goes by the
+/// placement told here ([`placement_of`]).
 pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    let mut g = state();
+    let Some((_, placement)) = crate::regions::pool_at(address) else { return };
+    let s = g.get_or_insert_with(State::default);
+    s.objects.insert(object, (address, placement));
+    s.members.insert(address, Member { object, end, desc, casts });
 }
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    if s.members.get(&address).is_some_and(|m| m.object == object) {
-        s.members.remove(&address);
+    if s.gone(object, address) {
+        s.publish();
     }
 }
 
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
-/// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, desc);
+/// memory of its own. `of`: the placement its title object is of
+/// ([`placement_of`]); one of none was made before the title had a pool at
+/// that address, and has no place in the one there is now.
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC, of: Option<u64>) -> Option<(ID3D12Heap, u64)> {
+    if of.is_none() {
+        if crate::regions::pool_range_of(address).is_some() {
+            COUNT[LATE].fetch_add(1, Relaxed);
+        }
+        return None;
+    }
+    let found = place(address, desc, of);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
     }
@@ -230,7 +374,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, &buffer_desc(size));
+    let found = place(address, &buffer_desc(size), None);
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -268,8 +412,57 @@ pub(crate) fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
     Some(raw as usize)
 }
 
-/// The heaps, by address, of the layouts the title has replaced whose slots
-/// are to be looked for at time `now` ([`Replaced`]).
+/// The private data under which a texture of the pool with memory of its own
+/// says which placement it was made for ([`on_its_own`]).
+// {2B7C9E14-3F58-4A06-8D61-7E90B4C25FA3}
+const OWN_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x2b7c9e14_3f58_4a06_8d61_7e90b4c25fa3);
+
+/// The placement of the pool that the title made `object` in ([`member`]);
+/// `None`: it is not the pool's. Its host copy may be made much later, when
+/// the title has placed the pool again.
+pub(crate) fn placement_of(object: usize) -> Option<u64> {
+    state().as_ref()?.objects.get(&object).map(|&(_, placement)| placement)
+}
+
+/// `texture`, of `bytes`, was made with memory of its own as the host copy
+/// of an object of `placement` ([`placement_of`]): marked, so that the view
+/// slots that still show it are found once the title has placed the pool
+/// again ([`replaced_due`]), or at the next look if it has already.
+pub(crate) fn on_its_own(texture: &ID3D12Resource, placement: u64, bytes: u64) {
+    // SAFETY: a plain call on a live object, which copies the bytes named.
+    if unsafe { texture.SetPrivateData(&OWN_KEY, size_of::<u64>() as u32, Some((&raw const placement).cast())) }.is_err() {
+        return;
+    }
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    let new = !s.own.contains_key(&placement);
+    *s.own.entry(placement).or_default() += bytes;
+    if new {
+        s.publish();
+    }
+}
+
+/// What [`Replaced::names`] has for a placement's textures with memory of
+/// their own: odd, so no heap's address.
+fn own_name(placement: u64) -> usize {
+    (placement as usize) << 1 | 1
+}
+
+/// What `resource` of the pool is known by when the slots that show it are
+/// looked for: its heap's address, or its placement's name where it has
+/// memory of its own. `None`: it is not the pool's.
+pub(crate) fn place_of(resource: &ID3D12Resource) -> Option<usize> {
+    heap_of(resource).or_else(|| {
+        let (mut placement, mut size) = (0u64, size_of::<u64>() as u32);
+        // SAFETY: a plain query on a live object, into a place of the size
+        // given.
+        unsafe { resource.GetPrivateData(&OWN_KEY, &mut size, Some((&raw mut placement).cast())) }.ok()?;
+        (size == size_of::<u64>() as u32).then(|| own_name(placement))
+    })
+}
+
+/// The heaps (and own-memory placement names) of the placements the title has
+/// replaced whose slots are to be looked for at time `now` ([`Replaced`]).
 pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     let placement = crate::regions::pool_placements();
     if OLDEST.load(Relaxed) >= placement && DUE.load(Relaxed) > now {
@@ -280,8 +473,9 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
         let s = g.as_mut()?;
         s.replace(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
+        let heaps = s.due(now);
         s.publish();
-        (ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().flatten().map(raw)).collect::<Vec<_>>())
+        (ended, heaps)
     };
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
@@ -289,7 +483,7 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
 
 pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
     let of = |r: &Replaced| {
-        let theirs = |heap: usize| r.heaps.iter().flatten().any(|own| raw(own) == heap);
+        let theirs = |heap: usize| r.names().any(|name| name == heap);
         heaps.iter().zip(slots).filter(|&(&heap, _)| theirs(heap)).map(|(_, &n)| n).reduce(|a, b| a + b)
     };
     let ended = {
@@ -307,12 +501,23 @@ fn raw(heap: &ID3D12Heap) -> usize {
 }
 
 fn left(layout: &Replaced) -> usize {
+    if layout.own.is_some() {
+        return usize::from(layout.looks == 0 || !matches!(layout.eviction, Eviction::Handed));
+    }
     layout.heaps.iter().flatten().map(|heap| crate::host::references(heap).saturating_sub(1) as usize).sum()
 }
 
 impl Ended {
     fn say(self) {
-        let Replaced { placement, heaps, slots, looks, .. } = self.layout;
+        let Replaced { placement, heaps, own, slots, looks, .. } = self.layout;
+        if let Some(bytes) = own {
+            tracing::info!(
+                "alias pool: the title replaced its placement {placement}, {} MB in textures with memory of their own: \
+                 {slots} view slots let go of one in {looks} look(s)",
+                bytes >> 20,
+            );
+            return;
+        }
         // SAFETY: plain queries of live heaps.
         let bytes: u64 = heaps.iter().flatten().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
         drop(heaps);
@@ -411,6 +616,84 @@ mod replaced_tests {
         assert_eq!(placements(&s).1, [2]);
         assert_eq!((s.replaced[0].looks, s.replaced[0].due), (0, 0));
     }
+
+    /// Textures with memory of their own are looked for as a layout's are,
+    /// until a look that follows the last release of their title objects.
+    #[test]
+    fn a_replaced_placement_of_separate_textures_is_looked_for_until_its_last_owner_is_gone() {
+        let mut s = State::default();
+        s.own.insert(1, 100 << 20);
+        s.objects.insert(10, (POOL.0, 1));
+        s.objects.insert(11, (POOL.0, 2));
+        s.replace(1, &[POOL]);
+        assert!(s.replaced.is_empty(), "the placement stands");
+        s.own.insert(2, 1);
+        s.replace(2, &[POOL]);
+        assert_eq!((placements(&s).1, s.own.keys().copied().collect::<Vec<_>>()), (vec![1], vec![2]));
+        assert!(s.ended(left).is_empty(), "nothing has looked yet");
+
+        let look = |s: &mut State, now, slots: usize| {
+            let names = s.due(now);
+            let ended = s.looked(now, |r| r.names().any(|n| names.contains(&n)).then_some(slots), left);
+            (names, ended)
+        };
+        let (names, ended) = look(&mut s, 0, 3);
+        assert_eq!(names, [own_name(1)]);
+        assert!(ended.is_empty(), "object 10 lives, and a slot may show its texture");
+        assert!(look(&mut s, 1, 0).0.is_empty(), "not due");
+
+        assert!(!s.gone(11, POOL.0), "of the next placement");
+        assert!(s.gone(10, POOL.0), "the last release makes a look due at once");
+        let ended = look(&mut s, 2, 4).1;
+        assert_eq!(
+            ended.iter().map(|e| (e.layout.placement, e.layout.slots, e.layout.looks)).collect::<Vec<_>>(),
+            [(1, 7, 2)]
+        );
+        assert!(s.replaced.is_empty());
+    }
+
+    /// One no title object outlived needs a single look.
+    #[test]
+    fn a_replaced_placement_of_separate_textures_without_owners_needs_one_look() {
+        let mut s = State::default();
+        s.own.insert(1, 1);
+        s.replace(2, &[POOL]);
+        assert!(s.ended(left).is_empty(), "its slots are not looked at yet");
+        assert_eq!(s.due(0), [own_name(1)]);
+        assert_eq!(s.looked(0, |_| Some(5), left).len(), 1);
+        assert!(s.replaced.is_empty() && s.own.is_empty());
+    }
+
+    /// A texture made for an object of a placement that was replaced already
+    /// is looked for as the others of it are, by a look that begins after it.
+    #[test]
+    fn a_texture_made_after_its_placement_was_replaced_is_looked_for() {
+        let end = |s: &mut State, now, names: &[usize]| {
+            s.looked(now, |r| r.names().any(|n| names.contains(&n)).then_some(1), left).len()
+        };
+        let mut s = State::default();
+        s.objects.insert(10, (POOL.0, 1));
+        s.objects.insert(11, (POOL.0, 2));
+        s.replace(2, &[POOL]);
+        assert!(s.replaced.is_empty(), "object 10 has no texture yet");
+        s.own.insert(1, 5);
+        s.own.insert(2, 7);
+        s.replace(2, &[POOL]);
+        assert_eq!((placements(&s).1, s.own.get(&2)), (vec![1], Some(&7)));
+
+        // Another of the same placement, made while a look goes on.
+        let begun = s.due(0);
+        assert_eq!(begun, [own_name(1)]);
+        s.own.insert(1, 3);
+        s.objects.remove(&10);
+        s.replace(2, &[POOL]);
+        assert_eq!(s.replaced.iter().map(|r| (r.placement, r.own)).collect::<Vec<_>>(), [(1, Some(8))]);
+        assert_eq!(end(&mut s, 0, &begun), 0, "that look began before the texture was made");
+        let begun = s.due(0);
+        assert_eq!(begun, [own_name(1)], "the next is due at once");
+        assert_eq!(end(&mut s, 0, &begun), 1);
+        assert_eq!((s.replaced.len(), s.own.len()), (0, 1));
+    }
 }
 
 /// `resource`, placed in `heap`, holds it until the host destroys it.
@@ -502,8 +785,8 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let range = crate::regions::pool_range_of(address)?;
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC, of: Option<u64>) -> Option<(ID3D12Heap, u64)> {
+    crate::regions::pool_range_of(address)?;
     let by_need = crate::cardmem::may_share_by_need();
     if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         if !crate::cardmem::share_pool_buffers() && !by_need {
@@ -512,47 +795,80 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     } else if !texture_eligible(desc, crate::host::is_intel(), by_need) {
         return None;
     }
-    let placement = crate::regions::pool_placements();
-    let mut g = state();
-    let s = g.as_mut()?;
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        let live = crate::regions::pool_ranges();
-        s.replace(placement, &live);
-        s.publish();
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        if s.refused.contains(&(range.0, range.1, placement)) {
-            return None;
-        }
-        match lay_out(&s.members, range, placement) {
-            Ok(layout) => {
-                s.layouts.push(layout);
-                s.publish();
-            }
-            Err(Why::Busy) => {
-                COUNT[BUSY].fetch_add(1, Relaxed);
-                return None;
-            }
-            Err(why @ (Why::NoHeap | Why::Room)) => {
-                COUNT[NO_HEAP].fetch_add(u64::from(matches!(why, Why::NoHeap)), Relaxed);
-                s.refused.push((range.0, range.1, placement));
-                return None;
-            }
-        }
-    }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
-    let Some(place) = layout.places.get(&address) else {
+    let (range, placement) = crate::regions::pool_at(address)?;
+    if of.is_some_and(|of| of != placement) {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
-    };
-    if !same(&place.desc, desc) {
-        COUNT[UNLIKE].fetch_add(1, Relaxed);
-        return None;
     }
-    Some((layout.heaps[place.heap].as_ref()?.clone(), place.offset))
+    let mut dropped_heaps: Vec<Option<ID3D12Heap>> = Vec::new();
+    let result = {
+        let mut g = state();
+        if crate::regions::pool_at(address) != Some((range, placement)) {
+            COUNT[LATE].fetch_add(1, Relaxed);
+            return None;
+        }
+        let s = g.as_mut()?;
+        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+            let live = crate::regions::pool_ranges();
+            s.replace(placement, &live);
+            s.publish();
+            s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+            if s.refused.contains(&(range.0, range.1, placement)) {
+                return None;
+            }
+            match lay_out(&s.members, range, placement) {
+                Ok(layout) => {
+                    let mut layout = Some(layout);
+                    let stands = crate::regions::while_placed(range, placement, || {
+                        if let Some(layout) = layout.take() {
+                            s.layouts.push(layout);
+                            s.publish();
+                        }
+                    });
+                    if stands.is_none() {
+                        if let Some(l) = layout {
+                            dropped_heaps = l.heaps;
+                        }
+                        COUNT[LATE].fetch_add(1, Relaxed);
+                        drop(g);
+                        drop(dropped_heaps);
+                        return None;
+                    }
+                }
+                Err(Why::Busy) => {
+                    COUNT[BUSY].fetch_add(1, Relaxed);
+                    return None;
+                }
+                Err(Why::Late) => {
+                    COUNT[LATE].fetch_add(1, Relaxed);
+                    return None;
+                }
+                Err(why @ (Why::NoHeap | Why::Room)) => {
+                    COUNT[NO_HEAP].fetch_add(u64::from(matches!(why, Why::NoHeap)), Relaxed);
+                    s.refused.push((range.0, range.1, placement));
+                    return None;
+                }
+            }
+        }
+        let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+        let Some(place) = layout.places.get(&address) else {
+            COUNT[LATE].fetch_add(1, Relaxed);
+            return None;
+        };
+        if !same(&place.desc, desc) {
+            COUNT[UNLIKE].fetch_add(1, Relaxed);
+            return None;
+        }
+        Some((layout.heaps[place.heap].as_ref()?.clone(), place.offset))
+    };
+    drop(dropped_heaps);
+    result
 }
 
 enum Why {
     Busy,
+    /// The title placed its pool again while the pages were read.
+    Late,
     NoHeap,
     /// The card has room for a host copy each.
     Room,
@@ -676,7 +992,10 @@ fn try_layout(
     isolate_r11: bool,
 ) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
-    let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
+    let pages = crate::regions::pool_pages(range, placement).map_err(|why| match why {
+        crate::regions::NoPages::Busy => Why::Busy,
+        crate::regions::NoPages::Replaced => Why::Late,
+    })?;
     // (The pages come in address order.)
     let under = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));

@@ -1975,7 +1975,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        // The placement the object is of, not the one there is by now.
+        let placement = if at != 0 { crate::poolheap::placement_of(this as usize) } else { None };
+        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, placement) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2844,6 +2846,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
+    placement: Option<u64>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2939,7 +2942,7 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if emulated.is_none() && at != 0 {
-        crate::poolheap::texture(at, &plain)
+        crate::poolheap::texture(at, &plain, placement)
     } else {
         None
     };
@@ -3040,6 +3043,11 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
+            if let Some(placement) = placement.filter(|_| !pooled.get()) {
+                // SAFETY: a plain query on a live device.
+                let size = unsafe { device.GetResourceAllocationInfo(0, &[plain]) }.SizeInBytes;
+                crate::poolheap::on_its_own(&t, placement, if size == u64::MAX { 0 } else { size });
+            }
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 let cat = crate::hostmem::classify_texture_cat(in_pool.is_some(), d.flags);
@@ -3120,10 +3128,22 @@ fn hand_out_resource(
 }
 
 fn register_resource(resource: Box<Resource>, iid: *const Iid, out: *mut This) -> HRESULT {
+    register_resource_with(resource, iid, out, |_| {})
+}
+
+fn register_resource_with(
+    resource: Box<Resource>,
+    iid: *const Iid,
+    out: *mut This,
+    unlisted: impl FnOnce(usize),
+) -> HRESULT {
     let desc = resource.desc;
+    let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+    // Register pool membership before any table names the resource, so another
+    // thread that finds it there reads the object's placement immediately.
+    unlisted(at);
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
-        let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
         // Synthetic targets publish only after Placed::initialize has made
         // the identity visible to current_target.
@@ -3138,7 +3158,6 @@ fn register_resource(resource: Box<Resource>, iid: *const Iid, out: *mut This) -
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
     // binds there are the piece's buffer's.
     if desc.dimension == BUFFER && !crate::pieces::holds(resource.data() as u64, desc.width) {
-        let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -3443,13 +3462,13 @@ pub(crate) extern "system" fn create_at_address(
     if !this.is_null() && desc.dimension != BUFFER && crate::pager::in_arena(address as usize, 1) {
         crate::mips::arena_texture(address, false, &words);
     }
-    let made = register_resource(new_address_resource(address, desc, layout, clear), iid, out);
     // A member of the alias pool, if it lies there (`crate::poolheap`):
-    // with its host copy's description, a buffer's as
-    // `crate::shadow` makes the copy of memory the GPU owns.
-    if made == S_OK && !this.is_null() && !out.is_null() {
-        // SAFETY: on success the title's out pointer holds the resource.
-        let object = unsafe { out.read() } as usize;
+    // registered before any table names the object so another thread that
+    // makes its host copy reads its placement immediately.
+    let join_pool = |object: usize| {
+        if this.is_null() {
+            return;
+        }
         if desc.dimension == BUFFER {
             let size = desc.width.next_multiple_of(1 << 16);
             crate::poolheap::member(
@@ -3472,7 +3491,8 @@ pub(crate) extern "system" fn create_at_address(
             };
             crate::poolheap::member(object, address as usize, (address + title.size) as usize, plain, casts.into_boxed_slice());
         }
-    }
+    };
+    let made = register_resource_with(new_address_resource(address, desc, layout, clear), iid, out, join_pool);
     // Placed views of the title's own texture objects at addresses are
     // theirs ([`object_at`]).
     if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
@@ -3801,7 +3821,7 @@ pub(crate) fn placed_host_texture_in_state(
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, initial_state, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, initial_state, std::ptr::null(), None, 0, None).map(|(t, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a

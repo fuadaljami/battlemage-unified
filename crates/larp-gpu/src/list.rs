@@ -1224,6 +1224,45 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     drop(evicted);
 }
 
+/// Fast path for every detached list having run in duplicate-free order.
+fn all_ran_in_order(count: usize, ran: &[usize]) -> bool {
+    count >= 8 && ran.len() == count && ran.iter().copied().eq(0..count)
+}
+
+#[cfg(test)]
+#[test]
+fn recycle_identity_fast_path_preserves_exact_membership() {
+    for count in [0, 1, 7, 8, 9, 32, 127, 128, 129, 256] {
+        let identity: Vec<_> = (0..count).collect();
+        assert_eq!(all_ran_in_order(count, &identity), count >= 8);
+        let mut cases = vec![identity.clone(), Vec::new(), vec![usize::MAX], vec![0; count]];
+        let mut reverse = identity.clone();
+        reverse.reverse();
+        cases.push(reverse);
+        for at in 0..count {
+            let mut gap = identity.clone();
+            gap.remove(at);
+            cases.push(gap.clone());
+            gap.push(usize::MAX);
+            cases.push(gap);
+            let mut duplicate = identity.clone();
+            duplicate.insert(at, at);
+            cases.push(duplicate);
+        }
+        for ran in cases {
+            for keep_all in [false, true] {
+                let all_ran = keep_all || all_ran_in_order(count, &ran);
+                for i in 0..count {
+                    assert_eq!(
+                        all_ran || ran.get(i) == Some(&i) || ran.contains(&i),
+                        keep_all || ran.contains(&i)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// [`recycle`] collecting evicted bind buffers into caller-owned `evicted`
 /// (declared strictly outside any outer mutex) so COM resources drop off-lock
 /// even on unwind.
@@ -1235,12 +1274,13 @@ pub(crate) fn recycle_into(
     let keep_all = keep_command_memory();
     let reuse = crate::perf_flags::opt_list_reuse();
     if lists.iter().any(|d| d.host.alloc_kind() == crate::allocators::COMPUTE) {
+        let all_in_order = all_ran_in_order(lists.len(), ran);
         let mut direct = Vec::new();
         let mut direct_ran = Vec::new();
         let mut compute = Vec::new();
         let mut compute_ran = Vec::new();
         for (i, d) in lists.into_iter().enumerate() {
-            let was_ran = ran.get(i) == Some(&i) || ran.contains(&i);
+            let was_ran = all_in_order || ran.get(i) == Some(&i) || ran.contains(&i);
             if d.host.alloc_kind() == crate::allocators::COMPUTE {
                 let idx = compute.len();
                 compute.push(d);
@@ -1274,10 +1314,11 @@ fn recycle_into_pool(
     reuse: bool,
     evicted: &mut crate::host::RecycledBindBuffers,
 ) {
+    let all_in_order = all_ran_in_order(lists.len(), ran);
     // Detached owns closed recordings. Entries absent from the order
     // never ran, while all others have passed the relay's fence check.
     let landed = |i: usize, mut host: crate::host::HostList, evicted: &mut crate::host::RecycledBindBuffers| {
-        if ran.get(i) != Some(&i) && !ran.contains(&i) {
+        if !all_in_order && ran.get(i) != Some(&i) && !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             if !keep_all {
@@ -4119,11 +4160,19 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let args_buf = crate::resource::buffer_bytes(arguments).map(|(p, width)| crate::indirect::Buffer {
+        base: p as u64,
+        width,
+        offset,
+    });
+    let count_buf = crate::resource::buffer_bytes(count).map(|(p, width)| crate::indirect::Buffer {
+        base: p as u64,
+        width,
+        offset: count_offset,
+    });
     let mut ran = false;
-    if let ([[kind, ..]], Some(address)) = (args, address)
-        && (count.is_null() || counter.is_some())
+    if let ([[kind, ..]], Some(args_buf)) = (args, args_buf)
+        && (count.is_null() || count_buf.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
@@ -4136,7 +4185,7 @@ extern "system" fn execute_indirect(
         }
         let mut mesh_kept = false;
         state_only(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = s.execute_indirect(list, (kind, stride, max), args_buf, count_buf);
             if ran && max > 0 && kind == MESH {
                 mesh_kept = s.take_mesh_draw_kept();
             }
@@ -4151,8 +4200,8 @@ extern "system" fn execute_indirect(
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
+            args_buf.is_some(),
+            count.is_null() || count_buf.is_some()
         ));
     }
     if ran {
@@ -4167,7 +4216,7 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?args_buf.map(|b| format!("{:#x}", b.base.wrapping_add(b.offset))),
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );

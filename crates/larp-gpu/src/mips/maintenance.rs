@@ -1,0 +1,746 @@
+//! Background sparse-heap compaction producer paired with submission-thread
+//! revalidation and publication (Astra Gate #4A).
+//!
+//! Design invariants:
+//! - Single bounded producer worker with coalesced wakes: never builds a queue
+//!   of stale budgets, and stops/joins cleanly before device/allocator teardown.
+//! - Worker snapshots sparse candidates under `MIPS`, clones strong source
+//!   `Arc<Hosted>`s, releases `MIPS`, drops evicted kept textures off-lock, and
+//!   runs `crate::texheap::relocate` with NO locks held (`READY`, `MIPS`, `OPS`,
+//!   registry, `GATE`, submission all unlocked).
+//! - Strict submission lock order:
+//!   `submission -> GATE.try_lock -> READY.try_lock -> MIPS.try_lock`.
+//!   Leaves `READY` intact on contention; takes the batch and releases `READY`
+//!   before revalidation; then `MIPS -> OPS -> registry` via `exchange`;
+//!   releases `MIPS` before deferred drops and `push_ahead`.
+//! - Revalidates ALL aliases of a group together under `MIPS` without unlocking
+//!   before publication, using a non-reused `u64` `mutation_epoch` covering
+//!   exposure, writes, release, upload completion, and handle recycling.
+//! - Publishes one `Op::Copy` with all `(i, i)` subresources before the first
+//!   `Op::Shows`, then one `Op::Shows` per alias; charges the flight that
+//!   actually publishes; drops stale destinations outside all locks.
+
+use std::sync::{Condvar, LazyLock};
+
+use super::*;
+
+/// Maximum number of emptiest unblocked sparse heaps allowed to drop kept
+/// textures per compaction look (matches the move budget so compaction never
+/// churns kept textures out of pinned/unemptiable heaps).
+pub(super) const COMPACT_DROP_HEAPS: usize = 6;
+
+static GATE: LazyLock<Mutex<CompactionGate>> = LazyLock::new(Default::default);
+static READY: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
+/// Frame on which the worker found no movable candidates or sparse heaps;
+/// submission folds this into `GATE` without the worker ever locking `GATE`.
+static WORKER_EMPTY_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[derive(Default)]
+struct WakeState {
+    pending: Option<(u64, bool)>,
+    stopping: bool,
+}
+
+static WAKE: LazyLock<(Mutex<WakeState>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(WakeState::default()), Condvar::new()));
+static WORKER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+
+struct Member {
+    handle: u64,
+    next_change: u64,
+    mutation_epoch: u64,
+    first: u32,
+    shape: Arc<Shape>,
+}
+
+struct Group {
+    rank: usize,
+    hosted: Arc<Hosted>,
+    name: Option<Name>,
+    handles: Vec<Member>,
+}
+
+struct Placement {
+    source: Group,
+    destination: Arc<Hosted>,
+    count: u32,
+    bytes: u64,
+}
+
+/// Picks at most `cap` emptiest unblocked sparse heaps eligible for kept-mip
+/// eviction in a single compaction look.
+pub(super) fn select_compact_drop_heaps(
+    active_sparse: &[u64],
+    blocked_heaps: &HashSet<u64>,
+    cap: usize,
+) -> HashSet<u64> {
+    active_sparse
+        .iter()
+        .copied()
+        .filter(|h| !blocked_heaps.contains(h))
+        .take(cap)
+        .collect()
+}
+
+fn movable(r: &Record, hosted: &Arc<Hosted>) -> bool {
+    r.changes.is_empty()
+        && hosted.settled()
+        && r.loaded
+            .as_ref()
+            .is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent)
+}
+
+fn users_all_shown(store: &Store, g: &Group) -> bool {
+    match g.name {
+        Some(name) => store.by_name.get(&name).is_some_and(|s| {
+            Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()
+        }),
+        None => g.handles.len() == 1,
+    }
+}
+
+fn still_movable(m: &mut Mips, g: &Group) -> bool {
+    users_all_shown(&m.store, g)
+        && g.handles.iter().all(|member| {
+            record(m, member.handle).is_ok_and(|r| {
+                r.next_change == member.next_change
+                    && r.mutation_epoch == member.mutation_epoch
+                    && r.shown_name == g.name
+                    && r.shown.as_ref().is_some_and(|(first, shape, h)| {
+                        *first == member.first
+                            && Arc::ptr_eq(shape, &member.shape)
+                            && Arc::ptr_eq(h, &g.hosted)
+                    })
+                    && movable(r, &g.hosted)
+            })
+        })
+}
+
+/// Revalidation and all exchanges happen under one `MIPS` critical section.
+/// Publishes one `Op::Copy` with every `(i, i)` subresource before the first
+/// `Op::Shows`, then one `Op::Shows` per alias sharing `p.destination`.
+fn publish_group(
+    m: &mut Mips,
+    p: &Placement,
+    ahead: &mut Vec<Weak<Hosted>>,
+    mut show: impl FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>, &mut Vec<Weak<Hosted>>),
+) {
+    let g = &p.source;
+    let new = &p.destination;
+    let mut ops = vec![Op::Copy {
+        from: g.hosted.clone(),
+        into: new.clone(),
+        subresources: (0..p.count).map(|i| (i, i)).collect(),
+    }];
+    for member in &g.handles {
+        let r = record_in(&mut m.slots, member.handle).expect("validated compaction handle");
+        let (first, shape, _) = r.shown.clone().expect("validated compaction source");
+        show(
+            member.handle,
+            r,
+            first,
+            shape.clone(),
+            new.clone(),
+            std::mem::take(&mut ops),
+            ahead,
+        );
+        r.shown = Some((first, shape, new.clone()));
+        r.bump_mutation_epoch();
+    }
+    if let Some(name) = g.name
+        && let Some(entry) = m.store.by_name.get_mut(&name)
+        && Arc::ptr_eq(&entry.hosted, &g.hosted)
+    {
+        entry.hosted = new.clone();
+    }
+}
+
+/// Submission-thread entry point (`Host::mips_send` -> `mips::submission()`).
+/// Enforces strict lock order: `submission -> GATE.try_lock -> READY.try_lock -> MIPS.try_lock`.
+pub(super) fn submit(frame: u64) {
+    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    let Some(card_over) = compaction_pressure(figures) else {
+        return;
+    };
+    let Ok(mut gate) = GATE.try_lock() else {
+        return;
+    };
+    if POOLED_FREED.swap(false, Relaxed) {
+        gate.notify_freed();
+    }
+    let empty_frame = WORKER_EMPTY_FRAME.swap(u64::MAX, Ordering::Acquire);
+    if empty_frame != u64::MAX {
+        gate.scanned(empty_frame, 0, 0);
+    }
+    let finished = crate::host::finished();
+    if !gate.ready(frame, finished, card_over) {
+        return;
+    }
+
+    let (published, moved, bytes, stale, ahead) =
+        publish_ready_with(&READY, &MIPS, exchange);
+    if published {
+        // Charge the flight that actually publishes the copies.
+        let flight = crate::host::started();
+        gate.scanned(frame, flight, moved);
+        drop(gate);
+        drop(stale);
+        push_ahead(ahead);
+        if moved > 0 {
+            COMPACTED[0].fetch_add(moved as u64, Relaxed);
+            COMPACTED[1].fetch_add(bytes, Relaxed);
+        }
+        return;
+    }
+    drop(gate);
+    // `READY` was empty (or contended); if empty, wake the single bounded worker.
+    wake_worker(frame, card_over);
+}
+
+/// Attempts to publish any prepared batch from `ready` into `mips_lock` without
+/// blocking. Returns `(took_batch, moved_count, moved_bytes, stale_batch, ahead)`:
+/// - On lock contention (`READY` or `MIPS` busy), returns `(false, ...)` and
+///   leaves `ready` intact.
+/// - When `ready` is empty, returns `(false, ...)` without touching `mips_lock`.
+/// - When `ready` is non-empty and both locks succeed, takes the batch and
+///   releases `ready` BEFORE revalidation, then revalidates all aliases under
+///   `mips_lock` without unlocking, publishes validated moves, and returns the
+///   taken batch so stale destinations drop outside all locks.
+fn publish_ready_with(
+    ready: &Mutex<Vec<Placement>>,
+    mips_lock: &Mutex<Option<Mips>>,
+    mut show: impl FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>, &mut Vec<Weak<Hosted>>),
+) -> (bool, usize, u64, Vec<Placement>, Vec<Weak<Hosted>>) {
+    let Ok(mut batch) = ready.try_lock() else {
+        return (false, 0, 0, Vec::new(), Vec::new());
+    };
+    if batch.is_empty() {
+        return (false, 0, 0, Vec::new(), Vec::new());
+    }
+    let Ok(mut guard) = mips_lock.try_lock() else {
+        // Leave `READY` intact on contention.
+        return (false, 0, 0, Vec::new(), Vec::new());
+    };
+    let placed = std::mem::take(&mut *batch);
+    drop(batch);
+
+    let mut moved = 0usize;
+    let mut bytes = 0u64;
+    let mut ahead = Vec::new();
+    if let Some(m) = guard.as_mut() {
+        let _zone = larp_tracy::zone!("mips: publish compacted sparse heaps");
+        for p in &placed {
+            if still_movable(m, &p.source) {
+                publish_group(m, p, &mut ahead, &mut show);
+                moved += 1;
+                bytes += p.bytes;
+            }
+        }
+    }
+    drop(guard);
+    (true, moved, bytes, placed, ahead)
+}
+
+fn ensure_worker_started() {
+    if WORKER_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let mut slot = WORKER_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        WORKER_STARTED.store(true, Ordering::Release);
+        return;
+    }
+    {
+        let mut state = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopping {
+            return;
+        }
+        state.pending = None;
+    }
+    match std::thread::Builder::new()
+        .name("larp-mip-compaction".into())
+        .spawn(worker_loop)
+    {
+        Ok(handle) => {
+            *slot = Some(handle);
+            WORKER_STARTED.store(true, Ordering::Release);
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "mips: failed to spawn compaction worker");
+        }
+    }
+}
+
+fn wake_worker(frame: u64, card_over: bool) {
+    // Skip waking if a prepared batch is already waiting for submission.
+    if let Ok(ready) = READY.try_lock() {
+        if !ready.is_empty() {
+            return;
+        }
+    } else {
+        return;
+    }
+    ensure_worker_started();
+    let mut state = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if state.stopping {
+        return;
+    }
+    // Coalesce into at most one pending wake (latest frame & pressure).
+    state.pending = Some((frame, card_over));
+    WAKE.1.notify_one();
+}
+
+/// Stops and joins the background compaction worker cleanly before device or
+/// allocator teardown, dropping any unpublished destinations outside all locks.
+pub(super) fn stop() {
+    {
+        let mut state = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopping = true;
+        state.pending = None;
+        WAKE.1.notify_all();
+    }
+    let handle = WORKER_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    WORKER_STARTED.store(false, Ordering::Release);
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+    let leftover = {
+        let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *ready)
+    };
+    drop(leftover);
+    WORKER_EMPTY_FRAME.store(u64::MAX, Ordering::Release);
+    // Reset `stopping` after join so subsequent Host instances (e.g. tests) can start cleanly.
+    WAKE.0.lock().unwrap_or_else(|e| e.into_inner()).stopping = false;
+}
+
+fn worker_stopping() -> bool {
+    WAKE.0.lock().unwrap_or_else(|e| e.into_inner()).stopping
+}
+
+fn worker_loop() {
+    // Lower priority once so background relocation never preempts title or list threads.
+    // SAFETY: modifies only the current background thread's priority.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    loop {
+        let (frame, card_over) = {
+            let mut state = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !state.stopping && state.pending.is_none() {
+                state = WAKE.1.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if state.stopping {
+                break;
+            }
+            let Some(work) = state.pending.take() else {
+                continue;
+            };
+            work
+        };
+        prepare_on_worker(frame, card_over);
+    }
+}
+
+fn prepare_on_worker(frame: u64, card_over: bool) {
+    // Check READY and release it immediately.
+    {
+        let ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+        if !ready.is_empty() {
+            return;
+        }
+    }
+    if worker_stopping() {
+        return;
+    }
+    let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else {
+        return;
+    };
+    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
+    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block_bytes(), card_over) {
+        WORKER_EMPTY_FRAME.store(frame, Ordering::Release);
+        return;
+    }
+    let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else {
+        return;
+    };
+    if sparse.is_empty() || free == 0 {
+        WORKER_EMPTY_FRAME.store(frame, Ordering::Release);
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+
+    // Snapshot sparse candidates under `MIPS`, drop kept textures only from
+    // genuinely emptiable unblocked sparse heaps (capped at `COMPACT_DROP_HEAPS`),
+    // clone strong source `Arc`s, and release `MIPS` before any driver call or COM drop.
+    let mut evicted = Vec::new();
+    let order = {
+        let mut guard = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = guard.as_mut() else {
+            return;
+        };
+        snapshot_candidates(m, &sparse, frame, &mut evicted)
+    };
+    drop(evicted);
+
+    if order.is_empty() {
+        WORKER_EMPTY_FRAME.store(frame, Ordering::Release);
+        return;
+    }
+
+    // Relocate with NO locks held (`READY`, `MIPS`, `OPS`, registry, `GATE`, submission unlocked).
+    let (most_bytes, most_textures, most_refused) = compact_limits(card_over);
+    let mut placed = Vec::new();
+    let (mut bytes, mut refused) = (0u64, 0u32);
+    for g in order {
+        if worker_stopping() {
+            break;
+        }
+        if placed.len() >= most_textures || bytes >= most_bytes || refused >= most_refused {
+            break;
+        }
+        let Some(old) = g.hosted.made() else {
+            continue;
+        };
+        let Some(count) = single_plane_subresources(g.hosted.desc()) else {
+            continue;
+        };
+        let Some((texture, size)) = crate::texheap::relocate(host, old) else {
+            refused += 1;
+            COMPACTED[3].fetch_add(1, Relaxed);
+            continue;
+        };
+        let destination = g.hosted.moved(texture, size);
+        bytes = bytes.saturating_add(size);
+        placed.push(Placement {
+            source: g,
+            destination,
+            count,
+            bytes: size,
+        });
+    }
+
+    if placed.is_empty() {
+        WORKER_EMPTY_FRAME.store(frame, Ordering::Release);
+        return;
+    }
+
+    // Recheck stopping and READY ownership before installing; never overwrite
+    // an existing pending batch, and drop rejected placements outside locks.
+    let mut discarded = Vec::new();
+    if worker_stopping() {
+        discarded = placed;
+    } else {
+        let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+        if ready.is_empty() && !worker_stopping() {
+            *ready = placed;
+        } else {
+            discarded = placed;
+        }
+    }
+    drop(discarded);
+}
+
+fn snapshot_candidates(
+    m: &mut Mips,
+    sparse: &[u64],
+    frame: u64,
+    evicted: &mut Vec<Arc<Hosted>>,
+) -> Vec<Group> {
+    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
+    let mut blocked: HashSet<*const Hosted> = HashSet::new();
+    let mut blocked_heaps: HashSet<u64> = HashSet::new();
+    for (index, slot) in m.slots.iter().enumerate() {
+        let Some(r) = slot.record.as_ref() else {
+            continue;
+        };
+        let Some((first, shape, hosted)) = r.shown.as_ref() else {
+            continue;
+        };
+        let heap = hosted.heap();
+        let Some(at) = rank(heap) else {
+            continue;
+        };
+        let key = Arc::as_ptr(hosted);
+        if !movable(r, hosted) || single_plane_subresources(hosted.desc()).is_none() {
+            blocked.insert(key);
+            blocked_heaps.insert(heap);
+            continue;
+        }
+        let handle = handle_of(index as u32, slot.generation);
+        let group = groups.entry(key).or_insert_with(|| Group {
+            rank: at,
+            hosted: hosted.clone(),
+            name: r.shown_name,
+            handles: Vec::new(),
+        });
+        if group.name != r.shown_name {
+            blocked.insert(key);
+            blocked_heaps.insert(heap);
+        }
+        group.handles.push(Member {
+            handle,
+            next_change: r.next_change,
+            mutation_epoch: r.mutation_epoch,
+            first: *first,
+            shape: shape.clone(),
+        });
+    }
+    let mut candidates = Vec::with_capacity(groups.len());
+    for (key, g) in groups {
+        if blocked.contains(&key) || !users_all_shown(&m.store, &g) {
+            blocked_heaps.insert(g.hosted.heap());
+        } else {
+            candidates.push(g);
+        }
+    }
+    // Drop kept textures only from the top `COMPACT_DROP_HEAPS` emptiest
+    // unblocked sparse heaps that can genuinely empty.
+    let drop_heaps = select_compact_drop_heaps(sparse, &blocked_heaps, COMPACT_DROP_HEAPS);
+    if !drop_heaps.is_empty() {
+        let dropped = m
+            .store
+            .drop_where(frame, |s| drop_heaps.contains(&s.hosted.heap()), evicted);
+        COMPACTED[2].fetch_add(dropped, Relaxed);
+    }
+    let mut order: Vec<Group> = candidates
+        .into_iter()
+        .filter(|g| !blocked_heaps.contains(&g.hosted.heap()))
+        .collect();
+    order.sort_unstable_by_key(|g| (g.rank, g.handles[0].handle));
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_shape() -> Arc<Shape> {
+        let desc = [3, 0, 0, 0, 64, 0, 64, (1 << 16) | 1, 28, 1, 0, 1, 0, 0];
+        let key = crate::resource::placed_desc_key(&desc);
+        crate::texevents::handle_shape(&key, 0).expect("valid 64x64 RGBA8 test shape")
+    }
+
+    fn make_record(hosted: Arc<Hosted>, shape: Arc<Shape>, name: Option<Name>, loaded: bool) -> Record {
+        Record {
+            range: Range {
+                kind: Kind::Whole,
+                texinfo: 0,
+                class: 0,
+                desc: [0; 14],
+                first: 0,
+                size: 0,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: [0; 14],
+            shown: Some((0, shape, hosted)),
+            shown_name: name,
+            shown_whole: true,
+            shown_hashes: None,
+            target: 0,
+            changes: VecDeque::new(),
+            next_change: 0,
+            mutation_epoch: next_mutation_epoch(),
+            short: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: loaded.then(|| {
+                Box::new(Loading {
+                    field: true,
+                    told: true,
+                    objects: 0,
+                    row_prefix: None,
+                    unsent: None,
+                    sent: true,
+                })
+            }),
+        }
+    }
+
+    #[test]
+    fn compact_drop_heap_selection_skips_blocked_and_caps_count() {
+        let sparse = [10u64, 20, 30, 40, 50, 60, 70, 80];
+        let blocked: HashSet<u64> = [20, 50].into_iter().collect();
+        let selected = select_compact_drop_heaps(&sparse, &blocked, 4);
+        assert_eq!(selected.len(), 4);
+        assert!(selected.contains(&10));
+        assert!(!selected.contains(&20));
+        assert!(selected.contains(&30));
+        assert!(selected.contains(&40));
+        assert!(!selected.contains(&50));
+        assert!(selected.contains(&60));
+        assert!(!selected.contains(&70));
+        assert!(!selected.contains(&80));
+        assert_eq!(COMPACT_DROP_HEAPS, 6);
+    }
+
+    #[test]
+    fn publish_ready_leaves_batch_intact_under_contention() {
+        let shape = test_shape();
+        let src = Hosted::for_compaction_test(10);
+        let dst = Hosted::for_compaction_test(20);
+        let mut m = Mips::default();
+        let mut evicted = Vec::new();
+        let h = insert(&mut m, make_record(src.clone(), shape.clone(), None, false), &mut evicted);
+        let epoch = record(&mut m, h).unwrap().mutation_epoch;
+
+        let ready = Mutex::new(vec![Placement {
+            source: Group {
+                rank: 0,
+                hosted: src.clone(),
+                name: None,
+                handles: vec![Member {
+                    handle: h,
+                    next_change: 0,
+                    mutation_epoch: epoch,
+                    first: 0,
+                    shape: shape.clone(),
+                }],
+            },
+            destination: dst.clone(),
+            count: 1,
+            bytes: 4096,
+        }]);
+        let mips_lock = Mutex::new(Some(m));
+
+        // Contended `MIPS`: must not block and must leave `READY` intact.
+        let held_mips = mips_lock.lock().unwrap();
+        let (took, moved, _, _, _) = publish_ready_with(&ready, &mips_lock, |_, _, _, _, _, _, _| {
+            panic!("must not publish while MIPS is contended");
+        });
+        assert!(!took && moved == 0);
+        assert_eq!(ready.lock().unwrap().len(), 1);
+        drop(held_mips);
+
+        // Contended `READY`: must not block and must leave `READY` intact.
+        let held_ready = ready.lock().unwrap();
+        let (took, moved, _, _, _) = publish_ready_with(&ready, &mips_lock, |_, _, _, _, _, _, _| {
+            panic!("must not publish while READY is contended");
+        });
+        assert!(!took && moved == 0);
+        drop(held_ready);
+        assert_eq!(ready.lock().unwrap().len(), 1);
+
+        // Uncontended: publishes cleanly and empties `READY`.
+        let mut ops_seen = Vec::new();
+        let (took, moved, bytes, stale, _) =
+            publish_ready_with(&ready, &mips_lock, |handle, _, _, _, hosted, ops, _| {
+                ops_seen.push((handle, Arc::ptr_eq(&hosted, &dst), ops.len()));
+            });
+        assert!(took);
+        assert_eq!((moved, bytes, stale.len()), (1, 4096, 1));
+        assert!(ready.lock().unwrap().is_empty());
+        assert_eq!(ops_seen, [(h, true, 1)]);
+    }
+
+    #[test]
+    fn alias_revalidation_rejects_whole_group_on_transient_mutation_epoch_bump() {
+        let shape = test_shape();
+        let src = Hosted::for_compaction_test(10);
+        let dst = Hosted::for_compaction_test(20);
+        let name = Name { path: 1, index: 2, first: 0 };
+        let mut m = Mips::default();
+        let mut evicted = Vec::new();
+        let h1 = insert(&mut m, make_record(src.clone(), shape.clone(), Some(name), true), &mut evicted);
+        let h2 = insert(&mut m, make_record(src.clone(), shape.clone(), Some(name), true), &mut evicted);
+        m.store.by_name.insert(
+            name,
+            Stored {
+                hosted: src.clone(),
+                key: [0; 14],
+                users: 2,
+                since: 0,
+                bytes: 4096,
+                hashes: None,
+            },
+        );
+        let e1 = record(&mut m, h1).unwrap().mutation_epoch;
+        let e2 = record(&mut m, h2).unwrap().mutation_epoch;
+
+        // Simulate a transient loaded-object open+close on alias `h2`:
+        // `objects` returns to 0, but `mutation_epoch` moved forward.
+        {
+            let r2 = record(&mut m, h2).unwrap();
+            r2.loaded.as_mut().unwrap().objects += 1;
+            r2.bump_mutation_epoch();
+            r2.loaded.as_mut().unwrap().objects -= 1;
+            r2.bump_mutation_epoch();
+            assert_eq!(r2.loaded.as_ref().unwrap().objects, 0);
+        }
+
+        let ready = Mutex::new(vec![Placement {
+            source: Group {
+                rank: 0,
+                hosted: src.clone(),
+                name: Some(name),
+                handles: vec![
+                    Member { handle: h1, next_change: 0, mutation_epoch: e1, first: 0, shape: shape.clone() },
+                    Member { handle: h2, next_change: 0, mutation_epoch: e2, first: 0, shape: shape.clone() },
+                ],
+            },
+            destination: dst.clone(),
+            count: 2,
+            bytes: 4096,
+        }]);
+        let mips_lock = Mutex::new(Some(m));
+
+        let mut published_handles = Vec::new();
+        let (took, moved, _, stale, _) =
+            publish_ready_with(&ready, &mips_lock, |handle, _, _, _, _, _, _| {
+                published_handles.push(handle);
+            });
+        assert!(took);
+        assert_eq!(moved, 0, "transient mutation on one alias must reject the whole group");
+        assert!(published_handles.is_empty());
+        assert_eq!(stale.len(), 1);
+        // Both aliases still point to `src`.
+        let mut g = mips_lock.lock().unwrap();
+        let m = g.as_mut().unwrap();
+        assert!(Arc::ptr_eq(&record(m, h1).unwrap().shown.as_ref().unwrap().2, &src));
+        assert!(Arc::ptr_eq(&record(m, h2).unwrap().shown.as_ref().unwrap().2, &src));
+
+        // Now retry with fresh epochs: both aliases publish together with 1 Op::Copy before first Shows.
+        let e2_new = record(m, h2).unwrap().mutation_epoch;
+        drop(g);
+        *ready.lock().unwrap() = vec![Placement {
+            source: Group {
+                rank: 0,
+                hosted: src.clone(),
+                name: Some(name),
+                handles: vec![
+                    Member { handle: h1, next_change: 0, mutation_epoch: e1, first: 0, shape: shape.clone() },
+                    Member { handle: h2, next_change: 0, mutation_epoch: e2_new, first: 0, shape: shape.clone() },
+                ],
+            },
+            destination: dst.clone(),
+            count: 2,
+            bytes: 4096,
+        }];
+        let mut emitted = Vec::new();
+        let (took, moved, bytes, _, _) =
+            publish_ready_with(&ready, &mips_lock, |handle, _, _, _, hosted, ops, _| {
+                emitted.push((handle, Arc::ptr_eq(&hosted, &dst), ops.len()));
+            });
+        assert!(took);
+        assert_eq!((moved, bytes), (1, 4096));
+        assert_eq!(emitted, [(h1, true, 1), (h2, true, 0)]);
+        let mut g = mips_lock.lock().unwrap();
+        let m = g.as_mut().unwrap();
+        assert!(Arc::ptr_eq(&record(m, h1).unwrap().shown.as_ref().unwrap().2, &dst));
+        assert!(Arc::ptr_eq(&record(m, h2).unwrap().shown.as_ref().unwrap().2, &dst));
+        assert!(Arc::ptr_eq(&m.store.by_name.get(&name).unwrap().hosted, &dst));
+    }
+}

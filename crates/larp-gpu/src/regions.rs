@@ -964,18 +964,56 @@ pub(crate) fn pool_placements() -> u64 {
     POOL_PLACEMENTS.load(Relaxed)
 }
 
+/// The alias pool's reservation that holds `address`, and the count of its
+/// placements ([`pool_placements`]) that goes with it: both under the lock
+/// [`own`] changes both under, so a pool the title reserves meanwhile gives
+/// neither its number to the range before it nor the other way round.
+pub(crate) fn pool_at(address: usize) -> Option<((usize, usize), u64)> {
+    pool_in(&OWNED.read(), address)
+}
+
+fn pool_in(owned: &OwnedTable, address: usize) -> Option<((usize, usize), u64)> {
+    let (&start, &(end, owner)) = owned.map.range(..=address).next_back()?;
+    (owner == Owner::Pool && address < end).then(|| ((start, end), pool_placements()))
+}
+
+/// Does `f` if the reservation `range` is still the pool's `placement`
+/// ([`pool_at`]). The title places no pool and gives none back between that
+/// look and the end of `f`: [`own`] waits. So `f` neither waits nor asks this
+/// module for a range.
+pub(crate) fn while_placed<T>(range: (usize, usize), placement: u64, f: impl FnOnce() -> T) -> Option<T> {
+    let owned = OWNED.read();
+    (pool_in(&owned, range.0) == Some((range, placement))).then(f)
+}
+
 /// The alias pool's reservation that holds `address`.
 #[inline]
 pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
     OWNED.pool_range_of(address)
 }
 
-/// The pages of title memory in `[from, to)` that show a physical page now,
-/// in address order, each with that page's name ([`MappedPages`]). `None`
-/// where `larp_hle` cannot say without waiting, or gave no way to ask.
-pub(crate) fn pool_pages(from: usize, to: usize) -> Option<Vec<(usize, [usize; 2])>> {
+/// Why [`pool_pages`] has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoPages {
+    /// `larp_hle` cannot say without waiting, or gave no way to ask.
+    Busy,
+    /// The title has placed its pool again, or given it back: the pages may
+    /// be the next placement's.
+    Replaced,
+}
+
+/// The pages of title memory in the alias pool's reservation `range` that
+/// show a physical page, in address order, each with that page's name
+/// ([`MappedPages`]): those of the pool's `placement` ([`pool_at`]).
+pub(crate) fn pool_pages(range: (usize, usize), placement: u64) -> Result<Vec<(usize, [usize; 2])>, NoPages> {
     let mut pages = Vec::new();
-    MAPPED_PAGES.get()?(from, to, &mut pages).then_some(pages)
+    if !MAPPED_PAGES.get().is_some_and(|say| say(range.0, range.1, &mut pages)) {
+        return Err(NoPages::Busy);
+    }
+    if pool_at(range.0) != Some((range, placement)) {
+        return Err(NoPages::Replaced);
+    }
+    Ok(pages)
 }
 
 /// What `larp_hle`, which maps the title's physical pages
@@ -1908,8 +1946,13 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use super::*;
 
+    /// Serializes pool-placement tests that mutate process-global `OWNED` /
+    /// `POOL_PLACEMENTS`.
+    static POOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn the_pool_reserved_again_at_the_same_address_is_a_new_placement() {
+        let _guard = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (base, len) = (0x7100_0000_0000usize, 0x1000_0000usize);
         let (kind, flags, protect) = POOL;
         let before = pool_placements();
@@ -1919,6 +1962,68 @@ mod tests {
         let second = pool_placements();
         assert!(before < first && first < second, "{before} {first} {second}");
         assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
+    }
+
+    #[test]
+    fn a_pools_pages_are_those_of_the_placement_asked_for() {
+        let _guard = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::AtomicUsize;
+        const RANGE: (usize, usize) = (0x7b00_0000_0000, 0x7b00_0010_0000);
+        static MEANWHILE: AtomicUsize = AtomicUsize::new(0);
+        fn place(pool: bool) {
+            let (kind, flags, protect) = if pool { POOL } else { (0, 0, 0) };
+            own(RANGE.0, RANGE.1 - RANGE.0, kind, flags, protect, false);
+        }
+        fn say(from: usize, _: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+            match MEANWHILE.swap(0, Relaxed) {
+                1 => place(true),
+                2 => place(false),
+                3 => return false,
+                _ => {}
+            }
+            out.push((from, [1, 0]));
+            true
+        }
+        mapped_pages_from(say);
+        place(true);
+        let first = pool_at(RANGE.0).expect("the pool").1;
+        assert_eq!(pool_pages(RANGE, first), Ok(vec![(RANGE.0, [1, 0])]));
+        MEANWHILE.store(3, Relaxed);
+        assert_eq!(pool_pages(RANGE, first), Err(NoPages::Busy));
+        MEANWHILE.store(1, Relaxed);
+        assert_eq!(pool_pages(RANGE, first), Err(NoPages::Replaced), "placed again meanwhile");
+        assert_eq!(pool_pages(RANGE, first), Err(NoPages::Replaced), "and before");
+        assert_eq!(pool_pages(RANGE, first + 1), Ok(vec![(RANGE.0, [1, 0])]));
+        MEANWHILE.store(2, Relaxed);
+        assert_eq!(pool_pages(RANGE, first + 1), Err(NoPages::Replaced), "given back meanwhile");
+    }
+
+    #[test]
+    fn the_next_placement_waits_for_what_is_done_for_this_one() {
+        let _guard = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const RANGE: (usize, usize) = (0x7b10_0000_0000, 0x7b10_0010_0000);
+        let place = || {
+            let (kind, flags, protect) = POOL;
+            own(RANGE.0, RANGE.1 - RANGE.0, kind, flags, protect, false);
+        };
+        place();
+        let first = pool_at(RANGE.0).expect("the pool").1;
+        let (tell, told) = std::sync::mpsc::channel();
+        let next = while_placed(RANGE, first, || {
+            let next = std::thread::spawn(move || {
+                tell.send(()).unwrap();
+                place();
+            });
+            told.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(pool_placements(), first, "placed again meanwhile");
+            next
+        });
+        next.expect("it stood").join().unwrap();
+        assert_eq!(pool_placements(), first + 1);
+        assert_eq!(while_placed(RANGE, first, || ()), None, "the last one");
+        assert_eq!(while_placed(RANGE, first + 1, || ()), Some(()));
+        assert_eq!(while_placed((RANGE.0, RANGE.1 + 1), first + 1, || ()), None, "another reservation");
     }
 
     #[test]

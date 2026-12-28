@@ -38,7 +38,7 @@ impl Fields {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         // Anisotropic point with one tap reads one texel: a point sampler.
         // As an anisotropic one the host would smooth it.
-        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
+        let one_tap = (self.mag == 2 || self.min == 2) && self.anisotropy <= 1;
         let aniso = !one_tap && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
@@ -312,7 +312,7 @@ mod tests {
             border: [0.0; 4],
         };
 
-        // `one_tap`: mag==2 && min==2 && anisotropy<=1 decodes to point (not 0x55).
+        // `one_tap`: (mag==2 || min==2) && anisotropy<=1 avoids promoting to 0x55.
         for aniso in [0, 1] {
             let p = fields(2, 2, 1, aniso, 1, 0).host_with(true);
             assert_eq!(p.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
@@ -320,7 +320,18 @@ mod tests {
             let p_lin_mip = fields(2, 2, 2, aniso, 1, 0).host_with(false);
             assert_eq!(p_lin_mip.Filter.0, 0x01);
             assert_eq!(p_lin_mip.MaxAnisotropy, 1);
+            // Mixed point-aniso + linear with anisotropy <= 1 must stay non-aniso.
+            let min_pt_mag_lin = fields(3, 2, 1, aniso, 1, 0).host_with(true);
+            assert_eq!(min_pt_mag_lin.Filter, D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT);
+            assert_eq!(min_pt_mag_lin.MaxAnisotropy, 1);
+            let min_lin_mag_pt = fields(2, 3, 2, aniso, 1, 0).host_with(false);
+            assert_eq!(min_lin_mag_pt.Filter, D3D12_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR);
+            assert_eq!(min_lin_mag_pt.MaxAnisotropy, 1);
         }
+        // Mixed point-aniso + linear with anisotropy > 1 still uses anisotropic filtering.
+        let mixed_aniso = fields(3, 2, 2, 4, 1, 0).host_with(true);
+        assert_eq!(mixed_aniso.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(mixed_aniso.MaxAnisotropy, 16);
 
         // `D3D12_OPTIONS19` selects 0x54 for point-mip anisotropic samplers when supported.
         let aniso_point = fields(3, 3, 1, 4, 1, 0).host_with(true);

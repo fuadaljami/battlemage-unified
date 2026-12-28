@@ -700,6 +700,15 @@ impl Hosted {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_compaction_test(heap: u64) -> Arc<Hosted> {
+        let mut h = Self::described(D3D12_RESOURCE_DESC::default(), [0; 14], 0);
+        h.ready = AtomicBool::new(true);
+        h.sent = AtomicU64::new(1);
+        h.heap = AtomicU64::new(heap);
+        Arc::new(h)
+    }
+
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest

@@ -1546,7 +1546,7 @@ impl HostHeap {
                 .is_some_and(|kept| {
                     *asked
                         .entry(windows::core::Interface::as_raw(kept) as usize)
-                        .or_insert_with(|| crate::poolheap::heap_of(kept).is_some_and(|heap| heaps.contains(&heap)))
+                        .or_insert_with(|| crate::poolheap::place_of(kept).is_some_and(|heap| heaps.contains(&heap)))
                 });
             if !placed {
                 return false;
@@ -1569,7 +1569,7 @@ impl HostHeap {
     pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize]) -> Option<usize> {
         let shown = || self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
         let before = shown()?;
-        let heap = crate::poolheap::heap_of(&before)?;
+        let heap = crate::poolheap::place_of(&before)?;
         let which = heaps.iter().position(|&h| h == heap)?;
         let _ = self.make_from(index, handle, By::Drain, Again::Placed(heaps));
         (shown().as_ref() != Some(&before)).then_some(which)
@@ -1584,7 +1584,7 @@ impl HostHeap {
     /// that cannot end meanwhile, for the title may release one on any thread.
     fn lets_go(&self, index: u32, unchanged: bool, view: Option<&View>, heaps: &[usize]) -> Option<usize> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-        let heap = crate::poolheap::heap_of(&kept)?;
+        let heap = crate::poolheap::place_of(&kept)?;
         let which = heaps.iter().position(|&h| h == heap)?;
         let stays = unchanged
             && view.is_some_and(|view| {

@@ -5857,6 +5857,7 @@ public:
 
     void AddStatistics(Statistics& inoutStats);
     void AddDetailedStatistics(DetailedStatistics& inoutStats);
+    UINT64 MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes);
     UINT64 GetEmptyBlockBytes();
     bool ReleaseOneEmptyBlock(UINT64* outFreedBytes);
 
@@ -8714,6 +8715,36 @@ HRESULT BlockVector::Allocate(
     return hr;
 }
 
+UINT64 BlockVector::MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    UINT64 maxUnused = 0;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        const NormalBlock* const pBlock = m_Blocks[i];
+        D3D12MA_ASSERT(pBlock);
+        if (pBlock->m_pMetadata->IsEmpty())
+        {
+            continue;
+        }
+        const UINT64 blockSize = pBlock->m_pMetadata->GetSize();
+        const UINT64 freeSize = pBlock->m_pMetadata->GetSumFreeSize();
+        const UINT64 blockTaken = blockSize >= freeSize ? (blockSize - freeSize) : 0;
+        if (blockTaken <= minTakenBytes)
+        {
+            continue;
+        }
+        DetailedStatistics blockStats;
+        ClearDetailedStatistics(blockStats);
+        pBlock->m_pMetadata->AddDetailedStatistics(blockStats);
+        if (blockStats.UnusedRangeSizeMax > maxUnused)
+        {
+            maxUnused = blockStats.UnusedRangeSizeMax;
+        }
+    }
+    return maxUnused;
+}
+
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
@@ -10247,6 +10278,16 @@ void Pool::CalculateStatistics(DetailedStatistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->CalculateStatistics(*pStats);
+}
+
+UINT64 Pool::MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes)
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    if (m_Pimpl->AlwaysCommitted() || !m_Pimpl->GetBlockVector())
+    {
+        return 0;
+    }
+    return m_Pimpl->GetBlockVector()->MaxUnusedRangeInDenserBlocks(minTakenBytes);
 }
 
 UINT64 Pool::GetEmptyBlockBytes()

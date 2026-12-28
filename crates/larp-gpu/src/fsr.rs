@@ -461,6 +461,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
+        let mut pending_history = None;
         if missing.is_empty() {
             crate::mip_bias::set_scale(
                 title.render[0],
@@ -488,11 +489,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     d.pre_exposure = pre_exposure;
                 }
             }
-            let mut rules = runtime.history_rules.lock().unwrap_or_else(|e| e.into_inner());
-            if rules.check(d.jitter, d.reset != 0).is_some() {
+            let rules = runtime.history_rules.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = rules.preview(d.jitter, d.reset != 0);
+            drop(rules);
+            if pending.why().is_some() {
                 d.reset = 1;
             }
-            drop(rules);
+            pending_history = Some(pending);
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
@@ -520,6 +523,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             once_failed("dispatching", result);
             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
+        }
+        if let Some(pending) = pending_history {
+            runtime
+                .history_rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commit(pending);
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;

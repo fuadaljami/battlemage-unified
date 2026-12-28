@@ -1019,6 +1019,10 @@ public:
     */
     void CalculateStatistics(DetailedStatistics* pStats);
 
+    /** \brief Largest contiguous unused range across non-empty blocks whose
+    currently taken bytes exceed `minTakenBytes`. */
+    UINT64 MaxUnusedRangeInDenserBlocks(UINT64 minTakenBytes);
+
     /** \brief Total bytes currently held in completely empty blocks of this pool. */
     UINT64 GetEmptyBlockBytes();
 

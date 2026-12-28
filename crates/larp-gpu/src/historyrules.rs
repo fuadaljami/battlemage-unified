@@ -89,6 +89,21 @@ fn rule(last: Option<Last>, jitter: [f32; 2], now: Instant) -> Option<Why> {
     (jitter != [0.0, 0.0] && jitter == last.jitter).then_some(Why::FrozenJitter)
 }
 
+/// Previewed history decision for an upscaler dispatch, committed only once
+/// the dispatch succeeds (`HistoryRules::commit`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingDispatch {
+    jitter: [f32; 2],
+    now: Instant,
+    why: Option<Why>,
+}
+
+impl PendingDispatch {
+    pub(crate) fn why(&self) -> Option<Why> {
+        self.why
+    }
+}
+
 /// Per-context upscaler history restart tracker.
 #[derive(Default)]
 pub(crate) struct HistoryRules {
@@ -96,30 +111,53 @@ pub(crate) struct HistoryRules {
 }
 
 impl HistoryRules {
-    /// Checks whether history must restart for this dispatch and records it.
-    /// Does not log a synthetic restart when `title_reset` is already true.
-    pub(crate) fn check(&mut self, jitter: [f32; 2], title_reset: bool) -> Option<Why> {
-        let why = self.check_at(jitter, title_reset, Instant::now());
-        if let Some(why) = why {
-            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
-                tracing::info!(?why, "upscaler: history restarted (said 5 times at most)");
-            }
-        }
-        why
+    /// Previews whether history must restart for this dispatch without
+    /// mutating state. Call [`Self::commit`] only after the dispatch succeeds
+    /// so a failed or skipped dispatch preserves a pending restart.
+    pub(crate) fn preview(&self, jitter: [f32; 2], title_reset: bool) -> PendingDispatch {
+        self.preview_at(jitter, title_reset, Instant::now())
     }
 
-    fn check_at(&mut self, jitter: [f32; 2], title_reset: bool, now: Instant) -> Option<Why> {
+    fn preview_at(&self, jitter: [f32; 2], title_reset: bool, now: Instant) -> PendingDispatch {
         let why = if title_reset {
             None
         } else {
             rule(self.last, jitter, now)
         };
+        PendingDispatch { jitter, now, why }
+    }
+
+    /// Commits a previously previewed dispatch after it succeeds.
+    pub(crate) fn commit(&mut self, pending: PendingDispatch) {
+        self.commit_raw(pending);
+        if let Some(why) = pending.why {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                tracing::info!(?why, "upscaler: history restarted (said 5 times at most)");
+            }
+        }
+    }
+
+    fn commit_raw(&mut self, pending: PendingDispatch) {
         self.last = Some(match self.last {
-            Some(last) => last.then(jitter, now),
-            None => Last::first(jitter, now),
+            Some(last) => last.then(pending.jitter, pending.now),
+            None => Last::first(pending.jitter, pending.now),
         });
-        why
+    }
+
+    /// Checks whether history must restart for this dispatch and records it.
+    /// Does not log a synthetic restart when `title_reset` is already true.
+    pub(crate) fn check(&mut self, jitter: [f32; 2], title_reset: bool) -> Option<Why> {
+        let pending = self.preview(jitter, title_reset);
+        self.commit(pending);
+        pending.why
+    }
+
+    #[cfg(test)]
+    fn check_at(&mut self, jitter: [f32; 2], title_reset: bool, now: Instant) -> Option<Why> {
+        let pending = self.preview_at(jitter, title_reset, now);
+        self.commit_raw(pending);
+        pending.why
     }
 }
 
@@ -199,5 +237,31 @@ mod tests {
         assert_eq!(rules.check_at([0.2, 0.3], true, t + MS(5000)), None);
         assert_eq!(rules.check_at([0.2, 0.3], false, t + MS(5016)), Some(Why::FrozenJitter));
         assert_eq!(rules.check_at([0.4, 0.5], false, t + MS(5032)), None);
+    }
+
+    #[test]
+    fn failed_dispatch_preserves_pending_restart_until_commit() {
+        let mut rules = HistoryRules::default();
+        let t = Instant::now();
+        let first = rules.preview_at([0.1, 0.2], false, t);
+        assert_eq!(first.why(), None);
+        rules.commit_raw(first);
+
+        // After a long pause, a failed dispatch must NOT commit state.
+        let failed_gap = rules.preview_at([0.3, 0.4], false, t + MS(5000));
+        assert_eq!(failed_gap.why(), Some(Why::Gap));
+        // Not committed: retry 16 ms later must STILL see the pending Gap.
+        let retried = rules.preview_at([0.5, 0.6], false, t + MS(5016));
+        assert_eq!(retried.why(), Some(Why::Gap));
+        // Also verify a failed title-reset does not consume the pending Gap.
+        let failed_title_reset = rules.preview_at([0.7, 0.8], true, t + MS(5032));
+        assert_eq!(failed_title_reset.why(), None);
+        let retried_after_title = rules.preview_at([0.9, 1.0], false, t + MS(5048));
+        assert_eq!(retried_after_title.why(), Some(Why::Gap));
+
+        // Once committed on OK, subsequent normal dispatch does not restart.
+        rules.commit_raw(retried_after_title);
+        let steady = rules.preview_at([0.11, 0.12], false, t + MS(5064));
+        assert_eq!(steady.why(), None);
     }
 }

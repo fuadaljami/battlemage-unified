@@ -503,6 +503,9 @@ unsafe impl Sync for Host {}
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // Stop and join the background compaction worker strictly before
+        // device/allocator teardown so no relocation can touch a dying device.
+        crate::mips::stop_compaction_worker();
         // Tear down presenter, XeFG, and standalone XeLL strictly before `self.device` drops
         // (unless the run-ending latch is already raised, where zero `libxell.dll` FFI is allowed).
         if !ending::latched() {
@@ -8757,6 +8760,80 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 /// hashed, and compare passes after the lists.
 static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// One coalesced compare + optional in-flight fetch dispatch covering adjacent
+/// or overlapping sparse piece spans of the same shadow owner and skew.
+struct CardCompare {
+    owner: usize,
+    first: u32,
+    skew: u32,
+    pieces: u32,
+    at: u32,
+}
+
+impl CardCompare {
+    /// The compare and fetch must address the same pieces and result dwords.
+    fn constants(&self, size: u64) -> [u32; 5] {
+        [self.first, self.skew, size as u32, self.pieces, self.at * 4]
+    }
+}
+
+/// Coalesces disjoint sparse per-byte writes sharing `(owner, skew)` into one
+/// compare + fetch run with shared result flags/slots, guarding against 32-bit
+/// piece/address overflow without wrapping.
+struct CardCompares {
+    runs: Vec<CardCompare>,
+    next: u32,
+    capacity: u32,
+}
+
+impl CardCompares {
+    fn new(taken: u32, bytes: u64) -> Self {
+        Self {
+            runs: Vec::new(),
+            next: taken,
+            // The shaders take a byte offset, the CPU indexes dwords.
+            capacity: (bytes.min(u64::from(u32::MAX)) / 4) as u32,
+        }
+    }
+
+    /// Ranges arrive in address order per shadow, so only the last run can
+    /// overlap or touch. Reserves the entire span or returns `None` without
+    /// consuming any flags.
+    fn add(&mut self, owner: usize, span: &crate::shadow::CardSpan, twin: bool) -> Option<u32> {
+        // Both shaders form the exclusive piece end in 32-bit bytes and
+        // dispatch `pieces` thread groups (capped at 65,535).
+        if !twin || span.pieces == 0 || span.first.checked_add(span.pieces)? > 65_535 {
+            return None;
+        }
+        let last = self.runs.last_mut().filter(|run| {
+            run.owner == owner
+                && run.skew == span.skew
+                && (run.first..=run.first + run.pieces).contains(&span.first)
+        });
+        let at = match &last {
+            Some(run) => run.at + (span.first - run.first),
+            None => self.next,
+        };
+        let end = at.checked_add(span.pieces)?;
+        if end > self.capacity {
+            return None;
+        }
+        if let Some(run) = last {
+            run.pieces = run.pieces.max(end - run.at);
+        } else {
+            self.runs.push(CardCompare {
+                owner,
+                first: span.first,
+                skew: span.skew,
+                pieces: span.pieces,
+                at,
+            });
+        }
+        self.next = self.next.max(end);
+        Some(at)
+    }
+}
+
 /// One declared range of a copy in the card's memory, in a submission.
 struct CardRange {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
@@ -11235,18 +11312,103 @@ fn touches_other(
             .any(|&(owner, a, b)| owner != copy && a < to && b > from)
 }
 
-/// `ranges` with `more`, in order, joined where they overlap or touch.
-fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
-    ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+/// Insert one nonempty range in an already sorted, joined index. Adjacent
+/// ranges join just as in `shadow::joined`.
+fn insert_flight_range(ranges: &mut Vec<(usize, usize)>, (from, to): (usize, usize)) {
+    debug_assert!(ranges.windows(2).all(|p| p[0].1 < p[1].0));
+    let at = ranges.partition_point(|r| r.1 < from);
+    let end = at + ranges[at..].partition_point(|r| r.0 <= to);
+    if at == end {
+        ranges.insert(at, (from, to));
+    } else {
+        ranges[at] = (ranges[at].0.min(from), ranges[end - 1].1.max(to));
+        if end > at + 1 {
+            ranges.drain(at + 1..end);
         }
     }
-    *ranges = out;
+}
+
+/// The same insertion, but an interval may only join others of its owner.
+fn insert_flight_copy_range(
+    ranges: &mut Vec<(usize, usize, usize)>,
+    (owner, from, to): (usize, usize, usize),
+) {
+    debug_assert!(ranges.windows(2).all(|p| {
+        p[0].0 < p[1].0 || (p[0].0 == p[1].0 && p[0].2 < p[1].1)
+    }));
+    let at = ranges.partition_point(|r| (r.0, r.2) < (owner, from));
+    let end = at + ranges[at..].partition_point(|r| r.0 == owner && r.1 <= to);
+    if at == end {
+        ranges.insert(at, (owner, from, to));
+    } else {
+        ranges[at] = (owner, ranges[at].1.min(from), ranges[end - 1].2.max(to));
+        if end > at + 1 {
+            ranges.drain(at + 1..end);
+        }
+    }
+}
+
+/// A few appended ranges can be joined directly into the retained prefix
+/// without sorting or reallocating the vector.
+#[inline(never)]
+fn incremental_flight_ranges<T: Copy>(
+    ranges: &mut Vec<T>,
+    before: usize,
+    mut insert: impl FnMut(&mut Vec<T>, T),
+) {
+    let added = ranges.len() - before;
+    debug_assert!((1..=4).contains(&added));
+    let mut tail = [ranges[before]; 4];
+    tail[..added].copy_from_slice(&ranges[before..]);
+    ranges.truncate(before);
+    for range in tail.into_iter().take(added) {
+        insert(ranges, range);
+    }
+}
+
+fn finish_join_ranges(ranges: &mut Vec<(usize, usize)>, before: usize) {
+    if ranges.len() == before {
+        return;
+    }
+    if before >= 32 && ranges.len() - before <= 4 {
+        incremental_flight_ranges(ranges, before, insert_flight_range);
+        return;
+    }
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        if next.0 > last.1 {
+            false
+        } else {
+            last.1 = last.1.max(next.1);
+            true
+        }
+    });
+}
+
+fn finish_join_copy_ranges(ranges: &mut Vec<(usize, usize, usize)>, before: usize) {
+    if ranges.len() == before {
+        return;
+    }
+    if before >= 32 && ranges.len() - before <= 4 {
+        incremental_flight_ranges(ranges, before, insert_flight_copy_range);
+        return;
+    }
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        if next.0 != last.0 || next.1 > last.2 {
+            false
+        } else {
+            last.2 = last.2.max(next.2);
+            true
+        }
+    });
+}
+
+/// `ranges` with `more`, in order, joined where they overlap or touch.
+fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    let before = ranges.len();
+    ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    finish_join_ranges(ranges, before);
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -11254,16 +11416,9 @@ fn join_copy_ranges(
     ranges: &mut Vec<(usize, usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
+    let before = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
-        }
-    }
-    *ranges = out;
+    finish_join_copy_ranges(ranges, before);
 }
 
 /// Whether anything is in the air.
@@ -15348,38 +15503,30 @@ impl Host {
             inflight_landed: 0,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
-        // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        // results go behind those of plans still in the air. Coalesce disjoint
+        // sparse writes sharing `(owner, skew)` into one compare+fetch run.
+        let mut compares = CardCompares::new(work.taken, work.differs.2);
         for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
+            let mut spans = Vec::with_capacity(ranges.len());
+            join_ranges(&mut spans, ranges.iter().copied());
+            let owner = plan.ranges.len();
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let at = compares.add(owner, &span, twin);
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
-                    at,
-                    compared,
+                    at: at.unwrap_or(0),
+                    compared: at.is_some(),
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
-        work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        work.taken = compares.next;
+        if !compares.runs.is_empty() {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -15405,16 +15552,17 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let Some((_, Some(before), size)) = r.shadow.card_sides() else {
+                    for run in &compares.runs {
+                        let shadow = &plan.ranges[run.owner].shadow;
+                        let Some((_, Some(before), size)) = shadow.card_sides() else {
                             continue;
                         };
-                        let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
+                        let [first, skew, size, pieces, out_at] = run.constants(size);
+                        let constants = [first, skew, size, pieces, out_at, if flown { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
+                        list.Dispatch(pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
@@ -15436,16 +15584,18 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
                         let mut every = true;
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
-                            let Some((_, Some(_), size)) = r.shadow.card_sides() else {
+                        for run in &compares.runs {
+                            let shadow = &plan.ranges[run.owner].shadow;
+                            let Some((_, Some(_), size)) = shadow.card_sides() else {
                                 every = false;
                                 continue;
                             };
-                            let groups = r.span.pieces.clamp(1, 65535);
+                            let [first, skew, size, pieces, out_at] = run.constants(size);
+                            let groups = pieces;
                             let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                [first, skew, size, pieces, out_at, inflight.landed, inflight.fetched.2, groups];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
                         }
                         plan.inflight = every;
@@ -27533,6 +27683,16 @@ fn op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
 /// before them say (`HostList::note_op`, `HostList::note_program`,
 /// `HostList::note_own`: with device-removed data on). `done` is the
 /// first command the card had not finished.
+/// What of a marker's text is the same for every command of one program: its
+/// first word (the kind of command) and the pipeline's name in brackets.
+fn program_of(marker: &str) -> String {
+    let kind = marker.split(' ').next().unwrap_or(marker);
+    match marker.split_once('[').and_then(|(_, rest)| rest.split_once(']')) {
+        Some((name, _)) => format!("{kind} [{name}]"),
+        None => kind.to_owned(),
+    }
+}
+
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
     let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
         *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
@@ -27543,7 +27703,23 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         .position(barrier)
         .map_or(history.len(), |b| (done + b).max(done + 1));
     let mut text = format!(", commands {from}..{to} between its barriers:");
-    let mut shown = 0;
+    let lookup_marker = |i: usize| {
+        i.checked_sub(1)
+            .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+            .and_then(|m| markers.binary_search_by_key(&m, |(at, _)| *at as usize).ok())
+            .map(|index| markers[index].1.as_str())
+    };
+    let (mut shown, mut shown_in_window, mut all) = (0usize, 0usize, 0usize);
+    // Keep the first-seen ordinal for deterministic ordering of equal counts.
+    let mut programs = std::collections::HashMap::<String, (usize, usize)>::new();
+    for (i, &op) in history.iter().enumerate().take(to).skip(from) {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
+            continue;
+        }
+        all += 1;
+        let program = lookup_marker(i).map_or_else(|| "no marker".to_owned(), program_of);
+        programs.entry(program).or_insert((0, all)).0 += 1;
+    }
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
     // mesh draws stopped at its 45th. And past the barrier after it, to
@@ -27554,13 +27730,27 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             continue;
         }
         shown += 1;
-        let marker = i
-            .checked_sub(1)
-            .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-            .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker (a command of the layer's own, not noted)", |(_, s)| s.as_str());
+        if i < to {
+            shown_in_window += 1;
+        }
+        let marker = lookup_marker(i).unwrap_or("no marker (a command of the layer's own, not noted)");
         let here = if i == done { ", the first not finished" } else { "" };
         text.push_str(&format!("; command {i} ({}{here}): {marker}", op_name(op)));
+    }
+    if all > shown_in_window {
+        const PROGRAMS: usize = 24;
+        let more = programs.len().saturating_sub(PROGRAMS);
+        let mut programs: Vec<_> = programs.into_iter().collect();
+        programs.sort_unstable_by_key(|(_, (count, first))| (std::cmp::Reverse(*count), *first));
+        let counted: Vec<String> = programs
+            .iter()
+            .take(PROGRAMS)
+            .map(|(p, (count, _))| format!("{count} {p}"))
+            .collect();
+        text.push_str(&format!("; all {all} by program: {}", counted.join(", ")));
+        if more > 0 {
+            text.push_str(&format!(" and {more} programs more"));
+        }
     }
     text
 }
@@ -27630,10 +27820,27 @@ mod removal_report_tests {
         history.extend(std::iter::repeat_n([M, D], 20).flatten());
         let text = in_flight(&history, &[], 21);
         assert_eq!(text.matches("; command ").count(), 12, "{text}");
-        assert_eq!(text.matches("no marker").count(), 12, "{text}");
+        let per_cmd = text.split("; all ").next().unwrap();
+        assert_eq!(per_cmd.matches("no marker").count(), 12, "{text}");
+        assert!(text.ends_with("; all 20 by program: 20 no marker"), "{text}");
         // From just before the stopped one, not from the barrier.
         assert!(!text.contains("; command 2 ("), "{text}");
         assert!(text.contains("; command 18 (op 6 Dispatch)"), "{text}");
+    }
+
+    #[test]
+    fn a_full_breadcrumb_history_keeps_rank_and_output_bounded() {
+        let mut history = Vec::new();
+        let mut markers = Vec::new();
+        for i in 0..32_768 {
+            let program = if i % 4 == 3 { 100_000 } else { i };
+            markers.push((history.len() as u32, format!("draw [vertex {program}]")));
+            history.extend([M, D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED]);
+        }
+        let text = in_flight(&history, &markers, history.len() - 3);
+        assert!(text.contains("; all 32768 by program: 8192 draw [vertex 100000], 1 draw [vertex 0],"), "{text}");
+        assert!(text.ends_with(" and 24553 programs more"), "{text}");
+        assert!(text.len() < 2500, "{}", text.len());
     }
 
     #[test]
@@ -28027,6 +28234,13 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return true;
     }
+    if message == windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGING
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+        && lparam != 0
+    {
+        enforce_borderless_bounds(HWND(hwnd), lparam);
+        return false;
+    }
     if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
         let topmost = WINDOWED
             .lock()
@@ -28126,6 +28340,57 @@ impl Borderless {
     }
 }
 
+/// Computes `[x, y, width, height]` for a borderless window covering `monitor`,
+/// trimming 1 px vertically only when `short` keeps DWM in Composed Flip.
+fn borderless_rect(monitor: windows::Win32::Foundation::RECT, short: bool) -> [i32; 4] {
+    let w = (monitor.right - monitor.left).max(0);
+    let raw_h = (monitor.bottom - monitor.top).max(0);
+    let h = if short { raw_h.saturating_sub(1) } else { raw_h };
+    [monitor.left, monitor.top, w, h]
+}
+
+/// Prevents the title from shrinking a borderless fullscreen window back down
+/// to its internal render resolution by clamping incoming `WM_WINDOWPOSCHANGING`
+/// geometry to the monitor bounds on the window thread without touching
+/// fullscreen or windowed modes.
+fn enforce_borderless_bounds(hwnd: HWND, lparam: isize) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS};
+    let short = {
+        let guard = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = guard.as_ref().filter(|w| w.hwnd == hwnd.0 as usize) else {
+            return;
+        };
+        w.topmost
+    };
+    // SAFETY: `lparam` is a valid mutable `WINDOWPOS` pointer for the duration
+    // of `WM_WINDOWPOSCHANGING` on the window's own thread.
+    unsafe {
+        let pos = &mut *(lparam as *mut WINDOWPOS);
+        if pos.flags.contains(SWP_NOMOVE | SWP_NOSIZE) {
+            return;
+        }
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor)
+            .as_bool()
+        {
+            return;
+        }
+        let [x, y, cx, cy] = borderless_rect(monitor.rcMonitor, short);
+        if [pos.x, pos.y, pos.cx, pos.cy] != [x, y, cx, cy] {
+            pos.x = x;
+            pos.y = y;
+            pos.cx = cx;
+            pos.cy = cy;
+        }
+    }
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
@@ -28183,22 +28448,18 @@ fn switch_borderless(hwnd: HWND) {
             wine: on_wine(),
         }
         .stays_short();
-        let borderless_h = if short {
-            (m.bottom - m.top).saturating_sub(1)
-        } else {
-            m.bottom - m.top
-        };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
+        let [bx, by, bw, bh] = borderless_rect(m, short);
+        // When `bh` is 1 px shorter than the monitor to stay in DWM Composed Flip,
         // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
         let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(
             hwnd,
             Some(z_after),
-            m.left,
-            m.top,
-            m.right - m.left,
-            borderless_h,
+            bx,
+            by,
+            bw,
+            bh,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
@@ -28266,6 +28527,238 @@ mod alt_enter_tests {
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
         assert_eq!(unregistered, 0);
+    }
+
+    #[test]
+    fn borderless_rect_covers_monitor_and_honors_composed_trim() {
+        let mon = windows::Win32::Foundation::RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert_eq!(super::borderless_rect(mon, false), [-1920, 0, 1920, 1080]);
+        assert_eq!(super::borderless_rect(mon, true), [-1920, 0, 1920, 1079]);
+    }
+}
+
+#[cfg(test)]
+mod flight_range_and_card_compare_tests {
+    use super::{CardCompares, join_copy_ranges, join_ranges};
+    use crate::shadow::CardSpan;
+
+    const PIECE: u32 = 65_536;
+
+    fn span(skew: u32, from: u32, to: u32) -> CardSpan {
+        let first = (skew + from) / PIECE;
+        let pieces = (skew + to).div_ceil(PIECE) - first;
+        CardSpan { from, to, first, pieces, skew }
+    }
+
+    #[test]
+    fn small_flight_extensions_match_full_resort_and_retain_storage() {
+        let mut state = 0x4821_8f9au64;
+        for n in [0, 1, 7, 31, 32, 63, 128, 512] {
+            for shape in 0..5 {
+                let initial: Vec<_> = (0..n).map(|i| (i % 7, i * 16, i * 16 + 8)).collect();
+                let (mut all, mut copies) = (Vec::new(), Vec::new());
+                join_ranges(&mut all, initial.iter().map(|r| (r.1, r.2)));
+                join_copy_ranges(&mut copies, initial.iter().copied());
+                for step in 0..64 {
+                    let more: Vec<_> = (0..step % 9)
+                        .map(|i| {
+                            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            let k = (state >> 32) as usize % (n + 1);
+                            let owner = if shape == 4 { usize::MAX } else { k % 7 };
+                            let from = match shape {
+                                0 => k * 16 + 1,
+                                1 => k * 16 + 8,
+                                2 => n * 16 + step * 32 + i * 4,
+                                _ => (state >> 16) as usize % ((n + 2) * 16),
+                            };
+                            let len = ((state >> 8) as usize % 24).max(1);
+                            (owner, from, from.saturating_add(len))
+                        })
+                        .collect();
+                    let mut expected = all.clone();
+                    expected.extend(more.iter().filter(|r| r.1 < r.2).map(|r| (r.1, r.2)));
+                    expected.sort_unstable();
+                    expected.dedup_by(|next, last| {
+                        if next.0 > last.1 {
+                            false
+                        } else {
+                            last.1 = last.1.max(next.1);
+                            true
+                        }
+                    });
+                    let mut expected_copies = copies.clone();
+                    expected_copies.extend(more.iter().copied().filter(|r| r.1 < r.2));
+                    expected_copies.sort_unstable();
+                    expected_copies.dedup_by(|next, last| {
+                        if next.0 != last.0 || next.1 > last.2 {
+                            false
+                        } else {
+                            last.2 = last.2.max(next.2);
+                            true
+                        }
+                    });
+                    let a = all.len();
+                    let c = copies.len();
+                    if a >= 32 {
+                        all.reserve(more.len());
+                    }
+                    if c >= 32 {
+                        copies.reserve(more.len());
+                    }
+                    let prior = (all.as_ptr(), copies.as_ptr());
+                    join_ranges(&mut all, more.iter().map(|r| (r.1, r.2)));
+                    join_copy_ranges(&mut copies, more.iter().copied());
+                    assert_eq!(all, expected, "{n} {shape} {step}");
+                    assert_eq!(copies, expected_copies, "{n} {shape} {step}");
+                    if a >= 32 && more.len() <= 4 {
+                        assert_eq!(all.as_ptr(), prior.0);
+                    }
+                    if c >= 32 && more.len() <= 4 {
+                        assert_eq!(copies.as_ptr(), prior.1);
+                    }
+                }
+            }
+        }
+        let mut all: Vec<_> = (0..64).map(|i| (i * 10, i * 10 + 5)).collect();
+        all.push((usize::MAX - 5, usize::MAX));
+        join_ranges(&mut all, [(usize::MAX - 6, usize::MAX - 5)]);
+        assert_eq!(all.last(), Some(&(usize::MAX - 6, usize::MAX)));
+        let mut copies: Vec<_> = (0..64).map(|i| (0, i * 10, i * 10 + 5)).collect();
+        copies.push((usize::MAX, usize::MAX - 5, usize::MAX));
+        join_copy_ranges(
+            &mut copies,
+            [(usize::MAX, usize::MAX - 6, usize::MAX - 5), (1, 0, usize::MAX)],
+        );
+        assert_eq!(
+            copies[copies.len() - 2..],
+            [(1, 0, usize::MAX), (usize::MAX, usize::MAX - 6, usize::MAX)]
+        );
+    }
+
+    #[test]
+    fn disjoint_writes_share_one_compare_and_fetch_run() {
+        for (stride, declarations) in [(256, 4096), (PIECE, 16)] {
+            let mut plan = CardCompares::new(7, 23 * 4);
+            let mut count = 0;
+            for offset in (0..16 * PIECE).step_by(stride as usize) {
+                let s = span(0, offset, offset + 1);
+                assert_eq!(plan.add(0, &s, true), Some(7 + offset / PIECE));
+                count += 1;
+            }
+            assert_eq!(count, declarations);
+            assert_eq!(plan.runs.len(), 1);
+            assert_eq!(plan.runs[0].constants(1 << 20), [0, 0, 1 << 20, 16, 28]);
+            assert_eq!(plan.next, 23);
+        }
+    }
+
+    #[test]
+    fn shared_flags_and_slot_offsets_match_individual_byte_declarations() {
+        let mut plan = CardCompares::new(9, 1024);
+        let mut ranges = Vec::new();
+        let mut expected = Vec::new();
+        for skew in [0, 0, 1, 15, 16, PIECE - 1] {
+            let owner = ranges.len();
+            let edge = (2 * PIECE - skew) as usize;
+            let p = PIECE as usize;
+            let mut writes = Vec::new();
+            join_ranges(
+                &mut writes,
+                [
+                    (edge + 4 * p, edge + 4 * p + 3),
+                    (edge - 5, edge + 7),
+                    (0, 1),
+                    (edge + 9, edge + 17),
+                    (edge + 2 * p - 1, edge + 2 * p + 1),
+                    (3, 4),
+                    (edge + 4, edge + 8),
+                    (edge + p - 2, edge + p),
+                ],
+            );
+            for (from, to) in writes {
+                let s = span(skew, from as u32, to as u32);
+                let at = plan.add(owner, &s, true).unwrap();
+                ranges.push((owner, s, at));
+                for byte in from..to {
+                    expected.push((owner, byte, (byte + skew as usize) / p));
+                }
+            }
+        }
+        assert_eq!(plan.runs.len(), 6 * 2);
+        assert_eq!(plan.next, 9 + 6 * 6);
+        let mut slots = vec![None; plan.next as usize];
+        for run in &plan.runs {
+            let [first, skew, _, pieces, out_at] = run.constants(7 * u64::from(PIECE));
+            for i in 0..pieces {
+                let slot = &mut slots[(out_at / 4 + i) as usize];
+                assert!(slot.replace((run.owner, skew, first + i)).is_none());
+            }
+        }
+        assert!(slots[..9].iter().all(Option::is_none));
+        let mut actual = Vec::new();
+        for (owner, s, at) in ranges {
+            for i in 0..s.pieces {
+                let (buffer, skew, piece) = slots[(at + i) as usize].unwrap();
+                assert_eq!((buffer, skew), (owner, s.skew));
+                let lo = (piece * PIECE).saturating_sub(skew);
+                let hi = (piece + 1) * PIECE - skew;
+                for byte in lo.max(s.from)..hi.min(s.to) {
+                    actual.push((buffer, byte as usize, piece as usize));
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn different_buffers_skews_and_submissions_cannot_reuse_flags() {
+        for (owner, skew) in [(1, 4), (0, 12)] {
+            for offset in [0, PIECE] {
+                let mut plan = CardCompares::new(0, 16);
+                assert_eq!(plan.add(0, &span(4, 0, 1), true), Some(0));
+                let other = span(skew, offset, offset + 1);
+                assert_eq!(plan.add(owner, &other, true), Some(1));
+                assert_eq!(plan.runs.len(), 2);
+                assert_eq!((plan.runs[1].owner, plan.runs[1].skew), (owner, skew));
+                let mut next = CardCompares::new(plan.next, 16);
+                assert_eq!(next.add(0, &other, true), Some(2));
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_does_not_partially_reserve_or_extend_a_run() {
+        let mut plan = CardCompares::new(5, 7 * 4 + 3);
+        let one = span(0, 0, 1);
+        assert_eq!(plan.add(0, &one, false), None);
+        assert!(plan.runs.is_empty());
+        assert_eq!(plan.add(1, &one, true), Some(5));
+        assert_eq!(plan.add(1, &span(0, 2, 2 * PIECE + 1), true), None);
+        assert_eq!(plan.next, 6);
+        assert_eq!(plan.runs[0].pieces, 1);
+        let last = span(0, 2 * PIECE + 2, 2 * PIECE + 3);
+        assert_eq!(plan.add(1, &last, true), Some(6));
+        assert_eq!(plan.add(1, &span(0, 2 * PIECE + 4, 3 * PIECE), true), Some(6));
+        assert_eq!(plan.add(2, &one, true), None);
+        assert_eq!(plan.next, 7);
+        assert_eq!(plan.runs.len(), 2);
+    }
+
+    #[test]
+    fn piece_and_result_address_overflow_fall_back_without_wrapping() {
+        let one = span(0, 0, 1);
+        let mut plan = CardCompares::new(0, u64::MAX);
+        for (first, pieces) in [(0, 0), (0, 65_536), (65_535, 1), (u32::MAX, 1)] {
+            assert_eq!(plan.add(0, &CardSpan { first, pieces, ..one }, true), None);
+        }
+        assert!(plan.runs.is_empty());
+        assert_eq!(plan.next, 0);
+        for taken in [u32::MAX / 4 + 1, u32::MAX] {
+            let mut full = CardCompares::new(taken, u64::MAX);
+            assert_eq!(full.add(0, &one, true), None);
+            assert!(full.runs.is_empty());
+            assert_eq!(full.next, taken);
+        }
     }
 }
 

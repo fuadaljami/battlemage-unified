@@ -951,6 +951,19 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
                 classify_heap(reinterpret_cast<UINT64>(heap), held.taken, size, held.pool, most, found, elsewhere);
             }
         }
+        // Require a contiguous unused hole strictly inside denser destination blocks
+        // (`taken > sizes[p] * most / 1000`) large enough for the pool's minimum
+        // texture class so large holes in sparse source heaps never masquerade as
+        // usable destination space.
+        constexpr UINT64 MIN_HOLE[5] = { 64ull << 10, 0, 16ull << 10, 1ull << 20, 4ull << 20 };
+        for (int p : {0, 2, 3, 4}) {
+            if (elsewhere[p] == 0 || !heaps->pools[p]) continue;
+            const UINT64 min_dest_taken = (heaps->sizes[p] * most) / 1000;
+            const UINT64 max_hole = heaps->pools[p]->MaxUnusedRangeInDenserBlocks(min_dest_taken);
+            if (max_hole < MIN_HOLE[p]) {
+                elsewhere[p] = 0;
+            }
+        }
         finish_sparse(found, elsewhere, sparse, cap, count, free);
         return S_OK;
     });
