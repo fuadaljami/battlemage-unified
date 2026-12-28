@@ -525,20 +525,26 @@ const ESTIMATED_BYTES_PER_UNIT: u64 = 340;
 const INTEL_REPLAY_OVERHEAD: u32 = 8;
 const BARRIER_MAX_UNITS: u32 = 64;
 
+fn default_list_cut(is_intel: bool, is_xe_hpg: bool) -> u32 {
+    if is_intel && !is_xe_hpg {
+        INTEL_LIST_CUT_MAX
+    } else if is_intel && is_xe_hpg {
+        INTEL_ALCHEMIST_LIST_CUT
+    } else {
+        0
+    }
+}
+
 fn list_cut_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> u32 {
     let clamp_intel = is_intel && !is_xe_hpg;
+    let default = default_list_cut(is_intel, is_xe_hpg);
     match asked.map(str::trim) {
-        Some(v) => {
-            let asked = v.parse::<u32>().unwrap_or(0);
-            if clamp_intel && asked > INTEL_LIST_CUT_MAX {
-                INTEL_LIST_CUT_MAX
-            } else {
-                asked
-            }
-        }
-        None if clamp_intel => INTEL_LIST_CUT_MAX,
-        None if is_intel && is_xe_hpg => INTEL_ALCHEMIST_LIST_CUT,
-        None => 0,
+        Some(v) => match v.parse::<u32>() {
+            Ok(asked) if clamp_intel && asked > INTEL_LIST_CUT_MAX => INTEL_LIST_CUT_MAX,
+            Ok(asked) => asked,
+            Err(_) => default,
+        },
+        None => default,
     }
 }
 
@@ -547,14 +553,30 @@ fn list_cut_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> u32 {
 /// Intel Arc Alchemist Xe-HPG (`0x56xx`), `0` = no cut on every other host) so no
 /// Battlemage host list / allocator runs past the first 64 KiB piece of its command
 /// memory (the fork's `ed0a635e`, as [`keep_command_memory`]). On Battlemage, an explicit
-/// override above `192` is clamped down to `192` (`0` still disables). With 0, [`maybe_cut`]
-/// returns at once: a title's list is recorded into the host lists it was before.
+/// override above `192` is clamped down to `192` (`0` still disables; malformed values fall
+/// back to the host default). With 0, [`maybe_cut`] returns at once: a title's list is
+/// recorded into the host lists it was before.
 fn list_cut() -> u32 {
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
         let is_intel = crate::host::is_intel();
         let is_xe_hpg = crate::host::is_intel_xe_hpg();
-        let units = list_cut_for(std::env::var("LARP_LIST_CUT").ok().as_deref(), is_intel, is_xe_hpg);
+        let raw = std::env::var("LARP_LIST_CUT").ok();
+        let units = list_cut_for(raw.as_deref(), is_intel, is_xe_hpg);
+        if let Some(ref asked) = raw {
+            let trimmed = asked.trim();
+            if trimmed.parse::<u32>().is_err() {
+                tracing::warn!(
+                    asked = %asked,
+                    fallback = units,
+                    "ignoring invalid LARP_LIST_CUT value; falling back to host default"
+                );
+            } else if units == 0 && is_intel && !is_xe_hpg {
+                tracing::warn!(
+                    "LARP_LIST_CUT=0 disables command-list cutting on Intel Battlemage/UMA (diagnostic override only; may trigger 64 KiB command-memory GPU page faults)"
+                );
+            }
+        }
         if units > 0 {
             let eff = effective_cut_limit(units, is_intel);
             tracing::warn!(
@@ -567,6 +589,18 @@ fn list_cut() -> u32 {
         }
         units
     })
+}
+
+/// Clamps a single mesh/kept draw charge against the active Intel cut budget so
+/// `replay_overhead_units(true) + single_op < effective_cut_limit(limit, true)`.
+/// Leaves non-Intel and disabled (`limit == 0`) charges unchanged.
+fn budget_clamped_mesh_units(raw: u32, limit: u32, is_intel: bool) -> u32 {
+    if !is_intel || limit == 0 {
+        return raw;
+    }
+    let eff = effective_cut_limit(limit, is_intel);
+    let max_single_op = eff.saturating_sub(replay_overhead_units(is_intel) + 1).max(4);
+    raw.min(max_single_op)
 }
 
 fn list_cut_mesh_for(asked: Option<&str>) -> u32 {
@@ -810,6 +844,7 @@ static CUT_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static CUT_SUM_UNITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CUT_MAX_UNITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static CUT_PEAK_UNITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CUT_OVERSHOOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn histogram_bucket(units: u32) -> usize {
     match units {
@@ -826,8 +861,21 @@ fn histogram_bucket(units: u32) -> usize {
 
 fn record_closed_list(units: u32, was_split: bool) {
     use std::sync::atomic::Ordering::Relaxed;
-    if list_cut() == 0 {
+    let limit = list_cut();
+    if limit == 0 {
         return;
+    }
+    if units > limit {
+        let hits = CUT_OVERSHOOTS.fetch_add(1, Relaxed) + 1;
+        if hits.is_power_of_two() {
+            tracing::warn!(
+                units,
+                limit,
+                was_split,
+                overshoots = hits,
+                "command list closed above LARP_LIST_CUT budget (e.g. after a failed fresh-list acquisition)"
+            );
+        }
     }
     CUT_HIST[histogram_bucket(units)].fetch_add(1, Relaxed);
     let closed = CUT_CLOSED.fetch_add(1, Relaxed) + 1;
@@ -1027,9 +1075,9 @@ fn maybe_cut_before_mesh(this: This) {
     }
     // SAFETY: the title passes one of our lists; single-threaded recording.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let mesh_units = list_cut_mesh();
-    let kept_units = crate::mesh_rest::kept_units();
     let is_intel = crate::host::is_intel();
+    let mesh_units = budget_clamped_mesh_units(list_cut_mesh(), limit, is_intel);
+    let kept_units = budget_clamped_mesh_units(crate::mesh_rest::kept_units(), limit, is_intel);
     if !maybe_cut_before_mesh_needs_state_lock(list.cut_units, mesh_units, kept_units, limit, is_intel) {
         return;
     }
@@ -1052,9 +1100,10 @@ fn maybe_cut_mesh(this: This, kept: bool) {
     }
     // SAFETY: the title passes one of our lists; single-threaded recording.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let mesh_units = list_cut_mesh();
+    let is_intel = crate::host::is_intel();
+    let mesh_units = budget_clamped_mesh_units(list_cut_mesh(), limit, is_intel);
     let units = if kept {
-        crate::mesh_rest::kept_units().min(mesh_units)
+        budget_clamped_mesh_units(crate::mesh_rest::kept_units(), limit, is_intel).min(mesh_units)
     } else {
         mesh_units
     };
@@ -5308,6 +5357,53 @@ mod list_cut_tests {
         assert_eq!(list_cut_mesh_for(Some("8")), 8);
         assert_eq!(list_cut_mesh_for(Some("512")), 256);
         assert_eq!(list_cut_mesh_for(Some("bad")), 16);
+    }
+
+    #[test]
+    fn list_cut_malformed_env_falls_back_to_host_default() {
+        for bad in ["", "   ", "bad", "-1"] {
+            assert_eq!(list_cut_for(Some(bad), true, false), 192, "Battlemage/UMA for {bad:?}");
+            assert_eq!(list_cut_for(Some(bad), true, true), 512, "Alchemist for {bad:?}");
+            assert_eq!(list_cut_for(Some(bad), false, false), 0, "non-Intel for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn list_cut_budget_clamped_mesh_units_fits_within_intel_budget() {
+        let eff = effective_cut_limit(192, true);
+        let replay = replay_overhead_units(true);
+        assert_eq!(eff, 168);
+        assert_eq!(replay, 8);
+
+        let clamped_256 = budget_clamped_mesh_units(256, 192, true);
+        assert_eq!(clamped_256, 159);
+        assert!(replay + clamped_256 < eff);
+        // Normal mesh/kept charges stay untouched on B580.
+        assert_eq!(budget_clamped_mesh_units(16, 192, true), 16);
+        assert_eq!(budget_clamped_mesh_units(4, 192, true), 4);
+        // Non-Intel and disabled cut leave raw charges unchanged.
+        assert_eq!(budget_clamped_mesh_units(256, 192, false), 256);
+        assert_eq!(budget_clamped_mesh_units(256, 0, true), 256);
+    }
+
+    #[test]
+    fn list_cut_failed_fresh_list_retains_debt_and_retries_cut() {
+        // Suppose list was at 164 units on B580 (eff=168), next draw of 4 triggered
+        // a cut, and fresh-list acquisition failed.
+        let retained = cut_units_after_failed_fresh_list(164, 4);
+        assert_eq!(retained, 168);
+        // Subsequent call must still decide to cut instead of treating the list as empty.
+        assert_eq!(
+            decide_cut(retained, 4, 192, true),
+            CutDecision::Cut { next_units: 12 }
+        );
+        // Even a 0-unit post-charge (like maybe_cut_before_mesh) retains prior debt.
+        let retained_zero = cut_units_after_failed_fresh_list(160, 0);
+        assert_eq!(retained_zero, 160);
+        assert_eq!(
+            decide_cut_before_mesh(retained_zero, 16, 192, true),
+            Some(8)
+        );
     }
 
     #[test]

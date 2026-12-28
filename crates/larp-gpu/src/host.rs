@@ -15118,10 +15118,10 @@ impl Host {
         total: u64,
     ) -> Option<Vec<u8>> {
         struct Own {
-            list: Prelude,
+            list: Option<Prelude>,
             fence: ID3D12Fence,
             event: HANDLE,
-            sent: u64,
+            copy: ReadNow<ID3D12Resource>,
         }
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
@@ -15129,53 +15129,84 @@ impl Host {
         let _zone = larp_tracy::zone!("mips: a level read back");
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
-            let list = self.own_pair()?;
             // SAFETY: plain objects of our own.
             *own = unsafe {
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own { list, fence, event, sent: 0 })
+                Some(Own { list: None, fence, event, copy: ReadNow::new() })
             };
         }
         let o = own.as_mut()?;
-        let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
-        o.sent += 1;
-        let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
-        // SAFETY: the list's last run was waited for under this lock; a live
-        // texture and buffer, footprints inside the buffer, subresources of
-        // the texture; the fence and the event are ours.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
-                allocator.Reset()?;
-                list.Reset(allocator, None)?;
-                for (sub, footprint) in parts {
-                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&buffer),
-                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
-                    };
-                    let from = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(texture),
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub },
-                    };
-                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                }
-                list.Close()?;
-                let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
-                self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
-                let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                require_card_wait(fence, sent, event, "a mip level read back");
-                Ok(())
-            })()
-        };
-        if let Err(e) = ran {
-            tracing::warn!(error = %e, "mips: a level could not be read back from the card");
-            return None;
+        if o.list.is_none() {
+            if !o.copy.is_idle() {
+                return None;
+            }
+            o.list = self.own_pair();
         }
+        let Own { list: own_list, fence, event, copy } = o;
+        let (allocator, list) = own_list.as_ref()?;
+        let fence = &*fence;
+        let event = *event;
+        // SAFETY: `ReadNow` checks the last copy before resetting the allocator
+        // and retains both resources (and the list/allocator) until the private
+        // fence confirms completion (or forever if `Signal` failed). Footprints
+        // and subresources are in bounds, and the fence and event are ours.
+        let ran = unsafe {
+            copy.run(
+                || fence.GetCompletedValue(),
+                || -> Result<_, Option<windows::core::Error>> {
+                    let Some(buffer) = self.read_back_buffer(Pool::ReadBack, total) else {
+                        return Err(None);
+                    };
+                    allocator.Reset().map_err(Some)?;
+                    list.Reset(allocator, None).map_err(Some)?;
+                    for (sub, footprint) in parts {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&buffer),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(texture),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    }
+                    list.Close().map_err(Some)?;
+                    Ok((list.cast::<ID3D12CommandList>().map_err(Some)?, texture.clone(), buffer))
+                },
+                |cmd| {
+                    let graphics = &self.queues[crate::queues::GRAPHICS];
+                    graphics.ExecuteCommandLists(&[Some(cmd)]);
+                },
+                |sent| -> Result<(), Option<windows::core::Error>> {
+                    let graphics = &self.queues[crate::queues::GRAPHICS];
+                    graphics.Signal(fence, sent).map_err(Some)?;
+                    self.card_sent(crate::queues::GRAPHICS);
+                    Ok(())
+                },
+                |sent| -> Result<(), Option<windows::core::Error>> {
+                    fence.SetEventOnCompletion(sent, event).map_err(Some)?;
+                    let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
+                    require_card_wait(fence, sent, event, "a mip level read back");
+                    Ok(())
+                },
+            )
+        };
+        let buffer = match ran {
+            Ok(Some(buffer)) => buffer,
+            Ok(None) | Err(None) => return None,
+            Err(Some(e)) => {
+                // A failed Reset/Close can leave the command list invalid.
+                // Discard it only when no submission is pending or quarantined.
+                if copy.is_idle() {
+                    *own_list = None;
+                }
+                tracing::warn!(error = %e, "mips: a level could not be read back from the card");
+                return None;
+            }
+        };
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
         let written = D3D12_RANGE::default();
@@ -31290,6 +31321,378 @@ mod mips_send_batch_and_copy_tests {
         for tex in [1, 2, 3, 4, 5, 6, 7] {
             assert!(graphics_first.contains(&tex), "texture {tex} must be recorded in graphics_first");
         }
+    }
+
+    #[derive(Debug)]
+    struct TrackedInner {
+        id: u32,
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for TrackedInner {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn tracked_pair(id: u32) -> (
+        std::sync::Arc<TrackedInner>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<TrackedInner>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let src_drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dst_drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let src = std::sync::Arc::new(TrackedInner { id, drops: src_drops.clone() });
+        let dst = std::sync::Arc::new(TrackedInner { id, drops: dst_drops.clone() });
+        (src, src_drops, dst, dst_drops)
+    }
+
+    #[test]
+    fn read_now_set_event_failure_retains_resources_until_fence_completes() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mut read = ReadNow::new();
+        let (src1, src1_drops, dst1, dst1_drops) = tracked_pair(1);
+        let completed = std::cell::Cell::new(0u64);
+        let mut records = 0usize;
+        let mut executes = 0usize;
+
+        let first = read.run(
+            || completed.get(),
+            || {
+                records += 1;
+                Ok::<_, &'static str>((1u32, src1, dst1))
+            },
+            |cmd| {
+                assert_eq!(cmd, 1);
+                executes += 1;
+            },
+            |sent| {
+                assert_eq!(sent, 1);
+                Ok(())
+            },
+            |sent| {
+                assert_eq!(sent, 1);
+                Err("set_event_oom")
+            },
+        );
+        assert_eq!(first.unwrap_err(), "set_event_oom");
+        assert!(!read.is_idle());
+        assert_eq!(records, 1);
+        assert_eq!(executes, 1);
+        assert_eq!(src1_drops.load(SeqCst), 0);
+        assert_eq!(dst1_drops.load(SeqCst), 0);
+
+        // Next read while completed < target: 0 early drops, 0 resets/records, 0 maps.
+        let blocked = read.run(
+            || completed.get(),
+            || -> Result<(u32, _, _), &'static str> { panic!("reset before fence completion") },
+            |_| panic!("execute while pending"),
+            |_| panic!("signal while pending"),
+            |_| panic!("wait while pending"),
+        );
+        assert!(matches!(blocked, Ok(None)));
+        assert_eq!(src1_drops.load(SeqCst), 0);
+        assert_eq!(dst1_drops.load(SeqCst), 0);
+
+        // Advance fence to target: old pair retires exactly once and slot reuses cleanly.
+        completed.set(1);
+        let (src2, src2_drops, dst2, dst2_drops) = tracked_pair(2);
+        let second = read.run(
+            || completed.get(),
+            || {
+                // Old pair must already be dropped before recording/resetting allocator.
+                assert_eq!(src1_drops.load(SeqCst), 1);
+                assert_eq!(dst1_drops.load(SeqCst), 1);
+                records += 1;
+                Ok::<_, &'static str>((2u32, src2, dst2))
+            },
+            |cmd| {
+                assert_eq!(cmd, 2);
+                executes += 1;
+            },
+            |sent| {
+                assert_eq!(sent, 2);
+                Ok(())
+            },
+            |sent| {
+                completed.set(sent);
+                Ok(())
+            },
+        );
+        let mapped = second.expect("second read ok").expect("mapped buffer");
+        assert_eq!(mapped.id, 2);
+        assert!(read.is_idle());
+        assert_eq!(records, 2);
+        assert_eq!(executes, 2);
+        assert_eq!(src1_drops.load(SeqCst), 1);
+        assert_eq!(dst1_drops.load(SeqCst), 1);
+        assert_eq!(src2_drops.load(SeqCst), 1);
+        assert_eq!(dst2_drops.load(SeqCst), 0);
+        drop(mapped);
+        assert_eq!(dst2_drops.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn read_now_signal_failure_quarantines_unsignalled_submission() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mut read = ReadNow::new();
+        let (src1, src1_drops, dst1, dst1_drops) = tracked_pair(1);
+
+        let err = read.run(
+            || 0,
+            || Ok::<_, &'static str>((1u32, src1, dst1)),
+            |_| {},
+            |sent| {
+                assert_eq!(sent, 1);
+                Err("signal_failed")
+            },
+            |_| panic!("wait must not run after signal failure"),
+        );
+        assert_eq!(err.unwrap_err(), "signal_failed");
+        assert!(!read.is_idle());
+        assert_eq!(src1_drops.load(SeqCst), 0);
+        assert_eq!(dst1_drops.load(SeqCst), 0);
+
+        // Quarantined forever even if fence value advances: 0 resets, 0 maps, 0 drops.
+        for done in [0u64, 1, 100, u64::MAX - 1, u64::MAX] {
+            let res = read.run(
+                || done,
+                || -> Result<(u32, _, _), &'static str> { panic!("record while quarantined") },
+                |_| panic!("execute while quarantined"),
+                |_| panic!("signal while quarantined"),
+                |_| panic!("wait while quarantined"),
+            );
+            assert!(matches!(res, Ok(None)));
+            assert!(!read.is_idle());
+            assert_eq!(src1_drops.load(SeqCst), 0);
+            assert_eq!(dst1_drops.load(SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn read_now_early_wake_blocks_map_and_reset_until_fence_reaches_target() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mut read = ReadNow::new();
+        let (src1, src1_drops, dst1, dst1_drops) = tracked_pair(1);
+        let completed = std::cell::Cell::new(0u64);
+
+        let wake = read.run(
+            || completed.get(),
+            || Ok::<_, &'static str>((1u32, src1, dst1)),
+            |_| {},
+            |sent| {
+                assert_eq!(sent, 1);
+                Ok(())
+            },
+            |_| Ok(()), // Early wake: fence still at 0 < 1.
+        );
+        assert!(matches!(wake, Ok(None)));
+        assert!(!read.is_idle());
+        assert_eq!(src1_drops.load(SeqCst), 0);
+        assert_eq!(dst1_drops.load(SeqCst), 0);
+
+        // Still blocked until fence reaches 1.
+        let blocked = read.run(
+            || completed.get(),
+            || -> Result<(u32, _, _), &'static str> { panic!("reset before early-wake completion") },
+            |_| panic!("execute before completion"),
+            |_| panic!("signal before completion"),
+            |_| panic!("wait before completion"),
+        );
+        assert!(matches!(blocked, Ok(None)));
+        assert_eq!(src1_drops.load(SeqCst), 0);
+        assert_eq!(dst1_drops.load(SeqCst), 0);
+
+        // Once fence reaches 1, next read retires pair 1 and succeeds for pair 2.
+        completed.set(1);
+        let (src2, src2_drops, dst2, dst2_drops) = tracked_pair(2);
+        let next = read.run(
+            || completed.get(),
+            || Ok::<_, &'static str>((2u32, src2, dst2)),
+            |_| {},
+            |sent| {
+                assert_eq!(sent, 2);
+                Ok(())
+            },
+            |sent| {
+                completed.set(sent);
+                Ok(())
+            },
+        );
+        let mapped = next.expect("next read ok").expect("mapped buffer");
+        assert_eq!(mapped.id, 2);
+        assert_eq!(src1_drops.load(SeqCst), 1);
+        assert_eq!(dst1_drops.load(SeqCst), 1);
+        assert_eq!(src2_drops.load(SeqCst), 1);
+        assert_eq!(dst2_drops.load(SeqCst), 0);
+        drop(mapped);
+        assert_eq!(dst2_drops.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn read_now_device_removed_sentinel_never_retires_resets_or_maps() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mut read = ReadNow::new();
+        let (src1, src1_drops, dst1, dst1_drops) = tracked_pair(1);
+
+        // Fence reports u64::MAX (device removed) right after wait returns Ok(()).
+        let wake = read.run(
+            || u64::MAX,
+            || Ok::<_, &'static str>((1u32, src1, dst1)),
+            |_| {},
+            |_| Ok(()),
+            |_| Ok(()),
+        );
+        assert!(matches!(wake, Ok(None)));
+        assert!(!read.is_idle());
+        assert_eq!(src1_drops.load(SeqCst), 0);
+        assert_eq!(dst1_drops.load(SeqCst), 0);
+
+        // Subsequent calls under u64::MAX must never retire, reset, or map.
+        let blocked = read.run(
+            || u64::MAX,
+            || -> Result<(u32, _, _), &'static str> { panic!("reset on device removed") },
+            |_| panic!("execute on device removed"),
+            |_| panic!("signal on device removed"),
+            |_| panic!("wait on device removed"),
+        );
+        assert!(matches!(blocked, Ok(None)));
+        assert!(!read.is_idle());
+        assert_eq!(src1_drops.load(SeqCst), 0);
+        assert_eq!(dst1_drops.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn read_now_record_failure_leaves_slot_idle_and_reusable() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mut read = ReadNow::new();
+        let (src_fail, src_fail_drops, dst_fail, dst_fail_drops) = tracked_pair(99);
+
+        let failed = read.run(
+            || 0,
+            || -> Result<(u32, std::sync::Arc<TrackedInner>, std::sync::Arc<TrackedInner>), &'static str> {
+                let _held = (src_fail, dst_fail);
+                Err("close_failed")
+            },
+            |_| panic!("execute must not run after record failure"),
+            |_| panic!("signal must not run after record failure"),
+            |_| panic!("wait must not run after record failure"),
+        );
+        assert_eq!(failed.unwrap_err(), "close_failed");
+        assert!(read.is_idle());
+        assert_eq!(src_fail_drops.load(SeqCst), 1);
+        assert_eq!(dst_fail_drops.load(SeqCst), 1);
+
+        let (src_ok, src_ok_drops, dst_ok, dst_ok_drops) = tracked_pair(1);
+        let completed = std::cell::Cell::new(0u64);
+        let ok = read.run(
+            || completed.get(),
+            || Ok::<_, &'static str>((1u32, src_ok, dst_ok)),
+            |_| {},
+            |sent| {
+                assert_eq!(sent, 1);
+                Ok(())
+            },
+            |sent| {
+                completed.set(sent);
+                Ok(())
+            },
+        );
+        let mapped = ok.expect("recovery read ok").expect("mapped buffer");
+        assert_eq!(mapped.id, 1);
+        assert!(read.is_idle());
+        assert_eq!(src_ok_drops.load(SeqCst), 1);
+        assert_eq!(dst_ok_drops.load(SeqCst), 0);
+        drop(mapped);
+        assert_eq!(dst_ok_drops.load(SeqCst), 1);
+    }
+}
+
+/// Pending state of the single copy slot in [`Host::read_now`].
+enum ReadNowPending<T> {
+    None,
+    /// Submitted via `ExecuteCommandLists` and `Signal(fence, target)` succeeded;
+    /// may retire only once `classify_fence_value(completed()).is_retired(target)`.
+    Signalled { target: u64, source: T, dest: T },
+    /// Submitted via `ExecuteCommandLists`, but `Signal` failed: quarantined so
+    /// neither resource nor the command allocator is dropped or reused early.
+    Unsignalled { source: T, dest: T },
+}
+
+/// The single copy slot of [`Host::read_now`]. Retains `(source, dest)` across
+/// failed waits, early wakes, and failed signals so the command allocator and
+/// resources are never reset, dropped, or mapped before GPU completion.
+struct ReadNow<T> {
+    sent: u64,
+    pending: ReadNowPending<T>,
+}
+
+impl<T> ReadNow<T> {
+    const fn new() -> Self {
+        Self { sent: 0, pending: ReadNowPending::None }
+    }
+
+    const fn is_idle(&self) -> bool {
+        matches!(self.pending, ReadNowPending::None)
+    }
+
+    fn take_signalled_if_done(&mut self, done: u64) -> Option<T> {
+        let target = match self.pending {
+            ReadNowPending::Signalled { target, .. } => target,
+            ReadNowPending::None | ReadNowPending::Unsignalled { .. } => return None,
+        };
+        if !classify_fence_value(done).is_retired(target) {
+            return None;
+        }
+        match std::mem::replace(&mut self.pending, ReadNowPending::None) {
+            ReadNowPending::Signalled { source, dest, .. } => {
+                drop(source);
+                Some(dest)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn run<C, E>(
+        &mut self,
+        completed: impl Fn() -> u64,
+        record: impl FnOnce() -> Result<(C, T, T), E>,
+        execute: impl FnOnce(C),
+        signal: impl FnOnce(u64) -> Result<(), E>,
+        wait: impl FnOnce(u64) -> Result<(), E>,
+    ) -> Result<Option<T>, E> {
+        match self.pending {
+            ReadNowPending::Unsignalled { .. } => return Ok(None),
+            ReadNowPending::Signalled { target, .. } => {
+                if !classify_fence_value(completed()).is_retired(target) {
+                    return Ok(None);
+                }
+                self.pending = ReadNowPending::None;
+            }
+            ReadNowPending::None => {}
+        }
+
+        let (cmd, source, dest) = record()?;
+        self.sent += 1;
+        let target = self.sent;
+        self.pending = ReadNowPending::Unsignalled { source, dest };
+        execute(cmd);
+        signal(target)?;
+        self.pending = match std::mem::replace(&mut self.pending, ReadNowPending::None) {
+            ReadNowPending::Unsignalled { source, dest } => {
+                ReadNowPending::Signalled { target, source, dest }
+            }
+            _ => unreachable!(),
+        };
+        wait(target)?;
+        // A wake alone cannot prove that this copy completed.
+        Ok(self.take_signalled_if_done(completed()))
     }
 }
 
