@@ -494,6 +494,30 @@ fn coalesce_held_runs<V, L>(
     merged_across_gaps
 }
 
+enum QueueSnapshot {
+    Inline([usize; 5], usize),
+    Spill(Vec<usize>),
+}
+
+impl QueueSnapshot {
+    fn from_slice(src: &[usize]) -> Self {
+        if src.len() <= 5 {
+            let mut buf = [0usize; 5];
+            buf[..src.len()].copy_from_slice(src);
+            Self::Inline(buf, src.len())
+        } else {
+            Self::Spill(src.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len],
+            Self::Spill(vec) => vec.as_slice(),
+        }
+    }
+}
+
 fn drain_held(all: bool, evicted: &mut crate::host::RecycledBindBuffers) {
     drain_held_with(all, evicted, emit_pix_op);
 }
@@ -508,9 +532,12 @@ fn drain_held_with(
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        let queues = {
+            let waiting = lock(&WAITING);
+            QueueSnapshot::from_slice(&waiting)
+        };
         let mut moved = false;
-        for q in queues {
+        for &q in queues.as_slice() {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -2355,6 +2382,21 @@ mod tests {
         assert_eq!(held.len(), 2, "next gap and run must remain intact when cap would be exceeded");
         assert!(matches!(held[0], Held::Value(FakeWait { id: 9, .. })));
         assert!(matches!(&held[1], Held::Run(ls, ord, a) if ls == &[30, 31] && ord == &[0, 1] && a == &[3, 1]));
+    }
+
+    #[test]
+    fn queue_snapshot_keeps_up_to_five_inline_and_spills_overflow() {
+        let empty = QueueSnapshot::from_slice(&[]);
+        assert!(matches!(empty, QueueSnapshot::Inline(_, 0)));
+        assert_eq!(empty.as_slice(), &[]);
+
+        let five = QueueSnapshot::from_slice(&[1, 2, 3, 4, 5]);
+        assert!(matches!(five, QueueSnapshot::Inline(_, 5)));
+        assert_eq!(five.as_slice(), &[1, 2, 3, 4, 5]);
+
+        let six = QueueSnapshot::from_slice(&[1, 2, 3, 4, 5, 6]);
+        assert!(matches!(six, QueueSnapshot::Spill(_)));
+        assert_eq!(six.as_slice(), &[1, 2, 3, 4, 5, 6]);
     }
 
     #[test]

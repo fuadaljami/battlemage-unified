@@ -227,7 +227,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -954,8 +954,12 @@ fn insert(m: &mut Mips, record: Record, evicted: &mut Vec<Arc<Hosted>>) -> u64 {
             return HANDLE;
         }
     };
+    let has_unsent = record.loaded.as_ref().is_some_and(|l| l.unsent.is_some());
     let slot = &mut m.slots[index as usize];
     slot.record = Some(record);
+    if has_unsent {
+        LOADED_UNSENT.fetch_add(1, Ordering::Release);
+    }
     handle_of(index, slot.generation)
 }
 
@@ -974,6 +978,9 @@ fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
     if let Some(r) = &slot.record {
+        if r.loaded.as_ref().is_some_and(|l| l.unsent.is_some()) {
+            LOADED_UNSENT.fetch_sub(1, Ordering::AcqRel);
+        }
         notify_unstored_release(r);
     }
     slot.record = None;
@@ -3213,10 +3220,14 @@ struct Loading {
     sent: bool,
 }
 
+/// Live loaded handles whose upload has not yet been sent (`Loading::unsent.is_some()`).
+/// Lets [`sent`] return without locking `MIPS` when no loaded upload is pending.
+static LOADED_UNSENT: AtomicUsize = AtomicUsize::new(0);
+
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
-    /// Keeps the memory mapped.
-    buffer: ID3D12Resource,
+    /// Keeps the memory mapped (`None` only in unit tests without a D3D12 device).
+    buffer: Option<ID3D12Resource>,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
@@ -3301,7 +3312,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent =
+                    Some(Unsent { buffer: Some(buffer.clone()), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -3585,11 +3597,16 @@ thread_local! {
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
 pub(crate) fn sent(handle: u64) {
+    if LOADED_UNSENT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     with_mips(|m| {
         if let Ok(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
         {
-            l.unsent = None;
+            if l.unsent.take().is_some() {
+                LOADED_UNSENT.fetch_sub(1, Ordering::AcqRel);
+            }
             l.sent = true;
         }
     });
@@ -3645,7 +3662,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     });
                     return None;
                 }
-                Some(Got::Upload(u.buffer.clone(), u.base, plan))
+                Some(Got::Upload(u.buffer.clone()?, u.base, plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -4602,6 +4619,82 @@ mod bare_object_tests {
         evicted.clear();
         assert!(w2.upgrade().is_none());
         assert!(w3.upgrade().is_some());
+    }
+
+    #[test]
+    fn loaded_unsent_counter_tracks_insert_sent_free_and_repeat_sent() {
+        let make_loaded = |has_unsent: bool| Record {
+            range: Range {
+                kind: Kind::Whole,
+                texinfo: 0,
+                class: 0,
+                desc: [0; 14],
+                first: 0,
+                size: 0,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: [0; 14],
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 0,
+            changes: VecDeque::new(),
+            next_change: 0,
+            short: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: Some(Box::new(Loading {
+                field: false,
+                told: false,
+                objects: 0,
+                row_prefix: None,
+                unsent: has_unsent.then(|| Unsent {
+                    buffer: None,
+                    base: std::ptr::null(),
+                    copies: Vec::new(),
+                }),
+                sent: false,
+            })),
+        };
+
+        let base = LOADED_UNSENT.load(Ordering::Acquire);
+        let mut evicted = Vec::new();
+
+        // insert -> sent -> repeated sent no-op -> free
+        let h1 = with_mips(|m| insert(m, make_loaded(true), &mut evicted));
+        assert_ne!(h1, HANDLE);
+        assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), base + 1);
+        sent(h1);
+        assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), base);
+        with_mips(|m| {
+            let l = record(m, h1).unwrap().loaded.as_ref().unwrap();
+            assert!(l.unsent.is_none());
+            assert!(l.sent);
+        });
+        sent(h1);
+        assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), base);
+        with_mips(|m| free(m, h1));
+        assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), base);
+
+        // insert -> free before sent
+        let h2 = with_mips(|m| insert(m, make_loaded(true), &mut evicted));
+        assert_ne!(h2, HANDLE);
+        assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), base + 1);
+        with_mips(|m| free(m, h2));
+        assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), base);
+
+        // Loaded handle without unsent upload leaves counter unchanged.
+        let h3 = with_mips(|m| insert(m, make_loaded(false), &mut evicted));
+        assert_ne!(h3, HANDLE);
+        assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), base);
+        sent(h3);
+        assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), base);
+        with_mips(|m| free(m, h3));
+        assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), base);
+        assert_eq!(LOADED_UNSENT.load(Ordering::Acquire), 0);
     }
 }
 

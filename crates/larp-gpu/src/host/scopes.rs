@@ -4,9 +4,17 @@
 pub(super) struct Scopes {
     named: super::FastMap<usize, bool>,
     cuts: Vec<usize>,
+    unsorted: bool,
 }
 
 impl Scopes {
+    fn push_cut(&mut self, cut: usize) {
+        if self.cuts.last().is_some_and(|&prev| cut < prev) {
+            self.unsorted = true;
+        }
+        self.cuts.push(cut);
+    }
+
     pub(super) fn end(&mut self) {
         self.named.clear();
     }
@@ -20,7 +28,7 @@ impl Scopes {
             .into_iter()
             .map(|(copy, [before, after])| (copy, before, after));
         if crate::barriers::scope_cut(&mut self.named, uses) {
-            self.cuts.push(first);
+            self.push_cut(first);
         }
     }
 
@@ -31,18 +39,27 @@ impl Scopes {
         sources: &[(usize, bool, bool)],
     ) {
         if crate::barriers::scope_cut(&mut self.named, sources.iter().copied()) {
-            self.cuts.push(lists.len());
+            self.push_cut(lists.len());
         }
         lists.push(list);
     }
 
     pub(super) fn execute<T>(&self, lists: &[T], base: usize, mut call: impl FnMut(&[T])) {
         let mut from = 0;
-        for &cut in &self.cuts {
+        let cuts = if !self.unsorted && self.cuts.len() > 16 {
+            let start = self.cuts.partition_point(|&cut| cut <= base);
+            &self.cuts[start..]
+        } else {
+            &self.cuts[..]
+        };
+        for &cut in cuts {
             let at = cut.saturating_sub(base).min(lists.len());
             if at > from {
                 call(&lists[from..at]);
                 from = at;
+                if from == lists.len() {
+                    break;
+                }
             }
         }
         if from < lists.len() {
@@ -269,5 +286,68 @@ mod tests {
                 12,
             ),
         );
+    }
+
+    #[test]
+    fn cut_walk_matches_original_for_sorted_and_unsorted_groups() {
+        fn reference_execute<T: Copy>(cuts: &[usize], lists: &[T], base: usize) -> Vec<Vec<T>> {
+            let mut out = Vec::new();
+            let mut from = 0;
+            for &cut in cuts {
+                let at = cut.saturating_sub(base).min(lists.len());
+                if at > from {
+                    out.push(lists[from..at].to_vec());
+                    from = at;
+                }
+            }
+            if from < lists.len() {
+                out.push(lists[from..].to_vec());
+            }
+            out
+        }
+
+        let lists: Vec<usize> = (0..64).collect();
+        let cases: &[(&str, Vec<usize>, bool)] = &[
+            ("sorted_small", vec![0, 3, 7, 7, 15, 40], false),
+            (
+                "sorted_over_16",
+                vec![0, 1, 2, 4, 4, 7, 9, 12, 16, 17, 18, 22, 25, 29, 31, 32, 35, 39, 44, 48, 55, 63, 70],
+                false,
+            ),
+            ("unsorted_small", vec![12, 5, 20, 10, 30], true),
+            (
+                "unsorted_over_16",
+                vec![2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 15, 40, 25, 50],
+                true,
+            ),
+        ];
+
+        for (label, cuts, expect_unsorted) in cases {
+            let mut scopes = Scopes::default();
+            for &cut in cuts {
+                scopes.push_cut(cut);
+            }
+            assert_eq!(scopes.unsorted, *expect_unsorted, "{label}: unsorted flag mismatch");
+
+            for &(base, len) in &[
+                (0, 0),
+                (0, 10),
+                (0, 64),
+                (15, 20),
+                (16, 16),
+                (30, 18),
+                (50, 14),
+                (64, 0),
+            ] {
+                let slice = &lists[base..base + len];
+                let mut actual = Vec::new();
+                scopes.execute(slice, base, |call| actual.push(call.to_vec()));
+                let expected = reference_execute(cuts, slice, base);
+                assert_eq!(
+                    actual, expected,
+                    "{label}: execute mismatch for base={base} len={len}"
+                );
+            }
+        }
     }
 }

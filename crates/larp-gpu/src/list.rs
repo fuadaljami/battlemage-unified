@@ -247,14 +247,20 @@ pub(crate) const W_QUERY: u8 = 8;
 pub(crate) const W_WRITE: u8 = 16;
 pub(crate) const W_OTHER: u8 = 32;
 
+#[inline(always)]
+fn note_work_bits(work: &std::sync::atomic::AtomicU8, kind: u8) {
+    let cur = work.load(std::sync::atomic::Ordering::Relaxed);
+    if (cur & kind) != kind {
+        work.fetch_or(kind, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The title recorded work of kind `kind` into `this` (a `W_` bit).
 #[inline(always)]
 fn note_work(this: This, kind: u8) {
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
-        unsafe { &*this.cast::<List>() }
-            .work
-            .fetch_or(kind, std::sync::atomic::Ordering::Relaxed);
+        note_work_bits(&unsafe { &*this.cast::<List>() }.work, kind);
     }
 }
 
@@ -344,18 +350,30 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Appends all host lists a closed title list was recorded into, in order:
+/// its earlier parts (cut at its value writes and waits), then its current
+/// one, without allocating an intermediate `Vec`.
+pub(crate) fn push_host_lists_of<'a>(this: This, out: &mut Vec<&'a crate::host::HostList>) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists, closed: nothing records
+    // into it.
+    let list = unsafe { &*this.cast::<List>() };
+    out.extend(list.earlier.iter().map(|p| &p.host));
+    if let Some(host) = list.host.as_ref() {
+        out.push(host);
+    }
+}
+
 /// All the host lists a closed title list was recorded into, in order: its
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
 pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+    let mut out = Vec::new();
+    push_host_lists_of(this, &mut out);
+    out
 }
 
 /// Cut units charged for [`with_recording_units`] on an RT build/copy batch:
@@ -6471,5 +6489,31 @@ mod list_cut_tests {
     fn graphics_clears_are_skipped_on_compute_lists() {
         assert!(super::allows_graphics_clear(false));
         assert!(!super::allows_graphics_clear(true));
+    }
+
+    #[test]
+    fn note_work_bits_handles_mixed_bits_idempotence_and_reset() {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+        let work = AtomicU8::new(0);
+        // Single bit + repeat idempotence.
+        super::note_work_bits(&work, W_DRAW);
+        assert_eq!(work.load(Relaxed), W_DRAW);
+        super::note_work_bits(&work, W_DRAW);
+        assert_eq!(work.load(Relaxed), W_DRAW);
+
+        // Mixed bits and compound masks add only missing bits.
+        super::note_work_bits(&work, W_BARRIER);
+        assert_eq!(work.load(Relaxed), W_DRAW | W_BARRIER);
+        super::note_work_bits(&work, W_DRAW | W_COPY);
+        assert_eq!(work.load(Relaxed), W_DRAW | W_BARRIER | W_COPY);
+        super::note_work_bits(&work, W_DRAW | W_BARRIER | W_COPY);
+        assert_eq!(work.load(Relaxed), W_DRAW | W_BARRIER | W_COPY);
+
+        // Exclusive reset clears back to 0 so subsequent marks set cleanly.
+        work.store(0, Relaxed);
+        assert_eq!(work.load(Relaxed), 0);
+        super::note_work_bits(&work, W_QUERY | W_OTHER);
+        assert_eq!(work.load(Relaxed), W_QUERY | W_OTHER);
     }
 }

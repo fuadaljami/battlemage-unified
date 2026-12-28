@@ -20629,8 +20629,32 @@ impl HostList {
 
     /// Keeps a pipeline state object alive until the list is reset (even if
     /// `LARP_PIPELINE_TRIM` trims it from its `PsoSlot::Trimmable` slot).
+    #[allow(dead_code)]
     pub(crate) fn keep_pipeline(&self, pso: &ID3D12PipelineState) {
         self.keep(pso);
+    }
+
+    /// Keeps both a pipeline state object and its root signature alive until
+    /// the list is reset under one `deferred` lock hold, preserving independent
+    /// identity checks and `PsoSlot::Trimmable` pin semantics.
+    pub(crate) fn keep_pipeline_and_root(
+        &self,
+        pso: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+    ) {
+        let mut deferred = self.deferred();
+        let (keep_pso, keep_root) =
+            deferred.keep_pair_ids(pso.as_raw() as usize, root.as_raw() as usize);
+        if keep_pso
+            && let Ok(object) = pso.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+        if keep_root
+            && let Ok(object) = root.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
     }
 
     #[cfg(test)]
@@ -25146,21 +25170,20 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
-            .iter()
-            .filter_map(|plane| {
-                // SAFETY: a live resource.
-                let of = unsafe { plane.texture.GetDesc() };
-                let Some(viewed) = swap_format(of.Format) else {
-                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    if !ONCE.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
-                    }
-                    return None;
-                };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
-            })
-            .collect();
+        let mut filtered = InlinePlanes::<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)>::Empty;
+        for plane in over {
+            // SAFETY: a live resource.
+            let of = unsafe { plane.texture.GetDesc() };
+            let Some(viewed) = swap_format(of.Format) else {
+                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
+                }
+                continue;
+            };
+            filtered.push((&**plane, viewed, of.Width as u32, of.Height));
+        }
+        let over = filtered.as_slice();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
@@ -25306,7 +25329,11 @@ impl Host {
         let bench_shot_name = crate::capture::take_bench_shot();
         let want_bench_shot = bench_shot_name.is_some();
         let read_now = want_capture || crate::capture::listed(frame) || want_snapshot || want_bench_shot;
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        let mut laid_buf = InlinePlanes::<crate::dlssfg::Over>::Empty;
+        for plane in over {
+            laid_buf.push((plane.0, plane.1));
+        }
+        let laid = laid_buf.as_slice();
         // Single swap-chain owner: Intel XeFG (`crate::xefg`) or Streamline (`crate::slfg`)
         // generates at our present; larp's own `dlssfg` stays out while either owns it.
         let mut xess_fg = crate::xefg::presents();
@@ -25378,7 +25405,7 @@ impl Host {
                 &p.swap_chain,
                 p.latency_waitable.as_ref(),
                 shown,
-                &laid,
+                laid,
                 [own.0, own.1],
                 [width, height],
                 format,
@@ -25512,7 +25539,7 @@ impl Host {
             crate::cardzones::layer(list, false, "layer: the present's copy");
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
-            for plane in &over {
+            for plane in over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
@@ -25650,7 +25677,7 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
-                for plane in &over {
+                for plane in over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
@@ -31738,5 +31765,83 @@ fn mips_early_pick(
             graphics_first.extend(b);
             false
         }
+    }
+}
+
+impl Deferred {
+    /// Marks two host object identities in `kept_ids` independently under a
+    /// single lock hold, returning `(first_new, second_new)`.
+    fn keep_pair_ids(&mut self, first: usize, second: usize) -> (bool, bool) {
+        (self.kept_ids.insert(first), self.kept_ids.insert(second))
+    }
+}
+
+/// Inline buffer for up to 2 overlay planes in [`Host::present`], spilling to
+/// `Vec` only when more than 2 planes survive filtering.
+enum InlinePlanes<T> {
+    Empty,
+    One([T; 1]),
+    Two([T; 2]),
+    Spill(Vec<T>),
+}
+
+impl<T> InlinePlanes<T> {
+    fn push(&mut self, item: T) {
+        *self = match std::mem::replace(self, Self::Empty) {
+            Self::Empty => Self::One([item]),
+            Self::One([a]) => Self::Two([a, item]),
+            Self::Two([a, b]) => Self::Spill(vec![a, b, item]),
+            Self::Spill(mut v) => {
+                v.push(item);
+                Self::Spill(v)
+            }
+        };
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Empty => &[],
+            Self::One(arr) => arr.as_slice(),
+            Self::Two(arr) => arr.as_slice(),
+            Self::Spill(v) => v.as_slice(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod w9a_3a_tests {
+    use super::{Deferred, InlinePlanes};
+
+    #[test]
+    fn keep_pair_ids_tracks_a_b_a_with_shared_root_independently() {
+        let mut d = Deferred::default();
+        let (pso_a, pso_b, root_r) = (0x1001, 0x1002, 0x2001);
+
+        // First bind (A, R): both newly kept.
+        assert_eq!(d.keep_pair_ids(pso_a, root_r), (true, true));
+        // Switch to (B, R) with shared root: B is new, R already kept.
+        assert_eq!(d.keep_pair_ids(pso_b, root_r), (true, false));
+        // Switch back to (A, R): both already kept.
+        assert_eq!(d.keep_pair_ids(pso_a, root_r), (false, false));
+        assert_eq!(d.kept_ids.len(), 3);
+
+        // Reset clears kept identities so (A, R) is pinned again on next recording.
+        d.kept_ids.clear();
+        assert_eq!(d.keep_pair_ids(pso_a, root_r), (true, true));
+    }
+
+    #[test]
+    fn inline_planes_holds_up_to_two_inline_and_spills_at_three() {
+        let mut p = InlinePlanes::<u32>::Empty;
+        assert_eq!(p.as_slice(), &[]);
+        p.push(10);
+        assert!(matches!(p, InlinePlanes::One(_)));
+        assert_eq!(p.as_slice(), &[10]);
+        p.push(20);
+        assert!(matches!(p, InlinePlanes::Two(_)));
+        assert_eq!(p.as_slice(), &[10, 20]);
+        p.push(30);
+        assert!(matches!(p, InlinePlanes::Spill(_)));
+        assert_eq!(p.as_slice(), &[10, 20, 30]);
     }
 }

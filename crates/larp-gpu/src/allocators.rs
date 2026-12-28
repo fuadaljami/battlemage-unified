@@ -353,6 +353,30 @@ mod tests {
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
     }
+
+    #[test]
+    fn exclusive_checkout_updates_state_and_frame_in_one_transition() {
+        let mut state = super::State::default();
+        // Frame 0 on a fresh allocator: leases=1, recording=true, taken=false, frame unchanged.
+        assert!(!super::checkout_exclusive_state(&mut state, 0));
+        assert_eq!((state.leases, state.recording, state.taken, state.frame), (1, true, false, 0));
+
+        // Simulate failed open or normal release returning the exclusive lease.
+        state.recording = false;
+        state.leases -= 1;
+        assert!(state.leases == 0 && !state.taken);
+
+        // Next checkout on a new frame reports frame change and resets `taken` if set.
+        state.taken = true;
+        assert!(super::checkout_exclusive_state(&mut state, 42));
+        assert_eq!((state.leases, state.recording, state.taken, state.frame), (1, true, false, 42));
+
+        // Same-frame reuse after release does not re-count the frame.
+        state.recording = false;
+        state.leases -= 1;
+        assert!(!super::checkout_exclusive_state(&mut state, 42));
+        assert_eq!((state.leases, state.recording, state.taken, state.frame), (1, true, false, 42));
+    }
 }
 
 impl Taken {
@@ -391,9 +415,7 @@ fn open_with<T>(
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
     let pooled = if per_list() {
-        let p = take(kind, false)?;
-        claim(&p, frame);
-        p
+        take_exclusive(kind, frame)?
     } else {
         TAKEN
             .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
@@ -426,6 +448,23 @@ fn open_with<T>(
     Ok((lease, made))
 }
 
+/// Applies exclusive checkout (`taken = false`, `recording = true`,
+/// `leases += 1`, and `frame` update) under a single `State` lock. Returns
+/// `true` if `frame` changed and the caller should increment `COUNTS[USED]`.
+fn checkout_exclusive_state(state: &mut State, frame: u64) -> bool {
+    debug_assert!(!state.recording, "idle or new allocator must not be recording");
+    debug_assert_eq!(state.leases, 0, "idle or new allocator must have zero leases");
+    state.taken = false;
+    state.recording = true;
+    state.leases += 1;
+    if state.frame != frame {
+        state.frame = frame;
+        true
+    } else {
+        false
+    }
+}
+
 /// Claims `pooled` for a list to record on, if none is recording on it.
 fn claim(pooled: &Pooled, frame: u64) -> bool {
     let mut state = lock(pooled);
@@ -441,13 +480,13 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     true
 }
 
-/// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
-/// or by one list alone.
-fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
+/// Pops an idle allocator of `kind` (resetting outside `FREE` if `NeedsReset`)
+/// or creates a new one, without locking `pooled.state`.
+fn take_idle_or_new(kind: usize) -> windows::core::Result<Arc<Pooled>> {
     let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
-    let pooled = match kept {
+    match kept {
         // Outside FREE, before claim and before any command list can open.
-        Some(idle) => idle.borrow_reset(|p| reset_allocator(p)),
+        Some(idle) => Ok(idle.borrow_reset(|p| reset_allocator(p))),
         None => {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
@@ -463,9 +502,30 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Ok(Arc::new(Pooled { allocator, kind, state: Mutex::default() }))
         }
+    }
+}
+
+/// Exclusive checkout for `per_list()`: pops/creates outside `FREE` and applies
+/// `taken = false`, `recording = true`, `leases += 1`, and `frame` accounting
+/// under one `lock(&pooled)`.
+fn take_exclusive(kind: usize, frame: u64) -> windows::core::Result<Arc<Pooled>> {
+    let pooled = take_idle_or_new(kind)?;
+    let frame_changed = {
+        let mut state = lock(&pooled);
+        checkout_exclusive_state(&mut state, frame)
     };
+    if frame_changed {
+        COUNTS[USED].fetch_add(1, Relaxed);
+    }
+    Ok(pooled)
+}
+
+/// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
+/// or by one list alone.
+fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
+    let pooled = take_idle_or_new(kind)?;
     lock(&pooled).taken = taken;
     Ok(pooled)
 }

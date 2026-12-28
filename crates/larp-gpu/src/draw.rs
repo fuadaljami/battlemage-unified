@@ -4368,8 +4368,7 @@ impl State {
             }
             list.used_pipeline(&p.name);
             // The title may release (or trim) the pipeline before it submits the list.
-            list.keep_pipeline(&pso);
-            list.keep(&p.root);
+            list.keep_pipeline_and_root(&pso, &p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -6337,8 +6336,7 @@ impl State {
         self.pso_set = true;
         list.mesh_bound(pso_raw, root);
         list.used_pipeline(&p.name);
-        list.keep_pipeline(&pso);
-        list.keep(&p.root);
+        list.keep_pipeline_and_root(&pso, &p.root);
         self.host_rests == list.rests()
     }
 

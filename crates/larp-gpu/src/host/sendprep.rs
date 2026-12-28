@@ -271,28 +271,51 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     bounds
 }
 
+/// Flat backing storage for per-title-list host-list slices, avoiding one
+/// inner `Vec<&HostList>` allocation per submitted title list while preserving
+/// empty and multi-part groups via `(start, len)` offsets.
+struct FlatGroups<T> {
+    items: Vec<T>,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl<T> FlatGroups<T> {
+    fn build(count: usize, mut push_group: impl FnMut(usize, &mut Vec<T>)) -> Self {
+        let mut items = Vec::with_capacity(count);
+        let mut ranges = Vec::with_capacity(count);
+        for i in 0..count {
+            let start = items.len();
+            push_group(i, &mut items);
+            ranges.push((start, items.len() - start));
+        }
+        Self { items, ranges }
+    }
+
+    fn iter_groups(&self) -> impl Iterator<Item = &[T]> {
+        self.ranges.iter().map(|&(start, len)| &self.items[start..start + len])
+    }
+}
+
 /// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
 /// reaches `MIN_WEIGHT`, stopping as soon as the threshold is crossed so small
 /// submissions skip cloning `line` and allocating per-list `Summary` vectors.
-fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+fn reaches_min_weight(hosts: &[&super::HostList]) -> bool {
     let mut weight = 0u64;
-    for group in hosts {
-        for h in group {
-            let d = h.deferred();
-            weight += 1 + d.copies.len() as u64;
-            if weight >= MIN_WEIGHT {
-                return true;
-            }
-            for step in &d.copies {
-                match step {
-                    &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
-                        weight += (len >> 16) as u64;
-                        if weight >= MIN_WEIGHT {
-                            return true;
-                        }
+    for h in hosts {
+        let d = h.deferred();
+        weight += 1 + d.copies.len() as u64;
+        if weight >= MIN_WEIGHT {
+            return true;
+        }
+        for step in &d.copies {
+            match step {
+                &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
+                    weight += (len >> 16) as u64;
+                    if weight >= MIN_WEIGHT {
+                        return true;
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
     }
@@ -322,8 +345,8 @@ fn execute_locked(
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    if !reaches_min_weight(&hosts) {
+    let hosts = FlatGroups::build(n, |i, out| crate::list::push_host_lists_of(lists[i], out));
+    if !reaches_min_weight(&hosts.items) {
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, evicted, taken, order, queue, [0; 2]);
@@ -332,7 +355,11 @@ fn execute_locked(
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+    let sums: Vec<Summary> = hosts
+        .iter_groups()
+        .map(|h| summary(h, Some((&written, &by_copy))))
+        .collect();
+    drop(hosts);
     let bounds = plan_bounds(&sums);
     let mut total_lists = 0;
     for pair in bounds.windows(2) {
@@ -431,5 +458,18 @@ mod tests {
         cross[1].reads.push((0xBBB, 0x30000, 0x31000, K_REFRESH));
         cross[1].reads.push((0xBBB, 0x60000, 0x61000, K_REFRESH));
         assert_eq!(plan_bounds(&cross), vec![0, 2]);
+    }
+
+    #[test]
+    fn flat_groups_offsets_match_per_list_grouping_with_empty_and_multi_part_lists() {
+        let source: &[&[u32]] = &[&[], &[10], &[], &[20, 21, 22], &[30, 31], &[]];
+        let flat = super::FlatGroups::build(source.len(), |i, out| out.extend_from_slice(source[i]));
+
+        assert_eq!(flat.items, vec![10, 20, 21, 22, 30, 31]);
+        assert_eq!(flat.ranges, vec![(0, 0), (0, 1), (1, 0), (1, 3), (4, 2), (6, 0)]);
+
+        let grouped: Vec<Vec<u32>> = flat.iter_groups().map(|g| g.to_vec()).collect();
+        let expected: Vec<Vec<u32>> = source.iter().map(|g| g.to_vec()).collect();
+        assert_eq!(grouped, expected);
     }
 }
