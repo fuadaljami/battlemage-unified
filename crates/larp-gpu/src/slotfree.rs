@@ -63,10 +63,15 @@ const LIMIT: usize = 65_536;
 
 struct Waiting {
     slot: u64,
+    /// Deferred freed buffer-slot identity (R2), if this slot held a buffer view.
+    buffer: Option<crate::descriptor::FreedBufferSlot>,
     /// The frame of the free.
     frame: u64,
     /// Next submission after the frame wait, or zero until stamped.
     stamp: u64,
+    /// `stage::live_window().0` latched when stamped (0 until stamped). Drain
+    /// holds back until both `finished >= stamp` and `oldest_live > live_serial`.
+    live_serial: u64,
 }
 
 struct Queue {
@@ -86,30 +91,48 @@ impl Queue {
         }
     }
 
-    fn push(&mut self, slot: u64, frame: u64) {
-        self.entries.push_back(Waiting { slot, frame, stamp: 0 });
+    fn push(&mut self, slot: u64, buffer: Option<crate::descriptor::FreedBufferSlot>, frame: u64) {
+        self.entries.push_back(Waiting {
+            slot,
+            buffer,
+            frame,
+            stamp: 0,
+            live_serial: 0,
+        });
     }
 
-    fn stamp(&mut self, frame: u64, started: u64, frames: u64) {
-        let stamp_value = started.saturating_add(1);
+    fn stamp(&mut self, frame: u64, started: u64, frames: u64, live_serial: u64) {
+        let (min_stamp, min_live) = self
+            .stamped
+            .checked_sub(1)
+            .and_then(|i| self.entries.get(i))
+            .map_or((0, 0), |prev| (prev.stamp, prev.live_serial));
+        let stamp_value = started.saturating_add(1).max(min_stamp);
+        let live_value = live_serial.max(min_live);
         while let Some(w) = self.entries.get_mut(self.stamped) {
             if frame.saturating_sub(w.frame) < frames {
                 break;
             }
             w.stamp = stamp_value;
+            w.live_serial = live_value;
             self.stamped += 1;
         }
     }
 
-    fn drain(&mut self, frame: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+    fn drain(
+        &mut self,
+        frame: u64,
+        finished: u64,
+        oldest_live: u64,
+    ) -> (Vec<(u64, Option<crate::descriptor::FreedBufferSlot>)>, u64, u64) {
         let mut ready = Vec::new();
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
-            if w.stamp == 0 || finished < w.stamp {
+            if w.stamp == 0 || finished < w.stamp || oldest_live <= w.live_serial {
                 break;
             }
             waited_frames += frame.saturating_sub(w.frame);
-            ready.push(w.slot);
+            ready.push((w.slot, w.buffer));
             self.entries.pop_front();
             self.stamped -= 1;
         }
@@ -162,26 +185,26 @@ pub fn placed(push: usize) {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
-    // A write of the record, counted as the layer's writes are
-    // (`crate::descriptor::writing`).
-    {
-        let _writing = crate::descriptor::writing(slot);
-        // SAFETY: the slot's record, which the title gave up with this call
-        // and which no thread writes until the pool hands the slot out
-        // again; the push writes this word.
-        unsafe { (slot as *mut u32).write_unaligned(0) };
-    }
+    // Publish the per-heap freed-buffer pending bit under the slot's maker
+    // stripe BEFORE clearing the record tag word, holding the stripe across
+    // that clear (R2). Never blocks inside `descriptor::writing`.
+    let buffer = crate::descriptor::defer_clear_slot(slot);
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
+    let oldest_live = if push != 0 {
+        crate::descriptor::stage::live_window().1
+    } else {
+        u64::MAX
+    };
     let (ready, pressure, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
-        q.push(slot, frame);
+        q.push(slot, buffer, frame);
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
         let out = if push != 0 {
-            q.drain(frame, crate::host::finished())
+            q.drain(frame, crate::host::finished(), oldest_live)
         } else {
             (Vec::new(), 0, 0)
         };
@@ -203,6 +226,10 @@ pub(crate) fn send() {
         return;
     }
     let frames = frames_for(swap_buffers());
+    // Sample active-recording serials once per batch outside `QUEUE` lock so
+    // lock ordering stays acyclic and delayed recordings hold back drain
+    // without blocking submission.
+    let (live_serial, oldest_live) = crate::descriptor::stage::live_window();
     let (ready, pressure, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.entries.is_empty() {
@@ -211,8 +238,8 @@ pub(crate) fn send() {
         }
         let frame = crate::frame::current();
         let (started, finished) = (crate::host::started(), crate::host::finished());
-        q.stamp(frame, started, frames);
-        let out = q.drain(frame, finished);
+        q.stamp(frame, started, frames, live_serial);
+        let out = q.drain(frame, finished, oldest_live);
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
         }
@@ -221,7 +248,12 @@ pub(crate) fn send() {
     finish_send(push, ready, pressure, waited_frames);
 }
 
-fn finish_send(push: usize, ready: Vec<u64>, pressure: u64, waited_frames: u64) {
+fn finish_send(
+    push: usize,
+    ready: Vec<(u64, Option<crate::descriptor::FreedBufferSlot>)>,
+    pressure: u64,
+    waited_frames: u64,
+) {
     if waited_frames > 0 {
         FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
     }
@@ -239,7 +271,7 @@ fn finish_send(push: usize, ready: Vec<u64>, pressure: u64, waited_frames: u64) 
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
     #[cfg(feature = "diagnostics")]
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
+        for &(slot, _) in &ready {
             w.remove(&slot);
         }
     }
@@ -247,10 +279,13 @@ fn finish_send(push: usize, ready: Vec<u64>, pressure: u64, waited_frames: u64) 
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for slot in ready {
+    for (slot, buffer) in ready {
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.
         crate::texevents::slot_returning(slot);
+        if let Some(target) = buffer {
+            crate::descriptor::complete_freed_buffer_slot(slot, target);
+        }
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
@@ -365,19 +400,29 @@ mod tests {
     fn slotfree_defer_never_stamps_and_limit_never_pushes_early() {
         let mut q = Queue::new();
         for slot in 0..=LIMIT {
-            q.push(slot as u64, 1);
+            q.push(slot as u64, None, 1);
         }
-        assert_eq!(q.drain(10, 7), (vec![], 1, 0));
+        assert_eq!(q.drain(10, 7, u64::MAX), (vec![], 1, 0));
         assert_eq!(q.stamped, 0);
-        q.stamp(10, 7, FRAMES);
-        assert!(q.drain(10, 7).0.is_empty());
-        assert_eq!(q.drain(11, 8).0.len(), LIMIT + 1);
+        q.stamp(10, 7, FRAMES, 5);
+        assert!(q.drain(10, 7, u64::MAX).0.is_empty());
+        // Even with fences finished, an active recording at/before `live_serial`
+        // holds back the entire batch despite `> LIMIT` pressure.
+        assert_eq!(q.drain(11, 8, 5), (vec![], 1, 0));
+        assert_eq!(q.drain(11, 8, 6).0.len(), LIMIT + 1);
     }
 
     impl Queue {
-        fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
-            self.stamp(frame, started, FRAMES);
-            self.drain(frame, finished)
+        fn take_ready(
+            &mut self,
+            frame: u64,
+            started: u64,
+            finished: u64,
+            live_serial: u64,
+            oldest_live: u64,
+        ) -> (Vec<(u64, Option<crate::descriptor::FreedBufferSlot>)>, u64, u64) {
+            self.stamp(frame, started, FRAMES, live_serial);
+            self.drain(frame, finished, oldest_live)
         }
     }
 
@@ -386,27 +431,34 @@ mod tests {
         frame: u64,
         started: u64,
         finished: u64,
-    ) -> (Vec<u64>, u64, u64) {
+        live_serial: u64,
+        oldest_live: u64,
+    ) -> (Vec<(u64, Option<crate::descriptor::FreedBufferSlot>)>, u64, u64) {
         if q.is_empty() {
             return (Vec::new(), 0, 0);
         }
+        let mut min_stamp = 0u64;
+        let mut min_live = 0u64;
         for w in q.iter_mut() {
             if w.stamp != 0 {
+                min_stamp = min_stamp.max(w.stamp);
+                min_live = min_live.max(w.live_serial);
                 continue;
             }
             if frame < w.frame.saturating_add(FRAMES) {
                 break;
             }
-            w.stamp = started.saturating_add(1);
+            w.stamp = started.saturating_add(1).max(min_stamp);
+            w.live_serial = live_serial.max(min_live);
         }
         let mut ready = Vec::new();
         let mut waited_frames = 0u64;
         while let Some(w) = q.front() {
-            if w.stamp == 0 || finished < w.stamp {
+            if w.stamp == 0 || finished < w.stamp || oldest_live <= w.live_serial {
                 break;
             }
             waited_frames += frame.saturating_sub(w.frame);
-            ready.push(w.slot);
+            ready.push((w.slot, w.buffer));
             q.pop_front();
         }
         (ready, u64::from(q.len() > LIMIT), waited_frames)
@@ -420,12 +472,17 @@ mod tests {
         let mut frame = 1u64;
         let mut started = 1u64;
         let mut finished = 0u64;
+        let mut live_serial = 1u64;
+        let mut oldest_live = u64::MAX;
 
         let check_invariant = |q: &Queue, r: &VecDeque<Waiting>| {
             assert_eq!(q.entries.len(), r.len());
             assert!(q.stamped <= q.entries.len());
             for (i, (a, b)) in q.entries.iter().zip(r.iter()).enumerate() {
-                assert_eq!((a.slot, a.frame, a.stamp), (b.slot, b.frame, b.stamp));
+                assert_eq!(
+                    (a.slot, a.buffer, a.frame, a.stamp, a.live_serial),
+                    (b.slot, b.buffer, b.frame, b.stamp, b.live_serial)
+                );
                 if i < q.stamped {
                     assert_ne!(a.stamp, 0, "prefix index {i} must be stamped");
                 } else {
@@ -434,7 +491,7 @@ mod tests {
             }
         };
 
-        // Steady-state frames with staggered submissions & finishes.
+        // Steady-state frames with staggered submissions, finishes, and live serials.
         for step in 0..400u64 {
             if step % 20 == 0 {
                 frame += 1;
@@ -445,12 +502,16 @@ mod tests {
             if step % 11 == 0 && finished < started {
                 finished += 1;
             }
+            if step % 13 == 0 {
+                live_serial += 1;
+                oldest_live = if step % 26 == 0 { live_serial } else { u64::MAX };
+            }
             for _ in 0..5 {
                 slot += 0x20;
-                fast.push(slot, frame);
-                reference.push_back(Waiting { slot, frame, stamp: 0 });
-                let got = fast.take_ready(frame, started, finished);
-                let exp = ref_take_ready(&mut reference, frame, started, finished);
+                fast.push(slot, None, frame);
+                reference.push_back(Waiting { slot, buffer: None, frame, stamp: 0, live_serial: 0 });
+                let got = fast.take_ready(frame, started, finished, live_serial, oldest_live);
+                let exp = ref_take_ready(&mut reference, frame, started, finished, live_serial, oldest_live);
                 assert_eq!(got, exp);
                 check_invariant(&fast, &reference);
             }
@@ -460,8 +521,9 @@ mod tests {
         frame += FRAMES + 1;
         started += 1;
         finished = started + 1;
-        let got = fast.take_ready(frame, started, finished);
-        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        oldest_live = u64::MAX;
+        let got = fast.take_ready(frame, started, finished, live_serial, oldest_live);
+        let exp = ref_take_ready(&mut reference, frame, started, finished, live_serial, oldest_live);
         assert_eq!(got, exp);
         assert!(fast.entries.is_empty());
         assert_eq!(fast.stamped, 0);
@@ -469,11 +531,11 @@ mod tests {
         // Pressure leaves the entire unstamped suffix intact.
         for _ in 0..=LIMIT + 10 {
             slot += 0x20;
-            fast.push(slot, frame);
-            reference.push_back(Waiting { slot, frame, stamp: 0 });
+            fast.push(slot, None, frame);
+            reference.push_back(Waiting { slot, buffer: None, frame, stamp: 0, live_serial: 0 });
         }
-        let got = fast.take_ready(frame, started, finished);
-        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        let got = fast.take_ready(frame, started, finished, live_serial, oldest_live);
+        let exp = ref_take_ready(&mut reference, frame, started, finished, live_serial, oldest_live);
         assert_eq!(got, exp);
         assert_eq!(got.1, 1);
         assert_eq!(fast.stamped, 0);
@@ -482,21 +544,81 @@ mod tests {
         // Exceed LIMIT with a mix of stamped (unfinished) and unstamped entries.
         frame += FRAMES;
         started += 10;
-        let got = fast.take_ready(frame, started, finished);
-        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        let got = fast.take_ready(frame, started, finished, live_serial, oldest_live);
+        let exp = ref_take_ready(&mut reference, frame, started, finished, live_serial, oldest_live);
         assert_eq!(got, exp);
         assert_eq!(fast.stamped, LIMIT + 11);
         for _ in 0..5 {
             slot += 0x20;
-            fast.push(slot, frame);
-            reference.push_back(Waiting { slot, frame, stamp: 0 });
+            fast.push(slot, None, frame);
+            reference.push_back(Waiting { slot, buffer: None, frame, stamp: 0, live_serial: 0 });
         }
-        let got = fast.take_ready(frame, started, finished);
-        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        let got = fast.take_ready(frame, started, finished, live_serial, oldest_live);
+        let exp = ref_take_ready(&mut reference, frame, started, finished, live_serial, oldest_live);
         assert_eq!(got, exp);
         assert_eq!(got.1, 1);
         assert_eq!(fast.stamped, LIMIT + 11);
         check_invariant(&fast, &reference);
+    }
+
+    #[test]
+    fn slotfree_delayed_recording_spanning_stamp_holds_back_drain_until_live_end() {
+        use crate::descriptor::{FreedBufferSlot, stage};
+
+        let _serial = stage::LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = Queue::new();
+        let target = FreedBufferSlot { heap_gen: 7, index: 42, slot_gen: 1 };
+        let slot = 0x2000u64;
+
+        // A delayed direct-index recording begins before the slot is stamped.
+        let mut delayed = stage::Live::default();
+        let delayed_serial = delayed.begin();
+        assert_ne!(delayed_serial, 0);
+
+        // Slot freed at frame 1; stamped at frame 1 + FRAMES with started = 20.
+        q.push(slot, Some(target), 1);
+        let (live_serial, oldest_live) = stage::live_window();
+        assert!(oldest_live <= delayed_serial);
+        assert!(live_serial >= delayed_serial);
+        q.stamp(1 + FRAMES, 20, FRAMES, live_serial);
+        assert_eq!(q.stamped, 1);
+
+        // Even after submitted fences complete (finished = 25 >= stamp 21),
+        // the delayed recording spanning stamp holds back drain without blocking.
+        let (_, oldest_live) = stage::live_window();
+        let (ready, _, _) = q.drain(10, 25, oldest_live);
+        assert!(ready.is_empty(), "delayed recording must hold back drain until Live::end");
+        assert_eq!(q.entries.len(), 1);
+
+        // Ending the delayed recording allows drain to proceed immediately.
+        delayed.end();
+        let (_, oldest_live) = stage::live_window();
+        assert!(oldest_live > live_serial);
+        let (ready, _, _) = q.drain(10, 25, oldest_live);
+        assert_eq!(ready, vec![(slot, Some(target))]);
+        assert!(q.entries.is_empty());
+
+        // Immediate reuse after drain with a new slot generation, testing the
+        // reverse order: Live::end finishes first, while GPU fence still lags
+        // (e.g. slower graphics or compute submission).
+        let target2 = FreedBufferSlot { heap_gen: 7, index: 42, slot_gen: 2 };
+        let mut recording2 = stage::Live::default();
+        recording2.begin();
+        q.push(slot, Some(target2), 11);
+        let (live_serial2, _) = stage::live_window();
+        q.stamp(11 + FRAMES, 30, FRAMES, live_serial2);
+        recording2.end();
+        // Live recording ended, but fence 31 has not completed yet (finished = 30).
+        let (_, oldest_live2) = stage::live_window();
+        assert!(q.drain(16, 30, oldest_live2).0.is_empty());
+        // A brand-new recording started strictly AFTER stamp does NOT block
+        // draining the already-stamped entry once fence 31 completes.
+        let mut newer = stage::Live::default();
+        let newer_serial = newer.begin();
+        assert!(newer_serial > live_serial2);
+        let (_, oldest_live3) = stage::live_window();
+        assert_eq!(q.drain(16, 31, oldest_live3).0, vec![(slot, Some(target2))]);
+        newer.end();
     }
 
     #[test]
@@ -510,20 +632,20 @@ mod tests {
         for f in 1..=4u64 {
             for i in 0..2_800u64 {
                 let s = (f << 20) + i * 32;
-                fast.push(s, f);
-                old.push_back(Waiting { slot: s, frame: f, stamp: 0 });
+                fast.push(s, None, f);
+                old.push_back(Waiting { slot: s, buffer: None, frame: f, stamp: 0, live_serial: 0 });
             }
         }
         // Frame 5: frame-1 entries get stamped with stamp=11 (still in flight, finished=9).
-        let _ = fast.take_ready(5, 10, 9);
-        let _ = ref_take_ready(&mut old, 5, 10, 9);
+        let _ = fast.take_ready(5, 10, 9, 1, u64::MAX);
+        let _ = ref_take_ready(&mut old, 5, 10, 9, 1, u64::MAX);
 
         let defers = 2_800u64;
         let t0 = Instant::now();
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
-            old.push_back(Waiting { slot: s, frame: 5, stamp: 0 });
-            let (ready, _, _) = ref_take_ready(&mut old, 5, 10, 9);
+            old.push_back(Waiting { slot: s, buffer: None, frame: 5, stamp: 0, live_serial: 0 });
+            let (ready, _, _) = ref_take_ready(&mut old, 5, 10, 9, 1, u64::MAX);
             std::hint::black_box(ready);
         }
         let old_dt = t0.elapsed();
@@ -531,8 +653,8 @@ mod tests {
         let t1 = Instant::now();
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
-            fast.push(s, 5);
-            let (ready, _, _) = fast.take_ready(5, 10, 9);
+            fast.push(s, None, 5);
+            let (ready, _, _) = fast.take_ready(5, 10, 9, 1, u64::MAX);
             std::hint::black_box(ready);
         }
         let new_dt = t1.elapsed();

@@ -23960,6 +23960,9 @@ impl Drop for SweepGuard<'_> {
 }
 
 #[cfg(test)]
+pub(crate) use execute_own_retirement_tests::StateGuard as RetireTestGuard;
+
+#[cfg(test)]
 mod execute_own_retirement_tests {
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23970,7 +23973,7 @@ mod execute_own_retirement_tests {
 
     static LOCK: Mutex<()> = Mutex::new(());
 
-    pub(super) struct StateGuard {
+    pub(crate) struct StateGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         started: u64,
         finished: u64,
@@ -23979,6 +23982,15 @@ mod execute_own_retirement_tests {
     }
 
     impl StateGuard {
+        pub(crate) fn set_started(&self, started: u64) {
+            STARTED.store(started, Ordering::SeqCst);
+        }
+
+        pub(crate) fn finish_and_bury(&self, finished: u64) {
+            FINISHED.store(finished, Ordering::SeqCst);
+            bury(finished);
+        }
+
         fn clear_thread_hooks() {
             ENTER_SUBMIT_GUARD_HOOK.with(|slot| {
                 let _ = slot.take();
@@ -23991,7 +24003,7 @@ mod execute_own_retirement_tests {
             });
         }
 
-        pub(super) fn enter(started: u64, finished: u64) -> Self {
+        pub(crate) fn enter(started: u64, finished: u64) -> Self {
             let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
             Self::clear_thread_hooks();
             let prev_started = STARTED.swap(started, Ordering::SeqCst);

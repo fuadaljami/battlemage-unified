@@ -423,6 +423,11 @@ struct Order {
 
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
+/// Test-only serialization lock for offline tests that exercise the global
+/// `stage::Live` / `stage::ORDER` window concurrently.
+#[cfg(test)]
+pub(crate) static LIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Atomically snapshots `(current_serial, oldest_live_serial)` of the active
 /// command-list order (`u64::MAX` when no recording/in-flight list is live).
 /// Pure read-only observer used by texture linger retirement (`crate::texevents`)
@@ -439,10 +444,11 @@ impl Order {
     fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
         let stamp = self.serial;
         for ended in ended {
-            count(match ended {
-                Ended::Kept(_) => N::EndedViews,
-                Ended::Set(_) => N::EndedSets,
-            });
+            match ended {
+                Ended::Kept(_) => count(N::EndedViews),
+                Ended::Set(_) => count(N::EndedSets),
+                Ended::Host(_) => {}
+            }
             self.ended.push_back((stamp, ended));
         }
         self.ready()
@@ -470,34 +476,54 @@ impl Order {
 enum Ended {
     Kept(#[allow(dead_code)] Arc<Kept>),
     Set(SetInner),
+    /// Whole host descriptor heap (or free-threaded host object) retained
+    /// across all active command-list recordings (`Live`), then handed to
+    /// `crate::host::retire` for in-flight GPU submission completion.
+    Host(Option<Box<dyn std::any::Any>>),
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
 
 impl Drop for Ended {
     fn drop(&mut self) {
-        let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
-        SETS[2].fetch_add(1, Relaxed);
-        SETS[3].fetch_add(slots.len() as u64, Relaxed);
-        if let Some(heap) = heap()
-            && !slots.is_empty()
-        {
-            for f in &framed {
-                // The set owns the slot and backing. Close admission before either goes.
-                heap.framed[f.slot as usize].clear();
-                // Per-frame views describe placed memory inline. Their title object is never needed.
-                super::host::null_for(&f.view, cpu(heap, f.slot));
-                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+        match self {
+            Ended::Kept(_) => {}
+            Ended::Host(obj) => {
+                if let Some(obj) = obj.take() {
+                    crate::host::retire(obj);
+                }
             }
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
-        }
-        drop(framed);
-        // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire_release(0, resource);
+            Ended::Set(inner) => {
+                let SetInner { slots, resources, framed } = std::mem::take(inner);
+                SETS[2].fetch_add(1, Relaxed);
+                SETS[3].fetch_add(slots.len() as u64, Relaxed);
+                if let Some(heap) = heap()
+                    && !slots.is_empty()
+                {
+                    for f in &framed {
+                        // The set owns the slot and backing. Close admission before either goes.
+                        heap.framed[f.slot as usize].clear();
+                        // Per-frame views describe placed memory inline. Their title object is never needed.
+                        super::host::null_for(&f.view, cpu(heap, f.slot));
+                        super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                    }
+                    heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+                }
+                drop(framed);
+                // A running submission may still read them.
+                for resource in resources {
+                    crate::host::retire_release(0, resource);
+                }
+            }
         }
     }
+}
+
+/// Retires a whole free-threaded host object (such as a `HostHeap`) across both
+/// active command-list recordings (`Live`) and in-flight GPU submissions
+/// (`crate::host::retire`). Must be called outside registry and stripe locks.
+pub(crate) fn retire_after_live<T: 'static>(object: T) {
+    retire(Ended::Host(Some(Box::new(object))));
 }
 
 /// `ended`, which answers no more to any look begun from now on (the
@@ -537,9 +563,22 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
-fn let_go(ready: Vec<Ended>) {
+fn let_go(mut ready: Vec<Ended>) {
     if ready.len() >= REAPED_FROM {
-        crate::host::reap_now(0, ready);
+        // Hand off retired whole heaps inline to `crate::host::retire` (O(1)
+        // queue push) so they latch the current submission fence synchronously
+        // when `Live::end` runs, while bulk view/set drops stay on the reaper.
+        let mut i = 0;
+        while i < ready.len() {
+            if matches!(ready[i], Ended::Host(_)) {
+                drop(ready.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if !ready.is_empty() {
+            crate::host::reap_now(0, ready);
+        }
     } else {
         drop(ready);
     }

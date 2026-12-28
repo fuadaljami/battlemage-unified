@@ -139,6 +139,10 @@ pub(crate) struct HostHeap {
     /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
     /// views skip locking `buffers` and `changed`.
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
+    /// Per-slot pending bit and generation for freed buffer slots awaiting
+    /// deferred null/cleanup via `crate::slotfree` (R2). Protected per slot by
+    /// `made_locks[stripes.at(index)]`.
+    freed_buffers: FreedBufferPending,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
@@ -147,6 +151,85 @@ pub(crate) struct HostHeap {
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+}
+
+/// Per-heap deferred freed-buffer state (R2): 1-bit pending flags and per-slot
+/// non-zero generations, both protected per slot by the heap's maker stripe
+/// (`made_locks[stripes.at(index)]`). Atomic backing avoids data races across
+/// neighboring slots sharing a 64-bit word under different stripes.
+struct FreedBufferPending {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    slot_gen: Box<[std::sync::atomic::AtomicU32]>,
+}
+
+impl FreedBufferPending {
+    fn new(count: u32) -> Self {
+        Self {
+            bits: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            slot_gen: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+        }
+    }
+
+    fn is_pending(&self, index: u32) -> bool {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        self.bits
+            .get(word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
+    }
+
+    /// Publishes the pending bit and advances the slot's non-zero generation.
+    /// Caller must hold `made_locks[stripes.at(index)]`.
+    fn publish_locked(&self, index: u32) -> Option<u32> {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        let bits = self.bits.get(word)?;
+        let gen_slot = self.slot_gen.get(index as usize)?;
+        let next = gen_slot
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        let next = if next == 0 { 1 } else { next };
+        gen_slot.store(next, std::sync::atomic::Ordering::Relaxed);
+        bits.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        Some(next)
+    }
+
+    /// Clears the pending bit, optionally advancing the slot generation to
+    /// invalidate any already-queued return entry. Caller must hold
+    /// `made_locks[stripes.at(index)]`.
+    fn clear_locked(&self, index: u32, bump_gen: bool) {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if let Some(bits) = self.bits.get(word) {
+            bits.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+        }
+        if bump_gen && let Some(gen_slot) = self.slot_gen.get(index as usize) {
+            let next = gen_slot
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1);
+            let next = if next == 0 { 1 } else { next };
+            gen_slot.store(next, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// If `index` is pending with `expected_gen`, clears the pending bit and
+    /// returns `true`. Caller must hold `made_locks[stripes.at(index)]`.
+    fn take_matching_locked(&self, index: u32, expected_gen: u32) -> bool {
+        let Some(gen_slot) = self.slot_gen.get(index as usize) else {
+            return false;
+        };
+        if gen_slot.load(std::sync::atomic::Ordering::Relaxed) != expected_gen
+            || !self.is_pending(index)
+        {
+            return false;
+        }
+        self.clear_locked(index, false);
+        true
+    }
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -672,6 +755,7 @@ impl HostHeap {
             is_buffer: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            freed_buffers: FreedBufferPending::new(if sampler { 0 } else { count }),
             changed: Mutex::default(),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
@@ -1463,6 +1547,104 @@ impl HostHeap {
         f()
     }
 
+    /// Whether title slot `index` currently has its `is_buffer` shadow bit set.
+    fn is_buffer_bit(&self, index: u32) -> bool {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        self.is_buffer
+            .get(word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
+    }
+
+    /// Publishes the per-heap freed-buffer pending bit under `index`'s maker
+    /// stripe BEFORE clearing the slot's tag word via `clear_record`, holding
+    /// the stripe across that clear (R2). Returns the slot generation when the
+    /// slot held a buffer view and was marked pending.
+    pub(crate) fn defer_buffer_slot_clear(
+        &self,
+        index: u32,
+        handle: u64,
+        clear_record: impl FnOnce(),
+    ) -> Option<u32> {
+        if self.sampler || index >= self.count {
+            clear_record();
+            return None;
+        }
+        self.apart(index, || {
+            let mut is_buffer = self.is_buffer_bit(index);
+            if !is_buffer {
+                let [tag, i, generation] = super::read_record::<3>(handle);
+                if tag == VIEW_TAG && view_at(i, generation).is_some_and(|v| v.is_buffer()) {
+                    is_buffer = true;
+                }
+            }
+            if !is_buffer {
+                let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+                if prev_made != 0
+                    && prev_made != REMADE_AWAY
+                    && view_at(prev_made as u32, (prev_made >> 32) as u32)
+                        .is_some_and(|v| v.is_buffer())
+                {
+                    is_buffer = true;
+                }
+            }
+            let slot_gen = if is_buffer {
+                self.freed_buffers.publish_locked(index)
+            } else {
+                None
+            };
+            clear_record();
+            slot_gen
+        })
+    }
+
+    /// Completes deferred teardown of a freed buffer slot once both GPU fences
+    /// and active recordings (`stage::Live`) have drained (R2). Runs under a
+    /// single maker stripe without relocking, rechecking `expected_gen` and the
+    /// cleared tag word, and cleans both kept and no-keep buffer metadata.
+    pub(crate) fn finish_freed_buffer_slot(&self, index: u32, handle: u64, expected_gen: u32) -> bool {
+        if self.sampler || index >= self.count {
+            return false;
+        }
+        let _made_guard = self.made_locks[self.stripes.at(index)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.freed_buffers.take_matching_locked(index, expected_gen) {
+            return false;
+        }
+        let [tag, _, _] = super::read_record::<3>(handle);
+        if tag == VIEW_TAG {
+            return false;
+        }
+        self.null_cleared_slot_locked(index, handle);
+        true
+    }
+
+    /// Non-relocking helper to null and clean a cleared slot's descriptor and
+    /// metadata under the caller's already-held maker stripe, including slots
+    /// with no kept resource (`prev_made == 0`).
+    fn null_cleared_slot_locked(&self, index: u32, handle: u64) {
+        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        if prev_made != 0 || self.keeps(index) {
+            self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
+            self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+            self.null_kind[index as usize].store(
+                if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.make_null(index);
+            self.note_buffer(index, None);
+            crate::texevents::not_shown(handle);
+        } else {
+            self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
+            self.set_shift(index, 0);
+            self.set_stride(index, 0);
+            self.note_buffer(index, None);
+            crate::texevents::not_held(handle);
+        }
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
     fn unmake(&self, index: u32) {
@@ -1977,6 +2159,18 @@ impl HostHeap {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // A freed buffer slot waiting in `crate::slotfree` keeps its existing
+        // host descriptor, shift, stride, made key and kept resource intact
+        // until both submitted GPU work and active recordings complete (R2).
+        // Checked under this stripe before writable refresh or any mutation.
+        if self.freed_buffers.is_pending(index) {
+            if tag != VIEW_TAG {
+                return None;
+            }
+            // Unexpected overwrite before deferred return ran: clear pending
+            // and advance generation so the queued return ignores this slot.
+            self.freed_buffers.clear_locked(index, true);
+        }
         if let Again::Placed(heaps) = again {
             // (Asked under the lock: the slot may have been made again, by
             // the title's write or a draw, since it was found.)
@@ -6866,5 +7060,325 @@ mod writable_uav_behavioral_tests {
         }));
         assert!(!typed_store_with(u32::MAX, &fast, &overflow, |_| Some(false)));
         assert_eq!(overflow.lock().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod freed_buffer_slot_r2_tests {
+    use std::collections::{BTreeSet, HashSet};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use super::*;
+
+    struct Backing {
+        _storage: Box<[u32]>,
+    }
+
+    /// Offline mirror of `HostHeap`'s per-slot R2 state machine without D3D12
+    /// COM device dependencies: real `Stripes`, `MadeStripe`, `FreedBufferPending`,
+    /// `Strides`/`Shifts` tables, real `descriptor::writing`/`read_record`, and
+    /// drop-tracked kept resources.
+    struct OfflineBufferHeap {
+        stripes: Stripes,
+        made_locks: Box<[MadeStripe]>,
+        made: Box<[AtomicU64]>,
+        made_ready: Box<[AtomicU64]>,
+        descriptor_bytes: Box<[AtomicU64]>,
+        kept: Vec<Mutex<Option<Arc<AtomicBool>>>>,
+        strides: Strides<Backing>,
+        shifts: Shifts<Backing>,
+        strides_ptr: *const u32,
+        shifts_ptr: *const u32,
+        buffers: Mutex<BTreeSet<u32>>,
+        is_buffer: Box<[AtomicU64]>,
+        changed: Mutex<HashSet<u32>>,
+        freed_buffers: FreedBufferPending,
+    }
+
+    // SAFETY: `strides_ptr`/`shifts_ptr` point into heap allocations owned by
+    // `strides`/`shifts` inside `self` for the entire lifetime of `OfflineBufferHeap`.
+    unsafe impl Send for OfflineBufferHeap {}
+    unsafe impl Sync for OfflineBufferHeap {}
+
+    impl OfflineBufferHeap {
+        fn new(count: u32) -> Self {
+            let stripes = Stripes::new(count as usize, 1);
+            let mut stride_mem = vec![0u32; larp_shader::emit::SLOT_STRIDES_COUNT as usize].into_boxed_slice();
+            let strides_ptr = stride_mem.as_mut_ptr();
+            let strides = Strides::new(Backing { _storage: stride_mem }, strides_ptr, count);
+            let mut shift_mem = vec![0u32; larp_shader::emit::SLOT_STRIDES_COUNT as usize].into_boxed_slice();
+            let shifts_ptr = shift_mem.as_mut_ptr();
+            let shifts = Shifts::new(Backing { _storage: shift_mem }, shifts_ptr);
+            Self {
+                made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+                stripes,
+                made: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
+                made_ready: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
+                descriptor_bytes: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
+                kept: (0..count as usize).map(|_| Mutex::new(None)).collect(),
+                strides,
+                shifts,
+                strides_ptr,
+                shifts_ptr,
+                buffers: Mutex::default(),
+                is_buffer: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                changed: Mutex::default(),
+                freed_buffers: FreedBufferPending::new(count),
+            }
+        }
+
+        fn stride_at(&self, index: u32) -> u32 {
+            // SAFETY: `index < SLOT_STRIDES_COUNT` inside owned backing.
+            unsafe { *self.strides_ptr.add(index as usize) }
+        }
+
+        fn shift_at(&self, index: u32) -> u32 {
+            // SAFETY: `index < SLOT_STRIDES_COUNT` inside owned backing.
+            unsafe { *self.shifts_ptr.add(index as usize) }
+        }
+
+        fn is_buffer_bit(&self, index: u32) -> bool {
+            let word = (index as usize) >> 6;
+            let bit = 1u64 << (index & 63);
+            self.is_buffer[word].load(Ordering::Relaxed) & bit != 0
+        }
+
+        fn populate_buffer(
+            &self,
+            index: u32,
+            handle: u64,
+            key: u64,
+            desc_magic: u64,
+            stride: u32,
+            shift: u32,
+            kept: Option<Arc<AtomicBool>>,
+        ) {
+            let _guard = self.made_locks[self.stripes.at(index)].0.lock().unwrap();
+            {
+                let _writing = super::super::writing(handle);
+                let words = [VIEW_TAG, key as u32, (key >> 32) as u32];
+                // SAFETY: caller owns 32-byte test slot buffer at `handle`.
+                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), handle as *mut u32, 3) };
+            }
+            self.made[index as usize].store(key, Ordering::Relaxed);
+            self.made_ready[index as usize].store(key, Ordering::Release);
+            self.descriptor_bytes[index as usize].store(desc_magic, Ordering::Relaxed);
+            self.strides.write(index, stride);
+            write_shift(Some(&self.shifts), index, shift);
+            *self.kept[index as usize].lock().unwrap() = kept;
+            let word = (index as usize) >> 6;
+            let bit = 1u64 << (index & 63);
+            self.is_buffer[word].fetch_or(bit, Ordering::Relaxed);
+            self.buffers.lock().unwrap().insert(index);
+        }
+
+        /// Mirrors `HostHeap::defer_buffer_slot_clear` + `HostHeap::buffer_slot_freed`.
+        fn defer_free(&self, index: u32, handle: u64, on_clear: impl FnOnce(&Self)) -> Option<u32> {
+            let slot_gen = {
+                let _guard = self.made_locks[self.stripes.at(index)].0.lock().unwrap();
+                let slot_gen = if self.is_buffer_bit(index) {
+                    self.freed_buffers.publish_locked(index)
+                } else {
+                    None
+                };
+                on_clear(self);
+                {
+                    let _writing = super::super::writing(handle);
+                    // SAFETY: caller owns 32-byte test slot buffer at `handle`.
+                    unsafe { (handle as *mut u32).write_unaligned(0) };
+                }
+                slot_gen
+            };
+            // `view_slot_freed` -> `buffer_slot_freed` keeps changed notification.
+            if self.buffers.lock().unwrap().contains(&index) {
+                self.changed.lock().unwrap().insert(index);
+            }
+            slot_gen
+        }
+
+        /// Mirrors `HostHeap::make_from`'s locked pending check (R2).
+        fn locked_make_probe(&self, index: u32, handle: u64, writable_refresh_ran: &AtomicBool) -> Option<u64> {
+            let _guard = self.made_locks[self.stripes.at(index)].0.lock().unwrap();
+            let [tag, i, generation] = super::super::read_record::<3>(handle);
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if self.freed_buffers.is_pending(index) {
+                if tag != VIEW_TAG {
+                    return None;
+                }
+                self.freed_buffers.clear_locked(index, true);
+            }
+            if tag == VIEW_TAG {
+                writable_refresh_ran.store(true, Ordering::SeqCst);
+                self.made[index as usize].store(key, Ordering::Relaxed);
+                self.made_ready[index as usize].store(key, Ordering::Release);
+                return Some(key);
+            }
+            // Non-pending cleared slot mutates descriptor and metadata to null.
+            self.null_cleared_slot_locked(index);
+            None
+        }
+
+        /// Mirrors `HostHeap::finish_freed_buffer_slot` (single stripe, no relock).
+        fn finish_freed(&self, index: u32, handle: u64, expected_gen: u32) -> bool {
+            let _guard = self.made_locks[self.stripes.at(index)].0.lock().unwrap();
+            if !self.freed_buffers.take_matching_locked(index, expected_gen) {
+                return false;
+            }
+            let [tag, _, _] = super::super::read_record::<3>(handle);
+            if tag == VIEW_TAG {
+                return false;
+            }
+            self.null_cleared_slot_locked(index);
+            true
+        }
+
+        fn null_cleared_slot_locked(&self, index: u32) {
+            let prev_made = self.made[index as usize].load(Ordering::Relaxed);
+            let keeps = self.kept[index as usize].lock().unwrap().is_some();
+            if prev_made != 0 || keeps {
+                self.made_ready[index as usize].store(0, Ordering::Release);
+                self.made[index as usize].store(0, Ordering::Relaxed);
+                self.descriptor_bytes[index as usize].store(0, Ordering::Relaxed);
+                write_shift(Some(&self.shifts), index, 0);
+                self.strides.write(index, 0);
+                if let Some(flag) = self.kept[index as usize].lock().unwrap().take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            } else {
+                // No-keep metadata cleanup (`prev_made == 0`).
+                self.made_ready[index as usize].store(0, Ordering::Release);
+                write_shift(Some(&self.shifts), index, 0);
+                self.strides.write(index, 0);
+            }
+            let word = (index as usize) >> 6;
+            let bit = 1u64 << (index & 63);
+            self.is_buffer[word].fetch_and(!bit, Ordering::Relaxed);
+            if self.buffers.lock().unwrap().remove(&index) {
+                self.changed.lock().unwrap().insert(index);
+            }
+        }
+    }
+
+    #[test]
+    fn r2_freed_buffer_slot_preserves_host_state_while_pending_and_cleans_on_drain() {
+        let heap = Arc::new(OfflineBufferHeap::new(64));
+        let mut slot_mem = Box::new([0u32; 8]);
+        let handle = slot_mem.as_mut_ptr() as u64;
+        let idx = 7u32;
+        let key = (1u64 << 32) | 99;
+        let kept_released = Arc::new(AtomicBool::new(false));
+
+        heap.populate_buffer(idx, handle, key, 0xCAFE_BABE_1234_5678, 16, 8, Some(kept_released.clone()));
+
+        // Defer-free publishes pending bit BEFORE tag clear under the maker stripe.
+        let saw_pending_before_clear = AtomicBool::new(false);
+        let saw_tag_still_present = AtomicBool::new(false);
+        let slot_gen = heap
+            .defer_free(idx, handle, |h| {
+                saw_pending_before_clear.store(h.freed_buffers.is_pending(idx), Ordering::SeqCst);
+                let [tag, _, _] = super::super::read_record::<3>(handle);
+                saw_tag_still_present.store(tag == VIEW_TAG, Ordering::SeqCst);
+            })
+            .expect("buffer slot must publish pending generation");
+        assert!(saw_pending_before_clear.load(Ordering::SeqCst));
+        assert!(saw_tag_still_present.load(Ordering::SeqCst));
+        assert_eq!(super::super::read_record::<3>(handle)[0], 0, "tag must be cleared");
+        // Changed notification is preserved so `heap_buffers` drops the logical view.
+        assert!(heap.changed.lock().unwrap().remove(&idx));
+
+        // Concurrent `heap_buffers`/make sees no logical view without mutating host bytes,
+        // stride, shift, made key, kept resource, or running writable refresh.
+        let barrier = Arc::new(Barrier::new(2));
+        let refresh_ran = Arc::new(AtomicBool::new(false));
+        let h2 = heap.clone();
+        let b2 = barrier.clone();
+        let r2 = refresh_ran.clone();
+        let worker = std::thread::spawn(move || {
+            b2.wait();
+            h2.locked_make_probe(idx, handle, &r2)
+        });
+        barrier.wait();
+        assert_eq!(heap.locked_make_probe(idx, handle, &refresh_ran), None);
+        assert_eq!(worker.join().unwrap(), None);
+        assert!(!refresh_ran.load(Ordering::SeqCst));
+
+        // Host descriptor, stride, shift, made key, kept resource stay intact while pending.
+        assert!(heap.freed_buffers.is_pending(idx));
+        assert_eq!(heap.descriptor_bytes[idx as usize].load(Ordering::Relaxed), 0xCAFE_BABE_1234_5678);
+        assert_eq!(heap.stride_at(idx), 16);
+        assert_eq!(heap.shift_at(idx), 8);
+        assert_eq!(heap.made[idx as usize].load(Ordering::Relaxed), key);
+        assert_eq!(heap.made_ready[idx as usize].load(Ordering::Acquire), key);
+        assert!(!kept_released.load(Ordering::SeqCst));
+        assert!(heap.is_buffer_bit(idx));
+
+        // Drain after fence + live-recording completion clears pending bit and nulls/cleans metadata.
+        assert!(heap.finish_freed(idx, handle, slot_gen));
+        assert!(!heap.freed_buffers.is_pending(idx));
+        assert_eq!(heap.descriptor_bytes[idx as usize].load(Ordering::Relaxed), 0);
+        assert_eq!(heap.stride_at(idx), 0);
+        assert_eq!(heap.shift_at(idx), 0);
+        assert_eq!(heap.made[idx as usize].load(Ordering::Relaxed), 0);
+        assert_eq!(heap.made_ready[idx as usize].load(Ordering::Acquire), 0);
+        assert!(kept_released.load(Ordering::SeqCst));
+        assert!(!heap.is_buffer_bit(idx));
+        assert!(!heap.buffers.lock().unwrap().contains(&idx));
+
+        // Immediate reuse after drain works cleanly.
+        let key2 = (2u64 << 32) | 123;
+        let kept2 = Arc::new(AtomicBool::new(false));
+        heap.populate_buffer(idx, handle, key2, 0xDEAD_BEEF_0000_0001, 32, 4, Some(kept2.clone()));
+        assert_eq!(heap.locked_make_probe(idx, handle, &refresh_ran), Some(key2));
+        assert!(!heap.freed_buffers.is_pending(idx));
+        assert_eq!(heap.descriptor_bytes[idx as usize].load(Ordering::Relaxed), 0xDEAD_BEEF_0000_0001);
+        assert_eq!(heap.stride_at(idx), 32);
+        assert_eq!(heap.shift_at(idx), 4);
+        assert!(!kept2.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn r2_no_keep_metadata_cleaned_and_stale_generation_or_overwrite_safe() {
+        let heap = OfflineBufferHeap::new(64);
+        let mut slot_mem = Box::new([0u32; 8]);
+        let handle = slot_mem.as_mut_ptr() as u64;
+        let idx = 11u32;
+
+        // No-keep metadata case (`prev_made == 0`, `kept == None`, e.g. `later = true`
+        // buffer write that recorded stride/shift/`buffers`/`is_buffer`).
+        heap.populate_buffer(idx, handle, 0, 0, 24, 12, None);
+        let slot_gen = heap.defer_free(idx, handle, |_| {}).expect("buffer metadata slot pending");
+        assert!(heap.freed_buffers.is_pending(idx));
+        assert_eq!(heap.stride_at(idx), 24);
+        assert_eq!(heap.shift_at(idx), 12);
+        assert!(heap.is_buffer_bit(idx));
+
+        // Wrong generation does not touch the slot.
+        assert!(!heap.finish_freed(idx, handle, slot_gen.wrapping_add(1)));
+        assert!(heap.freed_buffers.is_pending(idx));
+        assert_eq!(heap.stride_at(idx), 24);
+
+        // Matching generation clears pending bit and cleans no-keep metadata.
+        assert!(heap.finish_freed(idx, handle, slot_gen));
+        assert!(!heap.freed_buffers.is_pending(idx));
+        assert_eq!(heap.stride_at(idx), 0);
+        assert_eq!(heap.shift_at(idx), 0);
+        assert!(!heap.is_buffer_bit(idx));
+        assert!(!heap.buffers.lock().unwrap().contains(&idx));
+
+        // Unexpected overwrite before drain: make clears pending + bumps slot_gen so
+        // the queued drain does not clobber the newly written view.
+        let key1 = (3u64 << 32) | 5;
+        heap.populate_buffer(idx, handle, key1, 0x1111, 16, 4, None);
+        let stale_gen = heap.defer_free(idx, handle, |_| {}).expect("pending");
+        let key2 = (4u64 << 32) | 6;
+        heap.populate_buffer(idx, handle, key2, 0x2222, 64, 8, None);
+        let refresh = AtomicBool::new(false);
+        assert_eq!(heap.locked_make_probe(idx, handle, &refresh), Some(key2));
+        assert!(!heap.freed_buffers.is_pending(idx));
+        assert!(!heap.finish_freed(idx, handle, stale_gen));
+        assert_eq!(heap.descriptor_bytes[idx as usize].load(Ordering::Relaxed), 0x2222);
+        assert_eq!(heap.stride_at(idx), 64);
+        assert_eq!(heap.shift_at(idx), 8);
     }
 }

@@ -3917,6 +3917,9 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> Option<crate::memory::Ready> {
+        if self.heaps[0] != 0 {
+            self.live.begin();
+        }
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
@@ -4315,6 +4318,12 @@ impl State {
             list.leave_mesh();
         }
         self.rested(list);
+        // Register direct-index users as live BEFORE any bound heap/slot lookup
+        // so deferred freed buffer slots (R2) and whole-heap retirement (S2)
+        // cover arbitrarily delayed recordings without blocking submission.
+        if self.heaps != [0; 2] {
+            self.live.begin();
+        }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -4800,6 +4809,9 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        if self.heaps != [0; 2] {
+            self.live.begin();
+        }
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[1].0 == id
@@ -4857,6 +4869,9 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        if self.heaps != [0; 2] {
+            self.live.begin();
+        }
         let id = list.id();
         if Self::fast_heap_tables()
             && self.heap_tables[0].0 == id
@@ -6536,13 +6551,13 @@ impl State {
             once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
             return None;
         };
-        let host = heap.host()?;
-        let heap_key = std::ptr::from_ref(heap) as usize;
-        let staged_here = crate::descriptor::stage::region_in(&host.heap);
-        // Live from here, before any look at a staged view
+        // Live from here, before any heap/slot or staged-view lookup
         // (`crate::descriptor::stage::Live`): what the lists name and made
         // readable stands while the state stays live.
         let live = self.live.begin();
+        let host = heap.host()?;
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let staged_here = crate::descriptor::stage::region_in(&host.heap);
         self.seen.begin(list, live);
         // The counts the lists stand under, before any record's slot is
         // loaded: a count that moves after this is found moved at the next

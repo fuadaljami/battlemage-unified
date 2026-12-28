@@ -56,6 +56,20 @@ struct Placement {
     size: u64,
 }
 
+/// Monotonic per-heap generation so deferred freed-slot returns (`slotfree`)
+/// never act on a newer heap created at a reused address range.
+static NEXT_HEAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Identity captured when a freed buffer slot is marked pending in
+/// `defer_clear_slot`, verified under the heap registry and maker stripe when
+/// `crate::slotfree` drains it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FreedBufferSlot {
+    pub(crate) heap_gen: u64,
+    pub(crate) index: u32,
+    pub(crate) slot_gen: u32,
+}
+
 #[repr(C)]
 pub(crate) struct Heap {
     object: Object,
@@ -68,6 +82,9 @@ pub(crate) struct Heap {
     /// 3); slots written before wait in `pending`.
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     pending: std::sync::Mutex<Vec<u32>>,
+    generation: u64,
+    #[cfg(test)]
+    test_host: Option<Box<dyn std::any::Any>>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -138,9 +155,16 @@ const SHADER_VISIBLE: u32 = 1;
 
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {
-    Box::new(Heap { object: Object::new(&FUNCTIONS),
+    Box::new(Heap {
+        object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0,
+        memory: None,
+        host: Default::default(),
+        pending: Default::default(),
+        generation: NEXT_HEAP_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        test_host: None,
+    })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -241,6 +265,77 @@ pub fn view_slot_freed(handle: u64) {
         && let Some(Some(host)) = heap.host.get()
     {
         host.buffer_slot_freed(index);
+    }
+}
+
+/// Publishes the per-heap pending bit for a freed buffer slot under its maker
+/// stripe BEFORE clearing the record tag word at `handle`, holding the stripe
+/// across that clear (`apart_from_makings` pattern; never blocks inside
+/// [`writing`]). Returns the `(heap_gen, index, slot_gen)` target when the slot
+/// held a buffer view and was marked pending for deferred return.
+pub(crate) fn defer_clear_slot(handle: u64) -> Option<FreedBufferSlot> {
+    let clear_record = || {
+        let _writing = writing(handle);
+        // SAFETY: the slot's record, which the title gave up with this call
+        // and which no thread writes until the pool hands the slot out
+        // again; the push writes this word.
+        unsafe { (handle as *mut u32).write_unaligned(0) };
+    };
+    let Some((heap, index)) = shader_slot(handle) else {
+        clear_record();
+        return None;
+    };
+    if let Some(host) = heap.host.get() {
+        return match host {
+            Some(host) => host
+                .defer_buffer_slot_clear(index, handle, clear_record)
+                .map(|slot_gen| FreedBufferSlot { heap_gen: heap.generation, index, slot_gen }),
+            None => {
+                clear_record();
+                None
+            }
+        };
+    }
+    let pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        Some(Some(host)) => {
+            drop(pending);
+            host.defer_buffer_slot_clear(index, handle, clear_record)
+                .map(|slot_gen| FreedBufferSlot { heap_gen: heap.generation, index, slot_gen })
+        }
+        _ => {
+            clear_record();
+            None
+        }
+    }
+}
+
+/// Completes deferred teardown of a freed buffer slot (`crate::slotfree`)
+/// outside `QUEUE` lock and before returning the slot to the title's pool.
+/// Holds `SHADER_HEAPS.read()` to keep `Heap` alive while verifying heap/slot
+/// generation and clearing/nulling under a single maker stripe.
+pub(crate) fn complete_freed_buffer_slot(handle: u64, target: FreedBufferSlot) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))
+    else {
+        return;
+    };
+    // SAFETY: registered heaps are live while `SHADER_HEAPS.read()` is held
+    // (`Heap::drop` acquires `SHADER_HEAPS.write()` before dropping).
+    let heap = unsafe { &*(at as *const Heap) };
+    if heap.generation != target.heap_gen {
+        return;
+    }
+    let Some(index) = heap.index(handle) else {
+        return;
+    };
+    if index != target.index {
+        return;
+    }
+    if let Some(Some(host)) = heap.host.get() {
+        host.finish_freed_buffer_slot(index, handle, target.slot_gen);
     }
 }
 
@@ -373,15 +468,16 @@ impl Drop for Heap {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
-        // On an Intel card under Windows the host descriptor heap is let go
-        // only once the submissions running now have finished
-        // (`crate::host::retire`; MaxiMaster3557's cnf-larp-arc-b580
-        // `1474ba18`, one of the changes a B580 no longer hung with, #2246).
-        // On every other host it goes with this heap's fields, as before.
-        if crate::host::is_intel()
-            && let Some(Some(host)) = self.host.take()
-        {
-            crate::host::retire(host);
+        // Retain the whole host descriptor heap (including its kept resources)
+        // across all active command-list recordings (`stage::Live`) and
+        // in-flight GPU submissions on both queues (`crate::host::retire`) on
+        // all vendors (S2), outside registry and stripe locks.
+        if let Some(Some(host)) = self.host.take() {
+            stage::retire_after_live(host);
+        }
+        #[cfg(test)]
+        if let Some(host) = self.test_host.take() {
+            stage::retire_after_live(host);
         }
     }
 }
@@ -1943,6 +2039,9 @@ pub(crate) extern "system" fn create_heap(
         memory,
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
+        generation: NEXT_HEAP_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        #[cfg(test)]
+        test_host: None,
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
@@ -2084,5 +2183,143 @@ mod tests {
         assert!(!std::ptr::eq(super::stripe(base), super::stripe(base + (192 << 5))));
         // Slots 256 apart (256 * 32 = 8192 bytes) collide on the same stripe.
         assert!(std::ptr::eq(super::stripe(base), super::stripe(base + (256 << 5))));
+    }
+
+    #[test]
+    fn s2_heap_drop_retains_host_heap_across_live_recording_and_inflight_submission() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct KeptResource(Arc<AtomicBool>);
+        impl Drop for KeptResource {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        struct FakeHostHeap {
+            _kept: KeptResource,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for FakeHostHeap {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let _live_lock = super::stage::LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::host::RetireTestGuard::enter(10, 9);
+
+        let host_dropped = Arc::new(AtomicBool::new(false));
+        let kept_dropped = Arc::new(AtomicBool::new(false));
+
+        let mut heap = super::test_view_heap();
+        heap.start = 0x7FFF_E200_0000;
+        heap.test_host = Some(Box::new(FakeHostHeap {
+            _kept: KeptResource(kept_dropped.clone()),
+            dropped: host_dropped.clone(),
+        }));
+        let at = std::ptr::from_ref(heap.as_ref()) as usize;
+        let end = heap.end();
+        super::shader_heaps_change(|heaps| heaps.push((heap.start, end, at)));
+
+        // Active direct-index recording started before Heap::drop.
+        let mut live = super::stage::Live::default();
+        assert_ne!(live.begin(), 0);
+
+        // Drop Heap on the all-vendor path (offline test has !is_intel()).
+        assert!(!crate::host::is_intel());
+        drop(heap);
+
+        // Unregistered from SHADER_HEAPS immediately, while HostHeap + kept
+        // resources remain alive across the active recording.
+        assert!(
+            !super::SHADER_HEAPS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(_, _, h)| h == at)
+        );
+        assert!(!host_dropped.load(Ordering::SeqCst));
+        assert!(!kept_dropped.load(Ordering::SeqCst));
+
+        // Completing submission 10 while `live` is still active must NOT drop HostHeap.
+        guard.finish_and_bury(10);
+        assert!(!host_dropped.load(Ordering::SeqCst));
+        assert!(!kept_dropped.load(Ordering::SeqCst));
+
+        // A new in-flight submission (e.g. from graphics/compute queue) starts
+        // before `live` ends: ending `live` hands off to `host::retire` instead
+        // of dropping prematurely.
+        guard.set_started(11);
+        live.end();
+        assert!(!host_dropped.load(Ordering::SeqCst));
+        assert!(!kept_dropped.load(Ordering::SeqCst));
+
+        // Once both the active recording AND in-flight submission complete,
+        // HostHeap and its kept resources drop cleanly.
+        guard.finish_and_bury(11);
+        assert!(host_dropped.load(Ordering::SeqCst));
+        assert!(kept_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn s2_heap_drop_covers_submission_only_and_live_only_paths() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlagDrop(Arc<AtomicBool>);
+        impl Drop for FlagDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let _live_lock = super::stage::LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::host::RetireTestGuard::enter(20, 19);
+
+        // Case A: no active Live recording, only an in-flight GPU submission.
+        let dropped_a = Arc::new(AtomicBool::new(false));
+        let mut heap_a = super::test_view_heap();
+        heap_a.test_host = Some(Box::new(FlagDrop(dropped_a.clone())));
+        drop(heap_a);
+        assert!(!dropped_a.load(Ordering::SeqCst));
+        guard.finish_and_bury(20);
+        assert!(dropped_a.load(Ordering::SeqCst));
+
+        // Case B: GPU idle (started == finished == 20), only an active Live recording.
+        let dropped_b = Arc::new(AtomicBool::new(false));
+        let mut live = super::stage::Live::default();
+        live.begin();
+        let mut heap_b = super::test_view_heap();
+        heap_b.test_host = Some(Box::new(FlagDrop(dropped_b.clone())));
+        drop(heap_b);
+        assert!(!dropped_b.load(Ordering::SeqCst));
+        live.end();
+        assert!(dropped_b.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn r2_complete_freed_buffer_slot_ignores_dropped_or_mismatched_heap_generation() {
+        let mut heap = super::test_view_heap();
+        let mut slot_mem = [0u32; 8];
+        heap.start = slot_mem.as_mut_ptr() as u64;
+        let handle = heap.start;
+        let stale_gen = heap.generation.wrapping_add(1);
+        let at = std::ptr::from_ref(heap.as_ref()) as usize;
+        let end = heap.end();
+        super::shader_heaps_change(|heaps| heaps.push((heap.start, end, at)));
+
+        // Mismatched heap generation is safely ignored.
+        super::complete_freed_buffer_slot(
+            handle,
+            super::FreedBufferSlot { heap_gen: stale_gen, index: 0, slot_gen: 1 },
+        );
+        // Dropping heap unregisters it; subsequent completion is also a safe no-op.
+        let heap_gen = heap.generation;
+        drop(heap);
+        super::complete_freed_buffer_slot(
+            handle,
+            super::FreedBufferSlot { heap_gen, index: 0, slot_gen: 1 },
+        );
     }
 }
