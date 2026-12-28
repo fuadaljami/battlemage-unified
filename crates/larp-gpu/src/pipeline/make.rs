@@ -669,8 +669,11 @@ impl Pending {
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip && !has_gc7;
+        // When pipeline blobs are off (`LARP_PIPELINE_BLOBS=0`), an unasked
+        // blob-only pipeline would compile only to discard both blob and PSO.
+        let skip_no_blobs = warming && !super::blobs::is_enabled() && !has_gc7;
         let warmed = warm_or_make(
-            skip,
+            skip || skip_no_blobs,
             || {
                 forget_described();
                 let (outcome, passed) = super::blobs::unless_on_disk(warming, host);
@@ -6170,6 +6173,60 @@ mod tests {
         let p = pending("pixel", "refused then made");
         p.asked.store(1, Ordering::Relaxed);
         assert_eq!(warm_or_make(true, || panic!("undescribed"), || p.release_if_unasked(false), || Some(1)), Some(Some(1)));
+    }
+
+    /// With `LARP_PIPELINE_BLOBS=0`, an unasked blob-only non-gc7 pipeline
+    /// skips `describe()`, releases if still unasked, falls back to `host()`
+    /// if a draw raced in, and does not count as a manifest skip.
+    #[test]
+    fn blob_only_pipeline_is_skipped_without_blobs_unless_a_draw_asks() {
+        let q = pending("pixel", "no blobs unasked");
+        let warming = q.needs_blob_only(false);
+        assert!(warming);
+        let skip = false;
+        let has_gc7 = false;
+        let blobs_enabled = false;
+        let skip_no_blobs = warming && !blobs_enabled && !has_gc7;
+        assert!(skip_no_blobs);
+        assert!(!(warming && !true && !has_gc7));
+        assert!(!(warming && !blobs_enabled && !true));
+        assert!(!(q.needs_blob_only(true) && !blobs_enabled && !has_gc7));
+
+        let mut released = false;
+        let warmed = warm_or_make(
+            skip || skip_no_blobs,
+            || panic!("must not describe when skipping without blobs"),
+            || {
+                released = true;
+                q.release_if_unasked(false)
+            },
+            || -> Option<&str> { panic!("must not make unasked pipeline") },
+        );
+        assert!(released);
+        assert_eq!(warmed, None);
+        assert!(q.warmed.load(Ordering::Relaxed));
+        assert_eq!(q.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        let (_passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
+        assert!(!skipped, "skip_no_blobs must not increment manifest::SKIPPED");
+
+        // A draw races in after `warming` was read: `release_if_unasked`
+        // returns false, so `warm_or_make` compiles it via `host()`.
+        let r = pending("pixel", "no blobs raced");
+        let mut r_released = false;
+        let warmed_raced = warm_or_make(
+            skip || skip_no_blobs,
+            || panic!("must not describe when skipping without blobs"),
+            || {
+                r.asked.store(7, Ordering::Relaxed);
+                r_released = true;
+                r.release_if_unasked(false)
+            },
+            || Some("host pipeline"),
+        );
+        assert!(r_released);
+        assert_eq!(warmed_raced, Some(Some("host pipeline")));
+        assert!(!r.warmed.load(Ordering::Relaxed));
+        assert_eq!(passed_over_counted(skip, warmed_raced.is_none()), (false, false));
     }
 
     /// One kept resident (the world's load, `LARP_KEEP_WORLD_LOAD`, or any

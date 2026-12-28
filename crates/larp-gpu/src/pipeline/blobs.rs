@@ -227,6 +227,11 @@ fn store() -> Option<&'static Store> {
     }))
 }
 
+/// Read-only view of [`blobs_on`] for callers outside this module.
+pub(crate) fn is_enabled() -> bool {
+    blobs_on()
+}
+
 /// Whether compiled pipelines are kept on disk and loaded from there
 /// (`LARP_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
 /// without a blob and none is kept, while the lists of the title's
