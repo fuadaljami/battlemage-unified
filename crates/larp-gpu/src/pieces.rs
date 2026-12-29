@@ -530,57 +530,63 @@ impl State {
         None
     }
 
-    /// Reserves `slots` contiguous free slots in `self.taken` without publishing
-    /// `SHADOWS` or `self.buffers` yet so host buffer creation runs unlocked.
-    fn reserve_slots(&mut self, slots: u32) -> Option<u32> {
+    /// A buffer of `slots` slots, `size` bytes, its host copy over its
+    /// slots' addresses; `large` with all its units free.
+    fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
         }
         let Some(slot) = self.free_slots(slots) else {
             add(NO_SLOT, 1);
-            said_once(
-                &SAID_SLOTS,
-                "pieces: their address range is full; buffers made from now on are served from title memory (said once; counted)",
-            );
+            said_once(&SAID_SLOTS, "pieces: their address range is full; buffers made from now on are served from title memory (said once; counted)");
             return None;
         };
-        for s in slot..slot + slots {
-            self.taken[s as usize] = true;
-        }
-        Some(slot)
-    }
-
-    /// Releases previously reserved slots in `self.taken` after an unlocked
-    /// buffer creation failure.
-    fn unreserve_slots(&mut self, slot: u32, slots: u32) {
-        for s in slot..slot + slots {
-            if let Some(t) = self.taken.get_mut(s as usize) {
-                *t = false;
+        let host = crate::host::host()?;
+        // A large buffer is a reserved one where the host can (module
+        // comment): in the common state, as a committed one is.
+        let sparse = if large {
+            let sparse = crate::sparse::Sparse::new(
+                size,
+                geometry_chunk_bytes(),
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                crate::sparse::Class::Geometry,
+            );
+            if sparse.is_none() {
+                crate::sparse::whole(crate::sparse::Class::Geometry);
             }
-        }
-    }
-
-    /// Publishes a host buffer created outside `STATE` into `SHADOWS` and
-    /// `self.buffers` for previously reserved slots `[slot, slot + slots)`.
-    /// Returns the `Arc<Shadow>` handle so any last drop happens outside `STATE`.
-    fn publish_buffer(&mut self, slot: u32, slots: u32, large: bool, made: MadeBuffer) -> Arc<Shadow> {
+            sparse
+        } else {
+            None
+        };
+        let resource = match &sparse {
+            Some(s) => {
+                crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
+                Some(s.resource().clone())
+            }
+            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+        };
+        let Some(resource) = resource else {
+            add(NO_BUFFER, 1);
+            said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
+            return None;
+        };
         let start = slot_address(slot);
+        crate::host::name(&resource, || {
+            format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
+        });
+        let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
             let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
             for s in slot..slot + slots {
-                debug_assert!(self.taken[s as usize]);
+                self.taken[s as usize] = true;
                 if let Some(e) = shadows.get_mut(s as usize) {
-                    debug_assert!(e.is_none());
-                    *e = Some(made.shadow.clone());
+                    *e = Some(shadow.clone());
                 }
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(
-            slot,
-            Buffer { resource: made.resource, slots, free, sparse: made.sparse },
-        );
+        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -588,19 +594,19 @@ impl State {
             self.own_made += 1;
             add(OWN_MADE, 1);
         }
-        made.shadow
+        Some(slot)
     }
 
-    /// Claims units or reserves slots under `STATE` without calling into D3D12
-    /// or `crate::sparse::SPARSE` (`all_chunks_present` is lock-free).
-    fn plan_room(&mut self, plen: u64) -> Option<RoomPlan> {
-        if plen > OWN {
-            let size = (plen + TAIL).next_multiple_of(1 << 16);
-            let slots = size.div_ceil(LARGE) as u32;
-            let slot = self.reserve_slots(slots)?;
-            return Some(RoomPlan::NewBuffer { slot, slots, size, large: false, n: 0 });
+    /// Room for a piece of `len` bytes: its slot and offset, and the chunks
+    /// it holds of a reserved buffer. `None` too (counted with no buffer)
+    /// where the card has no memory for a chunk it needs.
+    fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+        if len > OWN {
+            let size = (len + TAIL).next_multiple_of(1 << 16);
+            let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
+            return Some((slot, 0, None));
         }
-        let n = (plen / UNIT) as u32;
+        let n = (len / UNIT) as u32;
         let chosen = choose_free_slot(
             self.buffers.iter().filter_map(|(&slot, b)| b.free.as_ref().map(|f| (slot, f))),
             n,
@@ -608,85 +614,37 @@ impl State {
                 self.buffers
                     .get(&slot)
                     .and_then(|b| b.sparse.as_ref())
-                    .is_none_or(|sparse| sparse.all_chunks_present(u64::from(first) * UNIT, plen))
+                    .is_none_or(|sparse| sparse.all_chunks_present(u64::from(first) * UNIT, len))
             },
         );
-        match chosen {
+        let (slot, first) = match chosen {
             Some((slot, first)) => {
-                let b = self.buffers.get_mut(&slot)?;
-                let free = b.free.as_mut()?;
+                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
                 take_at(free, first, n)?;
-                match &b.sparse {
-                    Some(sparse) => Some(RoomPlan::ExistingSparse { slot, first, n, sparse: sparse.clone() }),
-                    None => Some(RoomPlan::Ready { slot, offset: u64::from(first) * UNIT }),
-                }
+                (slot, first)
             }
             None => {
-                let slot = self.reserve_slots(1)?;
-                Some(RoomPlan::NewBuffer { slot, slots: 1, size: LARGE, large: true, n })
+                let slot = self.new_buffer(1, LARGE, true)?;
+                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
+                (slot, take_units(free, n)?)
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn insert_piece(
-        &mut self,
-        slot: u32,
-        offset: u64,
-        plen: u64,
-        span: Option<crate::sparse::Span>,
-        object: usize,
-        vtable: usize,
-        system: usize,
-        len: usize,
-        bind: u16,
-        kind: Kind,
-    ) -> (u64, u64) {
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = vtable;
-        let meeting = self.meeting(system, system + len.max(1));
-        if !meeting.is_empty() {
-            add(OVER_LIVE, 1);
-            let twice: usize = meeting
-                .iter()
-                .filter_map(|a| self.pieces.get(a))
-                .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
-                .max()
-                .unwrap_or(0);
-            add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
-            for old in &meeting {
-                if let Some(p) = self.pieces.get(old) {
-                    made_over(*old, p, self.next_id, object, vtable, system, len, bind);
+        };
+        let offset = u64::from(first) * UNIT;
+        let b = self.buffers.get_mut(&slot)?;
+        let span = match &b.sparse {
+            Some(sparse) => match sparse.span(offset, len) {
+                Some(span) => Some(span),
+                None => {
+                    if let Some(free) = b.free.as_mut() {
+                        give(free, first, n);
+                    }
+                    add(NO_BUFFER, 1);
+                    return None;
                 }
-            }
-        }
-        let address = slot_address(slot) + offset;
-        self.next_id += 1;
-        let id = self.next_id;
-        self.pieces.insert(
-            address,
-            Piece {
-                id,
-                slot,
-                offset,
-                len: plen,
-                system,
-                used: len,
-                object,
-                bind,
-                kind,
-                written: false,
-                span,
-                #[cfg(feature = "diagnostics")]
-                bound: false,
             },
-        );
-        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-            self.by_system.entry(part).or_default().push(address);
-        }
-        self.by_object.insert(object, address);
-        (address, id)
+            None => None,
+        };
+        Some((slot, offset, span))
     }
 
     /// The piece at `address` is released: its staged views end
@@ -804,6 +762,12 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
+/// `n` units from the first free run that has them.
+fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+    let (&first, _) = free.iter().find(|&(_, &len)| len >= n)?;
+    take_at(free, first, n)
+}
+
 /// Removes `n` units starting at `first` from `free`, leaving any tail.
 fn take_at(free: &mut BTreeMap<u32, u32>, first: u32, n: u32) -> Option<u32> {
     let len = free.remove(&first)?;
@@ -862,190 +826,6 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
     once.call_once(|| tracing::warn!("{text}"));
 }
 
-/// Host buffer objects created outside `STATE` for a reserved slot run.
-struct MadeBuffer {
-    resource: ID3D12Resource,
-    shadow: Arc<Shadow>,
-    sparse: Option<Arc<crate::sparse::Sparse>>,
-}
-
-/// Work planned under `STATE` before unlocking for D3D12 buffer / sparse chunk creation.
-enum RoomPlan {
-    /// Units already claimed in an existing whole large buffer; no unlocked work needed.
-    Ready { slot: u32, offset: u64 },
-    /// Units `[first, first + n)` claimed in an existing reserved large buffer;
-    /// caller maps its chunks via `sparse.span` outside `STATE`.
-    ExistingSparse { slot: u32, first: u32, n: u32, sparse: Arc<crate::sparse::Sparse> },
-    /// Contiguous slots `[slot, slot + slots)` reserved in `State::taken`;
-    /// caller creates the host buffer (and maps chunks if `large` + reserved) outside `STATE`.
-    NewBuffer { slot: u32, slots: u32, size: u64, large: bool, n: u32 },
-}
-
-/// Creates a large (reserved when supported) or own (committed) buffer outside `STATE`.
-fn make_host_buffer(slot: u32, size: u64, large: bool) -> Option<MadeBuffer> {
-    let host = crate::host::host()?;
-    // A large buffer is a reserved one where the host can (module
-    // comment): in the common state, as a committed one is.
-    let sparse = if large {
-        let sparse = crate::sparse::Sparse::new(
-            size,
-            geometry_chunk_bytes(),
-            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-            crate::sparse::Class::Geometry,
-        );
-        if sparse.is_none() {
-            crate::sparse::whole(crate::sparse::Class::Geometry);
-        }
-        sparse
-    } else {
-        None
-    };
-    let resource = match &sparse {
-        Some(s) => {
-            crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
-            Some(s.resource().clone())
-        }
-        None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
-    };
-    let resource = resource?;
-    let start = slot_address(slot);
-    crate::host::name(&resource, || {
-        format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
-    });
-    let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
-    Some(MadeBuffer { resource, shadow, sparse })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_with(
-    object: usize,
-    vtable: usize,
-    system: usize,
-    len: usize,
-    bind: u16,
-    kind: Kind,
-    plen: u64,
-    make_buf: impl FnOnce(u32, u64, bool) -> Option<MadeBuffer>,
-    make_span: impl FnOnce(&Arc<crate::sparse::Sparse>, u64, u64) -> Option<crate::sparse::Span>,
-) -> Option<(u64, u64)> {
-    let (settled_drop, step) = {
-        let mut g = state();
-        let s = g.get_or_insert_with(State::default);
-        let settled_drop = s.settle();
-        // The same object made again with no end between: its piece is
-        // not the title's any more.
-        if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
-            add(REMADE, 1);
-        }
-        match s.plan_room(plen) {
-            Some(RoomPlan::Ready { slot, offset }) => {
-                let placed = s.insert_piece(slot, offset, plen, None, object, vtable, system, len, bind, kind);
-                (settled_drop, Ok(placed))
-            }
-            Some(plan) => (settled_drop, Err(Some(plan))),
-            None => {
-                add(REFUSED, 1);
-                (settled_drop, Err(None))
-            }
-        }
-    };
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
-    let plan = match step {
-        Ok(placed) => return Some(placed),
-        Err(Some(plan)) => plan,
-        Err(None) => return None,
-    };
-
-    match plan {
-        RoomPlan::Ready { .. } => unreachable!(),
-        RoomPlan::ExistingSparse { slot, first, n, sparse } => {
-            let offset = u64::from(first) * UNIT;
-            let span = make_span(&sparse, offset, plen);
-            drop(sparse);
-            let mut g = state();
-            let s = g.get_or_insert_with(State::default);
-            let Some(span) = span else {
-                if let Some(free) = s.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                    give(free, first, n);
-                }
-                add(NO_BUFFER, 1);
-                add(REFUSED, 1);
-                return None;
-            };
-            if let Some(&old) = s.by_object.get(&object) {
-                s.release(old);
-                add(REMADE, 1);
-            }
-            Some(s.insert_piece(slot, offset, plen, Some(span), object, vtable, system, len, bind, kind))
-        }
-        RoomPlan::NewBuffer { slot, slots, size, large, n } => {
-            let Some(made) = make_buf(slot, size, large) else {
-                let mut g = state();
-                let s = g.get_or_insert_with(State::default);
-                s.unreserve_slots(slot, slots);
-                add(NO_BUFFER, 1);
-                said_once(
-                    &SAID_BUFFER,
-                    "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)",
-                );
-                add(REFUSED, 1);
-                return None;
-            };
-            let span_result = if large {
-                match &made.sparse {
-                    Some(sparse) => match make_span(sparse, 0, plen) {
-                        Some(span) => Ok(Some(span)),
-                        None => Err(()),
-                    },
-                    None => Ok(None),
-                }
-            } else {
-                Ok(None)
-            };
-            let shadow_keep;
-            let mut unused_span = None;
-            let placed = {
-                let mut g = state();
-                let s = g.get_or_insert_with(State::default);
-                shadow_keep = s.publish_buffer(slot, slots, large, made);
-                match span_result {
-                    Err(()) => {
-                        add(NO_BUFFER, 1);
-                        add(REFUSED, 1);
-                        None
-                    }
-                    Ok(span) => {
-                        let claimed = !large
-                            || s.buffers
-                                .get_mut(&slot)
-                                .and_then(|b| b.free.as_mut())
-                                .and_then(|f| take_at(f, 0, n))
-                                .is_some();
-                        if !claimed {
-                            unused_span = span;
-                            add(NO_BUFFER, 1);
-                            add(REFUSED, 1);
-                            None
-                        } else {
-                            if let Some(&old) = s.by_object.get(&object) {
-                                s.release(old);
-                                add(REMADE, 1);
-                            }
-                            Some(s.insert_piece(slot, 0, plen, span, object, vtable, system, len, bind, kind))
-                        }
-                    }
-                }
-            };
-            drop(unused_span);
-            drop(shadow_keep);
-            placed
-        }
-    }
-}
-
 /// The title creates buffer object `object` (its vtable `vtable`, bind
 /// `bind`) over `len` bytes of memory at `system` (`gbuf_create_resource`,
 /// replaced by the front end). Memory in the arena gets a piece: its
@@ -1073,17 +853,69 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    let (address, id) = make_with(
-        object,
-        vtable,
-        system,
-        len,
-        bind,
-        kind,
-        plen,
-        make_host_buffer,
-        |sparse, offset, plen| sparse.span(offset, plen),
-    )?;
+    let settled_drop;
+    let (address, id) = {
+        let mut g = state();
+        let s = g.get_or_insert_with(State::default);
+        settled_drop = s.settle();
+        // The same object made again with no end between: its piece is
+        // not the title's any more.
+        if let Some(&old) = s.by_object.get(&object) {
+            s.release(old);
+            add(REMADE, 1);
+        }
+        let meeting = s.meeting(system, system + len.max(1));
+        let over = !meeting.is_empty();
+        if over {
+            add(OVER_LIVE, 1);
+            let twice: usize = meeting
+                .iter()
+                .filter_map(|a| s.pieces.get(a))
+                .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
+                .max()
+                .unwrap_or(0);
+            add(OVER_BYTES, twice as u64);
+            #[cfg(feature = "diagnostics")]
+            for old in &meeting {
+                if let Some(p) = s.pieces.get(old) {
+                    made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+                }
+            }
+        }
+        let Some((slot, offset, span)) = s.room(plen) else {
+            add(REFUSED, 1);
+            return None;
+        };
+        let address = slot_address(slot) + offset;
+        s.next_id += 1;
+        let id = s.next_id;
+        s.pieces.insert(
+            address,
+            Piece {
+                id,
+                slot,
+                offset,
+                len: plen,
+                system,
+                used: len,
+                object,
+                bind,
+                kind,
+                written: false,
+                span,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+        s.by_object.insert(object, address);
+        (address, id)
+    };
+    if !settled_drop.is_empty() {
+        crate::host::reap_now(0, settled_drop);
+    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -2094,9 +1926,8 @@ mod held_tests {
             let mut g = state();
             let s = g.as_mut().unwrap();
             let settled_drop = s.settle();
-            let Some(RoomPlan::Ready { slot, offset }) = s.plan_room(LEN) else {
-                panic!("room in the large buffer");
-            };
+            let (slot, offset, none) = s.room(LEN).expect("room in the large buffer");
+            assert!(none.is_none());
             let address = put(s, slot, offset, LEN, Some(span));
             (settled_drop, address)
         };
@@ -2387,233 +2218,6 @@ mod held_tests {
         assert!(wait_weak_gone(&indirect_span));
         assert_eq!(place().0, vbib_addr);
         assert_eq!(place().0, indirect_addr);
-    }
-
-    #[test]
-    fn make_with_unlocks_state_for_own_buffer_and_rolls_back_taken_on_failure() {
-        let _guard = PiecesTestGuard::enter(10, 10);
-        let own_len = (OWN + UNIT) as usize;
-        let own_plen = own_len as u64;
-
-        let entered = Arc::new(std::sync::Barrier::new(2));
-        let proceed = Arc::new(std::sync::Barrier::new(2));
-        let entered_bg = entered.clone();
-        let proceed_bg = proceed.clone();
-
-        let t = std::thread::spawn(move || {
-            make_with(
-                0x1111,
-                0,
-                0x10_0000,
-                own_len,
-                0,
-                Kind::Placed,
-                own_plen,
-                |slot, _size, large| {
-                    assert!(!large);
-                    assert_eq!(slot, 1);
-                    assert!(STATE.try_lock().is_ok(), "STATE must be unlocked during own buffer creation");
-                    {
-                        let g = state();
-                        assert!(g.as_ref().unwrap().taken[1], "reserved slot must block concurrent callers");
-                        assert!(!g.as_ref().unwrap().buffers.contains_key(&1));
-                    }
-                    assert!(SHADOWS.read().unwrap_or_else(|e| e.into_inner())[1].is_none());
-                    entered_bg.wait();
-                    proceed_bg.wait();
-                    None
-                },
-                |_, _, _| unreachable!(),
-            )
-        });
-
-        entered.wait();
-        // While thread `t` is unlocked in D3D12 buffer creation, `take()`, `readable()`, and a
-        // concurrent own-buffer `make_with` must proceed without blocking and pick slot 2.
-        assert!(take().is_empty());
-        assert_eq!(readable(slot_address(0), 16, Reader::Fill), slot_address(0));
-        let second = make_with(
-            0x2222,
-            0,
-            0x20_0000,
-            own_len,
-            0,
-            Kind::Placed,
-            own_plen,
-            |slot, size, large| {
-                assert!(!large);
-                assert_eq!(slot, 2, "concurrent allocation must skip reserved slot 1");
-                assert!(STATE.try_lock().is_ok());
-                let res = mock_resource();
-                let shadow = Arc::new(Shadow::pieces(res.clone(), slot_address(slot), size));
-                Some(MadeBuffer { resource: res, shadow, sparse: None })
-            },
-            |_, _, _| unreachable!(),
-        );
-        assert_eq!(second.map(|(addr, _)| addr), Some(slot_address(2)));
-
-        proceed.wait();
-        assert!(t.join().unwrap().is_none(), "failed own buffer creation must return None");
-
-        // Slot 1 must be cleanly unreserved while slot 2 stays published.
-        let g = state();
-        let s = g.as_ref().unwrap();
-        assert!(!s.taken[1], "failed own buffer must roll back taken[1]");
-        assert!(s.taken[2]);
-        assert!(!s.buffers.contains_key(&1));
-        assert!(s.buffers.contains_key(&2));
-        drop(g);
-        assert!(SHADOWS.read().unwrap_or_else(|e| e.into_inner())[1].is_none());
-        assert!(SHADOWS.read().unwrap_or_else(|e| e.into_inner())[2].is_some());
-    }
-
-    #[test]
-    fn make_with_unlocks_state_for_sparse_span_and_rolls_back_free_units_on_failure() {
-        let _guard = PiecesTestGuard::enter(10, 10);
-        // Make slot 0 a reserved (sparse) large buffer.
-        state().as_mut().unwrap().buffers.get_mut(&0).unwrap().sparse = Some(crate::sparse::Sparse::unregistered());
-
-        let plen = 4096u64;
-        let units = (plen / UNIT) as u32;
-
-        // Single failing span must coalesce free units back to full `[0..UNITS)`.
-        let failed = make_with(
-            0x3333,
-            0,
-            0x30_0000,
-            plen as usize,
-            0,
-            Kind::Placed,
-            plen,
-            |_, _, _| unreachable!(),
-            |_sparse, offset, len| {
-                assert_eq!(offset, 0);
-                assert_eq!(len, plen);
-                assert!(STATE.try_lock().is_ok(), "STATE must be unlocked during sparse.span");
-                None
-            },
-        );
-        assert!(failed.is_none());
-        assert_eq!(
-            state().as_ref().unwrap().buffers.get(&0).unwrap().free.as_ref().unwrap(),
-            &BTreeMap::from([(0, UNITS)]),
-            "failed sparse.span must return claimed units to free list"
-        );
-
-        // Concurrent allocation while first thread is unlocked in `sparse.span`:
-        // second thread takes `[units..2*units)` and succeeds; first thread fails and returns `[0..units)`.
-        let entered = Arc::new(std::sync::Barrier::new(2));
-        let proceed = Arc::new(std::sync::Barrier::new(2));
-        let entered_bg = entered.clone();
-        let proceed_bg = proceed.clone();
-
-        let t = std::thread::spawn(move || {
-            make_with(
-                0x4444,
-                0,
-                0x40_0000,
-                plen as usize,
-                0,
-                Kind::Placed,
-                plen,
-                |_, _, _| unreachable!(),
-                |_sparse, offset, _len| {
-                    assert_eq!(offset, 0);
-                    assert!(STATE.try_lock().is_ok());
-                    entered_bg.wait();
-                    proceed_bg.wait();
-                    None
-                },
-            )
-        });
-
-        entered.wait();
-        let second = make_with(
-            0x5555,
-            0,
-            0x50_0000,
-            plen as usize,
-            0,
-            Kind::Placed,
-            plen,
-            |_, _, _| unreachable!(),
-            |_sparse, offset, _len| {
-                assert_eq!(offset, plen, "concurrent caller must claim disjoint units while first is unlocked");
-                assert!(STATE.try_lock().is_ok());
-                Some(crate::sparse::Span::unregistered().0)
-            },
-        );
-        assert_eq!(second.map(|(addr, _)| addr), Some(slot_address(0) + plen));
-
-        proceed.wait();
-        assert!(t.join().unwrap().is_none());
-
-        let free = state().as_ref().unwrap().buffers.get(&0).unwrap().free.as_ref().unwrap().clone();
-        assert_eq!(free, BTreeMap::from([(0, units), (units * 2, UNITS - units * 2)]));
-    }
-
-    #[test]
-    fn make_with_new_large_buffer_rolls_back_slot_on_alloc_failure_and_keeps_buffer_on_span_failure() {
-        let _guard = PiecesTestGuard::enter(10, 10);
-        // Empty slot 0's free list so the next small piece must allocate a new large buffer in slot 1.
-        state().as_mut().unwrap().buffers.get_mut(&0).unwrap().free.as_mut().unwrap().clear();
-
-        let plen = 4096u64;
-        // 1. Buffer creation fails -> slot 1 rolled back cleanly.
-        let res = make_with(
-            0x6666,
-            0,
-            0x60_0000,
-            plen as usize,
-            0,
-            Kind::Placed,
-            plen,
-            |slot, size, large| {
-                assert!(large);
-                assert_eq!(slot, 1);
-                assert_eq!(size, LARGE);
-                assert!(STATE.try_lock().is_ok());
-                None
-            },
-            |_, _, _| unreachable!(),
-        );
-        assert!(res.is_none());
-        assert!(!state().as_ref().unwrap().taken[1], "failed new large buffer must unreserve slot 1");
-        assert!(!state().as_ref().unwrap().buffers.contains_key(&1));
-
-        // 2. Buffer creation succeeds (reserved) but initial span fails -> slot 1 published with all UNITS free.
-        let res = make_with(
-            0x7777,
-            0,
-            0x70_0000,
-            plen as usize,
-            0,
-            Kind::Placed,
-            plen,
-            |slot, size, large| {
-                assert!(large);
-                assert_eq!(slot, 1);
-                assert!(STATE.try_lock().is_ok());
-                let res = mock_resource();
-                let shadow = Arc::new(Shadow::pieces(res.clone(), slot_address(slot), size));
-                Some(MadeBuffer { resource: res, shadow, sparse: Some(crate::sparse::Sparse::unregistered()) })
-            },
-            |_sparse, offset, len| {
-                assert_eq!(offset, 0);
-                assert_eq!(len, plen);
-                assert!(STATE.try_lock().is_ok());
-                None
-            },
-        );
-        assert!(res.is_none());
-        let g = state();
-        let s = g.as_ref().unwrap();
-        assert!(s.taken[1]);
-        assert_eq!(
-            s.buffers.get(&1).and_then(|b| b.free.as_ref()),
-            Some(&BTreeMap::from([(0, UNITS)])),
-            "published reserved large buffer must keep all units free when initial span fails"
-        );
     }
 }
 
