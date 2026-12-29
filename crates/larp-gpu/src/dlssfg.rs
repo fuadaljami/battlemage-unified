@@ -937,10 +937,17 @@ struct CopyPair<T = InputCopies, F = ID3D12Fence> {
     streamline: Option<u64>,
 }
 
+/// Returns `true` only when `completed` is a valid non-removed fence value
+/// (`!= u64::MAX`) that has reached `target`.
+#[inline]
+const fn fence_reached(completed: u64, target: u64) -> bool {
+    completed != u64::MAX && completed >= target
+}
+
 impl<T, F> CopyPair<T, F> {
     fn free(&mut self, present: u64, sl_active: bool, completed: impl Fn(&F) -> u64) -> bool {
         for point in [&mut self.write_fence, &mut self.read_fence] {
-            if point.as_ref().is_some_and(|(f, value)| completed(f) >= *value) {
+            if point.as_ref().is_some_and(|(f, value)| fence_reached(completed(f), *value)) {
                 *point = None;
             }
         }
@@ -1575,7 +1582,7 @@ const CARD_SHOWN: &str = "layer: frame generation's pictures into the window";
 fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
     let mut ran: Vec<(u64, usize)> = sent
         .enumerate()
-        .filter(|&(_, sent)| sent != 0 && sent <= finished)
+        .filter(|&(_, sent)| sent != 0 && fence_reached(finished, sent))
         .map(|(place, sent)| (sent, place))
         .collect();
     ran.sort_unstable();
@@ -1754,9 +1761,10 @@ pub(crate) fn list_submitted(count: u32) {
     }
 }
 
-/// Drops retired entries whose private fence value has completed (`<= finished`).
+/// Drops retired entries whose private fence value has completed (`<= finished`),
+/// never treating `u64::MAX` (device removed) as completed.
 fn retire_collect(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
-    retiring.retain(|(value, _)| *value > finished);
+    retiring.retain(|(value, _)| !fence_reached(finished, *value));
 }
 
 /// A late pacer cannot display pictures at deadlines already passed.
@@ -2006,6 +2014,9 @@ impl Presenting {
         }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if finished == u64::MAX {
+            return;
+        }
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -2025,10 +2036,13 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if finished == u64::MAX {
+            return false;
+        }
         retire_collect(&mut self.retiring, finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
+        let index = match self.lists.iter().position(|l| fence_reached(finished, l.sent)) {
             Some(i) => i,
             None => {
                 // SAFETY: plain object creation.
@@ -2336,7 +2350,18 @@ impl Presenting {
     fn wait(&self) {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        loop {
+            let done = unsafe { self.fence.GetCompletedValue() };
+            if done == u64::MAX {
+                tracing::warn!(
+                    sent = self.sent,
+                    "dlssfg: fence reported u64::MAX (device removed); aborting wait"
+                );
+                break;
+            }
+            if fence_reached(done, self.sent) || Instant::now() >= until {
+                break;
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -3878,7 +3903,7 @@ fn pacer() {
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let made = fence_reached(unsafe { p.fence.GetCompletedValue() }, value);
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
@@ -4708,6 +4733,53 @@ mod proxy_and_xess_selection_tests {
         ));
         assert_eq!(state, (None, true));
         assert_eq!((failed.ui_cleared, failed.presented), (1, 0));
+    }
+
+    #[test]
+    fn fence_reached_rejects_u64_max_and_retires_normally() {
+        use super::{CopyPair, fence_reached, ran_in_order, retire_collect};
+        use std::sync::Arc;
+
+        assert!(!fence_reached(u64::MAX, 0));
+        assert!(!fence_reached(u64::MAX, 1));
+        assert!(!fence_reached(u64::MAX, u64::MAX));
+        assert!(fence_reached(0, 0));
+        assert!(!fence_reached(4, 5));
+        assert!(fence_reached(5, 5));
+        assert!(fence_reached(6, 5));
+
+        // CopyPair::free must never retire write/read fences on u64::MAX.
+        let mut pair: CopyPair<(), u64> = CopyPair {
+            copies: Arc::new(()),
+            claims: 0,
+            write_fence: Some((u64::MAX, 3)),
+            read_fence: Some((u64::MAX, 4)),
+            streamline: None,
+        };
+        assert!(!pair.free(0, false, |&v| v));
+        assert!(pair.write_fence.is_some());
+        assert!(pair.read_fence.is_some());
+
+        // Normal completion retires both fences and frees the pair.
+        pair.write_fence = Some((5, 3));
+        pair.read_fence = Some((4, 4));
+        assert!(pair.free(0, false, |&v| v));
+        assert!(pair.write_fence.is_none());
+        assert!(pair.read_fence.is_none());
+
+        // ran_in_order and retire_collect must ignore u64::MAX.
+        assert!(ran_in_order([1u64, 2, 3].into_iter(), u64::MAX).is_empty());
+        assert_eq!(ran_in_order([3u64, 0, 1, 2].into_iter(), 2), vec![2, 3]);
+
+        let mut retiring: Vec<(u64, Box<dyn std::any::Any + Send>)> = vec![
+            (1, Box::new(1u8)),
+            (5, Box::new(5u8)),
+        ];
+        retire_collect(&mut retiring, u64::MAX);
+        assert_eq!(retiring.len(), 2);
+        retire_collect(&mut retiring, 3);
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(retiring[0].0, 5);
     }
 }
 

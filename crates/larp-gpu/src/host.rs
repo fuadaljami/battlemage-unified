@@ -16787,6 +16787,100 @@ impl Host {
         );
     }
 
+    /// Unconditionally drains in-flight graphics-queue work (even when `!late()`)
+    /// and retires all `PRESENT_USES` entries once the GPU wait succeeds.
+    /// Returns `true` when GPU quiescence succeeded; returns `false` on device
+    /// loss, shutdown latch, signal error, or timeout (leaving `PRESENT_USES`
+    /// untouched so GPU-referenced resources are not unsafely released).
+    fn quiesce_present_queue(&self, p: Option<&mut Presenter>) -> bool {
+        settle_now(WHY_SYNC);
+        if ending::latched() {
+            return false;
+        }
+        let graphics = crate::queues::GRAPHICS;
+        let value = {
+            let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            match self.signal(&mut submitted, graphics) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "quiesce_present_queue: graphics queue signal failed; skipping PRESENT_USES drain"
+                    );
+                    return false;
+                }
+            }
+        };
+        let fence = &self.fences[graphics];
+        let waited = match fence_progress(fence, "quiesce present queue fence") {
+            FenceProgress::DeviceRemoved => false,
+            FenceProgress::Completed(done) if done >= value => true,
+            FenceProgress::Completed(_) => {
+                // Process-lifetime auto-reset event (serialized under `self.presenter`)
+                // so a timed-out `SetEventOnCompletion` can never target a closed handle.
+                static QUIESCE_EVENT: OnceLock<usize> = OnceLock::new();
+                let event = QUIESCE_EVENT
+                    .get_or_init(|| {
+                        // SAFETY: plain auto-reset event handle; 0 if creation fails.
+                        unsafe { CreateEventW(None, false, false, None) }
+                            .map(|h| h.0 as usize)
+                            .unwrap_or(0)
+                    })
+                    .to_owned();
+                let event = (event != 0).then_some(HANDLE(event as *mut core::ffi::c_void));
+                let armed = event.is_some_and(|ev| {
+                    // SAFETY: live fence and process-lifetime event handle.
+                    unsafe { fence.SetEventOnCompletion(value, ev).is_ok() }
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut ok = false;
+                loop {
+                    if ending::latched() {
+                        break;
+                    }
+                    match fence_progress(fence, "quiesce present queue fence") {
+                        FenceProgress::DeviceRemoved => break,
+                        FenceProgress::Completed(done) if done >= value => {
+                            ok = true;
+                            break;
+                        }
+                        FenceProgress::Completed(_) => {}
+                    }
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                        tracing::warn!(
+                            value,
+                            "quiesce_present_queue: timed out waiting for graphics fence; skipping PRESENT_USES drain"
+                        );
+                        break;
+                    };
+                    if let (true, Some(ev)) = (armed, event) {
+                        let slice_ms = rem.as_millis().clamp(1, u128::from(ending::SLICE_MS)) as u32;
+                        match ending::wait_interruptible(ev, slice_ms) {
+                            ending::Woke::Shutdown | ending::Woke::Failed(_) => break,
+                            ending::Woke::Signaled | ending::Woke::Timeout => {}
+                        }
+                    } else {
+                        std::thread::sleep(rem.min(std::time::Duration::from_micros(200)));
+                    }
+                }
+                ok
+            }
+        };
+        if !waited {
+            return false;
+        }
+        let drained = {
+            let mut uses = PRESENT_USES.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *uses)
+        };
+        if let Some(p) = p {
+            p.xefg_hudless = None;
+        }
+        // Drop `_held` and `scratch` off-lock strictly after GPU quiescence succeeded.
+        drop(drained);
+        true
+    }
+
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
@@ -25983,7 +26077,7 @@ impl Host {
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
             // As before a resize: nothing of ours still holds a back buffer.
-            settle_now(WHY_SYNC);
+            self.quiesce_present_queue(Some(p));
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             crate::xefg::before_resize();
@@ -26010,7 +26104,7 @@ impl Host {
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
+            self.quiesce_present_queue(Some(p));
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             crate::xefg::before_resize();
@@ -26107,7 +26201,7 @@ impl Host {
                 wanted = format_args!("{:#x}", want_flags),
                 "XeSS frame generation: active input flags differ from initial context; settling once to re-init"
             );
-            settle_now(WHY_SYNC);
+            self.quiesce_present_queue(Some(p));
             crate::dlssfg::before_resize();
             crate::xefg::before_resize();
             PRESENT_OCCLUDED.store(false, Ordering::Relaxed);
@@ -26562,13 +26656,18 @@ impl Host {
                 }
                 if xess_fg {
                     let _after = larp_tracy::zone!("XeFG after_present");
-                    crate::xefg::after_present();
+                    crate::xefg::after_present(hr);
                 } else if streamline {
                     let _after = larp_tracy::zone!("SL after_present");
                     crate::slfg::after_present();
+                    if crate::xefg::is_device_loss_hr(hr) {
+                        crate::xefg::note_device_lost();
+                    }
                 } else if let Some(token) = standalone_present {
                     let _after = larp_tracy::zone!("XeLL standalone after_present");
                     crate::xefg::standalone_after_present(token, hr);
+                } else if crate::xefg::is_device_loss_hr(hr) {
+                    crate::xefg::note_device_lost();
                 }
                 // All HRESULTs (including failures) reach this point. No
                 // fallible returns between tagging and this queue signal.

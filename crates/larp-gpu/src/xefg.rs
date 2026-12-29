@@ -417,7 +417,51 @@ pub(crate) fn on() -> bool {
 /// Publish ownership and the UI mode together, including across recreation.
 const NOT_MADE: u32 = u32::MAX;
 static PRESENTS: AtomicBool = AtomicBool::new(false);
+static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 static ACTIVE_UI_MODE: UiMode = UiMode(AtomicU32::new(NOT_MADE));
+
+/// Returns `true` when `hr` indicates D3D12/DXGI device loss (`DEVICE_REMOVED` or `DEVICE_RESET`).
+pub(crate) fn is_device_loss_hr(hr: HRESULT) -> bool {
+    hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
+}
+
+fn device_lost_or_ending() -> bool {
+    DEVICE_LOST.load(Acquire) || crate::host::ending_latched()
+}
+
+fn should_destroy_xell(fg_res: i32, device_lost: bool) -> bool {
+    !device_lost && fg_res == SUCCESS
+}
+
+fn cutoff_after_present(
+    hr: HRESULT,
+    device_lost: &AtomicBool,
+    presents: &AtomicBool,
+    ending: bool,
+) -> bool {
+    if is_device_loss_hr(hr) || device_lost.load(Acquire) || ending {
+        device_lost.store(true, Release);
+        presents.store(false, Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// Immediately latches device loss for both XeFG and standalone XeLL so no
+/// further `libxess_fg.dll` / `libxell.dll` FFI executes on a removed device.
+pub(crate) fn note_device_lost() {
+    DEVICE_LOST.store(true, Release);
+    PRESENTS.store(false, Release);
+    SMALL_CARD_CAPPED.store(false, Relaxed);
+    ACTIVE_UI_MODE.0.store(NOT_MADE, Release);
+    LAST_SHOWN_PER_FRAME.store(1, Relaxed);
+    if let Some(ll) = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        ll.device_lost.store(true, Release);
+    }
+    detach_standalone(true);
+    crate::hudless::invalidate_xefg();
+}
 
 struct UiMode(AtomicU32);
 
@@ -1042,7 +1086,7 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if !wanted_at_create() || !installed() {
+    if device_lost_or_ending() || !wanted_at_create() || !installed() {
         return None;
     }
     let api = api()?;
@@ -1132,9 +1176,20 @@ pub(crate) fn swap_chain(
     };
     if code != SUCCESS || chain.is_null() {
         // SAFETY: destroy XeFG before XeLL (XeFG holds a reference to XeLL).
-        unsafe {
-            (api.destroy)(fg);
-            (api.xell_destroy)(xell);
+        let fg_res = unsafe { (api.destroy)(fg) };
+        if should_destroy_xell(fg_res, device_lost_or_ending()) {
+            let xell_res = unsafe { (api.xell_destroy)(xell) };
+            if xell_res != SUCCESS {
+                tracing::warn!(
+                    xell_res,
+                    "XeSS frame generation: xell_destroy returned non-zero status on init failure"
+                );
+            }
+        } else if !device_lost_or_ending() {
+            tracing::warn!(
+                fg_res,
+                "XeSS frame generation: destroy failed during init cleanup; leaking XeLL handle to avoid UAF"
+            );
         }
         failed(format!("its swap chain not made ({code}, init_flags={flags:#x})"));
         tracing::warn!(
@@ -1159,13 +1214,28 @@ pub(crate) fn swap_chain(
         (1, 1)
     };
     // SAFETY: SDK hands out an owned COM reference to `IDXGISwapChain4`.
-    let swap_chain = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast::<IDXGISwapChain3>() {
+    let sc4 = unsafe { IDXGISwapChain4::from_raw(chain) };
+    let cast = sc4.cast::<IDXGISwapChain3>();
+    drop(sc4);
+    let swap_chain = match cast {
         Ok(sc) => sc,
         Err(e) => {
-            // `IDXGISwapChain4` dropped above; refcount is 0 so destroy is safe.
-            unsafe {
-                (api.destroy)(fg);
-                (api.xell_destroy)(xell);
+            // `IDXGISwapChain4` has already been dropped so refcount is 0.
+            // Destroy `xell` only if `fg` destroy succeeds so XeFG cannot UAF XeLL.
+            let fg_res = unsafe { (api.destroy)(fg) };
+            if should_destroy_xell(fg_res, device_lost_or_ending()) {
+                let xell_res = unsafe { (api.xell_destroy)(xell) };
+                if xell_res != SUCCESS {
+                    tracing::warn!(
+                        xell_res,
+                        "XeSS frame generation: xell_destroy returned non-zero status on cast failure"
+                    );
+                }
+            } else if !device_lost_or_ending() {
+                tracing::warn!(
+                    fg_res,
+                    "XeSS frame generation: destroy failed on cast failure; leaking XeLL handle to avoid UAF"
+                );
             }
             failed(format!("swap chain cast failed ({e})"));
             tracing::warn!(error = %e, "XeSS frame generation: IDXGISwapChain3 cast failed");
@@ -1225,6 +1295,9 @@ pub(crate) fn swap_chain(
 /// Pauses XeFG cleanly before `ResizeBuffers` or teardown (after the GPU queue has settled)
 /// so internal frame history resets cleanly.
 pub(crate) fn before_resize() {
+    if device_lost_or_ending() {
+        return;
+    }
     let _presenter = presenter();
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
@@ -1278,15 +1351,27 @@ pub(crate) fn destroy() {
 }
 
 fn destroy_handles(api: &Api, r: &mut Running) {
+    if device_lost_or_ending() {
+        return;
+    }
     set_enabled(api, r, false);
     // SAFETY: swap chain COM references have been released and GPU settled by caller.
     let fg_res = unsafe { (api.destroy)(r.fg) };
-    let xell_res = unsafe { (api.xell_destroy)(r.xell) };
-    if fg_res != SUCCESS || xell_res != SUCCESS {
+    let post_fg_lost = device_lost_or_ending();
+    if should_destroy_xell(fg_res, post_fg_lost) {
+        // SAFETY: XeFG destroyed cleanly and device is still live.
+        let xell_res = unsafe { (api.xell_destroy)(r.xell) };
+        if xell_res != SUCCESS {
+            tracing::warn!(
+                fg_res,
+                xell_res,
+                "XeSS frame generation: xell_destroy returned non-zero status"
+            );
+        }
+    } else if !post_fg_lost {
         tracing::warn!(
             fg_res,
-            xell_res,
-            "XeSS frame generation: context destroy returned non-zero status"
+            "XeSS frame generation: destroy returned non-zero status; skipping xell_destroy to avoid UAF"
         );
     }
 }
@@ -1916,7 +2001,7 @@ pub(crate) fn standalone_ensure_active(device: &ID3D12Device) {
         || STANDALONE_UNAVAILABLE.load(Acquire)
         || STANDALONE_ACTIVE.load(Acquire)
         || presents()
-        || crate::host::ending_latched()
+        || device_lost_or_ending()
     {
         return;
     }
@@ -2300,12 +2385,9 @@ pub(crate) fn standalone_before_present() -> Option<StandalonePresentToken> {
 /// Presenter thread: right after `Present`, emit `PRESENT_END` (or detach silently without
 /// FFI on device removal / reset / run-ending latch).
 pub(crate) fn standalone_after_present(token: StandalonePresentToken, hr: HRESULT) {
-    if hr == DXGI_ERROR_DEVICE_REMOVED
-        || hr == DXGI_ERROR_DEVICE_RESET
-        || crate::host::ending_latched()
-    {
+    if is_device_loss_hr(hr) || device_lost_or_ending() {
         token.ll.device_lost.store(true, Release);
-        detach_standalone(true);
+        note_device_lost();
         return;
     }
     if token.ll.try_mark(token.id, XELL_PRESENT_END) {
@@ -2452,6 +2534,9 @@ pub(crate) fn tag(
     input: Option<XefgInputs>,
     hudless: HudlessInput<'_>,
 ) -> Option<XefgTagged> {
+    if device_lost_or_ending() {
+        return None;
+    }
     let presenter = presenter();
     let mut running = held();
     let Some(r) = running.as_mut() else {
@@ -2695,6 +2780,9 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 
 /// Right before `Present`: emit XeLL markers and hand the frame's `presentId` to XeSS-FG.
 pub(crate) fn before_present() {
+    if device_lost_or_ending() {
+        return;
+    }
     let _presenter = presenter();
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
@@ -2712,7 +2800,19 @@ pub(crate) fn before_present() {
 
 /// Right after `Present`: record honest `framesPresented`, advance frame id, and run XeLL sleep
 /// through the next simulation that can overlap submit.
-pub(crate) fn after_present() {
+pub(crate) fn after_present(hr: HRESULT) {
+    if cutoff_after_present(hr, &DEVICE_LOST, &PRESENTS, crate::host::ending_latched()) {
+        if is_device_loss_hr(hr) {
+            tracing::warn!(
+                hr = format_args!("{:#010x}", hr.0 as u32),
+                "XeSS frame generation: Present reported device loss; skipping all XeFG/XeLL FFI"
+            );
+        }
+        note_device_lost();
+        let _presenter = presenter();
+        let _ = held().take();
+        return;
+    }
     let presenter = presenter();
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
@@ -3582,5 +3682,56 @@ mod tests {
             HudlessDecision::Pause
         );
         assert_eq!(fail_restore, UiComposition::Unavailable);
+    }
+
+    #[test]
+    fn xefg_destroy_handles_policy_skips_xell_on_failed_fg_or_device_lost() {
+        assert!(should_destroy_xell(SUCCESS, false));
+        assert!(!should_destroy_xell(-1, false));
+        assert!(!should_destroy_xell(1, false));
+        assert!(!should_destroy_xell(SUCCESS, true));
+        assert!(!should_destroy_xell(-1, true));
+    }
+
+    #[test]
+    fn xefg_after_present_device_loss_classification_and_latch() {
+        use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, E_FAIL, S_OK};
+
+        assert!(is_device_loss_hr(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(is_device_loss_hr(DXGI_ERROR_DEVICE_RESET));
+        assert!(!is_device_loss_hr(S_OK));
+        assert!(!is_device_loss_hr(DXGI_STATUS_OCCLUDED));
+        assert!(!is_device_loss_hr(E_FAIL));
+
+        // Healthy present leaves DEVICE_LOST clear and PRESENTS intact.
+        let lost = AtomicBool::new(false);
+        let presents = AtomicBool::new(true);
+        assert!(!cutoff_after_present(S_OK, &lost, &presents, false));
+        assert!(!lost.load(Acquire));
+        assert!(presents.load(Acquire));
+
+        // DXGI_ERROR_DEVICE_REMOVED latches DEVICE_LOST and clears PRESENTS immediately.
+        assert!(cutoff_after_present(DXGI_ERROR_DEVICE_REMOVED, &lost, &presents, false));
+        assert!(lost.load(Acquire));
+        assert!(!presents.load(Acquire));
+
+        // Subsequent S_OK stays cut off once DEVICE_LOST is latched.
+        presents.store(true, Release);
+        assert!(cutoff_after_present(S_OK, &lost, &presents, false));
+        assert!(!presents.load(Acquire));
+
+        // DXGI_ERROR_DEVICE_RESET latches identically.
+        let lost2 = AtomicBool::new(false);
+        let presents2 = AtomicBool::new(true);
+        assert!(cutoff_after_present(DXGI_ERROR_DEVICE_RESET, &lost2, &presents2, false));
+        assert!(lost2.load(Acquire));
+        assert!(!presents2.load(Acquire));
+
+        // Ending latch also cuts off even with S_OK.
+        let lost3 = AtomicBool::new(false);
+        let presents3 = AtomicBool::new(true);
+        assert!(cutoff_after_present(S_OK, &lost3, &presents3, true));
+        assert!(lost3.load(Acquire));
+        assert!(!presents3.load(Acquire));
     }
 }
