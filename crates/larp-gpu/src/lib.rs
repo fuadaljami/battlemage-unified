@@ -74,6 +74,7 @@ pub mod console;
 pub mod antilag;
 pub mod copyback;
 mod copyengine;
+mod detile_gpu;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]

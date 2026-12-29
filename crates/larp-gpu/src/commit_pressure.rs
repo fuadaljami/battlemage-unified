@@ -239,6 +239,7 @@ pub(crate) fn note(reading: Reading) {
         crate::mips::trim_kept(now);
         crate::texheap::trim_empty_for_pressure(now);
         if now == CommitPressure::Critical {
+            crate::detile_gpu::trim_idle();
             let _ = crate::heaps::trim_empty_all();
             let finished = crate::host::finished();
             let now_ms = crate::host::now_ms();

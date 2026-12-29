@@ -599,6 +599,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
 /// how many were given back. Called when frame generation re-arms under VRAM
 /// pressure so an idle spare heap does not block context recreation.
 pub(crate) fn trim_for_watch() -> u64 {
+    crate::detile_gpu::trim_idle();
     let gone: Vec<(Kind, Heap)> = {
         let mut pools = pools();
         let mut gone = Vec::new();
