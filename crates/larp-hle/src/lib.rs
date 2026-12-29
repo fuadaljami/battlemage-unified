@@ -32,6 +32,7 @@ pub mod clarity;
 pub mod firstperson;
 pub mod fov;
 mod host;
+pub mod joinwake;
 pub mod mousehook;
 pub mod reflections;
 pub mod screenfx;
