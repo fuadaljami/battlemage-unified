@@ -414,23 +414,38 @@ fn env_pair(name: &str) -> [f32; 2] {
     parse_pair(std::env::var(name).ok().as_deref())
 }
 
-/// Parses `LARP_XESS_REACTIVE`: on by default (matching clean Phase 5B);
-/// `0`/`off`/`false` disables passing the title's FSR reactive mask.
-fn parse_reactive(val: Option<&str>) -> bool {
-    !matches!(
-        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false")
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReactiveMode {
+    Auto,
+    CompositionOnly,
+    Off,
 }
 
-fn reactive_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_reactive(std::env::var("LARP_XESS_REACTIVE").ok().as_deref());
-        if !on {
-            tracing::info!("XeSS: FSR reactive mask disabled (LARP_XESS_REACTIVE=0)");
+/// Parses `LARP_XESS_REACTIVE`: `Auto` by default (slot 4 `REACTIVE`, falling
+/// back to slot 5 `COMPOSITION`); `composition`/`comp`/`slot5` selects slot 5
+/// `COMPOSITION` only; `0`/`off`/`false` disables passing any responsive mask.
+fn parse_reactive(val: Option<&str>) -> ReactiveMode {
+    match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false") => ReactiveMode::Off,
+        Some("composition" | "comp" | "slot5") => ReactiveMode::CompositionOnly,
+        _ => ReactiveMode::Auto,
+    }
+}
+
+fn reactive_mode() -> ReactiveMode {
+    static MODE: OnceLock<ReactiveMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_reactive(std::env::var("LARP_XESS_REACTIVE").ok().as_deref());
+        match mode {
+            ReactiveMode::Off => {
+                tracing::info!("XeSS: FSR reactive mask disabled (LARP_XESS_REACTIVE=0)");
+            }
+            ReactiveMode::CompositionOnly => {
+                tracing::info!("XeSS: responsive mask restricted to composition slot 5 (LARP_XESS_REACTIVE=composition)");
+            }
+            ReactiveMode::Auto => {}
         }
-        on
+        mode
     })
 }
 
@@ -655,28 +670,32 @@ fn is_valid_responsive_mask_desc(desc: &D3D12_RESOURCE_DESC, render: Size2) -> b
 }
 
 /// Picks the first valid render-sized single-channel mask across `[0xD8, 0x108]`
-/// (`REACTIVE`, falling back to `COMPOSITION` when reactive is null or invalid).
+/// (`REACTIVE`, falling back to `COMPOSITION` in `Auto`, or `COMPOSITION` only
+/// in `CompositionOnly`).
 fn select_responsive_mask<T>(
-    use_reactive: bool,
+    mode: ReactiveMode,
     render: Size2,
     candidates: [(usize, ffx::Resource, Option<T>); 2],
     mut is_valid: impl FnMut(&T, Size2) -> bool,
 ) -> Option<(usize, T)> {
-    if !use_reactive || render.x == 0 || render.y == 0 {
+    if mode == ReactiveMode::Off || render.x == 0 || render.y == 0 {
         return None;
     }
-    candidates.into_iter().find_map(|(slot, res, host)| {
-        let host = host?;
-        if res.resource.is_null() {
-            return None;
-        }
-        if (res.description.width != 0 || res.description.height != 0)
-            && (res.description.width < render.x || res.description.height < render.y)
-        {
-            return None;
-        }
-        is_valid(&host, render).then_some((slot, host))
-    })
+    candidates
+        .into_iter()
+        .filter(|(slot, _, _)| mode != ReactiveMode::CompositionOnly || *slot == COMPOSITION)
+        .find_map(|(slot, res, host)| {
+            let host = host?;
+            if res.resource.is_null() {
+                return None;
+            }
+            if (res.description.width != 0 || res.description.height != 0)
+                && (res.description.width < render.x || res.description.height < render.y)
+            {
+                return None;
+            }
+            is_valid(&host, render).then_some((slot, host))
+        })
 }
 
 fn flags_of(ctx_flags: u32, has_exposure: bool, has_reactive: bool) -> u32 {
@@ -1872,11 +1891,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let use_reactive = reactive_enabled();
+        let mode = reactive_mode();
         let named = title.resources.map(|r| r.resource as This);
         let render = Size2 { x: title.render[0], y: title.render[1] };
         let selected_mask_slot = select_responsive_mask(
-            use_reactive,
+            mode,
             render,
             [
                 (REACTIVE, title.resources[REACTIVE], crate::resource::host_resource(named[REACTIVE])),
@@ -1916,7 +1935,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 crate::mip_bias::ratio_from_dims(render.x, render.y, output.x, output.y).is_some(),
             );
             let has_exposure = host[EXPOSURE].is_some() && (ctx_flags & FFX_AUTO_EXPOSURE == 0);
-            let has_reactive = use_reactive && responsive_mask.is_some();
+            let has_reactive = mode != ReactiveMode::Off && responsive_mask.is_some();
             let flags = flags_of(ctx_flags, has_exposure, has_reactive);
             static LOGGED_REACTIVE: AtomicBool = AtomicBool::new(false);
             if !LOGGED_REACTIVE.swap(true, Relaxed) {
@@ -1930,7 +1949,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     Some((d.Format, d.Width, d.Height, d.DepthOrArraySize))
                 };
                 tracing::info!(
-                    reactive_enabled = use_reactive,
+                    reactive_mode = ?mode,
+                    reactive_enabled = mode != ReactiveMode::Off,
                     reactive_title_null = named[REACTIVE].is_null(),
                     composition_title_null = named[COMPOSITION].is_null(),
                     reactive_desc = ?mask_desc(REACTIVE),
@@ -2401,13 +2421,16 @@ mod tests {
     #[test]
     fn reactive_default_and_exposure_multiplier() {
         assert_eq!(FFX_AUTO_EXPOSURE, 1 << 5);
-        assert!(parse_reactive(None));
-        assert!(parse_reactive(Some("1")));
-        assert!(parse_reactive(Some(" 1 ")));
-        assert!(parse_reactive(Some("")));
-        assert!(!parse_reactive(Some("0")));
-        assert!(!parse_reactive(Some("off")));
-        assert!(!parse_reactive(Some(" FALSE ")));
+        assert_eq!(parse_reactive(None), ReactiveMode::Auto);
+        assert_eq!(parse_reactive(Some("1")), ReactiveMode::Auto);
+        assert_eq!(parse_reactive(Some(" 1 ")), ReactiveMode::Auto);
+        assert_eq!(parse_reactive(Some("")), ReactiveMode::Auto);
+        assert_eq!(parse_reactive(Some("composition")), ReactiveMode::CompositionOnly);
+        assert_eq!(parse_reactive(Some(" COMP ")), ReactiveMode::CompositionOnly);
+        assert_eq!(parse_reactive(Some("slot5")), ReactiveMode::CompositionOnly);
+        assert_eq!(parse_reactive(Some("0")), ReactiveMode::Off);
+        assert_eq!(parse_reactive(Some("off")), ReactiveMode::Off);
+        assert_eq!(parse_reactive(Some(" FALSE ")), ReactiveMode::Off);
 
         assert_eq!(exposure_multiplier_of(2.0), 0.5);
         assert_eq!(exposure_multiplier_of(0.25), 4.0);
@@ -2750,7 +2773,7 @@ mod tests {
 
         // `0xD8 == NULL` falls back to valid render-sized `0x108` composition mask.
         let picked = select_responsive_mask(
-            true,
+            ReactiveMode::Auto,
             render,
             [
                 (REACTIVE, ffx::Resource::NONE, None),
@@ -2760,9 +2783,9 @@ mod tests {
         );
         assert_eq!(picked.map(|(s, _)| s), Some(COMPOSITION));
 
-        // Valid `0xD8` wins over valid `0x108`.
+        // Valid `0xD8` wins over valid `0x108` in `Auto`.
         let picked = select_responsive_mask(
-            true,
+            ReactiveMode::Auto,
             render,
             [
                 (REACTIVE, res_with(1, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R16_FLOAT, 1, 1))),
@@ -2772,9 +2795,41 @@ mod tests {
         );
         assert_eq!(picked.map(|(s, _)| s), Some(REACTIVE));
 
+        // `CompositionOnly` skips valid `0xD8` and selects `0x108`.
+        let picked = select_responsive_mask(
+            ReactiveMode::CompositionOnly,
+            render,
+            [
+                (REACTIVE, res_with(1, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R16_FLOAT, 1, 1))),
+                (COMPOSITION, res_with(2, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
+            ],
+            is_valid_responsive_mask_desc,
+        );
+        assert_eq!(picked.map(|(s, _)| s), Some(COMPOSITION));
+
+        // `CompositionOnly` returns `None` when `0x108` is null or invalid even if `0xD8` is valid.
+        assert!(select_responsive_mask(
+            ReactiveMode::CompositionOnly,
+            render,
+            [
+                (REACTIVE, res_with(1, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
+                (COMPOSITION, ffx::Resource::NONE, None),
+            ],
+            is_valid_responsive_mask_desc,
+        ).is_none());
+        assert!(select_responsive_mask(
+            ReactiveMode::CompositionOnly,
+            render,
+            [
+                (REACTIVE, res_with(1, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
+                (COMPOSITION, res_with(2, 1, 1), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
+            ],
+            is_valid_responsive_mask_desc,
+        ).is_none());
+
         // Undersized title descriptor on `0xD8` (e.g. 1x1 dummy) falls back to `0x108`.
         let picked = select_responsive_mask(
-            true,
+            ReactiveMode::Auto,
             render,
             [
                 (REACTIVE, res_with(1, 1, 1), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
@@ -2786,7 +2841,7 @@ mod tests {
 
         // Disabled reactive flag or zero render size skips both slots.
         assert!(select_responsive_mask(
-            false,
+            ReactiveMode::Off,
             render,
             [
                 (REACTIVE, res_with(1, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),
@@ -2795,7 +2850,7 @@ mod tests {
             is_valid_responsive_mask_desc,
         ).is_none());
         assert!(select_responsive_mask(
-            true,
+            ReactiveMode::Auto,
             Size2 { x: 0, y: 720 },
             [
                 (REACTIVE, res_with(1, 1280, 720), Some(desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1280, 720, DXGI_FORMAT_R8_UNORM, 1, 1))),

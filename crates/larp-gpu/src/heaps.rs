@@ -67,6 +67,8 @@ const COMPACT_HEAP: u64 = 32 << 20;
 const HEAP_CARD_SMALL_CARD: u64 = 4 << 20;
 const HEAP_PC_SMALL_CARD: u64 = 8 << 20;
 const FIXED_TILE_HEAP: u64 = 4 << 20;
+const FIXED_TILE_HEAP_LARGE: u64 = 16 << 20;
+const FIXED_TILE_SPARE_LARGE: usize = 4;
 const DEFAULT_SPARE: usize = 1;
 const COMPACT_SPARE: usize = 3;
 const MOST: u64 = 32 << 20;
@@ -98,7 +100,7 @@ fn card_compact() -> bool {
 
 fn heap_size_for(compact: bool, small_card: bool, kind: Kind) -> u64 {
     if kind == Kind::CardTilesFixed {
-        FIXED_TILE_HEAP
+        if small_card || compact { FIXED_TILE_HEAP } else { FIXED_TILE_HEAP_LARGE }
     } else if small_card {
         if kind == Kind::Card { HEAP_CARD_SMALL_CARD } else { HEAP_PC_SMALL_CARD }
     } else if compact {
@@ -132,7 +134,9 @@ fn spare_for_put_back(
     kind: Kind,
 ) -> usize {
     match kind {
-        Kind::CardTilesFixed => if small_card { 0 } else { 1 },
+        Kind::CardTilesFixed => {
+            if small_card || over_target || base_spare == 0 { 0 } else { FIXED_TILE_SPARE_LARGE }
+        }
         Kind::Shared if small_card && is_xe_hpg => if over_target { 4 } else { 8 },
         Kind::ReadBack | Kind::Shared if small_card && over_target => 0,
         _ => base_spare,
@@ -554,7 +558,9 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         };
         let small = crate::cardmem::small_card();
         let spare = match Kind::from_index(kind) {
-            Some(k @ Kind::CardTilesFixed) => spare_for_put_back(base_spare, small, false, false, k),
+            Some(k @ Kind::CardTilesFixed) => {
+                spare_for_put_back(base_spare, small, false, crate::cardmem::over_target(), k)
+            }
             Some(k) if small && matches!(k, Kind::ReadBack | Kind::Shared) => {
                 spare_for_put_back(
                     base_spare,
@@ -1090,13 +1096,15 @@ mod tests {
         assert_eq!(Kind::CardTilesFixed.place(), Place::Card);
         assert_eq!(Kind::from_index(Kind::CardTilesFixed as usize).unwrap().place(), Place::Card);
 
-        // Fixed 4 MiB heap & piece cap on both large cards (B580 12 GB), compact, and small cards.
-        for compact in [false, true] {
-            for small in [false, true] {
-                assert_eq!(heap_size_for(compact, small, Kind::CardTilesFixed), FIXED_TILE_HEAP);
-                assert_eq!(piece_cap_for(compact, small, Kind::CardTilesFixed), FIXED_TILE_HEAP);
-            }
-        }
+        // 16 MiB heaps on >=10 GiB cards; 4 MiB heaps preserved on small cards and compact mode.
+        assert_eq!(heap_size_for(false, false, Kind::CardTilesFixed), FIXED_TILE_HEAP_LARGE);
+        assert_eq!(piece_cap_for(false, false, Kind::CardTilesFixed), FIXED_TILE_HEAP_LARGE);
+        assert_eq!(heap_size_for(true, false, Kind::CardTilesFixed), FIXED_TILE_HEAP);
+        assert_eq!(piece_cap_for(true, false, Kind::CardTilesFixed), FIXED_TILE_HEAP);
+        assert_eq!(heap_size_for(false, true, Kind::CardTilesFixed), FIXED_TILE_HEAP);
+        assert_eq!(piece_cap_for(false, true, Kind::CardTilesFixed), FIXED_TILE_HEAP);
+        assert_eq!(heap_size_for(true, true, Kind::CardTilesFixed), FIXED_TILE_HEAP);
+        assert_eq!(piece_cap_for(true, true, Kind::CardTilesFixed), FIXED_TILE_HEAP);
 
         // Only RayTracing card tiles <= 4 MiB route to CardTilesFixed.
         assert_eq!(tiles_kind_for(Kind::Card, MemPool::RayTracing, 64 << 10), Kind::CardTilesFixed);
@@ -1106,11 +1114,15 @@ mod tests {
         assert_eq!(tiles_kind_for(Kind::Card, MemPool::Geometry, 1 << 20), Kind::Card);
         assert_eq!(tiles_kind_for(Kind::Upload, MemPool::RayTracing, 1 << 20), Kind::Upload);
 
-        // Spare cap: 0 on small_card, 1 on large cards (B580), regardless of compact base_spare.
+        // Spare cap: 0 on small_card, over_target, or critical pressure (base_spare == 0);
+        // FIXED_TILE_SPARE_LARGE (4) on >=10 GiB cards under normal pressure.
         assert_eq!(spare_for_put_back(1, true, false, false, Kind::CardTilesFixed), 0);
         assert_eq!(spare_for_put_back(3, true, true, true, Kind::CardTilesFixed), 0);
-        assert_eq!(spare_for_put_back(1, false, false, false, Kind::CardTilesFixed), 1);
-        assert_eq!(spare_for_put_back(3, false, true, true, Kind::CardTilesFixed), 1);
+        assert_eq!(spare_for_put_back(0, false, false, false, Kind::CardTilesFixed), 0);
+        assert_eq!(spare_for_put_back(1, false, false, true, Kind::CardTilesFixed), 0);
+        assert_eq!(spare_for_put_back(3, false, true, true, Kind::CardTilesFixed), 0);
+        assert_eq!(spare_for_put_back(1, false, false, false, Kind::CardTilesFixed), FIXED_TILE_SPARE_LARGE);
+        assert_eq!(spare_for_put_back(3, false, true, false, Kind::CardTilesFixed), FIXED_TILE_SPARE_LARGE);
     }
 
     #[test]
