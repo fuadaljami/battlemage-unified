@@ -341,8 +341,9 @@ impl Module {
         again
     }
 
-    /// The group waits that a wave can miss because it went another way than others
+    /// For tests: the group waits that a wave can miss because it went another way than others
     /// at a branch.
+    #[cfg(test)]
     pub(in crate::emit) fn waits_apart(&self) -> usize {
         let Some(&barrier) = self.func_ids.get("dx.op.barrier") else { return 0 };
         let waits = self.waits_of_blocks(barrier);
@@ -866,16 +867,17 @@ mod tests {
     }
 
     #[test]
-    fn finish_checked_fails_closed_when_even_meetings_leaves_divergent_barriers() {
-        use crate::emit::shader::FinishError;
+    fn finish_checked_runs_even_meetings_best_effort_and_records_waits_apart() {
+        use crate::emit::shader::WAITS_APART;
 
-        // 1. Unrepaired asymmetric [4, 1] branch must return Err(FinishError::DivergentBarrier).
+        // 1. Unrepaired asymmetric [4, 1] branch is not dropped in prod, while WAITS_APART reports it.
         let mut asym = made(By::Thread, [4, 1], 1).s;
         asym.threads = Some([128, 1, 1]);
         asym.wave_size = Some(32);
-        assert_eq!(asym.finish_checked(None, None), Err(FinishError::DivergentBarrier));
+        assert!(asym.finish_checked(None, None).is_some());
+        assert!(WAITS_APART.get() > 0);
 
-        // 2. Divergent loop with a wait must return Err(FinishError::DivergentBarrier).
+        // 2. Divergent loop with a wait is not dropped in prod, while WAITS_APART reports it.
         let Made { mut s, blocks: [_, x, _, join] } = made(By::Thread, [1, 0], 1);
         let zero = s.m.i32(0);
         let lane = s.op(x, "waveGetLaneIndex", Attr::ReadOnly, s.t.i32, 111, &[]);
@@ -883,12 +885,14 @@ mod tests {
         s.m.terminate(x, Term::CondBr(again, x, join));
         s.threads = Some([128, 1, 1]);
         s.wave_size = Some(32);
-        assert_eq!(s.finish_checked(None, None), Err(FinishError::DivergentBarrier));
+        assert!(s.finish_checked(None, None).is_some());
+        assert!(WAITS_APART.get() > 0);
 
-        // 3. When even_meetings resolves all waits (waits_apart() == 0), finish_checked succeeds.
+        // 3. When even_meetings resolves all waits ([0, 2]), finish_checked succeeds with WAITS_APART == 0.
         let mut ok = made(By::Thread, [0, 2], 1).s;
         ok.threads = Some([128, 1, 1]);
         ok.wave_size = Some(32);
-        assert!(ok.finish_checked(None, None).is_ok());
+        assert!(ok.finish_checked(None, None).is_some());
+        assert_eq!(WAITS_APART.get(), 0);
     }
 }

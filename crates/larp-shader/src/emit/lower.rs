@@ -4959,7 +4959,7 @@ impl<'a> Lower<'a> {
             }
             if console_lanes
                 || (one_wave && s.lds_dwords > 0)
-                || (host_uses_wave32() && (unbarriered_lds_raw || split_lds))
+                || (host_uses_wave32() && split_lds)
             {
                 s.wave_size = Some(wave);
             } else if gone_slot.is_some() && halves.is_some() {
@@ -6841,15 +6841,7 @@ impl<'a> Lower<'a> {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s
                 .finish_checked(wide_votes, xe_hpg_check)
-                .map_err(|e| match e {
-                    super::shader::FinishError::SpeculativeWave => Stop::ConsoleWave,
-                    super::shader::FinishError::DivergentBarrier => Stop::Fail(
-                        ShaderError::Unsupported {
-                            offset: 0,
-                            what: "divergent group barrier after even_meetings",
-                        },
-                    ),
-                })?
+                .ok_or(Stop::ConsoleWave)?
         };
         Ok(Lowered {
             #[cfg(all(test, windows))]
@@ -30029,5 +30021,78 @@ mod gate6_xe2_idiom_tests {
         // Native Wave64 (else branch: guarded store + guarded atomic OR).
         let w64 = run_case("wave64", true, false, false, [128, 1, 1]);
         assert!(w64.gone_single_slot_guarded);
+    }
+
+    #[test]
+    fn wave32_host_unbarriered_lds_never_emits_wave_size_64() {
+        use crate::native::ComputeIo;
+        use std::collections::HashSet;
+
+        let lower_case = |words: &[u32]| -> (bool, Option<u32>) {
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 4,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15, threads: [128, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let _g = HostGuard::set(false, false, true, false, 16, true, 0, None);
+            let p = crate::ir::build_on(&native.code, true, native.vgprs, true).expect("ir");
+            let st = crate::structure::structure(&p).expect("st");
+            let unbarriered = super::has_unbarriered_lds_rw(&p, &st, &HashSet::new());
+            let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+            let io = crate::io::raise(&p, &native).expect("io");
+            let out = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            (unbarriered, out.wave_size)
+        };
+
+        // 1. Unsplittable wave64 LDS shader (`unbarriered_lds_raw == true`, `lds_ok == false`
+        //    because the read+write LDS region sits under a divergent `v0 == 1` guard):
+        //    on a Wave32 host, `lower()` must NEVER emit `wave_size == Some(64)`.
+        let unsplittable = [
+            0x7E02_0280u32,                                // 0: v_mov_b32 v1, 0
+            0x7C00_0000u32 | (0xC2 << 17) | (0 << 9) | 129, // 1: v_cmp_eq_u32 vcc, 1, v0
+            0xBE82_046Au32,                                // 2: s_mov_b64 s[2:3], vcc
+            0xBE86_047Eu32,                                // 3: s_mov_b64 s[6:7], exec
+            0x87FE_0206u32,                                // 4: s_and_b64 exec, s[6:7], s[2:3]
+            0xBF88_0004u32,                                // 5: s_cbranch_execz +4 -> 10
+            0xD834_0000u32,                                // 6-7: ds_write_b32 v1, v0
+            0x0000_0001u32,
+            0xD8D8_0000u32,                                // 8-9: ds_read_b32 v2, v1
+            0x0200_0001u32,
+            0xBEFE_0406u32,                                // 10: s_mov_b64 exec, s[6:7]
+            0xBF81_0000u32,                                // 11: s_endpgm
+        ];
+        let (unbarriered, wave_size) = lower_case(&unsplittable);
+        assert!(unbarriered, "divergent ds_write -> ds_read must flag unbarriered_lds_raw");
+        assert_ne!(wave_size, Some(64), "Wave32 host must never emit WaveSize(64)");
+        assert_eq!(wave_size, None, "unsplittable wave64 LDS shader must stay unpinned on Wave32 host");
+
+        // 2. Splittable wave64 LDS shader (`unbarriered_lds_raw == true`, `lds_ok == true`
+        //    with all-lane LDS accesses): still splits and pins `WaveSize(32)`.
+        let splittable = [
+            0x7E02_0280u32, // 0: v_mov_b32 v1, 0
+            0xD834_0000u32, // 1-2: ds_write_b32 v1, v0
+            0x0000_0001u32,
+            0xD8D8_0000u32, // 3-4: ds_read_b32 v2, v1
+            0x0200_0001u32,
+            0xBF81_0000u32, // 5: s_endpgm
+        ];
+        let (unbarriered_ok, wave_size_ok) = lower_case(&splittable);
+        assert!(unbarriered_ok, "all-lane ds_write -> ds_read must flag unbarriered_lds_raw");
+        assert_eq!(wave_size_ok, Some(32), "splittable wave64 LDS shader must pin WaveSize(32)");
     }
 }

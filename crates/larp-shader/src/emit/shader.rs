@@ -5,12 +5,6 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FinishError {
-    SpeculativeWave,
-    DivergentBarrier,
-}
-
 mod nonuniform;
 
 #[cfg(test)]
@@ -866,15 +860,14 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(self) -> Vec<u8> {
-        self.finish_checked(None, None)
-            .expect("no speculative wave size or divergent barrier")
+        self.finish_checked(None, None).expect("no speculative wave size")
     }
 
     pub(super) fn finish_checked(
         mut self,
         wide_votes: Option<(usize, bool)>,
         xe_hpg_unpinned: Option<(bool, &[V])>,
-    ) -> Result<Vec<u8>, FinishError> {
+    ) -> Option<Vec<u8>> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // Ahead of the clean-up, which then sees the ways the writes leave empty (#1447).
@@ -911,29 +904,16 @@ impl Shader {
         let several = self.host_threads().is_some_and(|t| t.iter().product::<u32>() > 64);
         #[cfg(test)]
         let several = several && !TEST_UNEVEN_MEETINGS.get();
-        let ran_even_meetings =
-            several && self.mesh.is_none() && self.wave_size.is_some_and(|lanes| lanes < 64);
-        if ran_even_meetings {
+        if several && self.mesh.is_none() && self.wave_size.is_some_and(|lanes| lanes < 64) {
             self.m.even_meetings();
-            let apart = self.m.waits_apart();
-            #[cfg(test)]
-            WAITS_APART.set(apart);
-            if apart > 0 {
-                return Err(FinishError::DivergentBarrier);
-            }
-        } else {
-            #[cfg(test)]
-            WAITS_APART.set(self.m.waits_apart());
         }
+        #[cfg(test)]
+        WAITS_APART.set(self.m.waits_apart());
         if let Some((count, allow_uniform_first_read)) = wide_votes {
-            self.m
-                .prove_wide_skips(count, allow_uniform_first_read)
-                .ok_or(FinishError::SpeculativeWave)?;
+            self.m.prove_wide_skips(count, allow_uniform_first_read)?;
         }
         if let Some((allow_quad, allowed_first_reads)) = xe_hpg_unpinned {
-            self.m
-                .verify_xe_hpg_unpinned(allow_quad, allowed_first_reads)
-                .ok_or(FinishError::SpeculativeWave)?;
+            self.m.verify_xe_hpg_unpinned(allow_quad, allowed_first_reads)?;
         }
         let mut reduced_atomics = false;
         if passes != 0
@@ -1375,7 +1355,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        Ok(container::build(&parts))
+        Some(container::build(&parts))
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
