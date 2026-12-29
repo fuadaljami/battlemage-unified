@@ -30,6 +30,16 @@ pub enum Profile {
     Wine,
 }
 
+/// Matches `larp_gpu::descriptor::host` portable view heap sizing (`PORTABLE_VIEWS = 1_000_000`,
+/// `SINGLES = 1 << 17`, `STAGED = 1 << 18`) so offline shader audits exercise the same
+/// descriptor-heap clamping and S1.7 optimizer paths as live runs.
+const AUDIT_PORTABLE_VIEWS: u32 = 1_000_000;
+const AUDIT_VIEW_SINGLES: u32 = 1 << 17;
+const AUDIT_VIEW_STAGED: u32 = 1 << 18;
+const AUDIT_VIEW_HEAP_LIMIT: u32 = AUDIT_PORTABLE_VIEWS - 1;
+const AUDIT_VIEW_TITLE_LIMIT: u32 =
+    AUDIT_PORTABLE_VIEWS - (2 + AUDIT_VIEW_SINGLES + AUDIT_VIEW_STAGED);
+
 impl Profile {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -41,11 +51,12 @@ impl Profile {
         }
     }
 
-    /// Configures `larp_shader::emit::set_host_*` globals for this profile.
+    /// Configures `larp_shader::emit::set_host_*` globals and host view heap limits for this profile.
     pub fn apply(self) {
         use larp_shader::emit::{
-            set_host_amd, set_host_intel, set_host_intel_xe_hpg, set_host_max_wave,
-            set_host_min_wave, set_host_native_f16, set_host_nvidia,
+            set_host_amd, set_host_barycentrics, set_host_doubles, set_host_intel,
+            set_host_intel_xe_hpg, set_host_max_wave, set_host_min_wave, set_host_native_f16,
+            set_host_nvidia, set_view_heap_limit, set_view_title_limit,
         };
         match self {
             Profile::Xe2 => {
@@ -53,18 +64,22 @@ impl Profile {
                 set_host_intel_xe_hpg(false);
                 set_host_nvidia(false);
                 set_host_amd(false);
-                set_host_min_wave(32);
+                set_host_min_wave(16);
                 set_host_max_wave(32);
                 set_host_native_f16(true);
+                set_host_doubles(true);
+                set_host_barycentrics(true);
             }
             Profile::Alchemist => {
                 set_host_intel(true);
                 set_host_intel_xe_hpg(true);
                 set_host_nvidia(false);
                 set_host_amd(false);
-                set_host_min_wave(16);
+                set_host_min_wave(8);
                 set_host_max_wave(32);
                 set_host_native_f16(true);
+                set_host_doubles(false);
+                set_host_barycentrics(false);
             }
             Profile::Nv => {
                 set_host_intel(false);
@@ -74,6 +89,8 @@ impl Profile {
                 set_host_min_wave(32);
                 set_host_max_wave(32);
                 set_host_native_f16(true);
+                set_host_doubles(true);
+                set_host_barycentrics(true);
             }
             Profile::Amd => {
                 set_host_intel(false);
@@ -83,6 +100,8 @@ impl Profile {
                 set_host_min_wave(32);
                 set_host_max_wave(64);
                 set_host_native_f16(true);
+                set_host_doubles(true);
+                set_host_barycentrics(true);
             }
             Profile::Wine => {
                 set_host_intel(false);
@@ -92,8 +111,12 @@ impl Profile {
                 set_host_min_wave(32);
                 set_host_max_wave(32);
                 set_host_native_f16(false);
+                set_host_doubles(true);
+                set_host_barycentrics(true);
             }
         }
+        set_view_heap_limit(AUDIT_VIEW_HEAP_LIMIT);
+        set_view_title_limit(AUDIT_VIEW_TITLE_LIMIT);
     }
 }
 
@@ -2264,5 +2287,61 @@ mod tests {
         let _ = fs::remove_file(&before_path);
         let _ = fs::remove_file(&same_path);
         let _ = fs::remove_file(&after_path);
+    }
+
+    #[test]
+    fn profile_apply_sets_xe2_alchemist_caps_and_host_view_heap_limits() {
+        use larp_shader::emit::{
+            host_barycentrics, host_doubles, host_intel_xe_hpg, host_min_wave, view_heap_limit,
+            view_title_limit,
+        };
+
+        Profile::Xe2.apply();
+        assert!(!host_intel_xe_hpg());
+        assert_eq!(host_min_wave(), 16);
+        assert!(host_doubles());
+        assert!(host_barycentrics());
+        assert_eq!(view_heap_limit(), 999_999);
+        assert_eq!(view_title_limit(), 606_782);
+
+        Profile::Alchemist.apply();
+        assert!(host_intel_xe_hpg());
+        assert_eq!(host_min_wave(), 8);
+        assert!(!host_doubles());
+        assert!(!host_barycentrics());
+        assert_eq!(view_heap_limit(), 999_999);
+        assert_eq!(view_title_limit(), 606_782);
+
+        Profile::Nv.apply();
+        assert!(!host_intel_xe_hpg());
+        assert_eq!(host_min_wave(), 32);
+        assert!(host_doubles());
+        assert!(host_barycentrics());
+        assert_eq!(view_heap_limit(), 999_999);
+        assert_eq!(view_title_limit(), 606_782);
+    }
+
+    #[test]
+    fn card_times_parser_extracts_uncapped_phase_shaders_with_comma_start() {
+        let mut items = vec!["list start, before a draw or dispatch 0.120".to_owned()];
+        for i in 1..=26u64 {
+            let hash = format!("{i:016x}");
+            let ms = 0.05 * (30 - i) as f64;
+            items.push(format!("CS_Light_{i:02} [compute {hash}] {ms:.3}"));
+        }
+        let line = format!(
+            "2026-12-29 INFO the card's top work inside each render phase (LARP_CARD_TIMES), \
+             per frame over 120 frames as ms a frame: phase 1: lighting [{}]\n",
+            items.join(", ")
+        );
+        let mut ledger = CoverageLedger::default();
+        parse_card_times_text(&line, &mut ledger);
+        assert_eq!(ledger.len(), 26);
+        let last = ledger
+            .entries
+            .get(&format!("{:016x}", 26))
+            .expect("26th shader extracted");
+        assert_eq!(last.zone, "phase 1: lighting");
+        assert_eq!(last.shader_name.as_deref(), Some("CS_Light_26"));
     }
 }

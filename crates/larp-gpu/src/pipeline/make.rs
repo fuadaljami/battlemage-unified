@@ -3359,7 +3359,7 @@ fn progress() {
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                crate::overlay::show_painted_at_top(progress_panel(made, of, loading_cache));
             }
         }
     });
@@ -3370,37 +3370,9 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it, the panel widened
-/// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 44;
-    let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
-    let title = larp_core::i18n::text(key);
-    // Both counters are sampled independently as new jobs enter the queue.
-    let made = made.min(of);
-    let fraction = |scale: u16| {
-        (u128::from(made) * u128::from(scale))
-            .checked_div(u128::from(of))
-            .unwrap_or_default() as u16
-    };
-    let count = format!("{made} / {of}  {}%", fraction(100));
-    let count_w = larp_core::i18n::display_width(&count) as u16;
-    let filled = fraction(u16::MAX);
-    Panel {
-        columns: COLUMNS,
-        rows: vec![
-            Row {
-                band: Band::Plain,
-                spans: vec![
-                    Span { column: 0, text: title.into(), tone: Tone::Text },
-                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
-                ],
-            },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
-        ],
-    }
-    .fit(COLUMNS)
+/// The painted glass pipeline-loading / compiling progress pill shown at the top center.
+fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Painter {
+    Arc::new(move |w, h| crate::overlay::render_pipeline_progress(made, of, loading_cache, (w, h)))
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -7193,20 +7165,24 @@ mod w9a_4b_tests {
 
     #[test]
     fn progress_panel_clamps_counts_and_formats_percent() {
-        for (made, total, shown_made, percent, expected_filled) in [
-            (0, 0, 0, 0, 0),
-            (1, 2, 1, 50, 32767),
-            (6, 5, 5, 100, 65535),
+        for (made, total, shown_made, percent, expected_frac) in [
+            (0, 0, 0, 0, 0.0f32),
+            (1, 2, 1, 50, 0.5f32),
+            (6, 5, 5, 100, 1.0f32),
         ] {
+            let (clamped, pct, text, frac) = crate::overlay::format_pipeline_progress(made, total);
+            assert_eq!(clamped, shown_made);
+            assert_eq!(pct, percent);
+            assert_eq!(text, format!("{shown_made} / {total}  {percent}%"));
+            assert!((frac - expected_frac).abs() < 1e-6);
+
             for loading in [true, false] {
-                let panel = progress_panel(made, total, loading);
-                assert_eq!(panel.rows[0].spans[1].text, format!("{shown_made} / {total}  {percent}%"));
-                match &panel.rows[1].band {
-                    crate::overlay::Band::Meter { parts, .. } => {
-                        assert_eq!(parts[0].0, expected_filled);
-                    }
-                    other => panic!("unexpected band: {other:?}"),
-                }
+                let painter = progress_panel(made, total, loading);
+                let strip = painter(1920, 1080).expect("painted progress pill must render at 1080p");
+                assert!(strip.width > 0 && strip.height > 0);
+                assert!(strip.centered_x);
+                assert_eq!(strip.pixels.len(), (strip.width * strip.height) as usize);
+                assert!(strip.pixels.iter().any(|p| p[3] > 0), "painted pill must have visible pixels");
             }
         }
     }

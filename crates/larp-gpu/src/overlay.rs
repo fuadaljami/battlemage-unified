@@ -264,14 +264,24 @@ pub(crate) fn hide_corner() {
 
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
+#[allow(dead_code)]
 pub(crate) fn show_at_top(panel: Panel) {
     put(Place::Top, panel);
+}
+
+/// Shows the painted picture `painter` paints, centered at the top edge.
+pub(crate) fn show_painted_at_top(painter: Painter) {
+    put_content(Place::Top, Content::Painted(painter));
 }
 
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
+
+#[cfg(test)]
+pub(crate) use painted::format_pipeline_progress;
+pub(crate) use painted::render_pipeline_progress;
 
 /// Shows the painted benchmark HUD pill at the bottom center.
 #[allow(dead_code)]
@@ -1842,7 +1852,11 @@ pub(super) mod copy {
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::place_corner((f.Width, f.Height), (width, height), inset, d.centered_x),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Top => super::place_top(
+                (f.Width, f.Height),
+                (width, height),
+                if inset == 0 { panels::painted_margin(height) } else { inset },
+            ),
             Place::Bench => panels::place_bench((f.Width, f.Height), (width, height), inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1885,11 +1899,15 @@ pub(super) mod copy {
                 let margin = panels::painted_margin(height);
                 super::place_corner((f.Width, f.Height), (width, height), margin, d.centered_x)
             }
+            Place::Top => {
+                let margin = panels::painted_margin(height);
+                super::place_top((f.Width, f.Height), (width, height), margin)
+            }
             Place::Bench => {
                 let margin = panels::bench_margin(height);
                 panels::place_bench((f.Width, f.Height), (width, height), margin)
             }
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| (buffer.clone(), Some(panels::Rect::new(at.0, at.1, f.Width, f.Height))))
@@ -1904,6 +1922,11 @@ fn place_corner(size: (u32, u32), output: (u32, u32), margin: u32, centered_x: b
     } else {
         panels::place(size, output, margin)
     }
+}
+
+#[cfg(windows)]
+fn place_top((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
+    (width.saturating_sub(w) / 2, margin.min(height.saturating_sub(h)))
 }
 
 #[cfg(test)]
@@ -1976,6 +1999,15 @@ mod tests {
     fn copy_and_blend_corner_placement_centers_bar_horizontally() {
         let (x, y) = super::place_corner((940, 28), (1920, 1080), 17, true);
         assert_eq!((x, y), (490, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_and_blend_top_placement_centers_horizontally_at_top_margin() {
+        let (x, y) = super::place_top((400, 44), (1920, 1080), 17);
+        assert_eq!((x, y), (760, 17));
+        // Clamps safely when output is tight.
+        assert_eq!(super::place_top((500, 44), (400, 50), 17), (0, 6));
     }
 
     #[test]

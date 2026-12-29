@@ -750,6 +750,128 @@ pub(super) fn paint_bench_pill(snap: &BenchHudSnapshot, output: (u32, u32)) -> C
     c
 }
 
+/// Clamps `made` to `of` and formats the `{made} / {of}  {pct}%` counter and fill fraction.
+pub(crate) fn format_pipeline_progress(made: u64, of: u64) -> (u64, u64, String, f32) {
+    let made = made.min(of);
+    let pct = (u128::from(made) * 100)
+        .checked_div(u128::from(of))
+        .unwrap_or(0) as u64;
+    let frac = if of > 0 {
+        (made as f64 / of as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let count = format!("{made} / {of}  {pct}%");
+    (made, pct, count, frac)
+}
+
+/// Sleek painted obsidian glass top-center pill for `"Loading cached pipelines"` /
+/// `"Compiling pipelines"` progress (`Place::Top`).
+///
+/// Uses `paint_glass_backdrop`, a crisp 3dp left theme accent stripe, Open Sans (`Face::Ui`)
+/// title, JetBrains Mono (`Face::Mono`) `{made} / {of}  {pct}%` counter, and a smooth
+/// rounded progress bar in the active theme accent color.
+pub(super) fn paint_pipeline_progress(
+    made: u64,
+    of: u64,
+    loading_cache: bool,
+    output: (u32, u32),
+) -> Canvas {
+    let margin = panels::painted_margin(output.1);
+    let theme = panels::colour();
+    let opacity = panels::opacity();
+    let strong_shadow = glass_alpha(opacity) <= 0.0;
+
+    let key = if loading_cache {
+        "overlay.loading_pipelines"
+    } else {
+        "overlay.compiling_pipelines"
+    };
+    let title = larp_core::i18n::text(key);
+    let (_, _, count, frac) = format_pipeline_progress(made, of);
+
+    let title_w_1x = Canvas::measure(Face::Ui, 12.0, 600, &title).0;
+    let count_w_1x = Canvas::measure(Face::Mono, 11.5, 600, &count).0;
+    let nom_w = (18.0 + title_w_1x + 18.0 + count_w_1x + 14.0).clamp(380.0, 560.0);
+    let nom_h = 44.0;
+
+    let fit = match compute_fit(nom_w, nom_h, output, margin, false, false) {
+        Some(f) if !f.below_geom_floor() => f,
+        _ => match compute_fit(280.0, 40.0, output, margin, false, false) {
+            Some(f) if f.k >= 0.35 => f,
+            _ => return Canvas::new(0, 0),
+        },
+    };
+
+    let k = fit.k;
+    let mut c = Canvas::new(fit.px_w, fit.px_h);
+    let (wf, hf) = (fit.px_w as f32, fit.px_h as f32);
+    paint_glass_backdrop(&mut c, wf, hf, (10.0 * k).min(hf * 0.5), theme, opacity);
+
+    // Crisp vertical 3dp left theme accent stripe matching Minimal/Bar glass pills.
+    let accent_a = stripe_alpha(opacity);
+    if accent_a > 0.0 {
+        let stripe_y = 8.0 * k;
+        let stripe_h = (hf - 16.0 * k).max(4.0 * k);
+        c.fill_rounded_rect(
+            7.0 * k,
+            stripe_y,
+            (3.0 * k).max(1.5),
+            stripe_h,
+            1.5 * k,
+            theme.accent,
+            accent_a,
+        );
+    }
+
+    let left_x = 17.0 * k;
+    let right_x = wf - 14.0 * k;
+    let row_y = 6.0 * k;
+    let row_h = 18.0 * k;
+
+    let count_sz = 11.5 * k;
+    let count_w = Canvas::measure(Face::Mono, count_sz, 600, &count).0;
+    let title_sz = 12.0 * k;
+    let title_avail = (right_x - left_x - count_w - 12.0 * k).max(24.0 * k);
+    let fitted_title = fit_text(Face::Ui, title_sz, 600, &title, title_avail);
+
+    draw_text_mid(
+        &mut c,
+        Face::Ui,
+        left_x,
+        row_y,
+        row_h,
+        title_sz,
+        600,
+        O_TEXT,
+        1.0,
+        Align::Left,
+        strong_shadow,
+        &fitted_title,
+    );
+    draw_text_mid(
+        &mut c,
+        Face::Mono,
+        right_x,
+        row_y,
+        row_h,
+        count_sz,
+        600,
+        O_WHITE,
+        1.0,
+        Align::Right,
+        strong_shadow,
+        &count,
+    );
+
+    let bar_h = (5.0 * k).max(2.5);
+    let bar_y = (hf - 9.0 * k - bar_h).max(row_y + row_h + 3.0 * k);
+    let bar_w = (right_x - left_x).max(4.0);
+    c.draw_progress_bar(left_x, bar_y, bar_w, bar_h, frac, theme.accent, None, false);
+
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,5 +963,25 @@ mod tests {
             assert!(!has_fg_green_pixels(&bar_none, 18, 0, 122, 30));
             assert!(!has_fg_green_pixels(&bar_off, 18, 0, 122, 30));
         }
+    }
+
+    #[test]
+    fn pipeline_progress_pill_renders_glass_output_and_distinguishes_progress() {
+        let _guard = super::super::PANEL_STYLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let zero = paint_pipeline_progress(0, 100, true, (1920, 1080));
+        let half = paint_pipeline_progress(50, 100, true, (1920, 1080));
+        let compiling = paint_pipeline_progress(50, 100, false, (1920, 1080));
+        assert!(zero.w >= 380 && zero.h == 44);
+        assert!(half.w >= 380 && half.h == 44);
+        assert!(zero.px.chunks_exact(4).any(|p| p[3] > 0));
+        assert_ne!(zero.px, half.px, "progress pill must visually reflect progress bar & count");
+        assert_ne!(half.px, compiling.px, "loading vs compiling titles must render distinctly");
+
+        let compact = paint_pipeline_progress(42, 100, true, (640, 360));
+        assert!(compact.w > 0 && compact.h > 0);
+        let empty = paint_pipeline_progress(1, 2, true, (0, 0));
+        assert_eq!((empty.w, empty.h), (0, 0));
     }
 }

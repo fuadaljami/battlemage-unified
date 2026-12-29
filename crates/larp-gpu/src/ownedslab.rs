@@ -274,6 +274,7 @@ fn make(heap_bytes: u64) -> Option<ID3D12Heap> {
         });
         return None;
     };
+    crate::cardzones::record_create_heap(crate::cardzones::CreateHeapSite::OwnedSlab, desc.SizeInBytes);
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(

@@ -1889,6 +1889,8 @@ mod tests {
     fn woken_permit_waiter_transitioning_to_driver_call_does_not_false_escape() {
         let permits_held = Arc::new((Mutex::new(0usize), Condvar::new()));
         let permits_held_w = Arc::clone(&permits_held);
+        let hung_in_driver = Arc::new((Mutex::new(false), Condvar::new()));
+        let hung_in_driver_w = Arc::clone(&hung_in_driver);
         let release_helper = Arc::new((Mutex::new(false), Condvar::new()));
         let release_helper_w = Arc::clone(&release_helper);
         let release_hung = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1915,6 +1917,11 @@ mod tests {
                         cv.notify_all();
                     }
                     let out = driver_call(|| {
+                        {
+                            let (l, cv) = &*hung_in_driver_w;
+                            *l.lock().unwrap() = true;
+                            cv.notify_all();
+                        }
                         let (l, cv) = &*release_hung_w;
                         let mut go = l.lock().unwrap();
                         while !*go {
@@ -1941,6 +1948,17 @@ mod tests {
                         *l.lock().unwrap() += 1;
                         cv.notify_all();
                     }
+                    // Stagger `job-helper`'s entry into `driver_call` well after `job-hung` so
+                    // `job-hung` always times out first without `job-helper` racing the same tick.
+                    {
+                        let (l, cv) = &*hung_in_driver_w;
+                        let mut started = l.lock().unwrap();
+                        while !*started {
+                            let (g, _) = cv.wait_timeout(started, Duration::from_millis(5)).unwrap();
+                            started = g;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(75));
                     driver_call(|| {
                         let (l, cv) = &*release_helper_w;
                         let mut go = l.lock().unwrap();
@@ -1997,7 +2015,7 @@ mod tests {
             super::super::blobs::igc_gate_seq,
             super::super::blobs::wake_igc_waiters,
             3,
-            Duration::from_millis(60),
+            Duration::from_millis(150),
             Duration::from_millis(10),
             &cancel,
             &|_| {},

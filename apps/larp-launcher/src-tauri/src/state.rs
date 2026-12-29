@@ -1058,31 +1058,33 @@ mod tests {
         let target = dir.join("settings.ini");
         fs::write(&target, "a=1\nb=1\n").unwrap();
 
-        // Hold an exclusive handle (share_mode = 0) on `target` briefly, then write an
-        // unrelated key `b=2` and release so `atomic_write_merged` retries and re-merges.
-        let held = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&target)
-            .unwrap();
-
-        let releaser = std::thread::spawn(move || {
-            use std::io::{Seek, SeekFrom};
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            let mut f = held;
-            f.seek(SeekFrom::Start(0)).unwrap();
-            f.set_len(0).unwrap();
-            f.write_all(b"a=1\nb=2\n").unwrap();
-            f.sync_all().unwrap();
-            drop(f);
-        });
+        // Hold an exclusive handle (share_mode = 0) on `target` across the first replace attempt,
+        // then synchronously write an unrelated key `b=2` and release at the start of attempt 2
+        // so `atomic_write_merged` retries and re-merges deterministically without a thread TOCTOU.
+        let mut held = Some(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&target)
+                .unwrap(),
+        );
 
         let mut attempts = 0usize;
         atomic_write_merged(&target, || {
             attempts += 1;
-            // While exclusively held on Windows, read may fail with sharing violation;
-            // wait/fallback to initial bytes until lock releases, then merge `a=9` onto latest `b`.
+            if attempts == 2 {
+                if let Some(mut f) = held.take() {
+                    use std::io::{Seek, SeekFrom};
+                    f.seek(SeekFrom::Start(0)).unwrap();
+                    f.set_len(0).unwrap();
+                    f.write_all(b"a=1\nb=2\n").unwrap();
+                    f.sync_all().unwrap();
+                    drop(f);
+                }
+            }
+            // While exclusively held on Windows (attempt 1), read fails with sharing violation;
+            // fallback to initial bytes, then once the lock releases on attempt 2 merge `a=9` onto `b=2`.
             let current = match fs::read_to_string(&target) {
                 Ok(s) => s,
                 Err(_) => "a=1\nb=1\n".to_owned(),
@@ -1095,8 +1097,7 @@ mod tests {
         })
         .expect("atomic_write_merged must retry and succeed once destination lock clears");
 
-        releaser.join().unwrap();
-        assert!(attempts >= 2, "expected at least one retry while destination was locked, got {attempts}");
+        assert_eq!(attempts, 2, "expected one retry while destination was locked, got {attempts}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "a=9\nb=2\n");
         let _ = fs::remove_dir_all(&dir);
     }

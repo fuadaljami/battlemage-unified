@@ -494,6 +494,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
+    crate::cardzones::record_create_heap(crate::cardzones::CreateHeapSite::Heaps, size);
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(

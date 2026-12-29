@@ -1208,6 +1208,7 @@ fn try_layout(
             );
             return Err(Why::NoHeap);
         };
+        crate::cardzones::record_create_heap(crate::cardzones::CreateHeapSite::PoolHeap, desc.SizeInBytes);
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         // The pool's members are the title's render targets and depth
         // buffers; with a host copy each they are committed and tagged by

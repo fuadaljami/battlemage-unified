@@ -42,7 +42,10 @@ test("PlayPage and WarmProgressCard wire warm UI helpers directly", () => {
   assert.ok(card.includes("computeWarmPercent(wp.stage, wp.done, wp.total, isNoCatalog)"));
   assert.ok(!card.includes("Math.round((wp.done / wp.total) * 100)"));
   assert.ok(card.includes("formatWarmElapsed(liveElapsedMs)"));
-  assert.ok(card.includes("updateWarmEta("));
+  assert.ok(card.includes("ctx.warmEtaLabel"));
+
+  const app = fs.readFileSync(path.join(srcRoot, "App.tsx"), "utf8");
+  assert.ok(app.includes("updateWarmEta("));
 });
 
 test("formatWarmElapsed formats seconds, minutes, and hours concisely", () => {

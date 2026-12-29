@@ -23792,6 +23792,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            crate::cardzones::create_heaps_line(line_frames.max(1.0));
             submit_stage_line(line_frames.max(1.0));
             crate::mesh_rest::line(line_frames.max(1.0));
             crate::shadow::memory_line();
@@ -27599,6 +27600,7 @@ impl Host {
                 return None;
             }
         };
+        crate::cardzones::record_create_heap(crate::cardzones::CreateHeapSite::UavBufferInHeap, desc.SizeInBytes);
         crate::hostmem::heap(pool, &heap);
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
@@ -27637,6 +27639,7 @@ impl Host {
         );
         match made {
             Ok(heap) => {
+                crate::cardzones::record_create_heap(crate::cardzones::CreateHeapSite::BufferHeap, desc.SizeInBytes);
                 crate::hostmem::heap(pool, &heap);
                 // As the shader-writable buffers placed in it would be, committed.
                 crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);

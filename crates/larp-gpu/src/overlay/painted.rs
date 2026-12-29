@@ -606,6 +606,26 @@ pub(crate) fn render_bench_strip(
     ))
 }
 
+#[cfg(test)]
+pub(crate) use small::format_pipeline_progress;
+
+/// Renders the boot pipeline-loading / compiling progress pill into a straight-alpha
+/// [`PaintedStrip`] centered at the top edge (`Place::Top`).
+pub(crate) fn render_pipeline_progress(
+    made: u64,
+    of: u64,
+    loading_cache: bool,
+    output: (u32, u32),
+) -> Option<Arc<PaintedStrip>> {
+    let canvas = small::paint_pipeline_progress(made, of, loading_cache, output);
+    if canvas.w == 0 || canvas.h == 0 {
+        return None;
+    }
+    Some(Arc::new(
+        PaintedStrip::new(canvas.w, canvas.h, straight(&canvas.px)).centered_x(true),
+    ))
+}
+
 /// Premultiplied RGBA bytes as straight-alpha pixels (exact blend-pass upload convention).
 pub(super) fn straight(px: &[u8]) -> Vec<[u8; 4]> {
     px.chunks_exact(4)

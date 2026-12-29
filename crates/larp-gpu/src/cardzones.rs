@@ -898,7 +898,6 @@ fn format_top_work_by_phase(
 ) -> Vec<String> {
     phases_all
         .iter()
-        .take(5)
         .filter_map(|(_, _, _, phase_key)| {
             let marks = phase_marks_all.get_mut(phase_key)?;
             if marks.is_empty() {
@@ -907,7 +906,6 @@ fn format_top_work_by_phase(
             marks.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             let top: Vec<String> = marks
                 .iter()
-                .take(20)
                 .map(|(ms, name)| format!("{name} {ms:.3}"))
                 .collect();
             Some(format!("{phase_key} [{}]", top.join(", ")))
@@ -1073,7 +1071,8 @@ fn between_spans(spans: &mut Spans, mut landed: Vec<Span>, late: u64) -> Gaps {
 /// graphics queue the three heaviest kinds of work that the time a list
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
-/// heaviest thirty.
+/// heaviest thirty; then every render phase and all of its timed marks
+/// (uncapped, deterministically sorted by ms descending, name ascending).
 pub(crate) fn report() {
     if !times() {
         return;
@@ -1195,7 +1194,7 @@ pub(crate) fn report() {
         draws.join("; ")
     );
     if !phases_all.is_empty() {
-        phases_all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        phases_all.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.3.cmp(&b.3)));
         let by_phase: Vec<String> = phases_all
             .iter()
             .map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})"))
@@ -1231,6 +1230,230 @@ pub(crate) fn report() {
              inside / sent / unsent ms: {}",
             after_split_lines.join("; ")
         );
+    }
+}
+
+/// The 5 production `ID3D12Device::CreateHeap` call sites in `larp-gpu`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum CreateHeapSite {
+    Heaps = 0,
+    PoolHeap = 1,
+    OwnedSlab = 2,
+    UavBufferInHeap = 3,
+    BufferHeap = 4,
+}
+
+const CREATE_HEAP_SITES: usize = 5;
+const CREATE_HEAP_SITE_NAMES: [&str; CREATE_HEAP_SITES] = [
+    "heaps",
+    "poolheap",
+    "ownedslab",
+    "uav_in_heap",
+    "buffer_heap",
+];
+
+struct CreateHeapSiteCounters {
+    pre_frame1_count: AtomicU64,
+    pre_frame1_bytes: AtomicU64,
+    in_frames_count: AtomicU64,
+    in_frames_bytes: AtomicU64,
+}
+
+impl CreateHeapSiteCounters {
+    const fn new() -> Self {
+        Self {
+            pre_frame1_count: AtomicU64::new(0),
+            pre_frame1_bytes: AtomicU64::new(0),
+            in_frames_count: AtomicU64::new(0),
+            in_frames_bytes: AtomicU64::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn record(&self, bytes: u64, in_frames: bool) {
+        if in_frames {
+            self.in_frames_count.fetch_add(1, Ordering::Relaxed);
+            self.in_frames_bytes.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            self.pre_frame1_count.fetch_add(1, Ordering::Relaxed);
+            self.pre_frame1_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> CreateHeapSiteSnapshot {
+        CreateHeapSiteSnapshot {
+            pre_frame1_count: self.pre_frame1_count.load(Ordering::Relaxed),
+            pre_frame1_bytes: self.pre_frame1_bytes.load(Ordering::Relaxed),
+            in_frames_count: self.in_frames_count.load(Ordering::Relaxed),
+            in_frames_bytes: self.in_frames_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct CreateHeapSiteSnapshot {
+    pre_frame1_count: u64,
+    pre_frame1_bytes: u64,
+    in_frames_count: u64,
+    in_frames_bytes: u64,
+}
+
+impl CreateHeapSiteSnapshot {
+    const ZERO: Self = Self {
+        pre_frame1_count: 0,
+        pre_frame1_bytes: 0,
+        in_frames_count: 0,
+        in_frames_bytes: 0,
+    };
+
+    fn saturating_sub(self, prev: Self) -> Self {
+        Self {
+            pre_frame1_count: self.pre_frame1_count.saturating_sub(prev.pre_frame1_count),
+            pre_frame1_bytes: self.pre_frame1_bytes.saturating_sub(prev.pre_frame1_bytes),
+            in_frames_count: self.in_frames_count.saturating_sub(prev.in_frames_count),
+            in_frames_bytes: self.in_frames_bytes.saturating_sub(prev.in_frames_bytes),
+        }
+    }
+
+    fn total_count(self) -> u64 {
+        self.pre_frame1_count.saturating_add(self.in_frames_count)
+    }
+
+    fn total_bytes(self) -> u64 {
+        self.pre_frame1_bytes.saturating_add(self.in_frames_bytes)
+    }
+}
+
+struct CreateHeapTotals {
+    sites: [CreateHeapSiteCounters; CREATE_HEAP_SITES],
+}
+
+impl CreateHeapTotals {
+    const fn new() -> Self {
+        Self {
+            sites: [const { CreateHeapSiteCounters::new() }; CREATE_HEAP_SITES],
+        }
+    }
+
+    #[inline(always)]
+    fn record(&self, site: CreateHeapSite, bytes: u64, in_frames: bool) {
+        self.sites[site as usize].record(bytes, in_frames);
+    }
+
+    fn snapshot(&self) -> [CreateHeapSiteSnapshot; CREATE_HEAP_SITES] {
+        std::array::from_fn(|i| self.sites[i].snapshot())
+    }
+}
+
+static CREATE_HEAPS: CreateHeapTotals = CreateHeapTotals::new();
+
+#[inline(always)]
+fn record_create_heap_into(
+    totals: &CreateHeapTotals,
+    enabled: bool,
+    site: CreateHeapSite,
+    bytes: u64,
+    in_frames: bool,
+) {
+    if !enabled {
+        return;
+    }
+    totals.record(site, bytes, in_frames);
+}
+
+/// Lock-free recording of a successful `ID3D12Device::CreateHeap` call.
+///
+/// Safe to invoke under any allocator lock (`heaps::GROWTH`, `poolheap::STATE`,
+/// `ownedslab::SLABS`, `copyheaps::FILLING`): performs only `Ordering::Relaxed`
+/// atomic increments when `LARP_CARD_TIMES` or `diagnostics` is active, and zero
+/// work otherwise.
+///
+/// `crate::frame::current() == 0` captures pre-frame-1 initialization and offline
+/// `warm`, whereas menu, world-load, and gameplay accrue under `in_frames` (`> 0`).
+/// Use the 5-second `window` delta in [`create_heaps_line`] to isolate mid-frame
+/// streaming/gameplay heap churn.
+#[inline(always)]
+pub(crate) fn record_create_heap(site: CreateHeapSite, bytes: u64) {
+    if !(cfg!(feature = "diagnostics") || times()) {
+        return;
+    }
+    record_create_heap_into(&CREATE_HEAPS, true, site, bytes, crate::frame::current() > 0);
+}
+
+fn format_create_heaps_report(
+    totals: &CreateHeapTotals,
+    seen: &Mutex<[CreateHeapSiteSnapshot; CREATE_HEAP_SITES]>,
+    frames: f64,
+    card_times_tag: bool,
+) -> String {
+    let now = totals.snapshot();
+    let prev = {
+        let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, now)
+    };
+    let win: [CreateHeapSiteSnapshot; CREATE_HEAP_SITES] =
+        std::array::from_fn(|i| now[i].saturating_sub(prev[i]));
+
+    let mib = |bytes: u64| bytes as f64 / 1_048_576.0;
+    let sum_counts = |arr: &[CreateHeapSiteSnapshot; CREATE_HEAP_SITES], f: fn(CreateHeapSiteSnapshot) -> u64| {
+        arr.iter().fold(0u64, |acc, s| acc.saturating_add(f(*s)))
+    };
+
+    let w_n = sum_counts(&win, CreateHeapSiteSnapshot::total_count);
+    let w_b = sum_counts(&win, CreateHeapSiteSnapshot::total_bytes);
+    let w_in_n = sum_counts(&win, |s| s.in_frames_count);
+    let w_in_b = sum_counts(&win, |s| s.in_frames_bytes);
+    let w_pre_n = sum_counts(&win, |s| s.pre_frame1_count);
+    let w_pre_b = sum_counts(&win, |s| s.pre_frame1_bytes);
+
+    let t_in_n = sum_counts(&now, |s| s.in_frames_count);
+    let t_in_b = sum_counts(&now, |s| s.in_frames_bytes);
+    let t_pre_n = sum_counts(&now, |s| s.pre_frame1_count);
+    let t_pre_b = sum_counts(&now, |s| s.pre_frame1_bytes);
+
+    let format_sites = |arr: &[CreateHeapSiteSnapshot; CREATE_HEAP_SITES],
+                        count_of: fn(CreateHeapSiteSnapshot) -> u64,
+                        bytes_of: fn(CreateHeapSiteSnapshot) -> u64| {
+        CREATE_HEAP_SITE_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("{name} {}/{:.2}MiB", count_of(arr[i]), mib(bytes_of(arr[i]))))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let tag = if card_times_tag { " (LARP_CARD_TIMES)" } else { "" };
+    format!(
+        "create_heap{tag}, over {frames:.0} frames: window {w_n} ({:.2} MiB; in_frames {w_in_n}/{:.2} MiB, \
+         pre_frame1 {w_pre_n}/{:.2} MiB) [{}]; since start: in_frames {t_in_n} ({:.2} MiB) [{}]; \
+         pre_frame1 {t_pre_n} ({:.2} MiB) [{}]",
+        mib(w_b),
+        mib(w_in_b),
+        mib(w_pre_b),
+        format_sites(&win, CreateHeapSiteSnapshot::total_count, CreateHeapSiteSnapshot::total_bytes),
+        mib(t_in_b),
+        format_sites(&now, |s| s.in_frames_count, |s| s.in_frames_bytes),
+        mib(t_pre_b),
+        format_sites(&now, |s| s.pre_frame1_count, |s| s.pre_frame1_bytes),
+    )
+}
+
+/// Emits the unified 5-site `CreateHeap` 5-second window and since-start summary
+/// alongside `submit_stage_line` in `host.rs`. Early-returns with zero work when
+/// neither `LARP_CARD_TIMES` nor `--features diagnostics` is enabled.
+pub(crate) fn create_heaps_line(frames: f64) {
+    let card_times = times();
+    if !(card_times || cfg!(feature = "diagnostics")) {
+        return;
+    }
+    static SEEN: Mutex<[CreateHeapSiteSnapshot; CREATE_HEAP_SITES]> =
+        Mutex::new([CreateHeapSiteSnapshot::ZERO; CREATE_HEAP_SITES]);
+    let line = format_create_heaps_report(&CREATE_HEAPS, &SEEN, frames, card_times);
+    if card_times {
+        tracing::info!("{line}");
+    } else {
+        tracing::debug!("{line}");
     }
 }
 
@@ -1483,12 +1706,14 @@ mod owner_landed_tests {
 #[cfg(test)]
 mod phase_tests {
     use super::{
-        Mark, OUTSIDE_PHASES, QueueSums, Sending, Span, Spans, WAIT_COPY, accumulate_into, accumulate_phase_spans,
-        between_spans, format_top_work_by_phase, sum, take_sums,
+        CREATE_HEAP_SITES, CreateHeapSite, CreateHeapSiteSnapshot, CreateHeapTotals, Mark,
+        OUTSIDE_PHASES, QueueSums, Sending, Span, Spans, WAIT_COPY, accumulate_into,
+        accumulate_phase_spans, between_spans, format_create_heaps_report,
+        format_top_work_by_phase, record_create_heap_into, sum, take_sums,
     };
     use std::borrow::Cow;
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn phase_spans_coalesce_contiguous_marks_and_bucket_unscoped() {
@@ -1650,14 +1875,17 @@ mod phase_tests {
         assert_eq!(out_barriers.stretches, 1);
         assert_eq!(out_barriers.ticks, 25);
 
-        let phases_all = vec![
+        let mut phases_all: Vec<(f64, f64, f64, String)> = vec![
             (5.0, 2.0, 3.0, "phase 58".to_owned()),
             (4.0, 1.0, 2.0, "phase 78".to_owned()),
             (3.0, 1.0, 1.5, "phase 3".to_owned()),
             (2.0, 1.0, 1.0, "phase 4".to_owned()),
             (1.0, 1.0, 0.5, "phase 5".to_owned()),
-            (0.5, 1.0, 0.2, "phase 6".to_owned()),
+            (0.5, 1.0, 0.2, "phase 6b".to_owned()),
+            (0.5, 1.0, 0.2, "phase 6a".to_owned()),
+            (0.1, 1.0, 0.1, "phase empty".to_owned()),
         ];
+        phases_all.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.3.cmp(&b.3)));
         let mut by_phase = HashMap::from([
             (
                 "phase 58".to_owned(),
@@ -1673,19 +1901,89 @@ mod phase_tests {
             ("phase 3".to_owned(), vec![(1.0, "a".to_owned())]),
             ("phase 4".to_owned(), vec![(1.0, "b".to_owned())]),
             ("phase 5".to_owned(), vec![(1.0, "c".to_owned())]),
-            ("phase 6".to_owned(), vec![(0.5, "d".to_owned())]),
+            ("phase 6a".to_owned(), vec![(0.5, "da".to_owned())]),
+            ("phase 6b".to_owned(), vec![(0.5, "db".to_owned())]),
+            ("phase empty".to_owned(), Vec::new()),
         ]);
         let lines = format_top_work_by_phase(&phases_all, &mut by_phase);
-        assert_eq!(lines.len(), 5, "capped to top 5 phases");
+        assert_eq!(lines.len(), 7, "all non-empty phases emitted (uncapped, empty phase skipped)");
         assert_eq!(lines[0], "phase 58 [m1 2.500, m2 1.500, m3 0.900, m4 0.700, m5 0.500]");
         assert_eq!(lines[1], "phase 78 [draws 2.000]");
-        assert!(!lines.iter().any(|l| l.starts_with("phase 6")));
-        let marks = (1..=21).map(|i| (f64::from(i), format!("shader{i}"))).collect();
+        assert_eq!(lines[5], "phase 6a [da 0.500]", "equal-ms phases tie-break lexicographically");
+        assert_eq!(lines[6], "phase 6b [db 0.500]");
+
+        let mut marks: Vec<(f64, String)> = (1..=120)
+            .map(|i| (f64::from(i), format!("shader{i:03}")))
+            .collect();
+        marks.push((50.0, "shader050_a".to_owned()));
         by_phase.insert("phase 58".to_owned(), marks);
         let lines = format_top_work_by_phase(&phases_all, &mut by_phase);
-        assert_eq!(lines[0].matches("shader").count(), 20);
-        assert!(lines[0].starts_with("phase 58 [shader21 21.000, "));
-        assert!(lines[0].ends_with("shader2 2.000]"));
+        assert_eq!(lines[0].matches("shader").count(), 121, "all 121 marks emitted without 20-mark cap");
+        assert!(lines[0].starts_with("phase 58 [shader120 120.000, "));
+        assert!(lines[0].contains("shader050 50.000, shader050_a 50.000"));
+        assert!(lines[0].ends_with("shader001 1.000]"));
+    }
+
+    #[test]
+    fn create_heap_totals_attribute_all_five_sites_and_split_pre_frame1_vs_in_frames() {
+        let totals = CreateHeapTotals::new();
+        let seen = Mutex::new([CreateHeapSiteSnapshot::ZERO; CREATE_HEAP_SITES]);
+
+        record_create_heap_into(&totals, true, CreateHeapSite::Heaps, 4 * 1024 * 1024, false);
+        record_create_heap_into(&totals, true, CreateHeapSite::Heaps, 8 * 1024 * 1024, true);
+        record_create_heap_into(&totals, true, CreateHeapSite::PoolHeap, 16 * 1024 * 1024, true);
+        record_create_heap_into(&totals, true, CreateHeapSite::OwnedSlab, 2 * 1024 * 1024, false);
+        record_create_heap_into(&totals, true, CreateHeapSite::UavBufferInHeap, 1024 * 1024, true);
+        record_create_heap_into(&totals, true, CreateHeapSite::BufferHeap, 256 * 1024, true);
+
+        let line = format_create_heaps_report(&totals, &seen, 120.0, true);
+        assert!(line.starts_with("create_heap (LARP_CARD_TIMES), over 120 frames: "));
+        assert!(line.contains("window 6 (31.25 MiB; in_frames 4/25.25 MiB, pre_frame1 2/6.00 MiB)"));
+        assert!(line.contains("[heaps 2/12.00MiB, poolheap 1/16.00MiB, ownedslab 1/2.00MiB, uav_in_heap 1/1.00MiB, buffer_heap 1/0.25MiB]"));
+        assert!(line.contains("since start: in_frames 4 (25.25 MiB) [heaps 1/8.00MiB, poolheap 1/16.00MiB, ownedslab 0/0.00MiB, uav_in_heap 1/1.00MiB, buffer_heap 1/0.25MiB]"));
+        assert!(line.contains("pre_frame1 2 (6.00 MiB) [heaps 1/4.00MiB, poolheap 0/0.00MiB, ownedslab 1/2.00MiB, uav_in_heap 0/0.00MiB, buffer_heap 0/0.00MiB]"));
+    }
+
+    #[test]
+    fn create_heap_report_deltas_advance_independently_across_windows() {
+        let totals = CreateHeapTotals::new();
+        let seen_a = Mutex::new([CreateHeapSiteSnapshot::ZERO; CREATE_HEAP_SITES]);
+        let seen_b = Mutex::new([CreateHeapSiteSnapshot::ZERO; CREATE_HEAP_SITES]);
+
+        record_create_heap_into(&totals, true, CreateHeapSite::BufferHeap, 256 * 1024, true);
+        let w1 = format_create_heaps_report(&totals, &seen_a, 60.0, false);
+        assert!(w1.starts_with("create_heap, over 60 frames: window 1 (0.25 MiB;"));
+
+        // Quiet window: window is 0 while since_start retains window 1.
+        let w2 = format_create_heaps_report(&totals, &seen_a, 60.0, false);
+        assert!(w2.contains("window 0 (0.00 MiB; in_frames 0/0.00 MiB, pre_frame1 0/0.00 MiB)"));
+        assert!(w2.contains("since start: in_frames 1 (0.25 MiB)"));
+
+        // Window 3 adds a new heap: window reflects delta only, since_start accumulates.
+        record_create_heap_into(&totals, true, CreateHeapSite::PoolHeap, 4 * 1024 * 1024, true);
+        let w3 = format_create_heaps_report(&totals, &seen_a, 60.0, true);
+        assert!(w3.contains("window 1 (4.00 MiB; in_frames 1/4.00 MiB, pre_frame1 0/0.00 MiB)"));
+        assert!(w3.contains("since start: in_frames 2 (4.25 MiB)"));
+
+        // Independent cursor B sees both events in its first window.
+        let wb = format_create_heaps_report(&totals, &seen_b, 180.0, true);
+        assert!(wb.contains("window 2 (4.25 MiB; in_frames 2/4.25 MiB, pre_frame1 0/0.00 MiB)"));
+    }
+
+    #[test]
+    fn create_heap_record_noop_when_gate_disabled() {
+        let totals = CreateHeapTotals::new();
+        for site in [
+            CreateHeapSite::Heaps,
+            CreateHeapSite::PoolHeap,
+            CreateHeapSite::OwnedSlab,
+            CreateHeapSite::UavBufferInHeap,
+            CreateHeapSite::BufferHeap,
+        ] {
+            record_create_heap_into(&totals, false, site, 1024 * 1024, false);
+            record_create_heap_into(&totals, false, site, 1024 * 1024, true);
+        }
+        assert_eq!(totals.snapshot(), [CreateHeapSiteSnapshot::ZERO; CREATE_HEAP_SITES]);
     }
 
     #[test]
