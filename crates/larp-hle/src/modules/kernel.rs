@@ -458,26 +458,47 @@ const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
 
-/// Parses `LARP_TITLE_PRIORITY_MAX`: opt-in integer cap clamped to `-1..=2`.
-/// Unset, empty, `"off"` / `"none"`, or invalid/non-UTF-8 values keep `None`
-/// (invalid values warn via [`larp_core::switch::number_in`]).
-fn parse_title_priority_max(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitlePriorityMaxOverride {
+    Auto,
+    Off,
+    Cap(i32),
+}
+
+/// Parses `LARP_TITLE_PRIORITY_MAX`: integer cap clamped to `-1..=2`, explicit
+/// `"off"` / `"none"` escape hatch, or `Auto` on unset/empty/invalid values
+/// (invalid/non-UTF-8 values warn via [`larp_core::switch::number_in`]).
+fn parse_title_priority_max_override(value: Option<&std::ffi::OsStr>) -> TitlePriorityMaxOverride {
     if let Some(text) = value
         .and_then(std::ffi::OsStr::to_str)
         .map(larp_core::switch::unquoted)
         && larp_core::switch::match_word(text, &["off", "none"]).is_some()
     {
-        return None;
+        return TitlePriorityMaxOverride::Off;
     }
-    larp_core::switch::number_in::<i32>("LARP_TITLE_PRIORITY_MAX", value)
-        .map(|n| n.clamp(-1, 2))
+    match larp_core::switch::number_in::<i32>("LARP_TITLE_PRIORITY_MAX", value) {
+        Some(n) => TitlePriorityMaxOverride::Cap(n.clamp(-1, 2)),
+        None => TitlePriorityMaxOverride::Auto,
+    }
+}
+
+fn resolve_title_priority_max(
+    override_: TitlePriorityMaxOverride,
+    native_discrete_xe2_hpg: bool,
+) -> Option<i32> {
+    match override_ {
+        TitlePriorityMaxOverride::Off => None,
+        TitlePriorityMaxOverride::Cap(n) => Some(n),
+        TitlePriorityMaxOverride::Auto => native_discrete_xe2_hpg.then_some(0),
+    }
 }
 
 fn title_priority_max() -> Option<i32> {
-    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| {
-        parse_title_priority_max(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref())
-    })
+    static ENV_OVERRIDE: std::sync::OnceLock<TitlePriorityMaxOverride> = std::sync::OnceLock::new();
+    let override_ = *ENV_OVERRIDE.get_or_init(|| {
+        parse_title_priority_max_override(std::env::var_os("LARP_TITLE_PRIORITY_MAX").as_deref())
+    });
+    resolve_title_priority_max(override_, larp_gpu::is_native_discrete_xe2_hpg())
 }
 
 fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
@@ -497,17 +518,18 @@ fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
     if keep_boost { 0 } else { asked_disable }
 }
 
-/// Optionally caps title-requested `SetThreadPriority` calls when opted into
-/// via `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `off`/`"none"`), while
-/// explicitly preserving `THREAD_PRIORITY_TIME_CRITICAL` (`15`) and background
-/// mode flags.
+/// Optionally caps title-requested `SetThreadPriority` calls via
+/// `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `0` on native discrete Intel
+/// Arc B580 and `off` elsewhere; `"off"`/`"none"` explicitly disables capping),
+/// while preserving `THREAD_PRIORITY_TIME_CRITICAL` (`15`) and background mode
+/// flags.
 ///
-/// Setting `LARP_TITLE_PRIORITY_MAX=1` caps `THREAD_PRIORITY_HIGHEST` (`2`) to
-/// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) so title threads requesting `HIGHEST`
-/// do not starve normal-priority host GPU submission/present, audio, and
-/// watchdog threads on Windows. Default `off` leaves title priorities unchanged.
+/// Capping elevated title worker priorities prevents title threads requesting
+/// `ABOVE_NORMAL` / `HIGHEST` from starving normal-priority host GPU
+/// submission/present, audio, and watchdog threads on Windows.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    let given = clamped_title_priority(priority, title_priority_max());
+    let max = title_priority_max();
+    let given = clamped_title_priority(priority, max);
     static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
     {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,7 +538,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             tracing::info!(
                 asked = priority,
                 given,
-                max = ?title_priority_max(),
+                ?max,
                 "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX)"
             );
         }
@@ -524,10 +546,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     host::set_thread_priority(thread, given)
 }
 
-/// When `LARP_TITLE_PRIORITY_MAX` opts into a priority cap (`-1..=2`), keeps
-/// Windows dynamic priority boost enabled so capped title threads do not suffer
+/// Whenever a title priority cap is active (explicit `LARP_TITLE_PRIORITY_MAX`
+/// `-1..=2` or native discrete Intel Arc B580 default `0`), keeps Windows
+/// dynamic priority boost enabled so capped title threads do not suffer
 /// compounded starvation alongside host I/O, audio, and GPU-wait threads.
-/// Default `off` forwards the title's argument unchanged.
+/// When uncapped (`off`), forwards the title's argument unchanged.
 pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
     let keep_boost = title_priority_max().is_some();
     let given = boost_disable_arg(disable, keep_boost);
@@ -737,7 +760,8 @@ mod host {
 mod tests {
     use super::{
         THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_TIME_CRITICAL,
-        boost_disable_arg, clamped_title_priority, parse_title_priority_max,
+        boost_disable_arg, clamped_title_priority, parse_title_priority_max_override,
+        resolve_title_priority_max,
     };
 
     struct WarnLines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -806,23 +830,32 @@ mod tests {
     #[test]
     fn title_priority_max_parses_default_clamp_and_escape_hatch() {
         let parse = |raw: Option<&str>| {
-            capture_warns(|| parse_title_priority_max(raw.map(std::ffi::OsStr::new)))
+            capture_warns(|| parse_title_priority_max_override(raw.map(std::ffi::OsStr::new)))
         };
-        for (raw, expected) in [
-            (None, None),
-            (Some(""), None),
-            (Some("  "), None),
-            (Some("-1"), Some(-1)),
-            (Some("-5"), Some(-1)),
-            (Some("0"), Some(0)),
-            (Some("1"), Some(1)),
-            (Some("2"), Some(2)),
-            (Some("9"), Some(2)),
-            (Some("off"), None),
-            (Some(" \"NONE\" "), None),
+        for (raw, expected_other, expected_b580) in [
+            (None, None, Some(0)),
+            (Some(""), None, Some(0)),
+            (Some("  "), None, Some(0)),
+            (Some("-1"), Some(-1), Some(-1)),
+            (Some("-5"), Some(-1), Some(-1)),
+            (Some("0"), Some(0), Some(0)),
+            (Some("1"), Some(1), Some(1)),
+            (Some("2"), Some(2), Some(2)),
+            (Some("9"), Some(2), Some(2)),
+            (Some("off"), None, None),
+            (Some(" \"NONE\" "), None, None),
         ] {
-            let (got, warns) = parse(raw);
-            assert_eq!(got, expected, "{raw:?}");
+            let (override_, warns) = parse(raw);
+            assert_eq!(
+                resolve_title_priority_max(override_, false),
+                expected_other,
+                "{raw:?} (other)"
+            );
+            assert_eq!(
+                resolve_title_priority_max(override_, true),
+                expected_b580,
+                "{raw:?} (b580)"
+            );
             assert!(warns.is_empty(), "{raw:?} unexpectedly warned: {warns:?}");
         }
     }
@@ -830,13 +863,15 @@ mod tests {
     #[test]
     fn title_priority_max_warns_and_keeps_default_on_unknown_values() {
         let (one, warns) =
-            capture_warns(|| parse_title_priority_max(Some(std::ffi::OsStr::new("1"))));
-        assert_eq!(one, Some(1));
+            capture_warns(|| parse_title_priority_max_override(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(resolve_title_priority_max(one, false), Some(1));
+        assert_eq!(resolve_title_priority_max(one, true), Some(1));
         assert!(warns.is_empty(), "{warns:?}");
 
         let (off, warns) =
-            capture_warns(|| parse_title_priority_max(Some(std::ffi::OsStr::new("off"))));
-        assert_eq!(off, None);
+            capture_warns(|| parse_title_priority_max_override(Some(std::ffi::OsStr::new("off"))));
+        assert_eq!(resolve_title_priority_max(off, false), None);
+        assert_eq!(resolve_title_priority_max(off, true), None);
         assert!(warns.is_empty(), "{warns:?}");
 
         for (bad, needle) in [
@@ -845,9 +880,11 @@ mod tests {
             ("1.5", "1.5"),
             ("\"\"1\"\"", "1"),
         ] {
-            let (got, warns) =
-                capture_warns(|| parse_title_priority_max(Some(std::ffi::OsStr::new(bad))));
-            assert_eq!(got, None, "{bad:?}");
+            let (override_, warns) = capture_warns(|| {
+                parse_title_priority_max_override(Some(std::ffi::OsStr::new(bad)))
+            });
+            assert_eq!(resolve_title_priority_max(override_, false), None, "{bad:?}");
+            assert_eq!(resolve_title_priority_max(override_, true), Some(0), "{bad:?}");
             assert_eq!(warns.len(), 1, "{bad:?} warns: {warns:?}");
             assert!(
                 warns[0].contains("LARP_TITLE_PRIORITY_MAX"),
@@ -861,8 +898,10 @@ mod tests {
         {
             use std::os::unix::ffi::OsStrExt;
             let value = std::ffi::OsStr::from_bytes(b"1\xff");
-            let (got, warns) = capture_warns(|| parse_title_priority_max(Some(value)));
-            assert_eq!(got, None);
+            let (override_, warns) =
+                capture_warns(|| parse_title_priority_max_override(Some(value)));
+            assert_eq!(resolve_title_priority_max(override_, false), None);
+            assert_eq!(resolve_title_priority_max(override_, true), Some(0));
             assert_eq!(warns.len(), 1, "{warns:?}");
             assert!(warns[0].contains("LARP_TITLE_PRIORITY_MAX"), "{warns:?}");
             assert!(warns[0].contains("not Unicode text"), "{warns:?}");
@@ -872,8 +911,10 @@ mod tests {
         {
             use std::os::windows::ffi::OsStringExt;
             let value = std::ffi::OsString::from_wide(&[0x31, 0xD800]);
-            let (got, warns) = capture_warns(|| parse_title_priority_max(Some(&value)));
-            assert_eq!(got, None);
+            let (override_, warns) =
+                capture_warns(|| parse_title_priority_max_override(Some(&value)));
+            assert_eq!(resolve_title_priority_max(override_, false), None);
+            assert_eq!(resolve_title_priority_max(override_, true), Some(0));
             assert_eq!(warns.len(), 1, "{warns:?}");
             assert!(warns[0].contains("LARP_TITLE_PRIORITY_MAX"), "{warns:?}");
             assert!(warns[0].contains("not Unicode text"), "{warns:?}");

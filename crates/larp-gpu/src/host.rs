@@ -197,6 +197,21 @@ pub(crate) fn is_intel_known_uma() -> bool {
     is_intel() && is_intel_known_uma_device(host_vendor(), host_device_id())
 }
 
+fn native_discrete_xe2_hpg_for(
+    is_intel_native: bool,
+    vendor: u32,
+    device_id: u32,
+    uma: Option<bool>,
+) -> bool {
+    is_intel_native && is_xe2_hpg_device(vendor, device_id) && uma == Some(false)
+}
+
+/// Whether the host is a validated discrete Intel Arc Battlemage (Xe2-HPG, `0xe20b`)
+/// GPU under native Windows (`UMA == FALSE`). Never initializes D3D12.
+pub fn is_native_discrete_xe2_hpg() -> bool {
+    native_discrete_xe2_hpg_for(is_intel(), host_vendor(), host_device_id(), uma_known())
+}
+
 /// Outcome of disabling D3D12 runtime background shader work on native Windows Intel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackgroundProcessingOutcome {
@@ -361,6 +376,24 @@ fn intel_host_features_enabled_only_on_native_windows_intel() {
     assert!(!intel_host_features_enabled(0x10de, false));
     assert!(!intel_host_features_enabled(0x1002, false));
     assert!(!intel_host_features_enabled(0, true));
+}
+
+#[cfg(test)]
+#[test]
+fn native_discrete_xe2_hpg_requires_native_intel_b580_and_confirmed_discrete() {
+    assert!(native_discrete_xe2_hpg_for(true, INTEL, 0xe20b, Some(false)));
+    assert!(!native_discrete_xe2_hpg_for(true, INTEL, 0x56a0, Some(false)));
+    assert!(!native_discrete_xe2_hpg_for(true, INTEL, 0xe20b, Some(true)));
+    assert!(!native_discrete_xe2_hpg_for(true, INTEL, 0x7d55, Some(true)));
+    assert!(!native_discrete_xe2_hpg_for(true, INTEL, 0x64a0, Some(true)));
+    assert!(!native_discrete_xe2_hpg_for(true, INTEL, 0xb080, Some(true)));
+    assert!(!native_discrete_xe2_hpg_for(true, INTEL, 0xe20b, None));
+    assert!(!native_discrete_xe2_hpg_for(false, INTEL, 0xe20b, Some(false)));
+    assert!(!native_discrete_xe2_hpg_for(false, 0x10de, 0xe20b, Some(false)));
+    assert!(!native_discrete_xe2_hpg_for(true, 0x10de, 0xe20b, Some(false)));
+    assert!(!native_discrete_xe2_hpg_for(false, AMD, 0xe20b, Some(false)));
+    assert!(!native_discrete_xe2_hpg_for(true, AMD, 0xe20b, Some(false)));
+    assert!(!native_discrete_xe2_hpg_for(false, 0, 0, None));
 }
 
 /// Resource states without the console's own bits (compression hints from

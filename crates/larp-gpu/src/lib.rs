@@ -167,9 +167,9 @@ mod writers;
 
 pub use host::{
     AllocatorCommit, TitleMemorySnapshot, WindowMessageHandler, adapter_info, alt_enter,
-    dispatch_presenter_message, is_intel, on_allocator_collect, on_allocator_commit, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, on_title_memory, set_borderless,
-    set_sync_interval,
+    dispatch_presenter_message, is_intel, is_native_discrete_xe2_hpg, on_allocator_collect,
+    on_allocator_commit, on_alt_enter, on_every_report, on_failure, on_frame_thread,
+    on_presenter_message, on_report, on_title_memory, set_borderless, set_sync_interval,
 };
 
 /// Starts the `larp-memory-report` background thread during app startup so
