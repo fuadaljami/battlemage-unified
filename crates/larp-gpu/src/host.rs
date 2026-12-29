@@ -22984,6 +22984,9 @@ struct Presenter {
     /// True once active manual XeFG HUD-less consumption has run, so live-off
     /// drains outgoing XeFG captures exactly once without per-present draining.
     xefg_hudless_armed: bool,
+    /// Lazy reusable readback buffer for present-driven bench burst captures;
+    /// released immediately when no burst remains pending or on `ResizeBuffers`.
+    bench_readback: Option<(ID3D12Resource, u64)>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -25983,6 +25986,7 @@ impl Host {
                 proxy.disable(p.swap_chain.as_raw());
             }
             p.xefg_hudless = None;
+            p.bench_readback = None;
             for (list, flown) in &mut p.ahead {
                 list.clear_held();
                 *flown = 0;
@@ -26049,8 +26053,7 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let want_capture = crate::capture::wanted(frame);
         let want_snapshot = crate::capture::take_snapshot();
-        let bench_shot_name = crate::capture::take_bench_shot();
-        let want_bench_shot = bench_shot_name.is_some();
+        let want_bench_shot = crate::capture::bench_burst_pending();
         let read_now = want_capture || crate::capture::listed(frame) || want_snapshot || want_bench_shot;
         let mut laid_buf = InlinePlanes::<crate::dlssfg::Over>::Empty;
         for plane in over {
@@ -26406,11 +26409,21 @@ impl Host {
             }
             let capture = (want_capture || want_snapshot || want_bench_shot)
                 .then(|| {
-                    if drawn {
+                    let src = if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        crate::capture::read_back(&self.device, list, &back)
+                        &back
                     } else {
-                        crate::capture::read_back(&self.device, list, texture)
+                        texture
+                    };
+                    if want_bench_shot && !want_capture && !want_snapshot {
+                        crate::capture::read_back_reusing(
+                            &self.device,
+                            list,
+                            src,
+                            &mut p.bench_readback,
+                        )
+                    } else {
+                        crate::capture::read_back(&self.device, list, src)
                     }
                 })
                 .flatten();
@@ -26458,9 +26471,14 @@ impl Host {
                 if want_snapshot {
                     crate::capture::save_snapshot_read_back(frame, &buffer, &footprint);
                 }
-                if let Some(filename) = bench_shot_name {
-                    crate::capture::save_bench_shot_read_back(frame, filename, &buffer, &footprint);
+                if want_bench_shot {
+                    if let Some(ticket) = crate::capture::take_bench_shot() {
+                        crate::capture::save_bench_shot_read_back(frame, ticket, &buffer, &footprint);
+                    }
                 }
+            }
+            if p.bench_readback.is_some() && !crate::capture::bench_burst_pending() {
+                p.bench_readback = None;
             }
             {
                 let _zone = larp_tracy::zone!("Present wall pacing");
@@ -26854,6 +26872,7 @@ impl Host {
                 ahead: Vec::new(),
                 xefg_hudless: None,
                 xefg_hudless_armed: false,
+                bench_readback: None,
                 hwnd,
                 meter: Meter::new(),
             };

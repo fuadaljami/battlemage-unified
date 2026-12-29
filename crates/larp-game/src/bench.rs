@@ -12,21 +12,52 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+/// Default frame count for `LARP_BENCH_SHOTS=burst`.
+pub const DEFAULT_BURST_FRAMES: u8 = 8;
+/// Upper cap on consecutive frames captured per zone burst.
+pub const MAX_BURST_FRAMES: u8 = 16;
+
+/// Screenshot capture mode parsed from `LARP_BENCH_SHOTS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BenchShots {
+    /// Disabled (perf runs): zero captures regardless of route JSON `burst_frames`.
+    Off,
+    /// Enabled (`1`/`on`/`true`/`yes`): uses route/zone `burst_frames` (default `1`).
+    RouteDefault,
+    /// Explicit burst (`burst` -> `8`, or decimal `n >= 2` clamped to `MAX_BURST_FRAMES`).
+    Burst(u8),
+}
+
 /// Runtime configuration parsed from `LARP_BENCH_ROUTE`, `LARP_BENCH_SHOTS`,
 /// `LARP_BENCH_SHOTS_DIR`, and `LARP_BENCH_OUT`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BenchConfig {
     pub route_path: PathBuf,
     pub shots: bool,
+    pub shot_mode: BenchShots,
     pub shots_dir: Option<PathBuf>,
     pub out_path: Option<PathBuf>,
 }
 
-fn parse_shots(value: Option<&OsStr>) -> bool {
-    value
-        .and_then(OsStr::to_str)
-        .map(str::trim)
-        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+/// Parses `LARP_BENCH_SHOTS` fail-closed into [`BenchShots`].
+pub fn parse_shots_mode(value: Option<&OsStr>) -> BenchShots {
+    let Some(raw) = value.and_then(OsStr::to_str).map(str::trim) else {
+        return BenchShots::Off;
+    };
+    if raw.is_empty() {
+        return BenchShots::Off;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => BenchShots::Off,
+        "1" | "on" | "true" | "yes" => BenchShots::RouteDefault,
+        "burst" => BenchShots::Burst(DEFAULT_BURST_FRAMES),
+        other => match other.parse::<u32>() {
+            Ok(0) => BenchShots::Off,
+            Ok(1) => BenchShots::RouteDefault,
+            Ok(n) => BenchShots::Burst(n.min(u32::from(MAX_BURST_FRAMES)) as u8),
+            Err(_) => BenchShots::Off,
+        },
+    }
 }
 
 fn parse_optional_path(value: Option<&OsStr>) -> Option<PathBuf> {
@@ -50,9 +81,11 @@ pub fn parse_config_with_paths(
     out_path: Option<&OsStr>,
 ) -> Option<BenchConfig> {
     let route_path = parse_optional_path(route)?;
+    let shot_mode = parse_shots_mode(shots);
     Some(BenchConfig {
         route_path,
-        shots: parse_shots(shots),
+        shots: shot_mode != BenchShots::Off,
+        shot_mode,
         shots_dir: parse_optional_path(shots_dir),
         out_path: parse_optional_path(out_path),
     })
@@ -90,6 +123,24 @@ pub fn sanitize_filename_segment(name: &str) -> String {
 /// Builds a sanitized per-zone screenshot filename (e.g. `01-island-road.png`).
 pub fn zone_shot_filename(zone_index_1based: usize, zone_name: &str) -> String {
     format!("{zone_index_1based:02}-{}.png", sanitize_filename_segment(zone_name))
+}
+
+/// Builds a sanitized per-zone screenshot or burst frame filename
+/// (`01-island-road.png` when `burst_count <= 1`, `01-island-road_f00.png` when `burst_count > 1`).
+pub fn zone_burst_filename(
+    zone_index_1based: usize,
+    zone_name: &str,
+    frame_idx: u8,
+    burst_count: u8,
+) -> String {
+    if burst_count <= 1 {
+        zone_shot_filename(zone_index_1based, zone_name)
+    } else {
+        format!(
+            "{zone_index_1based:02}-{}_f{frame_idx:02}.png",
+            sanitize_filename_segment(zone_name)
+        )
+    }
 }
 
 /// Converts Unix epoch seconds into `("YYYYMMDD-HHMMSS", "YYYY-MM-DDTHH:MM:SSZ")`.
@@ -195,16 +246,43 @@ pub struct Zone {
     pub weather: Option<u32>,
     pub weather_after_half: Option<u32>,
     pub step_ms: u32,
+    pub burst_frames: Option<u8>,
+    pub shot_offset_s: Option<f64>,
 }
 
 impl Zone {
     pub fn position_at(&self, t: f32) -> [f32; 3] {
         let u = t.clamp(0.0, 1.0);
+        self.position_at_unclamped(u)
+    }
+
+    pub fn position_at_unclamped(&self, t: f32) -> [f32; 3] {
         [
-            self.start[0] + (self.end[0] - self.start[0]) * u,
-            self.start[1] + (self.end[1] - self.start[1]) * u,
-            self.start[2] + (self.end[2] - self.start[2]) * u,
+            self.start[0] + (self.end[0] - self.start[0]) * t,
+            self.start[1] + (self.end[1] - self.start[1]) * t,
+            self.start[2] + (self.end[2] - self.start[2]) * t,
         ]
+    }
+
+    pub fn is_moving(&self) -> bool {
+        let dx = self.end[0] - self.start[0];
+        let dy = self.end[1] - self.start[1];
+        let dz = self.end[2] - self.start[2];
+        dx * dx + dy * dy + dz * dz > 1e-6
+    }
+
+    pub fn resolved_burst_frames(&self, mode: BenchShots) -> u8 {
+        match mode {
+            BenchShots::Off => 0,
+            BenchShots::RouteDefault => self.burst_frames.unwrap_or(1).min(MAX_BURST_FRAMES),
+            BenchShots::Burst(n) => {
+                if self.burst_frames == Some(0) {
+                    0
+                } else {
+                    n.clamp(1, MAX_BURST_FRAMES)
+                }
+            }
+        }
     }
 }
 
@@ -522,6 +600,18 @@ pub trait BenchHost {
     fn capture_shot_at(&mut self, _zone_index_1based: usize, zone_name: &str) {
         self.capture_shot(zone_name);
     }
+    /// Per-zone burst capture callback (`count == 1` delegates to single-shot capture).
+    fn capture_burst_at(&mut self, zone_index_1based: usize, zone_name: &str, count: u8) {
+        if count > 0 {
+            self.capture_shot_at(zone_index_1based, zone_name);
+        }
+    }
+    /// True while a queued present-driven burst still has uncaptured frames.
+    fn is_burst_active(&self) -> bool {
+        false
+    }
+    /// Cancels any uncaptured tail frames before moving to the next zone or releasing the camera.
+    fn cancel_burst(&mut self) {}
     fn release_camera(&mut self);
     fn log(&mut self, line: &str);
 }
@@ -555,6 +645,8 @@ pub enum RunnerPhaseKind {
 }
 
 const MIN_SHOT_SETTLE_S: f64 = 0.5;
+const MIN_MOTION_SHOT_DELAY_S: f64 = 0.5;
+const MAX_BURST_GRACE_S: f64 = 5.0;
 
 /// Computes the extra settle wait inside `Phase::Measure` before taking a
 /// benchmark screenshot so zones with short/zero `settle_s` don't capture
@@ -568,10 +660,35 @@ pub fn shot_delay_in_measure_s(zone_settle_s: f64, zone_seconds: f64) -> f64 {
     }
 }
 
+/// Computes the trigger delay inside `Phase::Measure` for a zone, ensuring
+/// moving zones delay past `t = 0` so camera motion is established and capping
+/// the offset before `zone.seconds` so bursts do not spill unnecessarily into grace.
+pub fn zone_shot_delay_s(zone: &Zone) -> f64 {
+    let secs = if zone.seconds.is_finite() && zone.seconds > 0.0 {
+        zone.seconds
+    } else {
+        0.0
+    };
+    if zone.is_moving() {
+        let cap = if secs >= 1.0 { secs - 0.5 } else { secs * 0.5 };
+        if let Some(off) = zone.shot_offset_s.filter(|v| v.is_finite() && *v >= 0.0) {
+            off.min(cap)
+        } else {
+            shot_delay_in_measure_s(zone.settle_s, secs)
+                .max(MIN_MOTION_SHOT_DELAY_S.min(secs * 0.5))
+                .min(cap)
+        }
+    } else if let Some(off) = zone.shot_offset_s.filter(|v| v.is_finite() && *v >= 0.0) {
+        off.min(secs * 0.9)
+    } else {
+        shot_delay_in_measure_s(zone.settle_s, secs)
+    }
+}
+
 /// Deterministic settle/hold/fly benchmark state machine.
 pub struct BenchRunner {
     route: Route,
-    shots: bool,
+    shot_mode: BenchShots,
     phase: Phase,
     zone_samples_ms: Vec<f64>,
     zone_samples_sum_ms: f64,
@@ -582,10 +699,17 @@ pub struct BenchRunner {
 
 impl BenchRunner {
     pub fn new(route: Route, shots: bool) -> Self {
+        Self::new_with_mode(
+            route,
+            if shots { BenchShots::RouteDefault } else { BenchShots::Off },
+        )
+    }
+
+    pub fn new_with_mode(route: Route, shot_mode: BenchShots) -> Self {
         let phase = if route.zones.is_empty() { Phase::Done } else { Phase::WaitFadeIn };
         Self {
             route,
-            shots,
+            shot_mode,
             phase,
             zone_samples_ms: Vec::new(),
             zone_samples_sum_ms: 0.0,
@@ -593,6 +717,10 @@ impl BenchRunner {
             completed_zones: Vec::new(),
             step_accum_ms: 0.0,
         }
+    }
+
+    pub fn shots_enabled(&self) -> bool {
+        self.shot_mode != BenchShots::Off
     }
 
     pub fn phase(&self) -> &Phase {
@@ -678,7 +806,7 @@ impl BenchRunner {
             adapter_name: meta.adapter_name,
             driver_version: meta.driver_version,
             console_profile: meta.console_profile,
-            shots_enabled: self.shots,
+            shots_enabled: self.shots_enabled(),
             zones: self.completed_zones.clone(),
             total: compute_stats(&self.all_samples_ms),
         }
@@ -721,12 +849,13 @@ impl BenchRunner {
             }
             Phase::Measure { zone: idx, elapsed_s, mut half_switched, mut shot_taken } => {
                 let zone = self.route.zones[idx].clone();
-                let shot_delay_s = shot_delay_in_measure_s(zone.settle_s, zone.seconds);
-                if self.shots && !shot_taken && elapsed_s >= shot_delay_s {
-                    host.capture_shot_at(idx + 1, &zone.name);
+                let burst_n = zone.resolved_burst_frames(self.shot_mode);
+                let shot_delay_s = zone_shot_delay_s(&zone);
+                if burst_n > 0 && !shot_taken && elapsed_s >= shot_delay_s {
+                    host.capture_burst_at(idx + 1, &zone.name, burst_n);
                     shot_taken = true;
                 }
-                if dt > 0.0 {
+                if dt > 0.0 && elapsed_s < zone.seconds {
                     let ms = dt * 1000.0;
                     self.zone_samples_ms.push(ms);
                     self.zone_samples_sum_ms += ms;
@@ -740,8 +869,17 @@ impl BenchRunner {
                     host.set_env(zone.hour_after_half.or(zone.hour), zone.weather_after_half.or(zone.weather));
                     half_switched = true;
                 }
-                let frac = if zone.seconds > 0.0 { (next_s / zone.seconds).clamp(0.0, 1.0) } else { 1.0 };
-                let pos = zone.position_at(frac as f32);
+                let in_grace = next_s >= zone.seconds
+                    && burst_n > 0
+                    && shot_taken
+                    && host.is_burst_active()
+                    && next_s < zone.seconds + MAX_BURST_GRACE_S;
+                let pos = if in_grace && zone.is_moving() && zone.seconds > 0.0 {
+                    zone.position_at_unclamped((next_s / zone.seconds) as f32)
+                } else {
+                    let frac = if zone.seconds > 0.0 { (next_s / zone.seconds).clamp(0.0, 1.0) } else { 1.0 };
+                    zone.position_at(frac as f32)
+                };
                 self.step_accum_ms += dt * 1000.0;
                 if zone.step_ms == 0 || self.step_accum_ms >= zone.step_ms as f64 || next_s >= zone.seconds {
                     host.set_camera(pos, zone.rot);
@@ -749,7 +887,12 @@ impl BenchRunner {
                 } else {
                     host.maintain_camera(pos, zone.rot);
                 }
-                if next_s >= zone.seconds {
+                if in_grace {
+                    self.phase = Phase::Measure { zone: idx, elapsed_s: next_s, half_switched, shot_taken };
+                } else if next_s >= zone.seconds {
+                    if burst_n > 0 {
+                        host.cancel_burst();
+                    }
                     if let Some(stats) = compute_stats(&self.zone_samples_ms) {
                         host.log(&stats.format_summary(&zone.name));
                         self.completed_zones.push(ZoneReport {
@@ -891,6 +1034,8 @@ pub fn parse_route_json(text: &str) -> Result<Route, String> {
                 weather: sget("FLIGHT_WEATHER").and_then(|s| s.parse().ok()),
                 weather_after_half: sget("FLIGHT_WEATHER_AFTER_HALF").and_then(|s| s.parse().ok()),
                 step_ms: sget("FLIGHT_STEP_MS").and_then(|s| s.parse().ok()).unwrap_or(50),
+                burst_frames: None,
+                shot_offset_s: None,
             });
         }
         return Ok(Route { name, zones });
@@ -898,6 +1043,11 @@ pub fn parse_route_json(text: &str) -> Result<Route, String> {
 
     let name = obj.get("name").and_then(Json::as_str).unwrap_or("custom").to_owned();
     let default_settle = obj.get("settle_s").and_then(Json::as_f64).unwrap_or(2.0);
+    let default_burst = obj
+        .get("burst_frames")
+        .and_then(Json::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, f64::from(MAX_BURST_FRAMES)) as u8);
     let zones_json = obj.get("zones").and_then(Json::as_arr).ok_or("missing zones array")?;
     let mut zones = Vec::with_capacity(zones_json.len());
     for (i, z) in zones_json.iter().enumerate() {
@@ -906,6 +1056,16 @@ pub fn parse_route_json(text: &str) -> Result<Route, String> {
         let end = zo.get("end").map(parse_vec3_json).transpose()?.unwrap_or(start);
         let rot = zo.get("rot").map(parse_vec3_json).transpose()?.unwrap_or([0.0, 0.0, 0.0]);
         let seconds = zo.get("seconds").and_then(Json::as_f64).ok_or_else(|| format!("zone[{i}] missing seconds"))?;
+        let burst_frames = zo
+            .get("burst_frames")
+            .and_then(Json::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, f64::from(MAX_BURST_FRAMES)) as u8)
+            .or(default_burst);
+        let shot_offset_s = zo
+            .get("shot_offset_s")
+            .and_then(Json::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0);
         zones.push(Zone {
             name: zo.get("name").and_then(Json::as_str).unwrap_or("zone").to_owned(),
             seconds,
@@ -918,6 +1078,8 @@ pub fn parse_route_json(text: &str) -> Result<Route, String> {
             weather: zo.get("weather").and_then(Json::as_f64).map(|v| v as u32),
             weather_after_half: zo.get("weather_after_half").and_then(Json::as_f64).map(|v| v as u32),
             step_ms: zo.get("step_ms").and_then(Json::as_f64).map_or(50, |v| v.max(0.0) as u32),
+            burst_frames,
+            shot_offset_s,
         });
     }
     Ok(Route { name, zones })
@@ -1136,6 +1298,7 @@ mod tests {
             Some(BenchConfig {
                 route_path: PathBuf::from("route.json"),
                 shots: false,
+                shot_mode: BenchShots::Off,
                 shots_dir: None,
                 out_path: None,
             })
@@ -1145,6 +1308,7 @@ mod tests {
             Some(BenchConfig {
                 route_path: PathBuf::from("route.json"),
                 shots: true,
+                shot_mode: BenchShots::RouteDefault,
                 shots_dir: None,
                 out_path: None,
             })
@@ -1159,6 +1323,7 @@ mod tests {
             Some(BenchConfig {
                 route_path: PathBuf::from("route.json"),
                 shots: false,
+                shot_mode: BenchShots::Off,
                 shots_dir: None,
                 out_path: Some(PathBuf::from("out/r.json")),
             })
@@ -1323,6 +1488,8 @@ mod tests {
                 weather: None,
                 weather_after_half: None,
                 step_ms: 500,
+                burst_frames: None,
+                shot_offset_s: None,
             }],
         };
         let mut runner = BenchRunner::new(route, false);
@@ -1383,6 +1550,8 @@ mod tests {
                 weather: Some(1),
                 weather_after_half: Some(2),
                 step_ms: 0,
+                burst_frames: None,
+                shot_offset_s: None,
             }],
         };
         let mut runner = BenchRunner::new(route, true);
@@ -1435,6 +1604,8 @@ mod tests {
                 weather: None,
                 weather_after_half: None,
                 step_ms: 0,
+                burst_frames: None,
+                shot_offset_s: None,
             }],
         };
         let mut runner = BenchRunner::new(route, true);
@@ -1447,5 +1618,191 @@ mod tests {
         assert!(host.shots.is_empty(), "shot fired at 0.25s < 0.5s");
         runner.tick(0.10, &mut host); // Measure tick at 0.55s >= 0.5s -> captures shot
         assert_eq!(host.shots, vec!["z0"]);
+    }
+
+    #[test]
+    fn parse_shots_mode_supports_legacy_bool_burst_and_clamps() {
+        assert_eq!(parse_shots_mode(None), BenchShots::Off);
+        assert_eq!(parse_shots_mode(Some(OsStr::new(""))), BenchShots::Off);
+        assert_eq!(parse_shots_mode(Some(OsStr::new("0"))), BenchShots::Off);
+        assert_eq!(parse_shots_mode(Some(OsStr::new("off"))), BenchShots::Off);
+        assert_eq!(parse_shots_mode(Some(OsStr::new("false"))), BenchShots::Off);
+        assert_eq!(parse_shots_mode(Some(OsStr::new("no"))), BenchShots::Off);
+        assert_eq!(parse_shots_mode(Some(OsStr::new("invalid"))), BenchShots::Off);
+        assert_eq!(parse_shots_mode(Some(OsStr::new("1"))), BenchShots::RouteDefault);
+        assert_eq!(parse_shots_mode(Some(OsStr::new("ON"))), BenchShots::RouteDefault);
+        assert_eq!(parse_shots_mode(Some(OsStr::new("true"))), BenchShots::RouteDefault);
+        assert_eq!(parse_shots_mode(Some(OsStr::new("yes"))), BenchShots::RouteDefault);
+        assert_eq!(parse_shots_mode(Some(OsStr::new("burst"))), BenchShots::Burst(DEFAULT_BURST_FRAMES));
+        assert_eq!(parse_shots_mode(Some(OsStr::new(" BURST "))), BenchShots::Burst(DEFAULT_BURST_FRAMES));
+        assert_eq!(parse_shots_mode(Some(OsStr::new("2"))), BenchShots::Burst(2));
+        assert_eq!(parse_shots_mode(Some(OsStr::new("8"))), BenchShots::Burst(8));
+        assert_eq!(parse_shots_mode(Some(OsStr::new("64"))), BenchShots::Burst(MAX_BURST_FRAMES));
+        assert_eq!(parse_shots_mode(Some(OsStr::new("99999"))), BenchShots::Burst(MAX_BURST_FRAMES));
+    }
+
+    #[test]
+    fn perf_mode_off_overrides_route_burst_frames() {
+        let mut z = Zone {
+            name: "z0".to_owned(),
+            seconds: 5.0,
+            settle_s: 1.0,
+            start: [0.0; 3],
+            end: [0.0; 3],
+            rot: [0.0; 3],
+            hour: None,
+            hour_after_half: None,
+            weather: None,
+            weather_after_half: None,
+            step_ms: 0,
+            burst_frames: Some(8),
+            shot_offset_s: None,
+        };
+        assert_eq!(z.resolved_burst_frames(BenchShots::Off), 0);
+        assert_eq!(z.resolved_burst_frames(BenchShots::RouteDefault), 8);
+        assert_eq!(z.resolved_burst_frames(BenchShots::Burst(6)), 6);
+        z.burst_frames = Some(0);
+        assert_eq!(z.resolved_burst_frames(BenchShots::RouteDefault), 0);
+        assert_eq!(z.resolved_burst_frames(BenchShots::Burst(8)), 0);
+        z.burst_frames = None;
+        assert_eq!(z.resolved_burst_frames(BenchShots::RouteDefault), 1);
+        assert_eq!(z.resolved_burst_frames(BenchShots::Burst(8)), 8);
+    }
+
+    #[test]
+    fn route_json_parses_burst_frames_and_shot_offset_s() {
+        let raw = r#"{
+            "name": "burst-route",
+            "burst_frames": 8,
+            "zones": [
+                { "name": "warmup", "seconds": 3, "start": [0, 0, 0], "burst_frames": 0 },
+                { "name": "pan", "seconds": 4, "start": [0, 0, 0], "end": [10, 0, 0], "shot_offset_s": 1.25 },
+                { "name": "clamped", "seconds": 4, "start": [0, 0, 0], "burst_frames": 99 }
+            ]
+        }"#;
+        let r = parse_route_json(raw).expect("burst route");
+        assert_eq!(r.zones[0].burst_frames, Some(0));
+        assert_eq!(r.zones[0].shot_offset_s, None);
+        assert_eq!(r.zones[1].burst_frames, Some(8));
+        assert_eq!(r.zones[1].shot_offset_s, Some(1.25));
+        assert_eq!(r.zones[2].burst_frames, Some(MAX_BURST_FRAMES));
+    }
+
+    #[test]
+    fn zone_burst_filename_preserves_legacy_single_and_formats_burst() {
+        assert_eq!(zone_burst_filename(1, "Island Road", 0, 1), "01-island-road.png");
+        assert_eq!(zone_burst_filename(1, "Island Road", 0, 8), "01-island-road_f00.png");
+        assert_eq!(zone_burst_filename(12, "Downtown_Loop", 7, 8), "12-downtown_loop_f07.png");
+    }
+
+    #[test]
+    fn motion_zone_delays_burst_past_zero_even_when_settled() {
+        assert_eq!(shot_delay_in_measure_s(1.0, 4.0), 0.0);
+        let moving = Zone {
+            name: "pan".to_owned(),
+            seconds: 4.0,
+            settle_s: 2.0,
+            start: [0.0, 0.0, 0.0],
+            end: [20.0, 0.0, 0.0],
+            rot: [0.0; 3],
+            hour: None,
+            hour_after_half: None,
+            weather: None,
+            weather_after_half: None,
+            step_ms: 0,
+            burst_frames: Some(8),
+            shot_offset_s: None,
+        };
+        assert!((zone_shot_delay_s(&moving) - 0.5).abs() < 1e-9);
+
+        let mut capped = moving.clone();
+        capped.shot_offset_s = Some(3.9);
+        assert!((zone_shot_delay_s(&capped) - 3.5).abs() < 1e-9);
+
+        let mut stationary = moving;
+        stationary.end = stationary.start;
+        assert_eq!(zone_shot_delay_s(&stationary), 0.0);
+        stationary.shot_offset_s = Some(3.9);
+        assert!((zone_shot_delay_s(&stationary) - 3.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn runner_grace_wait_preserves_samples_and_extrapolates_moving_camera() {
+        struct GraceHost {
+            bursts: Vec<(usize, String, u8)>,
+            remaining: u8,
+            cancels: usize,
+            cams: Vec<[f32; 3]>,
+        }
+        impl BenchHost for GraceHost {
+            fn is_faded_in(&mut self) -> bool { true }
+            fn setup_zone(&mut self, _zone: &Zone, _pos: [f32; 3]) {}
+            fn set_camera(&mut self, pos: [f32; 3], _rot: [f32; 3]) { self.cams.push(pos); }
+            fn set_env(&mut self, _hour: Option<i32>, _weather: Option<u32>) {}
+            fn capture_shot(&mut self, _zone_name: &str) {}
+            fn capture_burst_at(&mut self, idx: usize, zone_name: &str, count: u8) {
+                self.bursts.push((idx, zone_name.to_owned(), count));
+                self.remaining = count;
+            }
+            fn is_burst_active(&self) -> bool { self.remaining > 0 }
+            fn cancel_burst(&mut self) {
+                self.cancels += 1;
+                self.remaining = 0;
+            }
+            fn release_camera(&mut self) {}
+            fn log(&mut self, _line: &str) {}
+        }
+
+        let route = Route {
+            name: "grace".to_owned(),
+            zones: vec![Zone {
+                name: "pan".to_owned(),
+                seconds: 2.0,
+                settle_s: 0.0,
+                start: [0.0, 0.0, 0.0],
+                end: [20.0, 0.0, 0.0],
+                rot: [0.0; 3],
+                hour: None,
+                hour_after_half: None,
+                weather: None,
+                weather_after_half: None,
+                step_ms: 0,
+                burst_frames: Some(8),
+                shot_offset_s: Some(1.5),
+            }],
+        };
+        let mut runner = BenchRunner::new_with_mode(route, BenchShots::Burst(8));
+        let mut host = GraceHost { bursts: vec![], remaining: 0, cancels: 0, cams: vec![] };
+        runner.tick(0.016, &mut host); // WaitFadeIn -> Settle
+        runner.tick(0.016, &mut host); // Settle -> Measure
+        runner.tick(1.0, &mut host); // Measure [0.0 -> 1.0]: sample #1
+        runner.tick(0.6, &mut host); // Measure [1.0 -> 1.6]: sample #2 (not >= 1.5 at start yet)
+        assert!(host.bursts.is_empty());
+        runner.tick(0.5, &mut host); // Measure [1.6 -> 2.1]: triggers burst, sample #3, enters grace!
+        assert_eq!(host.bursts, vec![(1, "pan".to_owned(), 8)]);
+        assert!(!runner.is_done(), "must stay in grace while burst is active");
+        let cam_grace_1 = *host.cams.last().unwrap();
+        assert!((cam_grace_1[0] - 21.0).abs() < 1e-3, "expected extrapolated x=21, got {}", cam_grace_1[0]);
+
+        // Tick further into grace: samples must NOT grow, camera keeps extrapolating linearly.
+        runner.tick(0.5, &mut host); // [2.1 -> 2.6]
+        assert!(!runner.is_done());
+        let cam_grace_2 = *host.cams.last().unwrap();
+        assert!((cam_grace_2[0] - 26.0).abs() < 1e-3, "expected extrapolated x=26, got {}", cam_grace_2[0]);
+
+        // Exceed MAX_BURST_GRACE_S (2.0 + 5.0 = 7.0): exits grace and cancels burst.
+        runner.tick(4.5, &mut host); // [2.6 -> 7.1] >= 7.0
+        assert!(runner.is_done());
+        assert_eq!(host.cancels, 1);
+
+        let report = runner.build_report(ReportMeta {
+            timestamp_utc: "2026-12-29T00:00:00Z".to_owned(),
+            commit_sha: "abc1234".to_owned(),
+            adapter_name: None,
+            driver_version: None,
+            console_profile: "series-x".to_owned(),
+        });
+        assert_eq!(report.zones[0].stats.samples, 3);
+        assert_eq!(report.total.as_ref().unwrap().samples, 3);
     }
 }

@@ -341,6 +341,95 @@ pub(crate) fn read_back(
     read_back_of(device, list, texture, 0)
 }
 
+/// Records a copy of `texture` (subresource 0, in `COPY_SOURCE`) into a cached
+/// readback buffer in `slot`, reallocating only when `slot` is empty or smaller
+/// than the required footprint.
+pub(crate) fn read_back_reusing(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    slot: &mut Option<(ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0;
+    // SAFETY: a live texture; outputs for one subresource.
+    unsafe {
+        let desc = texture.GetDesc();
+        device.GetCopyableFootprints(
+            &desc,
+            0,
+            1,
+            0,
+            Some(&mut footprint),
+            None,
+            None,
+            Some(&mut total),
+        );
+    }
+    if total == 0 {
+        return None;
+    }
+    let buffer = match slot.as_ref() {
+        Some((existing, cap)) if *cap >= total => existing.clone(),
+        _ => {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: total,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut created: Option<ID3D12Resource> = None;
+            // SAFETY: plain readback buffer creation.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut created,
+                    )
+                    .ok()?;
+            }
+            let created = created?;
+            crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &created);
+            *slot = Some((created.clone(), total));
+            created
+        }
+    };
+    // SAFETY: an open command list and live resources (`buffer` outlives `to`).
+    unsafe {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    Some((buffer, footprint))
+}
+
 /// As [`read_back`], of subresource `sub` (the stencil plane of a
 /// one-level, one-slice depth-stencil texture is subresource 1).
 fn read_back_of(
@@ -1740,36 +1829,262 @@ pub(crate) fn take_snapshot() -> bool {
     SNAPSHOT_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
-static BENCH_SHOTS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-static BENCH_SHOT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static BENCH_SHOT_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Maximum consecutive frames permitted in a present-driven bench burst.
+pub const MAX_BENCH_BURST: u8 = 16;
 
-/// Registers the directory where opt-in `LARP_BENCH_SHOTS=1` PNG captures are written.
-pub fn set_bench_shots_dir(dir: PathBuf) {
-    let _ = BENCH_SHOTS_DIR.set(dir);
+struct BenchBurstState {
+    prefix: String,
+    next_idx: u8,
+    total: u8,
+}
+
+struct BenchBurstQueue {
+    remaining: std::sync::atomic::AtomicU8,
+    state: std::sync::Mutex<Option<BenchBurstState>>,
+    inflight: (std::sync::Mutex<u32>, std::sync::Condvar),
+}
+
+struct BenchShotPermit<'a> {
+    queue: &'a BenchBurstQueue,
+}
+
+impl Drop for BenchShotPermit<'_> {
+    fn drop(&mut self) {
+        let mut count = self
+            .queue
+            .inflight
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        self.queue.inflight.1.notify_all();
+    }
+}
+
+pub(crate) struct BenchShotTicket<'a> {
+    pub filename: String,
+    _permit: BenchShotPermit<'a>,
+}
+
+impl std::ops::Deref for BenchShotTicket<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.filename
+    }
+}
+
+impl BenchBurstQueue {
+    const fn new() -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicU8::new(0),
+            state: std::sync::Mutex::new(None),
+            inflight: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
+        }
+    }
+
+    fn request(&self, prefix: String, count: u8) {
+        let count = count.min(MAX_BENCH_BURST);
+        if count == 0 {
+            self.cancel();
+            return;
+        }
+        let safe_prefix = sanitize_shot_stem(&prefix);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(BenchBurstState {
+            prefix: safe_prefix,
+            next_idx: 0,
+            total: count,
+        });
+        self.remaining
+            .store(count, std::sync::atomic::Ordering::Release);
+    }
+
+    fn cancel(&self) {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = None;
+            self.remaining
+                .store(0, std::sync::atomic::Ordering::Release);
+        }
+        let _inflight = self
+            .inflight
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inflight.1.notify_all();
+    }
+
+    fn pending(&self) -> bool {
+        self.remaining.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    fn take(&self) -> Option<BenchShotTicket<'_>> {
+        if self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.as_mut()?;
+        if state.next_idx >= state.total {
+            *guard = None;
+            self.remaining
+                .store(0, std::sync::atomic::Ordering::Release);
+            return None;
+        }
+        let idx = state.next_idx;
+        let total = state.total;
+        let filename = if total <= 1 {
+            format!("{}.png", state.prefix)
+        } else {
+            format!("{}_f{idx:02}.png", state.prefix)
+        };
+        state.next_idx += 1;
+        let left = total - state.next_idx;
+        // Increment `inflight` BEFORE decrementing `remaining` so `wait_flushed`
+        // never observes `remaining == 0 && inflight == 0` while this shot is encoding.
+        let permit = {
+            let mut count = self
+                .inflight
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *count += 1;
+            BenchShotPermit { queue: self }
+        };
+        if left == 0 {
+            *guard = None;
+        }
+        self.remaining
+            .store(left, std::sync::atomic::Ordering::Release);
+        Some(BenchShotTicket {
+            filename,
+            _permit: permit,
+        })
+    }
+
+    fn wait_flushed(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut count = self
+            .inflight
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0 && *count == 0 {
+                return true;
+            }
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self
+                .inflight
+                .1
+                .wait_timeout(count, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            count = next;
+            if res.timed_out() {
+                return self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0
+                    && *count == 0;
+            }
+        }
+    }
+}
+
+struct BenchShotJob {
+    frame: u64,
+    dir: PathBuf,
+    ticket: BenchShotTicket<'static>,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    format: DXGI_FORMAT,
+    hdr_active: bool,
+    paper_white: f32,
+    raw: Vec<u8>,
+}
+
+static BENCH_SHOTS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static GLOBAL_BURST: BenchBurstQueue = BenchBurstQueue::new();
+static BENCH_WORKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<BenchShotJob>>> =
+    std::sync::OnceLock::new();
+
+fn validate_bench_shots_dir(dir: &std::path::Path) -> Result<(), String> {
+    larp_core::ensure_outside_repo(dir).map_err(|e| e.to_string())
+}
+
+fn prepare_bench_shots_dir(dir: &std::path::Path) -> Result<(), String> {
+    validate_bench_shots_dir(dir)?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create shots directory {}: {e}", dir.display()))?;
+    // Re-check immediately after `create_dir_all` so any previously dangling symlink
+    // or junction pointing inside `.larp-root` is canonicalized and rejected before writing.
+    validate_bench_shots_dir(dir)?;
+    Ok(())
+}
+
+/// Registers the directory where opt-in `LARP_BENCH_SHOTS` PNG captures are written.
+/// Returns `false` if `dir` lies inside the repository.
+pub fn set_bench_shots_dir(dir: PathBuf) -> bool {
+    if let Err(e) = validate_bench_shots_dir(&dir) {
+        tracing::error!(
+            path = %dir.display(),
+            error = %e,
+            "bench: refusing to register shots directory inside repo"
+        );
+        return false;
+    }
+    match BENCH_SHOTS_DIR.set(dir) {
+        Ok(()) => true,
+        Err(attempted) => BENCH_SHOTS_DIR.get() == Some(&attempted),
+    }
+}
+
+/// Queues a burst of `count` consecutive pre-overlay PNG screenshots (`1..=MAX_BENCH_BURST`).
+pub fn request_bench_burst(prefix: String, count: u8) {
+    GLOBAL_BURST.request(prefix, count);
 }
 
 /// Queues one clean per-zone PNG screenshot on the next host present (pre-overlay).
 /// `filename` should be a sanitized basename such as `01-island-road.png`.
 pub fn request_bench_shot(filename: String) {
-    let safe = sanitize_shot_filename(&filename);
-    *BENCH_SHOT_NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(safe);
-    BENCH_SHOT_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    request_bench_burst(filename, 1);
 }
 
-/// Consumes a queued bench screenshot filename once per frame on the present thread.
-/// Single atomic check when no shot is pending (zero lock overhead).
-pub(crate) fn take_bench_shot() -> Option<String> {
-    if !BENCH_SHOT_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        return None;
-    }
-    BENCH_SHOT_NAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+/// Cancels any uncaptured frames remaining in the active bench burst.
+pub fn cancel_bench_burst() {
+    GLOBAL_BURST.cancel();
 }
 
-fn sanitize_shot_filename(name: &str) -> String {
+/// Non-destructive single-atomic check for whether a bench shot/burst frame is pending.
+pub fn bench_burst_pending() -> bool {
+    GLOBAL_BURST.pending()
+}
+
+/// Waits until all queued bench burst frames have been captured and written to disk,
+/// or until `timeout` expires.
+pub fn wait_bench_shots_flushed(timeout: std::time::Duration) -> bool {
+    GLOBAL_BURST.wait_flushed(timeout)
+}
+
+/// Consumes one queued bench screenshot ticket on the present thread.
+/// Single atomic load when no shot is pending (zero RMW, zero lock, zero alloc).
+pub(crate) fn take_bench_shot() -> Option<BenchShotTicket<'static>> {
+    GLOBAL_BURST.take()
+}
+
+fn sanitize_shot_stem(name: &str) -> String {
     let trimmed = name.trim();
     let stem = trimmed.strip_suffix(".png").unwrap_or(trimmed);
-    let mut out = String::with_capacity(stem.len() + 4);
+    let mut out = String::with_capacity(stem.len());
     let mut prev_dash = false;
     for ch in stem.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -1786,21 +2101,100 @@ fn sanitize_shot_filename(name: &str) -> String {
     if out.is_empty() {
         out.push_str("zone");
     }
-    out.push_str(".png");
     out
 }
 
-/// Maps the fenced readback buffer, copies raw bytes immediately, and spawns a
-/// background thread to encode and atomically write a full-resolution 8-bit RGB PNG.
+#[cfg(test)]
+fn sanitize_shot_filename(name: &str) -> String {
+    format!("{}.png", sanitize_shot_stem(name))
+}
+
+fn bench_worker() -> Option<&'static std::sync::mpsc::SyncSender<BenchShotJob>> {
+    BENCH_WORKER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<BenchShotJob>(usize::from(MAX_BENCH_BURST));
+            match std::thread::Builder::new()
+                .name("larp-bench-shot".to_owned())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        if let Err(e) = prepare_bench_shots_dir(&job.dir) {
+                            tracing::warn!(
+                                path = %job.dir.display(),
+                                error = %e,
+                                "bench: refusing to write shot"
+                            );
+                            continue;
+                        }
+                        let Some(png) = encode_snapshot_png_level(
+                            job.width,
+                            job.height,
+                            job.pitch,
+                            job.format,
+                            job.hdr_active,
+                            job.paper_white,
+                            &job.raw,
+                            1,
+                        ) else {
+                            tracing::warn!(
+                                frame = job.frame,
+                                format = job.format.0,
+                                filename = %job.ticket.filename,
+                                "bench: unsupported swapchain format for PNG shot"
+                            );
+                            continue;
+                        };
+                        let dest = job.dir.join(&job.ticket.filename);
+                        let tmp = job.dir.join(format!(".{}.tmp", job.ticket.filename));
+                        if let Err(e) = std::fs::write(&tmp, &png) {
+                            tracing::warn!(
+                                path = %dest.display(),
+                                error = %e,
+                                "bench: failed to write temp PNG shot"
+                            );
+                            continue;
+                        }
+                        if let Err(e) = std::fs::rename(&tmp, &dest) {
+                            let _ = std::fs::remove_file(&tmp);
+                            tracing::warn!(
+                                path = %dest.display(),
+                                error = %e,
+                                "bench: failed to finalize PNG shot"
+                            );
+                            continue;
+                        }
+                        tracing::info!(
+                            frame = job.frame,
+                            path = %dest.display(),
+                            bytes = png.len(),
+                            "bench: shot saved"
+                        );
+                    }
+                }) {
+                Ok(_) => Some(tx),
+                Err(e) => {
+                    tracing::warn!(error = %e, "bench: failed to spawn PNG encoder worker");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Maps the fenced readback buffer, copies raw bytes immediately, and hands the
+/// frame to the single persistent `larp-bench-shot` encoder worker.
 /// Never blocks or fails the benchmark state machine.
 pub(crate) fn save_bench_shot_read_back(
     frame: u64,
-    filename: String,
+    ticket: BenchShotTicket<'static>,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let Some(dir) = BENCH_SHOTS_DIR.get().cloned() else {
-        tracing::warn!(frame, filename = %filename, "bench: shots directory not registered; skipping shot");
+        tracing::warn!(
+            frame,
+            filename = %ticket.filename,
+            "bench: shots directory not registered; skipping shot"
+        );
         return;
     };
     let f = footprint.Footprint;
@@ -1815,59 +2209,39 @@ pub(crate) fn save_bench_shot_read_back(
     // and waited on the GPU fence before calling this function.
     let raw = unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
-            tracing::warn!(frame, filename = %filename, "bench: failed to map readback buffer for shot");
+            tracing::warn!(
+                frame,
+                filename = %ticket.filename,
+                "bench: failed to map readback buffer for shot"
+            );
             return;
         }
         let bytes = std::slice::from_raw_parts(data.cast::<u8>().add(offset), len).to_vec();
         buffer.Unmap(0, None);
         bytes
     };
-    let width = f.Width;
-    let format = f.Format;
-    let hdr_active = crate::hdr::hdr_active();
-    let paper_white = crate::hdr::paper_white();
-
-    let _ = std::thread::Builder::new()
-        .name("larp-bench-shot".to_owned())
-        .spawn(move || {
-            if let Err(e) = larp_core::ensure_outside_repo(&dir) {
-                tracing::warn!(path = %dir.display(), error = %e, "bench: refusing to write shot inside repo");
-                return;
-            }
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                tracing::warn!(path = %dir.display(), error = %e, "bench: failed to create shots directory");
-                return;
-            }
-            let Some(png) = encode_snapshot_png(
-                width,
-                f.Height,
-                pitch,
-                format,
-                hdr_active,
-                paper_white,
-                &raw,
-            ) else {
-                tracing::warn!(
-                    frame,
-                    format = format.0,
-                    filename = %filename,
-                    "bench: unsupported swapchain format for PNG shot"
-                );
-                return;
-            };
-            let dest = dir.join(&filename);
-            let tmp = dir.join(format!(".{filename}.tmp"));
-            if let Err(e) = std::fs::write(&tmp, &png) {
-                tracing::warn!(path = %dest.display(), error = %e, "bench: failed to write temp PNG shot");
-                return;
-            }
-            if let Err(e) = std::fs::rename(&tmp, &dest) {
-                let _ = std::fs::remove_file(&tmp);
-                tracing::warn!(path = %dest.display(), error = %e, "bench: failed to finalize PNG shot");
-                return;
-            }
-            tracing::info!(frame, path = %dest.display(), bytes = png.len(), "bench: shot saved");
-        });
+    let Some(tx) = bench_worker() else {
+        return;
+    };
+    let job = BenchShotJob {
+        frame,
+        dir,
+        ticket,
+        width: f.Width,
+        height: f.Height,
+        pitch,
+        format: f.Format,
+        hdr_active: crate::hdr::hdr_active(),
+        paper_white: crate::hdr::paper_white(),
+        raw,
+    };
+    if let Err(e) = tx.send(job) {
+        tracing::warn!(
+            frame,
+            filename = %e.0.ticket.filename,
+            "bench: PNG encoder worker disconnected"
+        );
+    }
 }
 
 struct SnapshotTelemetry {
@@ -2116,6 +2490,7 @@ fn f16_to_f32(bits: u16) -> f32 {
 
 /// Converts raw readback rows in any of the 4 swapchain formats into a full-resolution
 /// top-down 8-bit RGB PNG using the crate's existing `zlib-rs` deflate path.
+#[cfg(test)]
 fn encode_snapshot_png(
     width: u32,
     height: u32,
@@ -2124,6 +2499,19 @@ fn encode_snapshot_png(
     hdr_active: bool,
     paper_white: f32,
     raw: &[u8],
+) -> Option<Vec<u8>> {
+    encode_snapshot_png_level(width, height, pitch, format, hdr_active, paper_white, raw, 3)
+}
+
+fn encode_snapshot_png_level(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    format: DXGI_FORMAT,
+    hdr_active: bool,
+    paper_white: f32,
+    raw: &[u8],
+    level: i32,
 ) -> Option<Vec<u8>> {
     let w = width as usize;
     let h = height as usize;
@@ -2208,7 +2596,7 @@ fn encode_snapshot_png(
     header.extend_from_slice(&[8, 2, 0, 0, 0]);
     chunk(&mut png, b"IHDR", &header);
     let mut compressed = vec![0u8; zlib_rs::compress_bound(scanlines.len())];
-    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &scanlines, zlib_rs::DeflateConfig::new(3));
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &scanlines, zlib_rs::DeflateConfig::new(level));
     if rc != zlib_rs::ReturnCode::Ok {
         return None;
     }
@@ -2520,6 +2908,100 @@ mod snapshot_tests {
         request_bench_shot("01-Island Road.png".to_owned());
         assert_eq!(take_bench_shot().as_deref(), Some("01-island-road.png"));
         assert!(take_bench_shot().is_none());
+    }
+
+    #[test]
+    fn bench_burst_queue_yields_exact_sequence_and_clears_on_cancel() {
+        let q = BenchBurstQueue::new();
+        assert!(!q.pending());
+        assert!(q.take().is_none());
+
+        q.request("02-Downtown Pan".to_owned(), 3);
+        assert!(q.pending());
+        let t0 = q.take().expect("f00");
+        assert_eq!(&*t0, "02-downtown-pan_f00.png");
+        let t1 = q.take().expect("f01");
+        assert_eq!(&*t1, "02-downtown-pan_f01.png");
+        let t2 = q.take().expect("f02");
+        assert_eq!(&*t2, "02-downtown-pan_f02.png");
+        assert!(!q.pending());
+        assert!(q.take().is_none());
+        drop((t0, t1, t2));
+        assert!(q.wait_flushed(std::time::Duration::from_millis(50)));
+
+        // Cancel clears remaining frames immediately.
+        q.request("03-Beach".to_owned(), 8);
+        let _first = q.take().expect("f00");
+        assert!(q.pending());
+        q.cancel();
+        assert!(!q.pending());
+        assert!(q.take().is_none());
+        drop(_first);
+        assert!(q.wait_flushed(std::time::Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn bench_shot_ticket_drop_releases_inflight_without_deadlock() {
+        let q = std::sync::Arc::new(BenchBurstQueue::new());
+        q.request("04-Port".to_owned(), 1);
+        let ticket = q.take().expect("shot");
+        assert!(!q.pending());
+        // Still inflight while ticket is alive.
+        assert!(!q.wait_flushed(std::time::Duration::from_millis(20)));
+        drop(ticket);
+        assert!(q.wait_flushed(std::time::Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn validate_bench_shots_dir_rejects_in_repo_and_symlink_into_repo() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-bench-shots-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_repo = base.join("fake-repo");
+        std::fs::create_dir_all(&fake_repo).unwrap();
+        std::fs::write(fake_repo.join(".larp-root"), b"").unwrap();
+
+        // Direct path inside a `.larp-root` tree is rejected.
+        let inside = fake_repo.join("shots");
+        assert!(validate_bench_shots_dir(&inside).is_err());
+        assert!(prepare_bench_shots_dir(&inside).is_err());
+
+        // Outside path succeeds.
+        let outside = base.join("outside-shots");
+        assert!(prepare_bench_shots_dir(&outside).is_ok());
+
+        // Symlink / junction into `.larp-root` (if host privileges allow creating one)
+        // must be rejected after `create_dir_all` canonicalization too.
+        let link = base.join("link-to-repo");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&fake_repo, &link).is_ok();
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&fake_repo, &link).is_ok();
+        if linked {
+            assert!(prepare_bench_shots_dir(&link.join("nested")).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn encode_snapshot_png_level1_valid_signature_and_dimensions() {
+        let cases: [(DXGI_FORMAT, bool, Vec<u8>); 4] = [
+            (DXGI_FORMAT_R8G8B8A8_UNORM, false, vec![128u8; 2 * 2 * 4]),
+            (DXGI_FORMAT_B8G8R8A8_UNORM, false, vec![64u8; 2 * 2 * 4]),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, true, vec![0xFFu8; 2 * 2 * 4]),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, true, vec![0x00, 0x3C].repeat(2 * 2 * 4)),
+        ];
+        for (fmt, hdr, raw) in cases {
+            let pitch = if fmt == DXGI_FORMAT_R16G16B16A16_FLOAT { 16 } else { 8 };
+            let png = encode_snapshot_png_level(2, 2, pitch, fmt, hdr, 200.0, &raw, 1)
+                .expect("level-1 png");
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "fmt={}", fmt.0);
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
+            assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        }
     }
 
     #[test]

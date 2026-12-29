@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::bench::{
-    BenchConfig, BenchHost, BenchRunner, ReportMeta, RunnerPhaseKind, ScriptElection, Zone,
-    resolve_report_path, resolve_shots_dir, utc_now_stamp_and_iso, write_report_atomic,
-    zone_shot_filename,
+    BenchConfig, BenchHost, BenchRunner, BenchShots, ReportMeta, RunnerPhaseKind, ScriptElection,
+    Zone, resolve_report_path, resolve_shots_dir, sanitize_filename_segment,
+    utc_now_stamp_and_iso, write_report_atomic, zone_shot_filename,
 };
 use larp_game::bench_natives::{
     self, BUILD_1_0_2_1_PREFIX, Binding, GET_FRAME_COUNT_BINDING, GET_ID_OF_THIS_THREAD_BINDING,
@@ -437,6 +437,29 @@ impl BenchHost for NativeBenchHost<'_> {
         larp_gpu::capture::request_bench_shot(filename);
     }
 
+    fn capture_burst_at(&mut self, zone_index_1based: usize, zone_name: &str, count: u8) {
+        if count <= 1 {
+            self.capture_shot_at(zone_index_1based, zone_name);
+        } else {
+            let prefix = format!("{zone_index_1based:02}-{}", sanitize_filename_segment(zone_name));
+            tracing::info!(
+                zone = zone_name,
+                prefix = %prefix,
+                frames = count,
+                "LARP_BENCH_SHOTS: queueing zone PNG burst"
+            );
+            larp_gpu::capture::request_bench_burst(prefix, count);
+        }
+    }
+
+    fn is_burst_active(&self) -> bool {
+        larp_gpu::capture::bench_burst_pending()
+    }
+
+    fn cancel_burst(&mut self) {
+        larp_gpu::capture::cancel_bench_burst();
+    }
+
     fn release_camera(&mut self) {
         if *self.cam != 0 {
             self.call(Native::RenderScriptCams, &[0, 0, 0, 1, 0, 0]);
@@ -547,6 +570,13 @@ unsafe extern "win64" fn player_ped_hook(ctx: *mut ScriptContext) {
                     state.last_hud_phase = Some(phase_kind);
                 }
                 if finished {
+                    if state.runner.shots_enabled()
+                        && !larp_gpu::capture::wait_bench_shots_flushed(Duration::from_secs(8))
+                    {
+                        tracing::warn!(
+                            "LARP_BENCH_SHOTS: timed out waiting for burst PNG flush before report export"
+                        );
+                    }
                     export_report(
                         &state.runner,
                         state.out_path.as_deref(),
@@ -597,6 +627,7 @@ pub unsafe fn install(
         route = %route.name,
         zones = route.zones.len(),
         shots = cfg.shots,
+        shot_mode = ?cfg.shot_mode,
         path = %cfg.route_path.display(),
         "LARP_BENCH_ROUTE: route loaded"
     );
@@ -633,6 +664,7 @@ pub unsafe fn install(
     } {
         Ok(()) => {
             let (run_stamp, run_timestamp_utc) = utc_now_stamp_and_iso();
+            let mut shot_mode = cfg.shot_mode;
             if cfg.shots {
                 let shots_dir = resolve_shots_dir(
                     cfg.shots_dir.as_deref(),
@@ -640,10 +672,32 @@ pub unsafe fn install(
                     &run_stamp,
                     &route.name,
                 );
-                larp_gpu::capture::set_bench_shots_dir(shots_dir.clone());
-                tracing::info!(path = %shots_dir.display(), "LARP_BENCH_SHOTS: enabled");
+                match larp_core::ensure_outside_repo(&shots_dir) {
+                    Ok(()) if larp_gpu::capture::set_bench_shots_dir(shots_dir.clone()) => {
+                        tracing::info!(
+                            path = %shots_dir.display(),
+                            mode = ?shot_mode,
+                            "LARP_BENCH_SHOTS: enabled"
+                        );
+                    }
+                    Ok(()) => {
+                        tracing::error!(
+                            path = %shots_dir.display(),
+                            "LARP_BENCH_SHOTS: failed to register shots directory; disabling shots"
+                        );
+                        shot_mode = BenchShots::Off;
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            path = %shots_dir.display(),
+                            error = %e,
+                            "LARP_BENCH_SHOTS: refusing shots directory inside repo; disabling shots"
+                        );
+                        shot_mode = BenchShots::Off;
+                    }
+                }
             }
-            let runner = BenchRunner::new(route, cfg.shots);
+            let runner = BenchRunner::new_with_mode(route, shot_mode);
             publish_hud(&runner);
             *STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ActiveBench {
                 base,
