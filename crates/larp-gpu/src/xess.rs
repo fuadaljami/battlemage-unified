@@ -421,14 +421,16 @@ enum ReactiveMode {
     Off,
 }
 
-/// Parses `LARP_XESS_REACTIVE`: `Auto` by default (slot 4 `REACTIVE`, falling
-/// back to slot 5 `COMPOSITION`); `composition`/`comp`/`slot5` selects slot 5
-/// `COMPOSITION` only; `0`/`off`/`false` disables passing any responsive mask.
+/// Parses `LARP_XESS_REACTIVE`: `Off` by default (Stage A2 B580 296-frame bursts
+/// proved disabling the FSR reactive mask eliminates water/ripple smearing and
+/// reduces motion flicker); `1`/`on`/`true`/`reactive` enables `Auto` (slot 4
+/// `REACTIVE`, falling back to slot 5 `COMPOSITION`); `composition`/`comp`/`slot5`
+/// selects slot 5 `COMPOSITION` only; `0`/`off`/`false` or unset stays `Off`.
 fn parse_reactive(val: Option<&str>) -> ReactiveMode {
     match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("0" | "off" | "false") => ReactiveMode::Off,
         Some("composition" | "comp" | "slot5") => ReactiveMode::CompositionOnly,
-        _ => ReactiveMode::Auto,
+        Some("1" | "on" | "true" | "reactive") => ReactiveMode::Auto,
+        _ => ReactiveMode::Off,
     }
 }
 
@@ -437,13 +439,13 @@ fn reactive_mode() -> ReactiveMode {
     *MODE.get_or_init(|| {
         let mode = parse_reactive(std::env::var("LARP_XESS_REACTIVE").ok().as_deref());
         match mode {
-            ReactiveMode::Off => {
-                tracing::info!("XeSS: FSR reactive mask disabled (LARP_XESS_REACTIVE=0)");
+            ReactiveMode::Auto => {
+                tracing::info!("XeSS: FSR reactive mask enabled (LARP_XESS_REACTIVE=1)");
             }
             ReactiveMode::CompositionOnly => {
                 tracing::info!("XeSS: responsive mask restricted to composition slot 5 (LARP_XESS_REACTIVE=composition)");
             }
-            ReactiveMode::Auto => {}
+            ReactiveMode::Off => {}
         }
         mode
     })
@@ -2421,16 +2423,21 @@ mod tests {
     #[test]
     fn reactive_default_and_exposure_multiplier() {
         assert_eq!(FFX_AUTO_EXPOSURE, 1 << 5);
-        assert_eq!(parse_reactive(None), ReactiveMode::Auto);
-        assert_eq!(parse_reactive(Some("1")), ReactiveMode::Auto);
-        assert_eq!(parse_reactive(Some(" 1 ")), ReactiveMode::Auto);
-        assert_eq!(parse_reactive(Some("")), ReactiveMode::Auto);
-        assert_eq!(parse_reactive(Some("composition")), ReactiveMode::CompositionOnly);
-        assert_eq!(parse_reactive(Some(" COMP ")), ReactiveMode::CompositionOnly);
-        assert_eq!(parse_reactive(Some("slot5")), ReactiveMode::CompositionOnly);
+        assert_eq!(parse_reactive(None), ReactiveMode::Off);
+        assert_eq!(parse_reactive(Some("")), ReactiveMode::Off);
+        assert_eq!(parse_reactive(Some("   ")), ReactiveMode::Off);
         assert_eq!(parse_reactive(Some("0")), ReactiveMode::Off);
         assert_eq!(parse_reactive(Some("off")), ReactiveMode::Off);
         assert_eq!(parse_reactive(Some(" FALSE ")), ReactiveMode::Off);
+        assert_eq!(parse_reactive(Some("unknown")), ReactiveMode::Off);
+        assert_eq!(parse_reactive(Some("1")), ReactiveMode::Auto);
+        assert_eq!(parse_reactive(Some(" 1 ")), ReactiveMode::Auto);
+        assert_eq!(parse_reactive(Some("on")), ReactiveMode::Auto);
+        assert_eq!(parse_reactive(Some(" TRUE ")), ReactiveMode::Auto);
+        assert_eq!(parse_reactive(Some("reactive")), ReactiveMode::Auto);
+        assert_eq!(parse_reactive(Some("composition")), ReactiveMode::CompositionOnly);
+        assert_eq!(parse_reactive(Some(" COMP ")), ReactiveMode::CompositionOnly);
+        assert_eq!(parse_reactive(Some("slot5")), ReactiveMode::CompositionOnly);
 
         assert_eq!(exposure_multiplier_of(2.0), 0.5);
         assert_eq!(exposure_multiplier_of(0.25), 4.0);

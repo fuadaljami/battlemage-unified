@@ -1578,6 +1578,7 @@ const CONSOLE_EXTRA_GRAPHICS_KEYS: &[&str] = &[
     "shadow_alpha_shadow_quality",
     "shadow_alpha_tinted_shadows",
     "texture_streaming_quality",
+    "texture_upgrades_a_frame",
     "timecycle_quality",
     "tree_tessellation_enabled",
     "vehicle_hd_count",
@@ -1938,11 +1939,15 @@ pub fn compute_preset_patch(
             patch.settings.insert("texture_detail".into(), tex_detail.into());
             patch.settings.insert("upscaler".into(), upscaler.into());
             patch.settings.insert("upscaler_mode".into(), "balanced".into());
-            patch.settings.insert("upscaler_sharpening".into(), "0.4".into());
-            let fg_ok = hw.vendor == GpuVendor::Intel
-                && xess_fg_installed
+            patch.settings.insert("upscaler_sharpening".into(), "off".into());
+            let discrete_intel_high_vram = hw.vendor == GpuVendor::Intel
                 && !is_uma_adapter(hw)
                 && hw.vram_mb >= 9_500;
+            if discrete_intel_high_vram {
+                patch.settings.insert("texture_upgrades_a_frame".into(), "12".into());
+                patch.settings.insert("texture_streaming_quality".into(), "medium".into());
+            }
+            let fg_ok = discrete_intel_high_vram && xess_fg_installed;
             patch.settings.insert(
                 "frame_generator".into(),
                 if fg_ok { "xess" } else { "default" }.into(),
@@ -1971,7 +1976,7 @@ pub fn compute_preset_patch(
                 patch.menu.insert("console".into(), "series-s".into());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 if hw.vendor == GpuVendor::Intel {
-                    patch.settings.insert("upscaler_sharpening".into(), "0.4".into());
+                    patch.settings.insert("upscaler_sharpening".into(), "off".into());
                 }
                 if is_low_ram(hw) {
                     // <= 18 GB laptop UMA (e.g. Arc 130V/140V 16 GB): avoid world-load WDDM resets.
@@ -2016,7 +2021,7 @@ pub fn compute_preset_patch(
                 patch.menu.insert("stream_budget".into(), String::new());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
-                patch.settings.insert("upscaler_sharpening".into(), "0.4".into());
+                patch.settings.insert("upscaler_sharpening".into(), "off".into());
                 if hw.vram_mb >= 14_000 {
                     // A770 16 GB
                     patch.settings.insert("texture_detail".into(), tex_detail.into());
@@ -2042,7 +2047,8 @@ pub fn compute_preset_patch(
                 // Intel Arc Battlemage >= 9.5 GiB (B570 10 GB / B580 12 GB): shared Low base
                 // (keeps low grass/tessellation/trees) + Series-S-stable Medium lighting/GI/
                 // shadows/volumetrics/water (1024x512 + SSR)/hair + object_detail_distance=1 +
-                // rt_dynamic_shadows=on + Balanced upscaling with sharpening + Auto stream_budget
+                // rt_dynamic_shadows=on + Balanced upscaling with sharpening off + 12 texture
+                // upgrades/frame & medium texture streaming + Auto stream_budget
                 // (keeps native 3977 MB pool) + XeSS gated on actual DLL presence.
                 apply_shared_quality_tier(&mut patch, "low");
                 patch.settings.insert("global_illumination_quality".into(), "medium".into());
@@ -2064,12 +2070,14 @@ pub fn compute_preset_patch(
                 patch.settings.insert("motion_blur".into(), "off".into());
                 patch.settings.insert("water_reflection_res_x".into(), "1024".into());
                 patch.settings.insert("water_reflection_res_y".into(), "512".into());
+                patch.settings.insert("texture_upgrades_a_frame".into(), "12".into());
+                patch.settings.insert("texture_streaming_quality".into(), "medium".into());
                 patch.menu.insert("console".into(), "series-s".into());
                 patch.menu.insert("stream_budget".into(), String::new());
                 patch.settings.insert("texture_detail".into(), tex_detail.into());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
-                patch.settings.insert("upscaler_sharpening".into(), "0.4".into());
+                patch.settings.insert("upscaler_sharpening".into(), "off".into());
                 patch.settings.insert(
                     "frame_generator".into(),
                     if xess_fg_installed { "xess" } else { "default" }.into(),
@@ -2122,7 +2130,7 @@ pub fn compute_preset_patch(
             // Native Xbox Series S parity profile (`Series S.ini`):
             // clears title graphics overrides to `"default"` so the engine uses its Series S tier,
             // keeps frame_rate = "120" (never "30"), vendor-appropriate upscaler, Balanced scaling,
-            // 0.4 sharpening on Intel/B580 (0.2 elsewhere), and uncapped Auto stream_budget.
+            // sharpening off on Intel/B580 (0.2 elsewhere), and uncapped Auto stream_budget.
             patch.menu.insert("console".into(), "series-s".into());
             patch.menu.insert("stream_budget".into(), String::new());
             patch.settings.insert("frame_rate".into(), "120".into());
@@ -2130,7 +2138,7 @@ pub fn compute_preset_patch(
             patch.settings.insert("upscaler_mode".into(), "balanced".into());
             patch.settings.insert(
                 "upscaler_sharpening".into(),
-                if hw.vendor == GpuVendor::Intel { "0.4" } else { "0.2" }.into(),
+                if hw.vendor == GpuVendor::Intel { "off" } else { "0.2" }.into(),
             );
             patch
                 .settings
@@ -2142,16 +2150,13 @@ pub fn compute_preset_patch(
             // Native Xbox Series X / PS5 parity profile (`XSX.ini`):
             // clears title graphics overrides to `"default"` so the engine uses its Series X tier,
             // keeps frame_rate = "120" (never "30"), vendor-appropriate upscaler, Quality scaling,
-            // 0.4 sharpening on Intel/B580 (off elsewhere), and uncapped Auto stream_budget.
+            // sharpening off, and uncapped Auto stream_budget.
             patch.menu.insert("console".into(), "series-x".into());
             patch.menu.insert("stream_budget".into(), String::new());
             patch.settings.insert("frame_rate".into(), "120".into());
             patch.settings.insert("upscaler".into(), upscaler.into());
             patch.settings.insert("upscaler_mode".into(), "quality".into());
-            patch.settings.insert(
-                "upscaler_sharpening".into(),
-                if hw.vendor == GpuVendor::Intel { "0.4" } else { "off" }.into(),
-            );
+            patch.settings.insert("upscaler_sharpening".into(), "off".into());
             patch
                 .settings
                 .insert("texture_detail".into(), clamp_texture_detail("default", tex_detail).into());
@@ -2162,16 +2167,13 @@ pub fn compute_preset_patch(
             // PS5 Pro high-RT/shadow/water/texture parity profile (`PS5 Pro.ini`):
             // Series X console base + PS5 Pro quality overrides (excluding dead UNUSED_BY_TITLE_KEYS),
             // keeps frame_rate = "120" (never "30"), vendor-appropriate upscaler, Quality scaling,
-            // 0.4 sharpening on Intel/B580 (off elsewhere), and uncapped Auto stream_budget.
+            // sharpening off, and uncapped Auto stream_budget.
             patch.menu.insert("console".into(), "series-x".into());
             patch.menu.insert("stream_budget".into(), String::new());
             patch.settings.insert("frame_rate".into(), "120".into());
             patch.settings.insert("upscaler".into(), upscaler.into());
             patch.settings.insert("upscaler_mode".into(), "quality".into());
-            patch.settings.insert(
-                "upscaler_sharpening".into(),
-                if hw.vendor == GpuVendor::Intel { "0.4" } else { "off" }.into(),
-            );
+            patch.settings.insert("upscaler_sharpening".into(), "off".into());
             patch
                 .settings
                 .insert("texture_detail".into(), clamp_texture_detail("default", tex_detail).into());
@@ -2255,7 +2257,7 @@ pub fn compute_preset_patch(
             let safe_tex = clamp_texture_detail(tier_tex, tex_detail).to_owned();
             patch.settings.insert("texture_detail".into(), safe_tex);
             if hw.vendor == GpuVendor::Intel && xess_sr_installed {
-                patch.settings.insert("upscaler_sharpening".into(), "0.4".into());
+                patch.settings.insert("upscaler_sharpening".into(), "off".into());
             }
         }
     }
@@ -2468,7 +2470,9 @@ mod tests {
         assert_eq!(get(&diff_fg, "water_reflection_res_y"), Some("512"));
         assert_eq!(get(&diff_fg, "upscaler"), Some("xess"));
         assert_eq!(get(&diff_fg, "upscaler_mode"), Some("balanced"));
-        assert_eq!(get(&diff_fg, "upscaler_sharpening"), Some("0.4"));
+        assert_eq!(get(&diff_fg, "upscaler_sharpening"), Some("off"));
+        assert_eq!(get(&diff_fg, "texture_upgrades_a_frame"), Some("12"));
+        assert_eq!(get(&diff_fg, "texture_streaming_quality"), Some("medium"));
         assert_eq!(get(&diff_fg, "frame_generator"), Some("xess"));
         assert_eq!(get(&diff_fg, "frame_generation"), Some("2x"));
         assert_eq!(get(&diff_fg, "texture_detail"), Some("full"));
@@ -2490,7 +2494,9 @@ mod tests {
         assert_eq!(get(&diff_b570, "motion_blur"), Some("off"));
         assert_eq!(get(&diff_b570, "upscaler"), Some("xess"));
         assert_eq!(get(&diff_b570, "upscaler_mode"), Some("balanced"));
-        assert_eq!(get(&diff_b570, "upscaler_sharpening"), Some("0.4"));
+        assert_eq!(get(&diff_b570, "upscaler_sharpening"), Some("off"));
+        assert_eq!(get(&diff_b570, "texture_upgrades_a_frame"), Some("12"));
+        assert_eq!(get(&diff_b570, "texture_streaming_quality"), Some("medium"));
 
         // Intel Arc Alchemist A750 (8 GB, 0x56a1) & A770 (16 GB, 0x56a0)
         let mut a750 = mock_hw(GpuVendor::Intel, 8192);
@@ -2507,7 +2513,9 @@ mod tests {
         assert_eq!(get(&diff_a750, "frame_generator"), Some("default"));
         assert_eq!(get(&diff_a750, "frame_generation"), Some("off"));
         assert_eq!(get(&diff_a750, "upscaler_mode"), Some("balanced"));
-        assert_eq!(get(&diff_a750, "upscaler_sharpening"), Some("0.4"));
+        assert_eq!(get(&diff_a750, "upscaler_sharpening"), Some("off"));
+        assert_eq!(get(&diff_a750, "texture_upgrades_a_frame"), Some("default"));
+        assert_eq!(get(&diff_a750, "texture_streaming_quality"), Some("default"));
         assert_eq!(get(&diff_a750, "frame_rate"), Some("60"));
 
         let mut a770 = mock_hw(GpuVendor::Intel, 16384);
@@ -2516,7 +2524,7 @@ mod tests {
         assert_eq!(get(&diff_a770, "console"), Some("series-s"));
         assert_eq!(get(&diff_a770, "texture_detail"), Some("full"));
         assert_eq!(get(&diff_a770, "hair_gpu_memory_budget"), Some("high"));
-        assert_eq!(get(&diff_a770, "upscaler_sharpening"), Some("0.4"));
+        assert_eq!(get(&diff_a770, "upscaler_sharpening"), Some("off"));
         assert_eq!(get(&diff_a770, "frame_generator"), Some("xess"));
         assert_eq!(get(&diff_a770, "frame_generation"), Some("2x"));
         assert_eq!(get(&diff_a770, "object_detail_distance"), Some("1"));
@@ -2579,7 +2587,9 @@ mod tests {
             ("frame_rate", "60"),
             ("upscaler", "xess"),
             ("upscaler_mode", "balanced"),
-            ("upscaler_sharpening", "0.4"),
+            ("upscaler_sharpening", "off"),
+            ("texture_upgrades_a_frame", "12"),
+            ("texture_streaming_quality", "medium"),
             ("frame_generator", "xess"),
             ("frame_generation", "2x"),
         ];
@@ -2629,55 +2639,67 @@ mod tests {
 
     #[test]
     fn hair_budget_and_sharpening_defaults_scale_by_gpu_class() {
-        // B580 12 GB: high hair budget, 0.4 sharpening for crisp powerlines (Recommended, B580Smooth, Balanced/Quality)
+        // B580 12 GB: high hair budget, sharpening off (zero night-window ringing halos),
+        // and 12 upgrades/frame + medium texture streaming on Recommended & B580Smooth
         let b580 = mock_hw(GpuVendor::Intel, 12_288);
         let rec_b580 = compute_preset_patch(PresetId::Recommended, &b580, true, true);
         assert_eq!(rec_b580.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("high"));
-        assert_eq!(rec_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("0.4"));
+        assert_eq!(rec_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
+        assert_eq!(rec_b580.settings.get("texture_upgrades_a_frame").map(String::as_str), Some("12"));
+        assert_eq!(rec_b580.settings.get("texture_streaming_quality").map(String::as_str), Some("medium"));
         assert_eq!(rec_b580.menu.get("stream_budget").map(String::as_str), Some(""));
         assert_ne!(rec_b580.settings.get("frame_rate").map(String::as_str), Some("30"));
 
         let smooth_b580 = compute_preset_patch(PresetId::B580Smooth, &b580, true, true);
         assert_eq!(smooth_b580.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("high"));
-        assert_eq!(smooth_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("0.4"));
+        assert_eq!(smooth_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
+        assert_eq!(smooth_b580.settings.get("texture_upgrades_a_frame").map(String::as_str), Some("12"));
+        assert_eq!(smooth_b580.settings.get("texture_streaming_quality").map(String::as_str), Some("medium"));
 
         let balanced_b580 = compute_preset_patch(PresetId::Medium, &b580, true, true);
-        assert_eq!(balanced_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("0.4"));
+        assert_eq!(balanced_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
         let quality_b580 = compute_preset_patch(PresetId::High, &b580, true, true);
-        assert_eq!(quality_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("0.4"));
+        assert_eq!(quality_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
 
-        // A750 8 GB: medium hair budget, 0.4 sharpening
+        // A750 8 GB: medium hair budget, sharpening off, no B580 streaming overrides
         let mut a750 = mock_hw(GpuVendor::Intel, 8_192);
         a750.device_id = 0x56a1;
         let rec_a750 = compute_preset_patch(PresetId::Recommended, &a750, true, false);
         assert_eq!(rec_a750.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("medium"));
-        assert_eq!(rec_a750.settings.get("upscaler_sharpening").map(String::as_str), Some("0.4"));
+        assert_eq!(rec_a750.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
+        assert_eq!(rec_a750.settings.get("texture_upgrades_a_frame").map(String::as_str), Some("default"));
+        assert_eq!(rec_a750.settings.get("texture_streaming_quality").map(String::as_str), Some("default"));
 
         // 6 GB discrete: low hair budget
         let nv6 = mock_hw(GpuVendor::Nvidia, 6_144);
         let rec_nv6 = compute_preset_patch(PresetId::Recommended, &nv6, false, false);
         assert_eq!(rec_nv6.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("low"));
 
-        // Low-RAM UMA (<= 18 GB): low hair budget, 0.4 sharpening; > 18 GB UMA: medium hair budget, 0.4 sharpening
+        // Low-RAM UMA (<= 18 GB): low hair budget, sharpening off; > 18 GB UMA: medium hair budget, sharpening off;
+        // neither UMA class receives B580 discrete streaming overrides
         let mut uma16 = mock_hw(GpuVendor::Intel, 128);
         uma16.is_uma = true;
         uma16.local_budget_mb = 8_192;
         uma16.total_ram_mb = 16_384;
         let rec_uma16 = compute_preset_patch(PresetId::Recommended, &uma16, true, false);
         assert_eq!(rec_uma16.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("low"));
-        assert_eq!(rec_uma16.settings.get("upscaler_sharpening").map(String::as_str), Some("0.4"));
+        assert_eq!(rec_uma16.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
+        assert_eq!(rec_uma16.settings.get("texture_upgrades_a_frame").map(String::as_str), Some("default"));
+        assert_eq!(rec_uma16.settings.get("texture_streaming_quality").map(String::as_str), Some("default"));
 
         let mut uma24 = uma16.clone();
         uma24.total_ram_mb = 24_576;
         uma24.local_budget_mb = 12_288;
         let rec_uma24 = compute_preset_patch(PresetId::Recommended, &uma24, true, false);
         assert_eq!(rec_uma24.settings.get("hair_gpu_memory_budget").map(String::as_str), Some("medium"));
-        assert_eq!(rec_uma24.settings.get("upscaler_sharpening").map(String::as_str), Some("0.4"));
+        assert_eq!(rec_uma24.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
+        assert_eq!(rec_uma24.settings.get("texture_upgrades_a_frame").map(String::as_str), Some("default"));
+        assert_eq!(rec_uma24.settings.get("texture_streaming_quality").map(String::as_str), Some("default"));
     }
 
     #[test]
     fn b580_smooth_gates_xess_fg_to_9_5gb_discrete_intel_only() {
-        // 8 GB Arc A750 (discrete Intel < 9.5 GiB): must keep FG off and generator default.
+        // 8 GB Arc A750 (discrete Intel < 9.5 GiB): must keep FG off, generator default, and no B580 streaming overrides.
         let mut a750 = mock_hw(GpuVendor::Intel, 8192);
         a750.device_id = 0x56a1;
         let patch_a750 = compute_preset_patch(PresetId::B580Smooth, &a750, true, true);
@@ -2690,12 +2712,20 @@ mod tests {
             Some("off")
         );
         assert_eq!(
+            patch_a750.settings.get("texture_upgrades_a_frame").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            patch_a750.settings.get("texture_streaming_quality").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
             patch_a750.settings.get("texture_detail").map(String::as_str),
             Some("1 level down")
         );
         assert_eq!(patch_a750.menu.get("stream_budget").map(String::as_str), Some(""));
 
-        // B580Smooth keeps FG off on UMA (Recommended enables 2x XeSS-FG on >18 GB UMA such as B390).
+        // B580Smooth keeps FG off and B580 streaming overrides off on UMA (Recommended enables 2x XeSS-FG on >18 GB UMA such as B390).
         let mut uma = mock_hw(GpuVendor::Intel, 128);
         uma.is_uma = true;
         uma.local_budget_mb = 12_288;
@@ -2708,6 +2738,14 @@ mod tests {
         assert_eq!(
             patch_uma.settings.get("frame_generation").map(String::as_str),
             Some("off")
+        );
+        assert_eq!(
+            patch_uma.settings.get("texture_upgrades_a_frame").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            patch_uma.settings.get("texture_streaming_quality").map(String::as_str),
+            Some("default")
         );
 
         // Even if a UMA driver reports >= 9.5 GB vram_mb, is_uma_adapter still gates FG off.
@@ -3617,7 +3655,7 @@ mod tests {
             assert_eq!(p_b580.menu.get("stream_budget").map(String::as_str), Some(""));
             assert_eq!(p_b580.settings.get("upscaler").map(String::as_str), Some("xess"));
             assert_eq!(p_b580.settings.get("upscaler_mode").map(String::as_str), Some(expected_mode));
-            assert_eq!(p_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("0.4"));
+            assert_eq!(p_b580.settings.get("upscaler_sharpening").map(String::as_str), Some("off"));
             assert_eq!(p_b580.settings.get("frame_rate").map(String::as_str), Some("120"));
             assert_ne!(p_b580.settings.get("frame_rate").map(String::as_str), Some("30"));
             assert_eq!(p_b580.settings.get("frame_generator").map(String::as_str), Some("xess"));
@@ -3692,13 +3730,19 @@ mod tests {
         assert_eq!(ps5.settings.get("people_texture_limit").map(String::as_str), Some("high"));
         assert_eq!(ps5.settings.get("directional_screen_space_shadow_quality").map(String::as_str), Some("2"));
 
-        // Series S / Series X reset graphics overrides cleanly to "default"
+        // Series S / Series X reset graphics & streaming overrides cleanly to "default"
         let ss = compute_preset_patch(PresetId::SeriesS, &b580, true, true);
         assert_eq!(ss.settings.get("global_illumination_quality").map(String::as_str), Some("default"));
         assert_eq!(ss.settings.get("bvh_quality").map(String::as_str), Some("default"));
+        assert_eq!(ss.settings.get("texture_upgrades_a_frame").map(String::as_str), Some("default"));
+        assert_eq!(ss.settings.get("texture_streaming_quality").map(String::as_str), Some("default"));
+        let ss_nv = compute_preset_patch(PresetId::SeriesS, &nv12, false, false);
+        assert_eq!(ss_nv.settings.get("upscaler_sharpening").map(String::as_str), Some("0.2"));
         let sx = compute_preset_patch(PresetId::SeriesX, &b580, true, true);
         assert_eq!(sx.settings.get("global_illumination_quality").map(String::as_str), Some("default"));
         assert_eq!(sx.settings.get("bvh_quality").map(String::as_str), Some("default"));
+        assert_eq!(sx.settings.get("texture_upgrades_a_frame").map(String::as_str), Some("default"));
+        assert_eq!(sx.settings.get("texture_streaming_quality").map(String::as_str), Some("default"));
     }
 
     #[test]
