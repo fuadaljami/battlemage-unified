@@ -94,7 +94,6 @@ fn reclaim_emergency_inner() -> u64 {
     crate::host::drain_retired();
     crate::resource::reap_evicted_held();
     let tex_freed = crate::texheap::trim_empty(0);
-    crate::detile_gpu::trim_idle_nonblocking();
     let buf_freed = crate::heaps::trim_empty_all();
     let finished = crate::host::finished();
     let now_ms = crate::host::now_ms();

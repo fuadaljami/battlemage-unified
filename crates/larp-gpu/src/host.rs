@@ -2602,7 +2602,6 @@ fn sweep() {
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
     crate::scatter::trim_uploads(finished, now);
-    crate::detile_gpu::trim_idle();
     crate::pipeline::trim_second();
     crate::resource::demote_cold_textures();
 }
@@ -4598,33 +4597,28 @@ fn early_feed_skips_without_host() {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-    let host = HOST
-        .get_or_init(|| {
-            // Before the device: the thread that bounds a stuck failure report
-            // ([`ending::prepare`]) and the shutdown event every card wait
-            // also waits on.
-            ending::prepare(vkd3d_reports_faults().map(|_| std::time::Duration::from_secs(6)));
-            match create() {
-                Ok(host) => {
-                    require_shader_caps(&host.device);
-                    require_ray_queries(&host.device);
-                    if crate::planewarm::on() {
-                        warm_plane_pipelines();
-                    }
-                    Some(host)
+
+    HOST.get_or_init(|| {
+        // Before the device: the thread that bounds a stuck failure report
+        // ([`ending::prepare`]) and the shutdown event every card wait
+        // also waits on.
+        ending::prepare(vkd3d_reports_faults().map(|_| std::time::Duration::from_secs(6)));
+        match create() {
+            Ok(host) => {
+                require_shader_caps(&host.device);
+                require_ray_queries(&host.device);
+                if crate::planewarm::on() {
+                    warm_plane_pipelines();
                 }
-                Err(e) => {
-                    tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-                    None
-                }
+                Some(host)
             }
-        })
-        .as_ref()?;
-    if crate::detile_gpu::enabled() {
-        static DETILE_PREWARMED: std::sync::Once = std::sync::Once::new();
-        DETILE_PREWARMED.call_once(|| crate::detile_gpu::prewarm_for(host));
-    }
-    Some(host)
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        }
+    })
+    .as_ref()
 }
 
 /// Whether the device supports `SV_Barycentrics`
@@ -14403,69 +14397,35 @@ impl Host {
                 seen[i].state = state;
             }
         }
-        enum MipsGfxUpload<'a> {
-            Cpu {
-                idx: usize,
-                buffer: &'a ID3D12Resource,
-                copies: &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
-            },
-            Gpu {
-                idx: usize,
-                subresource: u32,
-                prepared: &'a crate::detile_gpu::Prepared,
-            },
-        }
         unsafe fn flush_gfx<'a>(
-            batch: &mut MipsGfxBatch<D3D12_RESOURCE_BARRIER, MipsGfxUpload<'a>>,
+            batch: &mut MipsGfxBatch<
+                D3D12_RESOURCE_BARRIER,
+                (usize, &'a ID3D12Resource, &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]),
+            >,
             seen: &[Seen],
             list: &ID3D12GraphicsCommandList,
         ) {
-            batch.flush_slice(
+            batch.flush(
                 |barriers| unsafe { list.ResourceBarrier(barriers) },
-                |uploads| unsafe {
-                    crate::detile_gpu::record_wave(
-                        list,
-                        uploads,
-                        |u| match *u {
-                            MipsGfxUpload::Gpu { prepared, .. } => Some(prepared),
-                            MipsGfxUpload::Cpu { .. } => None,
-                        },
-                        |u| match *u {
-                            MipsGfxUpload::Cpu { idx, buffer, copies } => {
-                                for &(subresource, footprint) in copies {
-                                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&seen[idx].texture),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                    };
-                                    let from = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(buffer),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                    };
-                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                }
-                            }
-                            MipsGfxUpload::Gpu { idx, subresource, prepared } => {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[idx].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&prepared.output),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
-                        },
-                    );
+                |(idx, buffer, copies)| {
+                    for &(subresource, footprint) in copies {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: unsafe { std::mem::transmute_copy(&seen[idx].texture) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: unsafe { std::mem::transmute_copy(buffer) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+                    }
                 },
             );
         }
         let needs_wait = ops.iter().any(|op| match op {
-            Op::Upload { into, .. } | Op::GpuUpload { into, .. } => into.ready(),
+            Op::Upload { into, .. } => into.ready(),
             Op::Copy { .. } | Op::Shows { .. } => true,
         });
         if Self::should_wait_behind_compute(needs_wait) {
@@ -14488,27 +14448,22 @@ impl Host {
             crate::mips::ahead_allowed_under(crate::commit_pressure::current()),
         );
         let copied: std::collections::HashSet<usize> = if engine || early_late {
-            let mut set = std::collections::HashSet::new();
-            for op in &ops {
-                match op {
-                    Op::Copy { from, into, .. } => {
-                        set.insert(std::sync::Arc::as_ptr(from) as usize);
-                        set.insert(std::sync::Arc::as_ptr(into) as usize);
-                    }
-                    Op::GpuUpload { into, .. } => {
-                        set.insert(std::sync::Arc::as_ptr(into) as usize);
-                    }
-                    Op::Upload { .. } | Op::Shows { .. } => {}
-                }
-            }
-            set
+            ops.iter()
+                .filter_map(|op| match op {
+                    Op::Copy { from, into, .. } => Some([
+                        std::sync::Arc::as_ptr(from) as usize,
+                        std::sync::Arc::as_ptr(into) as usize,
+                    ]),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
         } else {
             Default::default()
         };
         let early_late_excluded: std::collections::HashSet<usize> = if early_late {
             build_early_late_excluded(ops.iter().map(|op| match op {
                 Op::Upload { into, .. } => MipOpKey::Upload(std::sync::Arc::as_ptr(into) as usize),
-                Op::GpuUpload { into, .. } => MipOpKey::Shows(std::sync::Arc::as_ptr(into) as usize),
                 Op::Copy { from, into, .. } => MipOpKey::Copy {
                     from: std::sync::Arc::as_ptr(from) as usize,
                     into: std::sync::Arc::as_ptr(into) as usize,
@@ -14532,14 +14487,15 @@ impl Host {
         let mut raw_to_seen: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
-        let mut gpu_holds = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut gfx_batch: MipsGfxBatch<D3D12_RESOURCE_BARRIER, MipsGfxUpload<'_>> =
-                    MipsGfxBatch::new();
+                let mut gfx_batch: MipsGfxBatch<
+                    D3D12_RESOURCE_BARRIER,
+                    (usize, &ID3D12Resource, &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]),
+                > = MipsGfxBatch::new();
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies, early } => {
@@ -14632,38 +14588,8 @@ impl Host {
                                     flush_gfx(&mut gfx_batch, &seen, &list);
                                 }
                                 move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut gfx_batch.barriers);
-                                gfx_batch.queue_upload(
-                                    i,
-                                    raw,
-                                    MipsGfxUpload::Cpu {
-                                        idx: i,
-                                        buffer,
-                                        copies: copies.as_slice(),
-                                    },
-                                );
+                                gfx_batch.queue_upload(i, raw, (i, buffer, copies.as_slice()));
                             }
-                        }
-                        Op::GpuUpload { into, subresource, prepared } => {
-                            buffers.push(prepared.raw.clone());
-                            gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
-                            let Some(i) = find(&mut seen, &mut seen_index, &mut raw_to_seen, into) else {
-                                continue;
-                            };
-                            let raw = seen[i].texture.as_raw() as usize;
-                            let raw_alias = record_raw_alias(&mut raw_to_seen, raw, i);
-                            if gfx_batch.needs_flush_for(i, raw, raw_alias) {
-                                flush_gfx(&mut gfx_batch, &seen, &list);
-                            }
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut gfx_batch.barriers);
-                            gfx_batch.queue_upload(
-                                i,
-                                raw,
-                                MipsGfxUpload::Gpu {
-                                    idx: i,
-                                    subresource: *subresource,
-                                    prepared,
-                                },
-                            );
                         }
                         Op::Copy { from, into, subresources } => {
                             flush_gfx(&mut gfx_batch, &seen, &list);
@@ -14775,19 +14701,6 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
-        if !gpu_holds.is_empty() {
-            let (gpu_holds, gpu_bytes) = dedup_buffers_by_key(
-                gpu_holds,
-                |(buffer, _)| buffer.as_raw() as usize,
-                |(buffer, _)| {
-                    // SAFETY: live D3D12 buffer resource.
-                    usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
-                },
-            );
-            if !gpu_holds.is_empty() {
-                retire_release(gpu_bytes, gpu_holds);
-            }
-        }
         drop(seen);
         drop(ops);
         stage.record(SubmitStage::TextureMips);
@@ -14857,9 +14770,6 @@ impl Host {
                                 MipsEarlyAction::UploadIneligible(at)
                             }
                         }
-                    }
-                    Op::GpuUpload { into, .. } => {
-                        MipsEarlyAction::Touches(std::sync::Arc::as_ptr(into) as usize, None)
                     }
                     Op::Copy { from, into, .. } => MipsEarlyAction::Touches(
                         std::sync::Arc::as_ptr(from) as usize,
@@ -28302,7 +28212,6 @@ impl<B, U> MipsGfxBatch<B, U> {
         self.pending_gfx.push(upload);
     }
 
-    #[cfg(test)]
     fn flush(
         &mut self,
         mut emit_barriers: impl FnMut(&[B]),
@@ -28314,23 +28223,6 @@ impl<B, U> MipsGfxBatch<B, U> {
         }
         for upload in self.pending_gfx.drain(..) {
             emit_upload(upload);
-        }
-        self.batch_seen.clear();
-        self.batch_raw.clear();
-    }
-
-    fn flush_slice(
-        &mut self,
-        mut emit_barriers: impl FnMut(&[B]),
-        mut emit_uploads: impl FnMut(&[U]),
-    ) {
-        if !self.barriers.is_empty() {
-            emit_barriers(&self.barriers);
-            self.barriers.clear();
-        }
-        if !self.pending_gfx.is_empty() {
-            emit_uploads(&self.pending_gfx);
-            self.pending_gfx.clear();
         }
         self.batch_seen.clear();
         self.batch_raw.clear();
