@@ -59,11 +59,10 @@
 //!
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap
-//! slot shows, under the lock of what held it) and under `crate::pieces`' state (a piece's
-//! span taken and dropped), never before one; under it only the heaps'
-//! lock is taken (a chunk's piece taken or given back), and under that the list of what was
-//! made (`crate::made`, a new heap). The submission lock is held around
-//! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
+//! slot shows, under the lock of what held it), never under `crate::pieces`'s `STATE`, and never
+//! before one; [`SPARSE`] is never held across `crate::heaps::tiles` or `Tiles` drops (heap
+//! allocation and tile release run unlocked). The submission lock is held around [`send`] and
+//! never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -128,6 +127,8 @@ pub(crate) struct Sparse {
     /// A chunk's bytes: whole tiles.
     chunk: u64,
     class: Class,
+    /// Lock-free per-chunk presence bitset (bit `c` set while chunk `c` is in `Entry::chunks`).
+    present: Arc<[AtomicU64]>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -145,29 +146,44 @@ pub(crate) struct Span {
 
 /// A chunk with memory: its users, its piece, whether its mapping was sent, and since when it
 /// has had no user (the time its last user went, in [`crate::host::now_us`]'s microseconds).
-struct Chunk {
+struct Chunk<T = crate::heaps::Tiles> {
     users: u32,
-    tiles: crate::heaps::Tiles,
+    tiles: T,
     mapped: bool,
     idle_at: Option<u64>,
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
 /// gone; its mapped chunks are mapped to NULL at the next [`send`], then it goes.
-struct Entry {
+struct Entry<T = crate::heaps::Tiles> {
     resource: ID3D12Resource,
     chunk: u64,
     width: u64,
     class: Class,
-    chunks: BTreeMap<u32, Chunk>,
+    chunks: BTreeMap<u32, Chunk<T>>,
+    present: Arc<[AtomicU64]>,
     dead: bool,
+}
+
+impl<T> Entry<T> {
+    fn set_present(&self, c: u32) {
+        if let Some(word) = self.present.get((c / 64) as usize) {
+            word.fetch_or(1u64 << (c % 64), Ordering::Relaxed);
+        }
+    }
+
+    fn clear_present(&self, c: u32) {
+        if let Some(word) = self.present.get((c / 64) as usize) {
+            word.fetch_and(!(1u64 << (c % 64)), Ordering::Relaxed);
+        }
+    }
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
 /// whose last user went (by that time, oldest first; one used again since is passed over), and
 /// buffers ended with chunks mapped.
-struct Registry {
-    buffers: BTreeMap<u64, Entry>,
+struct Registry<T = crate::heaps::Tiles> {
+    buffers: BTreeMap<u64, Entry<T>>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
@@ -175,7 +191,7 @@ struct Registry {
 }
 
 // SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Registry {}
+unsafe impl<T: Send> Send for Registry<T> {}
 
 static SPARSE: Mutex<Registry> =
     Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
@@ -331,19 +347,30 @@ impl Sparse {
             });
             return None;
         };
+        let chunk_count = (width / chunk) as usize;
+        let present: Arc<[AtomicU64]> =
+            (0..chunk_count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into();
         let id = {
             let mut r = registry();
             let id = r.next;
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, width, class, chunks: BTreeMap::new(), dead: false },
+                Entry {
+                    resource: resource.clone(),
+                    chunk,
+                    width,
+                    class,
+                    chunks: BTreeMap::new(),
+                    present: present.clone(),
+                    dead: false,
+                },
             );
             id
         };
         BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
         RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
-        Some(Arc::new(Sparse { id, resource, width, chunk, class }))
+        Some(Arc::new(Sparse { id, resource, width, chunk, class, present }))
     }
 
     /// The buffer (its width the size asked for, on its chunk).
@@ -353,91 +380,197 @@ impl Sparse {
 
     /// Whether every chunk touched by `[at, at + len)` already has backing memory
     /// (allowing slot reuse without new `UpdateTileMappings` / GPU TLB shootdowns).
+    /// Lock-free heuristic backed by the per-chunk presence bitset.
     pub(crate) fn all_chunks_present(&self, at: u64, len: u64) -> bool {
         let Some((first, last)) = span_chunks(self.width, self.chunk, at, len) else {
             return false;
         };
-        let r = registry();
-        let Some(entry) = r.buffers.get(&self.id) else {
-            return false;
-        };
-        chunks_present(&entry.chunks, first, last)
+        range_present(first, last, |c| {
+            self.present
+                .get((c / 64) as usize)
+                .is_some_and(|word| (word.load(Ordering::Relaxed) & (1u64 << (c % 64))) != 0)
+        })
     }
 
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
-    /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
-    /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
-    /// reached: its users' ranges lie in it).
+    /// more, and one with no memory takes a piece of a heap now (outside [`SPARSE`]). `None`
+    /// (counted, said once) where a piece cannot be had: nothing is taken. `None` too for bytes
+    /// past its end (not reached: its users' ranges lie in it).
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
-        let mut r = registry();
-        let Registry { buffers, to_map, .. } = &mut *r;
-        let entry = buffers.get_mut(&self.id)?;
+        let kind = if self.class == Class::Geometry {
+            geometry_tile_heap_kind(crate::host::is_intel_xe_hpg(), crate::cardmem::small_card())
+        } else {
+            crate::heaps::Kind::Card
+        };
+        match acquire_span_chunks(
+            &SPARSE,
+            &HELD[self.class as usize],
+            &PENDING,
+            self.id,
+            first,
+            last,
+            |_| crate::heaps::tiles(&host.device, kind, self.class.pool(), self.chunk),
+        ) {
+            Acquire::Ok => Some(Span { sparse: self.clone(), first, last }),
+            Acquire::Missing => None,
+            Acquire::OutOfMemory => {
+                REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        bytes = self.chunk,
+                        "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
+                         counted)"
+                    );
+                });
+                None
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Acquire {
+    Ok,
+    Missing,
+    OutOfMemory,
+}
+
+/// Acquires chunks `first..=last` for buffer `id` without holding `lock` across `alloc_tile`
+/// or `T` drops.
+fn acquire_span_chunks<T>(
+    lock: &Mutex<Registry<T>>,
+    held: &AtomicU64,
+    pending: &AtomicBool,
+    id: u64,
+    first: u32,
+    last: u32,
+    mut alloc_tile: impl FnMut(u32) -> Option<T>,
+) -> Acquire {
+    let mut missing: Vec<u32> = Vec::new();
+    {
+        let mut r = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = r.buffers.get_mut(&id) else {
+            return Acquire::Missing;
+        };
+        if entry.dead {
+            return Acquire::Missing;
+        }
         for c in first..=last {
             if let Some(k) = entry.chunks.get_mut(&c) {
                 k.users += 1;
                 k.idle_at = None;
-                continue;
-            }
-            let kind = if self.class == Class::Geometry {
-                geometry_tile_heap_kind(crate::host::is_intel_xe_hpg(), crate::cardmem::small_card())
             } else {
-                crate::heaps::Kind::Card
-            };
-            match crate::heaps::tiles(&host.device, kind, self.class.pool(), self.chunk) {
-                Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
-                    to_map.insert((self.id, c));
-                    HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
-                }
-                None => {
-                    if c > first {
-                        release(&mut r, self.id, first, c - 1);
-                    }
-                    REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            bytes = self.chunk,
-                            "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
-                             counted)"
-                        );
-                    });
-                    return None;
-                }
+                missing.push(c);
             }
         }
-        if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
-        }
-        Some(Span { sparse: self.clone(), first, last })
     }
+    if missing.is_empty() {
+        return Acquire::Ok;
+    }
+    let mut allocated: Vec<(u32, T)> = Vec::with_capacity(missing.len());
+    for &c in &missing {
+        match alloc_tile(c) {
+            Some(tiles) => allocated.push((c, tiles)),
+            None => {
+                drop(allocated);
+                let mut dropped_tiles = Vec::new();
+                {
+                    let mut r = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    release_chunks(
+                        &mut r,
+                        held,
+                        pending,
+                        id,
+                        first,
+                        last,
+                        |c| missing.binary_search(&c).is_err(),
+                        &mut dropped_tiles,
+                    );
+                }
+                drop(dropped_tiles);
+                return Acquire::OutOfMemory;
+            }
+        }
+    }
+    let mut excess: Vec<T> = Vec::new();
+    let result = {
+        let mut r = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let alive = r.buffers.get(&id).is_some_and(|e| !e.dead);
+        if !alive {
+            release_chunks(
+                &mut r,
+                held,
+                pending,
+                id,
+                first,
+                last,
+                |c| missing.binary_search(&c).is_err(),
+                &mut excess,
+            );
+            Acquire::Missing
+        } else {
+            let Registry { buffers, to_map, .. } = &mut *r;
+            let entry = buffers.get_mut(&id).expect("checked alive above");
+            for (c, tiles) in allocated.drain(..) {
+                if let Some(k) = entry.chunks.get_mut(&c) {
+                    k.users += 1;
+                    k.idle_at = None;
+                    excess.push(tiles);
+                } else {
+                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                    entry.set_present(c);
+                    to_map.insert((id, c));
+                    held.fetch_add(entry.chunk, Ordering::Relaxed);
+                }
+            }
+            if !to_map.is_empty() {
+                pending.store(true, Ordering::Release);
+            }
+            Acquire::Ok
+        }
+    };
+    drop(allocated);
+    drop(excess);
+    result
 }
 
 impl Drop for Sparse {
-    /// Its chunks that are not mapped give their pieces back now; those mapped are mapped to
-    /// NULL at the next [`send`], and the buffer goes then. (No span of it is left: each holds
-    /// it.)
+    /// Its chunks that are not mapped give their pieces back now (outside [`SPARSE`]); those
+    /// mapped are mapped to NULL at the next [`send`], and the buffer goes then. (No span of it
+    /// is left: each holds it.)
     fn drop(&mut self) {
+        let mut dropped_tiles = Vec::new();
         let ended = {
             let mut r = registry();
-            let Some(entry) = r.buffers.get_mut(&self.id) else { return };
-            let before = entry.chunks.len() as u64;
-            entry.chunks.retain(|_, k| k.mapped);
-            let freed = before - entry.chunks.len() as u64;
-            HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
+            let Registry { buffers, to_map, dead, .. } = &mut *r;
+            let Some(entry) = buffers.get_mut(&self.id) else { return };
+            let unmapped: Vec<u32> = entry.chunks.iter().filter(|(_, k)| !k.mapped).map(|(&c, _)| c).collect();
+            for c in unmapped {
+                if let Some(k) = entry.chunks.remove(&c) {
+                    entry.clear_present(c);
+                    to_map.remove(&(self.id, c));
+                    dropped_tiles.push(k.tiles);
+                }
+            }
+            let freed = dropped_tiles.len() as u64;
+            if freed > 0 {
+                HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
+            }
             if entry.chunks.is_empty() {
                 RESERVED[self.class as usize].fetch_sub(self.width, Ordering::Relaxed);
                 BUFFERS[self.class as usize].fetch_sub(1, Ordering::Relaxed);
-                r.buffers.remove(&self.id).map(|e| e.resource)
+                buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
-                r.dead.push(self.id);
+                dead.push(self.id);
                 PENDING.store(true, Ordering::Release);
                 None
             }
         };
+        drop(dropped_tiles);
         // (a submission running now may have used it)
         if let Some(resource) = ended {
             crate::host::retire(resource);
@@ -446,51 +579,70 @@ impl Drop for Sparse {
 }
 
 #[cfg(test)]
+fn mock_resource() -> ID3D12Resource {
+    use std::ffi::c_void;
+    use windows::core::{GUID, HRESULT, IUnknown_Vtbl, PCWSTR};
+
+    type Ptr = *mut c_void;
+    extern "system" fn reference(_: Ptr) -> u32 {
+        1
+    }
+    macro_rules! unused {
+        ($result:ty, $($arg:ty),*) => {{
+            extern "system" fn unused(_: Ptr, $(_: $arg),*) -> $result { std::process::abort() }
+            unused
+        }};
+    }
+    static BUFFER: &ID3D12Resource_Vtbl = &ID3D12Resource_Vtbl {
+        base__: ID3D12Pageable_Vtbl {
+            base__: ID3D12DeviceChild_Vtbl {
+                base__: ID3D12Object_Vtbl {
+                    base__: IUnknown_Vtbl {
+                        QueryInterface: unused!(HRESULT, *const GUID, *mut Ptr),
+                        AddRef: reference,
+                        Release: reference,
+                    },
+                    GetPrivateData: unused!(HRESULT, *const GUID, *mut u32, Ptr),
+                    SetPrivateData: unused!(HRESULT, *const GUID, u32, *const c_void),
+                    SetPrivateDataInterface: unused!(HRESULT, *const GUID, Ptr),
+                    SetName: unused!(HRESULT, PCWSTR),
+                },
+                GetDevice: unused!(HRESULT, *const GUID, *mut Ptr),
+            },
+        },
+        Map: unused!(HRESULT, u32, *const D3D12_RANGE, *mut Ptr),
+        Unmap: unused!((), u32, *const D3D12_RANGE),
+        GetDesc: unused!((), *mut D3D12_RESOURCE_DESC),
+        GetGPUVirtualAddress: unused!(u64,),
+        WriteToSubresource: unused!(HRESULT, u32, *const D3D12_BOX, *const c_void, u32, u32),
+        ReadFromSubresource: unused!(HRESULT, Ptr, u32, u32, u32, *const D3D12_BOX),
+        GetHeapProperties: unused!(HRESULT, *mut D3D12_HEAP_PROPERTIES, *mut D3D12_HEAP_FLAGS),
+    };
+    // SAFETY: static interface pointer with a valid vtable whose AddRef/Release are no-ops.
+    unsafe { ID3D12Resource::from_raw((&raw const BUFFER).cast_mut().cast()) }
+}
+
+#[cfg(test)]
+impl Sparse {
+    /// A reserved buffer handle not registered in [`SPARSE`], for unit tests.
+    pub(crate) fn unregistered() -> Arc<Sparse> {
+        Arc::new(Sparse {
+            id: u64::MAX,
+            resource: mock_resource(),
+            width: 0,
+            chunk: TILE,
+            class: Class::Geometry,
+            present: Arc::from([]),
+        })
+    }
+}
+
+#[cfg(test)]
 impl Span {
     /// A span of a buffer no registry has, and a weak handle telling whether it
     /// has been dropped.
     pub(crate) fn unregistered() -> (Span, std::sync::Weak<Sparse>) {
-        use std::ffi::c_void;
-        use windows::core::{GUID, HRESULT, IUnknown_Vtbl, PCWSTR};
-
-        type Ptr = *mut c_void;
-        extern "system" fn reference(_: Ptr) -> u32 {
-            1
-        }
-        macro_rules! unused {
-            ($result:ty, $($arg:ty),*) => {{
-                extern "system" fn unused(_: Ptr, $(_: $arg),*) -> $result { std::process::abort() }
-                unused
-            }};
-        }
-        static BUFFER: &ID3D12Resource_Vtbl = &ID3D12Resource_Vtbl {
-            base__: ID3D12Pageable_Vtbl {
-                base__: ID3D12DeviceChild_Vtbl {
-                    base__: ID3D12Object_Vtbl {
-                        base__: IUnknown_Vtbl {
-                            QueryInterface: unused!(HRESULT, *const GUID, *mut Ptr),
-                            AddRef: reference,
-                            Release: reference,
-                        },
-                        GetPrivateData: unused!(HRESULT, *const GUID, *mut u32, Ptr),
-                        SetPrivateData: unused!(HRESULT, *const GUID, u32, *const c_void),
-                        SetPrivateDataInterface: unused!(HRESULT, *const GUID, Ptr),
-                        SetName: unused!(HRESULT, PCWSTR),
-                    },
-                    GetDevice: unused!(HRESULT, *const GUID, *mut Ptr),
-                },
-            },
-            Map: unused!(HRESULT, u32, *const D3D12_RANGE, *mut Ptr),
-            Unmap: unused!((), u32, *const D3D12_RANGE),
-            GetDesc: unused!((), *mut D3D12_RESOURCE_DESC),
-            GetGPUVirtualAddress: unused!(u64,),
-            WriteToSubresource: unused!(HRESULT, u32, *const D3D12_BOX, *const c_void, u32, u32),
-            ReadFromSubresource: unused!(HRESULT, Ptr, u32, u32, u32, *const D3D12_BOX),
-            GetHeapProperties: unused!(HRESULT, *mut D3D12_HEAP_PROPERTIES, *mut D3D12_HEAP_FLAGS),
-        };
-        // SAFETY: static interface pointer with a valid vtable whose AddRef/Release are no-ops.
-        let resource = unsafe { ID3D12Resource::from_raw((&raw const BUFFER).cast_mut().cast()) };
-        let sparse = Arc::new(Sparse { id: u64::MAX, resource, width: 0, chunk: TILE, class: Class::Geometry });
+        let sparse = Sparse::unregistered();
         let gone = Arc::downgrade(&sparse);
         (Span { sparse, first: 0, last: 0 }, gone)
     }
@@ -505,18 +657,44 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
-        release(&mut registry(), self.sparse.id, self.first, self.last);
+        let mut dropped_tiles = Vec::new();
+        {
+            let mut r = registry();
+            release_chunks(
+                &mut r,
+                &HELD[self.sparse.class as usize],
+                &PENDING,
+                self.sparse.id,
+                self.first,
+                self.last,
+                |_| true,
+                &mut dropped_tiles,
+            );
+        }
+        drop(dropped_tiles);
     }
 }
 
-/// Chunks `first` to `last` of buffer `id` count a user less (under [`SPARSE`]'s lock). One
-/// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
-/// stands idle from now.
-fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
+/// Selected chunks in `first..=last` of buffer `id` count a user less (under [`SPARSE`]'s lock).
+/// One left with none removes its piece if it is not mapped (pushed to `dropped` so the caller
+/// drops it outside the lock), else stands idle from now.
+fn release_chunks<T>(
+    r: &mut Registry<T>,
+    held: &AtomicU64,
+    pending: &AtomicBool,
+    id: u64,
+    first: u32,
+    last: u32,
+    mut include: impl FnMut(u32) -> bool,
+    dropped: &mut Vec<T>,
+) {
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
     for c in first..=last {
+        if !include(c) {
+            continue;
+        }
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
         if k.users > 0 {
@@ -525,11 +703,12 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
-            PENDING.store(true, Ordering::Release);
-        } else {
-            entry.chunks.remove(&c);
+            pending.store(true, Ordering::Release);
+        } else if let Some(k) = entry.chunks.remove(&c) {
+            entry.clear_present(c);
             to_map.remove(&(id, c));
-            HELD[entry.class as usize].fetch_sub(entry.chunk, Ordering::Relaxed);
+            held.fetch_sub(entry.chunk, Ordering::Relaxed);
+            dropped.push(k.tiles);
         }
     }
 }
@@ -594,6 +773,7 @@ pub(crate) fn send(host: &crate::host::Host) -> bool {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            e.clear_present(c);
             geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -795,14 +975,242 @@ mod tests {
         assert!(!super::range_present(1, 3, |c| chunks.contains(&c)));
         assert!(!super::range_present(2, 4, |c| chunks.contains(&c)));
     }
+
+    struct TrackTile {
+        lock: std::sync::Arc<std::sync::Mutex<super::Registry<TrackTile>>>,
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        assert_unlocked: bool,
+    }
+
+    impl Drop for TrackTile {
+        fn drop(&mut self) {
+            if self.assert_unlocked {
+                assert!(
+                    self.lock.try_lock().is_ok(),
+                    "Tiles must never be dropped while SPARSE registry lock is held"
+                );
+            }
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn test_registry(
+        chunks: u32,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<super::Registry<TrackTile>>>,
+        std::sync::Arc<[std::sync::atomic::AtomicU64]>,
+    ) {
+        let present: std::sync::Arc<[std::sync::atomic::AtomicU64]> =
+            (0..(chunks as usize).div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect::<Vec<_>>().into();
+        let mut reg = super::Registry {
+            buffers: std::collections::BTreeMap::new(),
+            next: 1,
+            to_map: std::collections::BTreeSet::new(),
+            idle: std::collections::VecDeque::new(),
+            dead: Vec::new(),
+        };
+        reg.buffers.insert(
+            0,
+            super::Entry {
+                resource: super::mock_resource(),
+                chunk: super::TILE,
+                width: u64::from(chunks) * super::TILE,
+                class: super::Class::Geometry,
+                chunks: std::collections::BTreeMap::new(),
+                present: present.clone(),
+                dead: false,
+            },
+        );
+        (std::sync::Arc::new(std::sync::Mutex::new(reg)), present)
+    }
+
+    #[test]
+    fn acquire_span_chunks_rolls_back_partial_failure_without_holding_lock() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        let (lock, present) = test_registry(4);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let held = AtomicU64::new(2 * super::TILE);
+        let pending = AtomicBool::new(false);
+        {
+            let mut r = lock.lock().unwrap();
+            let e = r.buffers.get_mut(&0).unwrap();
+            e.chunks.insert(
+                0,
+                super::Chunk {
+                    users: 1,
+                    tiles: TrackTile { lock: lock.clone(), drops: drops.clone(), assert_unlocked: true },
+                    mapped: true,
+                    idle_at: None,
+                },
+            );
+            e.set_present(0);
+            e.chunks.insert(
+                1,
+                super::Chunk {
+                    users: 0,
+                    tiles: TrackTile { lock: lock.clone(), drops: drops.clone(), assert_unlocked: true },
+                    mapped: true,
+                    idle_at: Some(123),
+                },
+            );
+            e.set_present(1);
+        }
+
+        let res = super::acquire_span_chunks(&lock, &held, &pending, 0, 0, 3, |c| {
+            assert!(lock.try_lock().is_ok(), "SPARSE lock must not be held during tile allocation");
+            if c == 2 {
+                Some(TrackTile { lock: lock.clone(), drops: drops.clone(), assert_unlocked: true })
+            } else {
+                None
+            }
+        });
+        assert_eq!(res, super::Acquire::OutOfMemory);
+        assert_eq!(drops.load(Ordering::Relaxed), 1, "chunk 2 tile must drop outside lock on chunk 3 failure");
+        assert_eq!(held.load(Ordering::Relaxed), 2 * super::TILE);
+        assert!(pending.load(Ordering::Acquire), "rolled-back idle mapped chunk must schedule idle unmap");
+        {
+            let r = lock.lock().unwrap();
+            let e = r.buffers.get(&0).unwrap();
+            assert_eq!(e.chunks.len(), 2);
+            assert_eq!(e.chunks.get(&0).unwrap().users, 1);
+            assert_eq!(e.chunks.get(&1).unwrap().users, 0);
+            assert!(e.chunks.get(&1).unwrap().idle_at.is_some());
+            assert!(r.to_map.is_empty());
+        }
+        assert_eq!(present[0].load(Ordering::Relaxed), 0b0011);
+        // Drain TrackTiles out of registry before dropping `lock` so TrackTile::drop sees unlocked mutex.
+        let drained: Vec<_> = lock.lock().unwrap().buffers.remove(&0).unwrap().chunks.into_values().collect();
+        drop(drained);
+    }
+
+    #[test]
+    fn acquire_span_chunks_duplicate_race_drops_loser_unlocked_without_double_counting_held() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        // First, deterministic single-threaded race: another caller inserts chunk 1 while we are
+        // unlocked, proving our losing duplicate TrackTile drops strictly outside the lock.
+        let (det_lock, det_present) = test_registry(2);
+        let det_drops = Arc::new(AtomicUsize::new(0));
+        let det_held = AtomicU64::new(0);
+        let det_pending = AtomicBool::new(false);
+        let det_res = super::acquire_span_chunks(&det_lock, &det_held, &det_pending, 0, 1, 1, |c| {
+            assert_eq!(c, 1);
+            assert!(det_lock.try_lock().is_ok(), "SPARSE lock must not be held during tile allocation");
+            {
+                let mut r = det_lock.lock().unwrap();
+                let e = r.buffers.get_mut(&0).unwrap();
+                e.chunks.insert(
+                    1,
+                    super::Chunk {
+                        users: 1,
+                        tiles: TrackTile { lock: det_lock.clone(), drops: det_drops.clone(), assert_unlocked: true },
+                        mapped: false,
+                        idle_at: None,
+                    },
+                );
+                e.set_present(1);
+                r.to_map.insert((0, 1));
+                det_held.fetch_add(super::TILE, Ordering::Relaxed);
+            }
+            Some(TrackTile { lock: det_lock.clone(), drops: det_drops.clone(), assert_unlocked: true })
+        });
+        assert_eq!(det_res, super::Acquire::Ok);
+        assert_eq!(det_drops.load(Ordering::Relaxed), 1, "losing duplicate tile must drop outside lock");
+        assert_eq!(det_held.load(Ordering::Relaxed), super::TILE, "HELD must not double-count duplicate chunk");
+        assert_eq!(det_present[0].load(Ordering::Relaxed), 0b0010);
+        assert_eq!(det_lock.lock().unwrap().buffers.get(&0).unwrap().chunks.get(&1).unwrap().users, 2);
+        let drained: Vec<_> = det_lock.lock().unwrap().buffers.remove(&0).unwrap().chunks.into_values().collect();
+        drop(drained);
+
+        // Second, real two-thread concurrent race synchronized inside `alloc_tile` (would deadlock
+        // if `SPARSE` were held across allocation).
+        let (lock, present) = test_registry(4);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(AtomicU64::new(0));
+        let pending = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let lock = lock.clone();
+            let drops = drops.clone();
+            let held = held.clone();
+            let pending = pending.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                super::acquire_span_chunks(&lock, &held, &pending, 0, 1, 2, |c| {
+                    if c == 1 {
+                        barrier.wait();
+                    }
+                    Some(TrackTile { lock: lock.clone(), drops: drops.clone(), assert_unlocked: false })
+                })
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), super::Acquire::Ok);
+        }
+
+        assert_eq!(drops.load(Ordering::Relaxed), 2, "two losing duplicate tiles must drop outside lock");
+        assert_eq!(held.load(Ordering::Relaxed), 2 * super::TILE, "HELD must not double-count duplicate chunks");
+        assert!(pending.load(Ordering::Acquire));
+        assert_eq!(present[0].load(Ordering::Relaxed), 0b0110);
+        {
+            let r = lock.lock().unwrap();
+            let e = r.buffers.get(&0).unwrap();
+            assert_eq!(e.chunks.get(&1).unwrap().users, 2);
+            assert_eq!(e.chunks.get(&2).unwrap().users, 2);
+            assert!(r.to_map.contains(&(0, 1)));
+            assert!(r.to_map.contains(&(0, 2)));
+        }
+        let drained: Vec<_> = lock.lock().unwrap().buffers.remove(&0).unwrap().chunks.into_values().collect();
+        drop(drained);
+    }
+
+    #[test]
+    fn acquire_span_chunks_aborts_cleanly_when_entry_becomes_dead_while_unlocked() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        let (lock, present) = test_registry(2);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let held = AtomicU64::new(super::TILE);
+        let pending = AtomicBool::new(false);
+        {
+            let mut r = lock.lock().unwrap();
+            let e = r.buffers.get_mut(&0).unwrap();
+            e.chunks.insert(
+                0,
+                super::Chunk {
+                    users: 1,
+                    tiles: TrackTile { lock: lock.clone(), drops: drops.clone(), assert_unlocked: true },
+                    mapped: false,
+                    idle_at: None,
+                },
+            );
+            e.set_present(0);
+        }
+
+        let res = super::acquire_span_chunks(&lock, &held, &pending, 0, 0, 1, |c| {
+            assert_eq!(c, 1);
+            assert!(lock.try_lock().is_ok());
+            lock.lock().unwrap().buffers.get_mut(&0).unwrap().dead = true;
+            Some(TrackTile { lock: lock.clone(), drops: drops.clone(), assert_unlocked: true })
+        });
+        assert_eq!(res, super::Acquire::Missing);
+        assert_eq!(drops.load(Ordering::Relaxed), 1, "allocated tile must drop outside lock when entry dies");
+        assert_eq!(held.load(Ordering::Relaxed), super::TILE);
+        assert_eq!(present[0].load(Ordering::Relaxed), 0b0001);
+        assert_eq!(lock.lock().unwrap().buffers.get(&0).unwrap().chunks.get(&0).unwrap().users, 1);
+        let drained: Vec<_> = lock.lock().unwrap().buffers.remove(&0).unwrap().chunks.into_values().collect();
+        drop(drained);
+    }
 }
 
 fn range_present(first: u32, last: u32, mut present: impl FnMut(u32) -> bool) -> bool {
     (first..=last).all(&mut present)
-}
-
-fn chunks_present(chunks: &BTreeMap<u32, Chunk>, first: u32, last: u32) -> bool {
-    range_present(first, last, |c| chunks.contains_key(&c))
 }
 
 fn geometry_tile_heap_kind(is_xe_hpg: bool, small_card: bool) -> crate::heaps::Kind {
