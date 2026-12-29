@@ -1442,7 +1442,6 @@ pub struct Hooks {
     pub clarity: Option<Clarity>,
     pub sun_reach: Option<SunReach>,
     pub reflections: Option<Reflections>,
-    pub join_wake: Option<JoinWake>,
     /// Where a record set is kept from passing its 16-bit capacity.
     pub record_set_guard: Option<RecordSetGuard>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
@@ -1508,28 +1507,6 @@ pub struct Reflections {
     pub tile_buffers_second_rva: usize,
     pub tile_views_first_rva: usize,
     pub tile_views_second_rva: usize,
-}
-
-/// Retail task-graph join wakeup sites (`larp_hle::joinwake`):
-/// hooks `TaskGraph_WaitAndReset` and verifies the job-pool creator,
-/// queue-empty test, and `Job_PoolWakeWorkers` prologues before waking
-/// sleeping workers in job pools 0 and 1.
-#[derive(Debug, Clone, Copy)]
-pub struct JoinWake {
-    /// `TaskGraph_WaitAndReset` entry (`push rsi; sub rsp, 20h`).
-    pub wait_reset: Function,
-    /// `Job_PoolWakeWorkers(pool, count)` entry verified before calling.
-    pub wake_workers: Function,
-    /// Pool creator prologue verified as a build/layout sanity check.
-    pub create_pool: Function,
-    /// Queue-empty test prologue verified as a build/layout sanity check.
-    pub queue_empty: Function,
-    /// Base RVA of the job-pool array (pools 0 and 1, stride `pool_stride`).
-    pub pools_rva: usize,
-    /// Byte stride between adjacent job pools in the array.
-    pub pool_stride: usize,
-    /// Main-thread return RVA from `TaskGraph_WaitAndReset` used to identify the main thread.
-    pub main_join_ret_rva: u64,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2321,35 +2298,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         tile_views_first_rva: 0x0876_E660,
         tile_views_second_rva: 0x0876_E6A0,
     }),
-    join_wake: Some(JoinWake {
-        // `TaskGraph_WaitAndReset`: push rsi; sub rsp, 20h.
-        wait_reset: Function {
-            rva: 0x0509_8940,
-            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
-            rip_relative: &[],
-        },
-        // `Job_PoolWakeWorkers`: push r14, rsi, rdi, rbp, rbx; sub rsp, 20h.
-        wake_workers: Function {
-            rva: 0x04DA_4240,
-            entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20],
-            rip_relative: &[],
-        },
-        // Pool creator: mov eax, ecx; mov r8, rdx; mov edx, ecx.
-        create_pool: Function {
-            rva: 0x0582_CAB0,
-            entry: &[0x89, 0xC8, 0x49, 0x89, 0xD0, 0x89, 0xCA],
-            rip_relative: &[],
-        },
-        // Queue-empty test: mov eax, [rcx]; mov ecx, [rcx+4]; cmp eax, ecx.
-        queue_empty: Function {
-            rva: 0x04D9_DA50,
-            entry: &[0x8B, 0x01, 0x8B, 0x49, 0x04, 0x39, 0xC8],
-            rip_relative: &[],
-        },
-        pools_rva: 0x071B_FD00,
-        pool_stride: 0x40,
-        main_join_ret_rva: 0x0067_B779,
-    }),
     record_set_guard: Some(RecordSetGuard {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
         pusher: Function {
@@ -2509,7 +2457,6 @@ mod tests {
         let clarity = h.clarity.expect("clarity sites");
         let sun = h.sun_reach.expect("sun_reach sites");
         let refl = h.reflections.expect("reflection sites");
-        let jw = h.join_wake.expect("join_wake sites");
 
         // Verify Underwater Glass `je` instruction follows immediately and targets 0x0020_533E.
         assert_eq!(clarity.glass_je_rva, clarity.glass_rva + clarity.glass_old.len());
@@ -2537,12 +2484,6 @@ mod tests {
         assert!(refl.reset.rip_relative.is_empty());
         assert!((5..=19).contains(&clarity.heat_haze.entry.len()));
         assert!(clarity.heat_haze.rip_relative.is_empty());
-        assert!((5..=19).contains(&jw.wait_reset.entry.len()));
-        assert!(jw.wait_reset.rip_relative.is_empty());
-        assert!(jw.wake_workers.rip_relative.is_empty());
-        assert!(jw.create_pool.rip_relative.is_empty());
-        assert!(jw.queue_empty.rip_relative.is_empty());
-        assert_eq!(jw.pool_stride, 0x40);
 
         // Collect all Commit 1 sites plus existing retail patch sites (hair C9, C3 upscaler masks,
         // and retail hook entries) and verify every interval [start, start + len) is strictly disjoint.
@@ -2600,13 +2541,6 @@ mod tests {
             spans.push(("record_guard_compact", r.compact.rva, r.compact.bytes.len()));
             spans.push(("record_guard_grow_cap", r.grow_cap_store.rva, r.grow_cap_store.bytes.len()));
             spans.push(("record_guard_dedup_keep", r.dedup_keep.rva, r.dedup_keep.bytes.len()));
-        }
-        if let Some(j) = h.join_wake {
-            spans.push(("join_wake_wait_reset", j.wait_reset.rva, j.wait_reset.entry.len()));
-            spans.push(("join_wake_wake_workers", j.wake_workers.rva, j.wake_workers.entry.len()));
-            spans.push(("join_wake_create_pool", j.create_pool.rva, j.create_pool.entry.len()));
-            spans.push(("join_wake_queue_empty", j.queue_empty.rva, j.queue_empty.entry.len()));
-            spans.push(("join_wake_pools", j.pools_rva, j.pool_stride * 2));
         }
         for &rva in h.constant_alignments {
             spans.push(("constant_alignment", rva, 6));

@@ -323,10 +323,6 @@ pub fn run(
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::weather::install(&hash, image.base(), image_size) };
-    // Task-graph join worker wakeup (`LARP_JOIN_WAKE`, opt-in default off, build 1.0.2.1 only),
-    // before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::joinwake::install(&hash, image.base(), image_size) };
     if hash.eq_ignore_ascii_case(larp_game::hooks::RETAIL_BLAKE3) {
         crate::hair::install(image.base(), image_size).map_err(anyhow::Error::msg)?;
         if larp_loader::answer_gone_objects(image.base()) {
