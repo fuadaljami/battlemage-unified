@@ -248,8 +248,10 @@ pub use watch::{
 
 pub mod hud_layout;
 
-/// Stops and joins background GPU worker threads (such as sparse-heap mip
-/// compaction) before process/allocator teardown.
+/// Tears down the presenter/XeFG/XeLL cleanly (bounded, idempotent) and stops
+/// background GPU worker threads (such as sparse-heap mip compaction) before
+/// process/allocator teardown.
 pub fn shutdown() {
+    host::shutdown_presenter(std::time::Duration::from_millis(500));
     crate::mips::stop_compaction_worker();
 }

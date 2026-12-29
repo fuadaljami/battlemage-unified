@@ -536,20 +536,96 @@ unsafe impl Sync for Host {}
 
 impl Drop for Host {
     fn drop(&mut self) {
+        SHUTTING_DOWN.store(true, Ordering::Release);
         // Stop and join the background compaction worker strictly before
         // device/allocator teardown so no relocation can touch a dying device.
         crate::mips::stop_compaction_worker();
         // Tear down presenter, XeFG, and standalone XeLL strictly before `self.device` drops
-        // (unless the run-ending latch is already raised, where zero `libxell.dll` FFI is allowed).
-        if !ending::latched() {
-            *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            crate::xefg::destroy();
-            crate::xefg::destroy_standalone();
+        // (unless the run-ending latch is already raised or shutdown already completed).
+        if !ending::latched() && !SHUTDOWN_DONE.swap(true, Ordering::AcqRel) {
+            if let Some(mut presenter) = try_lock_bounded(
+                &self.presenter,
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_millis(5),
+                ending::latched,
+            ) {
+                self.teardown_presenter_locked(&mut presenter);
+            } else if !ending::latched() {
+                tracing::warn!(
+                    "Host::drop: presenter lock stayed held past 500 ms; skipping XeFG/XeLL destroy"
+                );
+            }
         }
         // Release this host's pooled device-local bind buffers off-lock before
         // `self.device` drops, leaving any other live `Host` untouched.
         self.bind_spares.drain();
     }
+}
+
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHUTDOWN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn try_lock_bounded<T>(
+    mutex: &Mutex<T>,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+    abort: impl Fn() -> bool,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if abort() {
+            return None;
+        }
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return None;
+        };
+        std::thread::sleep(rem.min(poll_interval));
+    }
+}
+
+fn begin_shutdown_once(
+    shutting_down: &std::sync::atomic::AtomicBool,
+    shutdown_done: &std::sync::atomic::AtomicBool,
+    ending: bool,
+) -> bool {
+    shutting_down.store(true, Ordering::Release);
+    if shutdown_done.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    !ending
+}
+
+/// Bounded, idempotent presenter + XeFG + XeLL teardown for process exit.
+/// Never initializes D3D12, skips all GPU/XeFG/XeLL FFI when `ending::latched()`,
+/// and returns without calling `xefg::destroy()` if `self.presenter` stays locked
+/// past `timeout` (e.g. render thread wedged in `Present` / `xellSleep` / GPU hang).
+pub(crate) fn shutdown_presenter(timeout: std::time::Duration) {
+    if !begin_shutdown_once(&SHUTTING_DOWN, &SHUTDOWN_DONE, ending::latched()) {
+        return;
+    }
+    let Some(host) = HOST.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let Some(mut presenter) = try_lock_bounded(
+        &host.presenter,
+        timeout,
+        std::time::Duration::from_millis(5),
+        ending::latched,
+    ) else {
+        if !ending::latched() {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "shutdown_presenter: presenter lock stayed held past timeout; skipping XeFG/XeLL destroy to avoid exit deadlock"
+            );
+        }
+        return;
+    };
+    host.teardown_presenter_locked(&mut presenter);
 }
 
 /// Host objects the title let go of while a submission may still use them
@@ -16881,6 +16957,30 @@ impl Host {
         true
     }
 
+    fn teardown_presenter_locked(&self, presenter: &mut Option<Presenter>) {
+        if ending::latched() {
+            return;
+        }
+        self.quiesce_present_queue(presenter.as_mut());
+        if ending::latched() {
+            return;
+        }
+        crate::dlssfg::before_resize();
+        crate::slfg::resizing();
+        crate::xefg::before_resize();
+        crate::xefg::standalone_on_resize();
+        if let Some(p) = presenter.as_mut()
+            && let Some(proxy) = p.fsr_proxy.as_mut()
+        {
+            proxy.disable(p.swap_chain.as_raw());
+        }
+        SHOWN_IN.store(0, Ordering::Release);
+        PRESENT_OCCLUDED.store(false, Ordering::Relaxed);
+        *presenter = None;
+        crate::xefg::destroy();
+        crate::xefg::destroy_standalone();
+    }
+
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
@@ -26064,6 +26164,9 @@ impl Host {
         // after `self.presenter` unlocks.
         let mut evicted_bind_buffers = RecycledBindBuffers::default();
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if SHUTTING_DOWN.load(Ordering::Acquire) {
+            return None;
+        }
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
@@ -33391,5 +33494,67 @@ mod w9a_3a_tests {
         assert_eq!(borderless_style(framed | shown, true), popup | shown);
         assert_eq!(restored_style(framed, popup | shown), framed | shown);
         assert_eq!(restored_style(framed | shown, popup), framed);
+    }
+
+    #[test]
+    fn shutdown_latch_is_idempotent_and_respects_ending_latch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Normal path: sets SHUTTING_DOWN, runs once, subsequent calls are no-ops.
+        let shutting_down = AtomicBool::new(false);
+        let shutdown_done = AtomicBool::new(false);
+        assert!(super::begin_shutdown_once(&shutting_down, &shutdown_done, false));
+        assert!(shutting_down.load(Ordering::Acquire));
+        assert!(shutdown_done.load(Ordering::Acquire));
+        assert!(!super::begin_shutdown_once(&shutting_down, &shutdown_done, false));
+
+        // Emergency ending path: latches SHUTTING_DOWN and SHUTDOWN_DONE but skips FFI.
+        let shutting_down2 = AtomicBool::new(false);
+        let shutdown_done2 = AtomicBool::new(false);
+        assert!(!super::begin_shutdown_once(&shutting_down2, &shutdown_done2, true));
+        assert!(shutting_down2.load(Ordering::Acquire));
+        assert!(shutdown_done2.load(Ordering::Acquire));
+        assert!(!super::begin_shutdown_once(&shutting_down2, &shutdown_done2, false));
+    }
+
+    #[test]
+    fn try_lock_bounded_handles_unlocked_wedged_aborted_and_released_mutexes() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        // Unlocked mutex acquires immediately.
+        let m = Mutex::new(42u32);
+        {
+            let guard = super::try_lock_bounded(&m, Duration::from_millis(50), Duration::from_millis(5), || false);
+            assert_eq!(guard.as_deref().copied(), Some(42));
+        }
+
+        // Wedged mutex held across the timeout returns None without deadlocking.
+        let held = Arc::new(Mutex::new(1u32));
+        let _guard = held.lock().unwrap();
+        let res = super::try_lock_bounded(&held, Duration::from_millis(20), Duration::from_millis(5), || false);
+        assert!(res.is_none());
+
+        // Abort predicate short-circuits immediately even if mutex is held.
+        let aborted = super::try_lock_bounded(&held, Duration::from_secs(5), Duration::from_millis(5), || true);
+        assert!(aborted.is_none());
+        drop(_guard);
+
+        // Mutex released mid-wait is acquired before timeout.
+        let shared = Arc::new(Mutex::new(7u32));
+        let worker_ref = shared.clone();
+        let g = shared.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let _ = rx.recv();
+            let _g = worker_ref.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+        });
+        drop(g);
+        let _ = tx.send(());
+        let acquired = super::try_lock_bounded(&shared, Duration::from_millis(200), Duration::from_millis(5), || false);
+        assert_eq!(acquired.as_deref().copied(), Some(7));
+        drop(acquired);
+        t.join().unwrap();
     }
 }

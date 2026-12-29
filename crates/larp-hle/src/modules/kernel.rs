@@ -238,6 +238,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
+    larp_gpu::shutdown();
     host::exit(code)
 }
 

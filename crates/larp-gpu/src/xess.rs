@@ -421,34 +421,58 @@ enum ReactiveMode {
     Off,
 }
 
-/// Parses `LARP_XESS_REACTIVE`: `Off` by default (Stage A2 B580 296-frame bursts
-/// proved disabling the FSR reactive mask eliminates water/ripple smearing and
-/// reduces motion flicker); `1`/`on`/`true`/`reactive` enables `Auto` (slot 4
-/// `REACTIVE`, falling back to slot 5 `COMPOSITION`); `composition`/`comp`/`slot5`
-/// selects slot 5 `COMPOSITION` only; `0`/`off`/`false` or unset stays `Off`.
-fn parse_reactive(val: Option<&str>) -> ReactiveMode {
+/// Parses an explicit `LARP_XESS_REACTIVE` override, or `None` when unset/empty/other:
+/// - `composition`/`comp`/`slot5` -> `CompositionOnly` (slot 5 `COMPOSITION` only)
+/// - `1`/`on`/`true`/`reactive` -> `Auto` (slot 4 `REACTIVE`, falling back to slot 5 `COMPOSITION`)
+/// - `0`/`off`/`false` -> `Off`
+fn parse_reactive_override(val: Option<&str>) -> Option<ReactiveMode> {
     match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("composition" | "comp" | "slot5") => ReactiveMode::CompositionOnly,
-        Some("1" | "on" | "true" | "reactive") => ReactiveMode::Auto,
-        _ => ReactiveMode::Off,
+        Some("composition" | "comp" | "slot5") => Some(ReactiveMode::CompositionOnly),
+        Some("1" | "on" | "true" | "reactive") => Some(ReactiveMode::Auto),
+        Some("0" | "off" | "false") => Some(ReactiveMode::Off),
+        _ => None,
     }
 }
 
+fn resolve_reactive_mode(override_mode: Option<ReactiveMode>, is_intel_host: bool) -> ReactiveMode {
+    override_mode.unwrap_or(if is_intel_host {
+        ReactiveMode::Off
+    } else {
+        ReactiveMode::Auto
+    })
+}
+
+/// Resolves `LARP_XESS_REACTIVE`: defaults to `Off` on Intel hosts (Stage A2 B580
+/// 296-frame bursts proved disabling the FSR reactive mask eliminates water/ripple
+/// smearing and reduces motion flicker) and `Auto` on non-Intel hosts (NVIDIA/AMD).
+#[cfg(test)]
+fn parse_reactive_for(val: Option<&str>, is_intel_host: bool) -> ReactiveMode {
+    resolve_reactive_mode(parse_reactive_override(val), is_intel_host)
+}
+
 fn reactive_mode() -> ReactiveMode {
-    static MODE: OnceLock<ReactiveMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = parse_reactive(std::env::var("LARP_XESS_REACTIVE").ok().as_deref());
-        match mode {
-            ReactiveMode::Auto => {
+    // Cache ONLY the env override so adapter vendor detection (`is_intel_vendor`)
+    // is never frozen before D3D12 initialization.
+    static OVERRIDE: OnceLock<Option<ReactiveMode>> = OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        let parsed = parse_reactive_override(std::env::var("LARP_XESS_REACTIVE").ok().as_deref());
+        match parsed {
+            Some(ReactiveMode::Auto) => {
                 tracing::info!("XeSS: FSR reactive mask enabled (LARP_XESS_REACTIVE=1)");
             }
-            ReactiveMode::CompositionOnly => {
-                tracing::info!("XeSS: responsive mask restricted to composition slot 5 (LARP_XESS_REACTIVE=composition)");
+            Some(ReactiveMode::CompositionOnly) => {
+                tracing::info!(
+                    "XeSS: responsive mask restricted to composition slot 5 (LARP_XESS_REACTIVE=composition)"
+                );
             }
-            ReactiveMode::Off => {}
+            Some(ReactiveMode::Off) => {
+                tracing::info!("XeSS: FSR reactive mask disabled (LARP_XESS_REACTIVE=0)");
+            }
+            None => {}
         }
-        mode
-    })
+        parsed
+    });
+    resolve_reactive_mode(ov, crate::host::is_intel_vendor())
 }
 
 /// Parses `LARP_XESS_PRE_EXPOSURE`: off by default when `FLAG_ENABLE_AUTOEXPOSURE`
@@ -2423,21 +2447,25 @@ mod tests {
     #[test]
     fn reactive_default_and_exposure_multiplier() {
         assert_eq!(FFX_AUTO_EXPOSURE, 1 << 5);
-        assert_eq!(parse_reactive(None), ReactiveMode::Off);
-        assert_eq!(parse_reactive(Some("")), ReactiveMode::Off);
-        assert_eq!(parse_reactive(Some("   ")), ReactiveMode::Off);
-        assert_eq!(parse_reactive(Some("0")), ReactiveMode::Off);
-        assert_eq!(parse_reactive(Some("off")), ReactiveMode::Off);
-        assert_eq!(parse_reactive(Some(" FALSE ")), ReactiveMode::Off);
-        assert_eq!(parse_reactive(Some("unknown")), ReactiveMode::Off);
-        assert_eq!(parse_reactive(Some("1")), ReactiveMode::Auto);
-        assert_eq!(parse_reactive(Some(" 1 ")), ReactiveMode::Auto);
-        assert_eq!(parse_reactive(Some("on")), ReactiveMode::Auto);
-        assert_eq!(parse_reactive(Some(" TRUE ")), ReactiveMode::Auto);
-        assert_eq!(parse_reactive(Some("reactive")), ReactiveMode::Auto);
-        assert_eq!(parse_reactive(Some("composition")), ReactiveMode::CompositionOnly);
-        assert_eq!(parse_reactive(Some(" COMP ")), ReactiveMode::CompositionOnly);
-        assert_eq!(parse_reactive(Some("slot5")), ReactiveMode::CompositionOnly);
+        // Unset / empty / unknown defaults to Off on Intel, Auto on non-Intel.
+        for unset in [None, Some(""), Some("   "), Some("unknown")] {
+            assert_eq!(parse_reactive_for(unset, true), ReactiveMode::Off, "intel {unset:?}");
+            assert_eq!(parse_reactive_for(unset, false), ReactiveMode::Auto, "non-intel {unset:?}");
+        }
+        // Explicit overrides win on both Intel and non-Intel.
+        for is_intel in [true, false] {
+            assert_eq!(parse_reactive_for(Some("0"), is_intel), ReactiveMode::Off);
+            assert_eq!(parse_reactive_for(Some("off"), is_intel), ReactiveMode::Off);
+            assert_eq!(parse_reactive_for(Some(" FALSE "), is_intel), ReactiveMode::Off);
+            assert_eq!(parse_reactive_for(Some("1"), is_intel), ReactiveMode::Auto);
+            assert_eq!(parse_reactive_for(Some(" 1 "), is_intel), ReactiveMode::Auto);
+            assert_eq!(parse_reactive_for(Some("on"), is_intel), ReactiveMode::Auto);
+            assert_eq!(parse_reactive_for(Some(" TRUE "), is_intel), ReactiveMode::Auto);
+            assert_eq!(parse_reactive_for(Some("reactive"), is_intel), ReactiveMode::Auto);
+            assert_eq!(parse_reactive_for(Some("composition"), is_intel), ReactiveMode::CompositionOnly);
+            assert_eq!(parse_reactive_for(Some(" COMP "), is_intel), ReactiveMode::CompositionOnly);
+            assert_eq!(parse_reactive_for(Some("slot5"), is_intel), ReactiveMode::CompositionOnly);
+        }
 
         assert_eq!(exposure_multiplier_of(2.0), 0.5);
         assert_eq!(exposure_multiplier_of(0.25), 4.0);
