@@ -15,8 +15,11 @@ use larp_shader::{
 };
 use larp_shader::{io, resource};
 
-use crate::shader::{MAX_FILE, Source, sources};
+use crate::shader::{MAX_FILE, Source, sources_at};
 use larp_hle::modules::d3d12x::shader_replace;
+
+mod input;
+mod known;
 
 #[derive(Default)]
 struct Tally {
@@ -161,10 +164,166 @@ impl Tally {
     }
 }
 
-/// The optional checks after emission, one set per thread.
-struct Checks {
-    validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
+/// The optional checks after emission, one leased validator per worker and one shared host.
+struct Checks<'a> {
+    validator: Option<Pooled<'a, Validator>>,
+    host: Option<&'a (Host, emit::HostShader)>,
+}
+
+fn open_host<H>(pipelines: bool, make: impl FnOnce() -> std::result::Result<H, String>) -> Result<Option<H>> {
+    if !pipelines {
+        return Ok(None);
+    }
+    make().map(Some).map_err(anyhow::Error::msg)
+}
+
+/// Small leaf-locked reuse pool for per-worker `Validator` instances across files.
+struct ReusablePool<T> {
+    idle: Mutex<Vec<T>>,
+}
+
+struct Pooled<'a, T> {
+    pool: &'a ReusablePool<T>,
+    item: Option<T>,
+}
+
+impl<T> ReusablePool<T> {
+    fn with_initial(item: T) -> Self {
+        Self {
+            idle: Mutex::new(vec![item]),
+        }
+    }
+
+    fn checkout_or_init<E>(
+        &self,
+        make: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Pooled<'_, T>, E> {
+        let existing = lock(&self.idle).pop();
+        let item = match existing {
+            Some(item) => item,
+            None => make()?,
+        };
+        Ok(Pooled {
+            pool: self,
+            item: Some(item),
+        })
+    }
+}
+
+impl<T> std::ops::Deref for Pooled<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.item.as_ref().expect("pooled item present until drop")
+    }
+}
+
+impl<T> std::ops::DerefMut for Pooled<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.item.as_mut().expect("pooled item present until drop")
+    }
+}
+
+impl<T> Drop for Pooled<'_, T> {
+    fn drop(&mut self) {
+        if let Some(item) = self.item.take() {
+            lock(&self.pool.idle).push(item);
+        }
+    }
+}
+
+fn should_skip_known(depth: usize, path: &Path, size: u64) -> bool {
+    depth != 0 && known::holds_no_shader(path, size)
+}
+
+fn walk_and_translate(
+    paths: &[PathBuf],
+    threads: usize,
+    list: bool,
+    validators: Option<&ReusablePool<Validator>>,
+    dll: Option<&Path>,
+    device: Option<&(Host, emit::HostShader)>,
+) -> Tally {
+    let seen = Mutex::new(HashSet::new());
+    let total = Mutex::new(Tally::default());
+    let validator_err_reported = AtomicBool::new(false);
+    let mut probe = input::Probe::default();
+    for root in paths {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if should_skip_known(entry.depth(), entry.path(), meta.len()) {
+                continue;
+            }
+            if meta.len() > MAX_FILE {
+                continue;
+            }
+            let input = match std::fs::File::open(entry.path())
+                .and_then(|file| probe.read_file(file, MAX_FILE))
+            {
+                Ok(input) => input,
+                Err(e) => {
+                    eprintln!("warning: skipping {}: {e}", entry.path().display());
+                    continue;
+                }
+            };
+            let Some(data) = input.candidate else {
+                continue;
+            };
+            let jobs = sources_at(&data, input.offset);
+            if jobs.is_empty() {
+                continue;
+            }
+            let next = AtomicUsize::new(0);
+            let named = AtomicUsize::new(0);
+            let worker = |is_spawned_thread: bool| {
+                if is_spawned_thread && larp_tracy::ON {
+                    let n = named.fetch_add(1, Ordering::Relaxed);
+                    larp_tracy::thread_name(&format!("larp-translate-{n}"));
+                }
+                let mut t = Tally {
+                    list,
+                    ..Tally::default()
+                };
+                let mut checks = Checks {
+                    validator: validators.and_then(|pool| {
+                        match pool.checkout_or_init(|| Validator::load(dll)) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                if !validator_err_reported.swap(true, Ordering::Relaxed) {
+                                    eprintln!("warning: worker failed to load DXIL validator: {e}");
+                                }
+                                None
+                            }
+                        }
+                    }),
+                    host: device,
+                };
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    translate(job, entry.path(), &seen, &mut t, &mut checks);
+                }
+                lock(&total).merge(t);
+            };
+            let worker_count = threads.min(jobs.len());
+            if worker_count == 1 {
+                worker(false);
+            } else {
+                std::thread::scope(|s| {
+                    for _ in 0..worker_count {
+                        s.spawn(|| worker(true));
+                    }
+                });
+            }
+        }
+    }
+    total.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn run(
@@ -197,91 +356,32 @@ pub fn run(
         larp_shader::emit::set_host_native_f16(true);
     }
     let dll = validate.then(Validator::default_path).flatten();
-    if validate {
-        Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
+    let validators = if validate {
+        let first = Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
         println!(
             "validator    {}",
             dll.as_ref()
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
-    }
-    if pipelines {
-        let host = Host::new().map_err(anyhow::Error::msg)?;
+        Some(ReusablePool::with_initial(first))
+    } else {
+        None
+    };
+    let device = open_host(pipelines, Host::new)?.map(|host| {
         larp_shader::emit::set_host_native_f16(host.native_16bit());
-    }
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let seen = Mutex::new(HashSet::new());
-    let total = Mutex::new(Tally::default());
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            let named = AtomicUsize::new(0);
-            let validator_err_reported = AtomicBool::new(false);
-            let host_err_reported = AtomicBool::new(false);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        if larp_tracy::ON {
-                            let n = named.fetch_add(1, Ordering::Relaxed);
-                            larp_tracy::thread_name(&format!("larp-translate-{n}"));
-                        }
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            validator: if validate {
-                                match Validator::load(dll.as_deref()) {
-                                    Ok(v) => Some(v),
-                                    Err(e) => {
-                                        if !validator_err_reported.swap(true, Ordering::Relaxed) {
-                                            eprintln!(
-                                                "warning: worker failed to load DXIL validator: {e}"
-                                            );
-                                        }
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            },
-                            host: if pipelines {
-                                match Host::new() {
-                                    Ok(h) => Some((h, host::stub_ps())),
-                                    Err(e) => {
-                                        if !host_err_reported.swap(true, Ordering::Relaxed) {
-                                            eprintln!(
-                                                "warning: worker failed to initialize D3D12 host: {e}"
-                                            );
-                                        }
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            },
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
-                }
-            });
-        }
-    }
-    let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
+        (host, host::stub_ps())
+    });
+    let threads = jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .max(1);
+    let t = walk_and_translate(
+        &paths,
+        threads,
+        list,
+        validators.as_ref(),
+        dll.as_deref(),
+        device.as_ref(),
+    );
     println!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
@@ -364,7 +464,7 @@ fn translate(
     path: &Path,
     seen: &Mutex<HashSet<blake3::Hash>>,
     t: &mut Tally,
-    checks: &mut Checks,
+    checks: &mut Checks<'_>,
 ) {
     let example = || format!("{}{}", path.display(), source.label());
     let Some(bytes) = source.bytes() else {
@@ -407,7 +507,7 @@ fn translate_programs(
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
-    checks: &mut Checks,
+    checks: &mut Checks<'_>,
 ) {
     for p in programs {
         // A pixel program whose killed lanes go on with their quad and does not translate so:
@@ -448,7 +548,7 @@ fn translate_program(
     p: &NativeProgram,
     example: &dyn Fn() -> String,
     t: &mut Tally,
-    checks: &mut Checks,
+    checks: &mut Checks<'_>,
 ) -> bool {
     let _zone = larp_tracy::zone!("translate program", "{:?}", p.stage);
     t.programs += 1;
@@ -594,7 +694,7 @@ fn translate_program(
 fn check(
     mut shader: emit::HostShader,
     t: &mut Tally,
-    checks: &mut Checks,
+    checks: &mut Checks<'_>,
     label: impl Fn() -> String,
 ) {
     if t.list && !shader.half_views.is_empty() {
@@ -628,7 +728,7 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some((h, stub_ps)) = &checks.host {
+    if let Some((h, stub_ps)) = checks.host {
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
@@ -884,5 +984,169 @@ mod host_max_wave_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod discovery_and_pool_tests {
+    use super::*;
+
+    fn minimal_dxbc(digest_byte: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x20];
+        buf[0..4].copy_from_slice(b"DXBC");
+        buf[4..20].fill(digest_byte);
+        buf[0x14..0x16].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x18..0x1C].copy_from_slice(&(0x20u32).to_le_bytes());
+        buf[0x1C..0x20].copy_from_slice(&0u32.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn only_a_known_file_without_shaders_is_left_out_of_a_folder() {
+        let known_rpf = Path::new("game/levels.rpf");
+        let known_size = 76_155_065_056u64;
+        // Explicit path passed directly (depth 0) is never skipped.
+        assert!(!should_skip_known(0, known_rpf, known_size));
+        // Inside a directory walk (depth >= 1), exact build-known size is skipped even > MAX_FILE.
+        assert!(should_skip_known(1, known_rpf, known_size));
+        // Even 1 byte difference is not skipped.
+        assert!(!should_skip_known(1, known_rpf, known_size + 1));
+        assert!(!should_skip_known(1, known_rpf, known_size - 1));
+        // Known file <= MAX_FILE is skipped in folder walk, read if explicit.
+        let small_known_ttpf = Path::new("data/ui.ttpf");
+        assert!(should_skip_known(1, small_known_ttpf, 21_081_856));
+        assert!(!should_skip_known(0, small_known_ttpf, 21_081_856));
+        // shaders.rpf is never skipped.
+        assert!(!should_skip_known(1, Path::new("shaders.rpf"), 411_695_600));
+    }
+
+    #[test]
+    fn one_host_is_made_and_shared_across_files_and_workers() {
+        let made = AtomicUsize::new(0);
+        assert!(open_host::<usize>(false, || {
+            made.fetch_add(1, Ordering::Relaxed);
+            Ok(1)
+        })
+        .unwrap()
+        .is_none());
+        assert_eq!(made.load(Ordering::Relaxed), 0);
+
+        let shared = open_host(true, || {
+            Ok(made.fetch_add(1, Ordering::Relaxed) + 1)
+        })
+        .unwrap()
+        .expect("host created");
+        assert_eq!(shared, 1);
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+
+        // Simulate multiple files and workers borrowing the same shared host reference.
+        let seen = AtomicUsize::new(0);
+        for _file in 0..3 {
+            std::thread::scope(|s| {
+                for _worker in 0..4 {
+                    let h = &shared;
+                    let seen = &seen;
+                    s.spawn(move || {
+                        assert_eq!(*h, 1);
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    });
+                }
+            });
+        }
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        assert_eq!(seen.load(Ordering::Relaxed), 12);
+    }
+
+    #[test]
+    fn the_host_device_and_its_stub_are_shared_across_threads() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Host>();
+        assert_send_sync::<emit::HostShader>();
+        assert_send_sync::<(Host, emit::HostShader)>();
+    }
+
+    #[test]
+    fn reusable_pool_reuses_preflight_item_across_files_and_recovers_on_panic() {
+        let created = AtomicUsize::new(1);
+        let pool = ReusablePool::with_initial(0usize);
+
+        // Sequential files reuse the single preflight item (zero extra loads).
+        for _file in 0..4 {
+            let mut lease = pool
+                .checkout_or_init(|| Ok::<usize, ()>(created.fetch_add(1, Ordering::Relaxed)))
+                .unwrap();
+            assert_eq!(*lease, 0);
+            *lease += 0;
+        }
+        assert_eq!(created.load(Ordering::Relaxed), 1);
+
+        // Two concurrent leases create at most 1 extra item and return both on drop.
+        {
+            let a = pool
+                .checkout_or_init(|| Ok::<usize, ()>(created.fetch_add(1, Ordering::Relaxed)))
+                .unwrap();
+            let b = pool
+                .checkout_or_init(|| Ok::<usize, ()>(created.fetch_add(1, Ordering::Relaxed)))
+                .unwrap();
+            assert_ne!(*a, *b);
+            assert_eq!(created.load(Ordering::Relaxed), 2);
+        }
+
+        // Panic while holding a lease returns the item safely to the pool.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = pool
+                .checkout_or_init(|| Ok::<usize, ()>(created.fetch_add(1, Ordering::Relaxed)))
+                .unwrap();
+            panic!("simulated worker panic");
+        }));
+        let recovered = pool
+            .checkout_or_init(|| Ok::<usize, ()>(created.fetch_add(1, Ordering::Relaxed)))
+            .unwrap();
+        assert!(*recovered < 2);
+        assert_eq!(created.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn walk_skips_unreadable_file_and_continues_translating_siblings() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-translate-resilience-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let locked_path = dir.join("01-locked.bin");
+        let sibling_path = dir.join("02-sibling.dxbc");
+        std::fs::write(&sibling_path, minimal_dxbc(0x7A)).unwrap();
+
+        // Hold an exclusive handle so `File::open` fails during the walk.
+        #[cfg(windows)]
+        let _lock_guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .share_mode(0)
+                .open(&locked_path)
+                .unwrap();
+            use std::io::Write;
+            f.write_all(b"locked").unwrap();
+            f
+        };
+        #[cfg(not(windows))]
+        let _lock_guard = {
+            std::fs::write(&locked_path, b"locked").unwrap();
+            ()
+        };
+
+        let tally = walk_and_translate(&[dir.clone()], 1, false, None, None, None);
+        assert_eq!(
+            tally.containers, 1,
+            "sibling DXBC container must still be processed after unreadable file"
+        );
+
+        drop(_lock_guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

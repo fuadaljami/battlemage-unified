@@ -38,17 +38,23 @@ impl Source<'_> {
 /// The packed records of SGD5 data, and every container stored as is (the
 /// executable keeps some records uncompressed), found by its magic.
 pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
+    sources_at(data, 0)
+}
+
+/// Like [`sources`], when `data` begins at byte offset `base_offset` within its
+/// file (used for raw-only suffix slices from [`crate::translate::input::Probe`]).
+pub(crate) fn sources_at(data: &[u8], base_offset: usize) -> Vec<Source<'_>> {
     let mut out: Vec<Source<'_>> = Vec::new();
-    if sgd5::is_sgd5(data) {
+    if base_offset == 0 && sgd5::is_sgd5(data) {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
     // Exactly the bytes the parser checked: what follows a container is not
     // part of it (nor of its hash).
     let raw = memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| {
-        let size = Container::parse(&data[offset..]).ok()?.size;
+        let container = Container::parse(&data[offset..]).ok()?;
         Some(Source::Raw {
-            offset,
-            data: &data[offset..offset + size],
+            offset: base_offset + offset,
+            data: container.raw,
         })
     });
     out.extend(raw);
