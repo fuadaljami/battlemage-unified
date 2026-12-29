@@ -5309,12 +5309,12 @@ impl State {
     /// return before emitting pipeline/table/view/barrier state onto the host
     /// list; pending state stays owed in `State` for the next non-empty call.
     #[inline]
-    const fn is_empty_dispatch(x: u32, y: u32, z: u32) -> bool {
+    pub(crate) const fn is_empty_dispatch(x: u32, y: u32, z: u32) -> bool {
         x == 0 || y == 0 || z == 0
     }
 
     #[inline]
-    const fn is_empty_mesh([x, y, z]: [u32; 3]) -> bool {
+    pub(crate) const fn is_empty_mesh([x, y, z]: [u32; 3]) -> bool {
         x == 0 || y == 0 || z == 0
     }
 
@@ -5329,12 +5329,12 @@ impl State {
     }
 
     #[inline]
-    const fn is_empty_draw(count: u32, instances: u32) -> bool {
+    pub(crate) const fn is_empty_draw(count: u32, instances: u32) -> bool {
         count == 0 || instances == 0
     }
 
     #[inline]
-    const fn is_empty_indirect(max: u32) -> bool {
+    pub(crate) const fn is_empty_indirect(max: u32) -> bool {
         max == 0
     }
 

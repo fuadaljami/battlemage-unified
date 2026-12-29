@@ -21,11 +21,11 @@ const SIGNATURE_IIDS: [Iid; 4] = [
 
 #[repr(C)]
 pub(crate) struct Desc {
-    stride: u32,
-    count: u32,
+    pub(crate) stride: u32,
+    pub(crate) count: u32,
     /// Each a type and up to three 32-bit fields.
-    arguments: *const [u32; 4],
-    nodes: u32,
+    pub(crate) arguments: *const [u32; 4],
+    pub(crate) nodes: u32,
 }
 
 #[repr(C)]

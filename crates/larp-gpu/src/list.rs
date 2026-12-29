@@ -566,6 +566,11 @@ fn list_cut_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> u32 {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LIST_CUT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// Work-unit cap per host list (`LARP_LIST_CUT`, default `192` on Intel Arc Battlemage
 /// Xe2 and Meteor Lake UMA under Windows (`is_intel && !is_xe_hpg`), `512` on discrete
 /// Intel Arc Alchemist Xe-HPG (`0x56xx`), `0` = no cut on every other host) so no
@@ -575,6 +580,10 @@ fn list_cut_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> u32 {
 /// back to the host default). With 0, [`maybe_cut`] returns at once: a title's list is
 /// recorded into the host lists it was before.
 fn list_cut() -> u32 {
+    #[cfg(test)]
+    if let Some(override_units) = TEST_LIST_CUT.with(std::cell::Cell::get) {
+        return override_units;
+    }
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
         let is_intel = crate::host::is_intel();
@@ -763,6 +772,12 @@ fn setter_dedup_enabled() -> bool {
 const DEDUP_KINDS: usize = 7;
 static DEDUP_SKIPPED: [std::sync::atomic::AtomicU64; DEDUP_KINDS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; DEDUP_KINDS];
+static ZERO_WORK_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline(always)]
+fn record_zero_work_skip() {
+    ZERO_WORK_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn dedup_slot(op: ImmediateStateOp) -> Option<usize> {
     match op {
@@ -940,6 +955,7 @@ pub(crate) fn report_cut_stats() {
     let hist: [u64; HIST_BUCKETS] = std::array::from_fn(|i| CUT_HIST[i].swap(0, Relaxed));
     let dedup: [u64; DEDUP_KINDS] = std::array::from_fn(|i| DEDUP_SKIPPED[i].swap(0, Relaxed));
     let dedup_total: u64 = dedup.iter().sum();
+    let zero_work = ZERO_WORK_SKIPPED.swap(0, Relaxed);
 
     let limit = list_cut();
     let eff = effective_cut_limit(limit, crate::host::is_intel());
@@ -948,7 +964,7 @@ pub(crate) fn report_cut_stats() {
     let peak_bytes = u64::from(peak_u) * ESTIMATED_BYTES_PER_UNIT;
     let pct = max_bytes as f64 * 100.0 / INTEL_BUDGET_BYTES as f64;
     tracing::info!(
-        "list cut_units (limit={limit}, eff={eff}, budget={INTEL_BUDGET_BYTES}B): closed={closed} splits={splits} avg={avg:.1} max={max_u} (est {max_bytes}B/{INTEL_BUDGET_BYTES}B, {pct:.1}%) peak={peak_u} (est {peak_bytes}B) hist[0:{} 1-32:{} 33-64:{} 65-96:{} 97-128:{} 129-168:{} 169-192:{} >192:{}] dedup_skipped={dedup_total} (topo={} vp={} sc={} blend={} st={} db={} rt={})",
+        "list cut_units (limit={limit}, eff={eff}, budget={INTEL_BUDGET_BYTES}B): closed={closed} splits={splits} avg={avg:.1} max={max_u} (est {max_bytes}B/{INTEL_BUDGET_BYTES}B, {pct:.1}%) peak={peak_u} (est {peak_bytes}B) hist[0:{} 1-32:{} 33-64:{} 65-96:{} 97-128:{} 129-168:{} 169-192:{} >192:{}] dedup_skipped={dedup_total} (topo={} vp={} sc={} blend={} st={} db={} rt={}) zero_work_skipped={zero_work}",
         hist[0],
         hist[1],
         hist[2],
@@ -4044,33 +4060,49 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
-        super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        if crate::draw::State::is_empty_draw(vertices, instances) {
+            super::record_zero_work_skip();
+            return;
+        }
+        super::note_work(this, super::W_DRAW);
         super::maybe_cut(this, 4);
         state_only(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        if crate::draw::State::is_empty_dispatch(x, y, z) {
+            super::record_zero_work_skip();
+            return;
+        }
+        super::note_work(this, super::W_DRAW);
         super::maybe_cut(this, 4);
         state_only(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
-        super::note_work(this, super::W_DRAW);
         super::count_dispatch();
+        if crate::draw::State::is_empty_dispatch(x, y, z) {
+            super::record_zero_work_skip();
+            return;
+        }
+        super::note_work(this, super::W_DRAW);
         super::maybe_cut(this, 4);
         state_only(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (List6).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-        super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        if crate::draw::State::is_empty_mesh([x, y, z]) {
+            super::record_zero_work_skip();
+            return;
+        }
+        super::note_work(this, super::W_DRAW);
         super::maybe_cut_before_mesh(this);
         let mut drawn: Option<bool> = None;
         state_only(this, |list, s| {
@@ -4092,7 +4124,6 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
-        super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
@@ -4100,6 +4131,11 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
+        if crate::draw::State::is_empty_mesh([x, 1, 1]) {
+            super::record_zero_work_skip();
+            return;
+        }
+        super::note_work(this, super::W_DRAW);
         super::maybe_cut_before_mesh(this);
         let mut drawn: Option<bool> = None;
         state_only(this, |list, s| {
@@ -4119,9 +4155,13 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
-        super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        if crate::draw::State::is_empty_draw(indices, instances) {
+            super::record_zero_work_skip();
+            return;
+        }
+        super::note_work(this, super::W_DRAW);
         super::maybe_cut(this, 4);
         state_only(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
@@ -4154,9 +4194,12 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    note_work(this, W_DRAW);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
+    if crate::draw::State::is_empty_indirect(max) {
+        record_zero_work_skip();
+        return;
+    }
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -4174,6 +4217,7 @@ extern "system" fn execute_indirect(
     if let ([[kind, ..]], Some(args_buf)) = (args, args_buf)
         && (count.is_null() || count_buf.is_some())
     {
+        note_work(this, W_DRAW);
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         const MESH: u32 = 10;
@@ -4186,14 +4230,14 @@ extern "system" fn execute_indirect(
         let mut mesh_kept = false;
         state_only(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), args_buf, count_buf);
-            if ran && max > 0 && kind == MESH {
+            if ran && kind == MESH {
                 mesh_kept = s.take_mesh_draw_kept();
             }
-            if kind != DISPATCH && max > 0 {
+            if kind != DISPATCH {
                 s.queried(list, ran);
             }
         });
-        if ran && max > 0 && kind == MESH {
+        if ran && kind == MESH {
             maybe_cut_mesh(this, mesh_kept);
         }
     } else {
@@ -6564,5 +6608,253 @@ mod list_cut_tests {
         assert_eq!(work.load(Relaxed), 0);
         super::note_work_bits(&work, W_QUERY | W_OTHER);
         assert_eq!(work.load(Relaxed), W_QUERY | W_OTHER);
+    }
+
+    struct TestListCutGuard(Option<u32>);
+
+    impl TestListCutGuard {
+        fn set(limit: u32) -> Self {
+            let prev = TEST_LIST_CUT.with(|cell| cell.replace(Some(limit)));
+            Self(prev)
+        }
+    }
+
+    impl Drop for TestListCutGuard {
+        fn drop(&mut self) {
+            TEST_LIST_CUT.with(|cell| cell.set(self.0));
+        }
+    }
+
+    fn make_mock_title_list(cut_units: u32) -> Box<List> {
+        let (mut host, _log) = mock_host_list();
+        host.mark_title();
+        Box::new(List {
+            object: Object::new(&NEWER_LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: Some(host),
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            open_events: std::sync::Mutex::new(OpenEvents::default()),
+            cut_units,
+            work: std::sync::atomic::AtomicU8::new(0),
+        })
+    }
+
+    #[test]
+    fn zero_count_draws_and_dispatches_skip_work_bit_and_cut_units() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let _cut = TestListCutGuard::set(192);
+        let skipped_before = ZERO_WORK_SKIPPED.load(Relaxed);
+
+        // Fresh empty list: every zero-count call leaves work == 0, cut_units == 0,
+        // and the closed list foldable.
+        let mut list = make_mock_title_list(0);
+        let this = std::ptr::from_mut(list.as_mut()).cast::<std::ffi::c_void>() as This;
+        state::draw(this, 0, 1, 0, 0);
+        state::draw(this, 3, 0, 0, 0);
+        state::draw_indexed(this, 0, 1, 0, 0, 0);
+        state::draw_indexed(this, 6, 0, 0, 0, 0);
+        state::dispatch(this, 0, 1, 1);
+        state::dispatch(this, 1, 0, 1);
+        state::dispatch(this, 1, 1, 0);
+        dispatch_x(this, 0, 1, 1, 0);
+        dispatch_x(this, 1, 0, 1, USE_THREAD_DIMENSIONS);
+        dispatch_x(this, 1, 1, 0, USE_THREAD_DIMENSIONS);
+        state::dispatch_mesh(this, 0, 1, 1);
+        state::dispatch_mesh(this, 1, 0, 1);
+        state::dispatch_mesh(this, 1, 1, 0);
+        state::dispatch_mesh_x(this, 0, 0, 0, 0);
+        execute_indirect(this, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), 0);
+        // Dropped indirect DispatchMeshX also skips W_DRAW and LIST_CUT without
+        // counting as a zero-work skip.
+        state::dispatch_mesh_x(this, 4, 0, 0x1000, 0);
+
+        assert_eq!(list.work.load(Relaxed), 0, "zero-count calls must not set W_DRAW");
+        assert_eq!(list.cut_units, 0, "zero-count calls must not charge LIST_CUT");
+        assert_eq!(close(this), S_OK);
+        assert!(
+            list.host.as_ref().unwrap().foldable(),
+            "zero-only list must remain foldable after close()"
+        );
+        assert!(
+            ZERO_WORK_SKIPPED.load(Relaxed) >= skipped_before + 15,
+            "all 15 zero-count calls must increment ZERO_WORK_SKIPPED"
+        );
+
+        // Near the cut limit (188 / 192): zero-count calls must not bump cut_units
+        // or trigger a premature split.
+        let mut near = make_mock_title_list(188);
+        let near_this = std::ptr::from_mut(near.as_mut()).cast::<std::ffi::c_void>() as This;
+        state::draw(near_this, 0, 4, 0, 0);
+        state::draw_indexed(near_this, 12, 0, 0, 0, 0);
+        state::dispatch(near_this, 0, 8, 1);
+        dispatch_x(near_this, 8, 0, 1, USE_THREAD_DIMENSIONS);
+        state::dispatch_mesh(near_this, 4, 1, 0);
+        state::dispatch_mesh_x(near_this, 0, 0, 0, 0);
+        execute_indirect(
+            near_this,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+        );
+        assert_eq!(near.work.load(Relaxed), 0);
+        assert_eq!(near.cut_units, 188, "near-limit zero-count calls must not charge or cut");
+    }
+
+    #[test]
+    fn nonzero_draws_and_dispatches_preserve_work_bit_and_cut_units() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::core::{IUnknown, Interface};
+
+        let _cut = TestListCutGuard::set(192);
+
+        // Direct/indexed/compute non-zero calls set W_DRAW, charge +4 cut_units,
+        // and prevent folding.
+        let direct_cases: [(&str, fn(This)); 4] = [
+            ("draw", |t| state::draw(t, 3, 1, 0, 0)),
+            ("draw_indexed", |t| state::draw_indexed(t, 6, 1, 0, 0, 0)),
+            ("dispatch", |t| state::dispatch(t, 1, 1, 1)),
+            ("dispatch_x", |t| dispatch_x(t, 1, 1, 1, USE_THREAD_DIMENSIONS)),
+        ];
+        for (name, call) in direct_cases {
+            let mut list = make_mock_title_list(10);
+            let this = std::ptr::from_mut(list.as_mut()).cast::<std::ffi::c_void>() as This;
+            call(this);
+            assert_eq!(list.work.load(Relaxed), W_DRAW, "{name} must set W_DRAW");
+            assert_eq!(list.cut_units, 14, "{name} must charge +4 cut_units");
+            assert_eq!(close(this), S_OK);
+            assert!(!list.host.as_ref().unwrap().foldable(), "{name} must not fold");
+        }
+
+        // Non-zero mesh dispatches set W_DRAW and run pre-mesh cut checks when
+        // near the cut budget (180 + 16 >= 192 cuts untouched mock list to 0).
+        let mesh_cases: [(&str, fn(This)); 2] = [
+            ("dispatch_mesh", |t| state::dispatch_mesh(t, 1, 1, 1)),
+            ("dispatch_mesh_x", |t| state::dispatch_mesh_x(t, 1, 0, 0, 0)),
+        ];
+        for (name, call) in mesh_cases {
+            let mut list = make_mock_title_list(180);
+            let this = std::ptr::from_mut(list.as_mut()).cast::<std::ffi::c_void>() as This;
+            call(this);
+            assert_eq!(list.work.load(Relaxed), W_DRAW, "{name} must set W_DRAW");
+            assert_eq!(list.cut_units, 0, "{name} near budget must trigger maybe_cut_before_mesh");
+            assert_eq!(close(this), S_OK);
+            assert!(!list.host.as_ref().unwrap().foldable(), "{name} must not fold");
+        }
+
+        // Non-zero execute_indirect (draw kind=0 and mesh kind=10) preserves
+        // W_DRAW and LIST_CUT charging.
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buf_raw = std::ptr::null();
+        assert_eq!(
+            crate::resource::create_committed(
+                std::ptr::null(),
+                std::ptr::from_ref(&heap).cast(),
+                0,
+                std::ptr::from_ref(&buf_desc).cast(),
+                0,
+                std::ptr::null(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut buf_raw,
+            ),
+            S_OK
+        );
+        // SAFETY: create_committed returned an owned COM interface on S_OK.
+        let buf_owner = unsafe { IUnknown::from_raw(buf_raw.cast_mut().cast()) };
+
+        let make_sig = |kind: u32, stride: u32| -> IUnknown {
+            let arg = [kind, 0, 0, 0];
+            let desc = crate::signature::Desc {
+                stride,
+                count: 1,
+                arguments: &arg,
+                nodes: 0,
+            };
+            let mut raw = std::ptr::null();
+            assert_eq!(
+                crate::signature::create(
+                    std::ptr::null(),
+                    &desc,
+                    std::ptr::null(),
+                    &crate::resource::PAGEABLE_IIDS[0],
+                    &mut raw,
+                ),
+                S_OK
+            );
+            // SAFETY: signature::create returned an owned COM interface on S_OK.
+            unsafe { IUnknown::from_raw(raw.cast_mut().cast()) }
+        };
+
+        let draw_sig = make_sig(0, 16);
+        let mut indirect_draw = make_mock_title_list(10);
+        let indirect_draw_this =
+            std::ptr::from_mut(indirect_draw.as_mut()).cast::<std::ffi::c_void>() as This;
+        execute_indirect(
+            indirect_draw_this,
+            draw_sig.as_raw().cast(),
+            1,
+            buf_owner.as_raw().cast(),
+            0,
+            std::ptr::null(),
+            0,
+        );
+        assert_eq!(indirect_draw.work.load(Relaxed), W_DRAW);
+        assert_eq!(indirect_draw.cut_units, 14, "non-zero indirect draw must charge +4 cut_units");
+        assert_eq!(close(indirect_draw_this), S_OK);
+        assert!(!indirect_draw.host.as_ref().unwrap().foldable());
+
+        let mesh_sig = make_sig(10, 12);
+        let mut indirect_mesh = make_mock_title_list(180);
+        let indirect_mesh_this =
+            std::ptr::from_mut(indirect_mesh.as_mut()).cast::<std::ffi::c_void>() as This;
+        execute_indirect(
+            indirect_mesh_this,
+            mesh_sig.as_raw().cast(),
+            1,
+            buf_owner.as_raw().cast(),
+            0,
+            std::ptr::null(),
+            0,
+        );
+        assert_eq!(indirect_mesh.work.load(Relaxed), W_DRAW);
+        assert_eq!(
+            indirect_mesh.cut_units, 0,
+            "non-zero indirect mesh near budget must trigger maybe_cut_before_mesh"
+        );
+        assert_eq!(close(indirect_mesh_this), S_OK);
+        assert!(!indirect_mesh.host.as_ref().unwrap().foldable());
     }
 }
