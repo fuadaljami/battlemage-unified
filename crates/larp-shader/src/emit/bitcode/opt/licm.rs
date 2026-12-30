@@ -522,33 +522,61 @@ impl Module {
                     }
                 }
 
-                let mut live_h = vec![false; h_list.len()];
                 let mut roots: Vec<usize> = Vec::new();
-                let mut live_work: Vec<usize> = Vec::new();
                 for (idx, us) in users.iter().enumerate() {
                     let has_outside = us.iter().any(|&u| match u {
                         User::Term => true,
                         User::Inst(uid) => !in_h[uid as usize],
                     });
                     if has_outside {
-                        live_h[idx] = true;
                         roots.push(idx);
-                        live_work.push(idx);
                     }
                 }
-                while let Some(idx) = live_work.pop() {
-                    let id = h_list[idx];
-                    for_each_operand(&self.insts[id as usize].op, |v| {
-                        if let V::Inst(src) = v {
-                            let s = h_slot[src as usize];
-                            if s != u32::MAX && !live_h[s as usize] {
-                                live_h[s as usize] = true;
-                                live_work.push(s as usize);
-                            }
-                        }
-                    });
-                }
                 if roots.is_empty() {
+                    continue;
+                }
+
+                // Build each root's backward slice in `H` and skip zero-ALU cast-only slices
+                // (standalone Bitcast/Trunc/ZExt that only extend live ranges for 0 ALU savings).
+                let mut root_slices: Vec<(usize, Vec<usize>, usize)> =
+                    Vec::with_capacity(roots.len());
+                let mut useful_h = vec![false; h_list.len()];
+                for &r in &roots {
+                    let mut seen = vec![false; h_list.len()];
+                    let mut slice = Vec::new();
+                    let mut st = vec![r];
+                    seen[r] = true;
+                    while let Some(cur) = st.pop() {
+                        slice.push(cur);
+                        let cid = h_list[cur];
+                        for_each_operand(&self.insts[cid as usize].op, |v| {
+                            if let V::Inst(src) = v {
+                                let s = h_slot[src as usize];
+                                if s != u32::MAX && !seen[s as usize] {
+                                    seen[s as usize] = true;
+                                    st.push(s as usize);
+                                }
+                            }
+                        });
+                    }
+                    let real_alu = slice
+                        .iter()
+                        .filter(|&&s| {
+                            !matches!(
+                                self.insts[h_list[s] as usize].op,
+                                Op::Cast(Cast::Bitcast | Cast::Trunc | Cast::ZExt, _)
+                            )
+                        })
+                        .count();
+                    if real_alu == 0 {
+                        continue;
+                    }
+                    for &s in &slice {
+                        useful_h[s] = true;
+                    }
+                    root_slices.push((r, slice, real_alu));
+                }
+                if root_slices.is_empty() {
                     continue;
                 }
 
@@ -574,43 +602,11 @@ impl Module {
                 };
 
                 let remaining_budget = MAX_LOOP_LIVE_DWORDS.min(MAX_FUNC_LIVE_DWORDS - func_live_dwords);
-                let all_live_dwords = live_dwords_of(&live_h);
+                let all_live_dwords = live_dwords_of(&useful_h);
                 let (selected_mask, chosen_live_dwords) = if all_live_dwords <= remaining_budget {
-                    (live_h, all_live_dwords)
+                    (useful_h, all_live_dwords)
                 } else {
-                    // Build each root's backward slice in `H` and greedily pack highest-value
-                    // invariant chains within the remaining live-dword budget.
-                    let mut root_slices: Vec<(usize, Vec<usize>, usize)> =
-                        Vec::with_capacity(roots.len());
-                    for &r in &roots {
-                        let mut seen = vec![false; h_list.len()];
-                        let mut slice = Vec::new();
-                        let mut st = vec![r];
-                        seen[r] = true;
-                        while let Some(cur) = st.pop() {
-                            slice.push(cur);
-                            let cid = h_list[cur];
-                            for_each_operand(&self.insts[cid as usize].op, |v| {
-                                if let V::Inst(src) = v {
-                                    let s = h_slot[src as usize];
-                                    if s != u32::MAX && !seen[s as usize] {
-                                        seen[s as usize] = true;
-                                        st.push(s as usize);
-                                    }
-                                }
-                            });
-                        }
-                        let real_alu = slice
-                            .iter()
-                            .filter(|&&s| {
-                                !matches!(
-                                    self.insts[h_list[s] as usize].op,
-                                    Op::Cast(Cast::Bitcast, _)
-                                )
-                            })
-                            .count();
-                        root_slices.push((r, slice, real_alu));
-                    }
+                    // Greedily pack highest-value invariant chains within the remaining live-dword budget.
                     root_slices.sort_unstable_by(|a, b| {
                         b.2.cmp(&a.2)
                             .then_with(|| b.1.len().cmp(&a.1.len()))
@@ -1166,6 +1162,90 @@ mod tests {
         assert_eq!(hoisted_roots, MAX_LOOP_LIVE_DWORDS as usize);
         m.assert_ssa_dominance();
         let _ = m.write();
+    }
+
+    #[test]
+    fn licm_skips_zero_alu_cast_slices_under_budget() {
+        // 1. Loop with standalone Bitcast and Trunc->ZExt (real_alu == 0) alongside a real ALU
+        //    chain ending in Bitcast (real_alu == 1), well within remaining_budget.
+        let (mut m, entry, x, y, sink) = setup_env();
+        let i32t = m.int(32);
+        let i16t = m.int(16);
+        let f32t = m.float();
+        let header = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(header));
+
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k4 = m.i32(4);
+        let k16 = m.i32(16);
+        let i_phi = m.phi(header, i32t);
+
+        // Zero-ALU standalone cast chains: must NOT hoist.
+        let solo_bc_f = m.cast(header, Cast::Bitcast, x, f32t);
+        let solo_bc_i = m.cast(header, Cast::Bitcast, solo_bc_f, i32t);
+        let solo_trunc = m.cast(header, Cast::Trunc, y, i16t);
+        let solo_zext = m.cast(header, Cast::ZExt, solo_trunc, i32t);
+
+        // Real-ALU chain ending in casts: MUST hoist together.
+        let inv_add = m.bin(header, Bin::Add, x, k4);
+        let inv_bc_f = m.cast(header, Cast::Bitcast, inv_add, f32t);
+        let inv_bc_i = m.cast(header, Cast::Bitcast, inv_bc_f, i32t);
+
+        let v1 = m.bin(header, Bin::Add, i_phi, solo_bc_i);
+        let v2 = m.bin(header, Bin::Add, v1, solo_zext);
+        let v3 = m.bin(header, Bin::Add, v2, inv_bc_i);
+        m.call(header, sink, vec![v3]);
+        let next_i = m.bin(header, Bin::Add, i_phi, k1);
+        m.set_phi(i_phi, vec![(k0, entry), (next_i, header)]);
+        let cond = m.cmp(header, pred::IULT, next_i, k16);
+        m.terminate(header, Term::CondBr(cond, header, exit));
+        m.terminate(exit, Term::Ret);
+
+        let stats = m.hoist_invariant_alu();
+        assert_eq!(stats.hoisted, 3, "only real-ALU chain (add + 2 bitcasts) should hoist");
+        assert_eq!(stats.live_dwords, 1);
+        for v in [solo_bc_f, solo_bc_i, solo_trunc, solo_zext] {
+            assert_eq!(inst_block(&m, v), Some(header), "zero-ALU cast must remain in loop");
+        }
+        for v in [inv_add, inv_bc_f, inv_bc_i] {
+            assert_eq!(inst_block(&m, v), Some(entry), "real-ALU chain must hoist");
+        }
+        m.assert_ssa_dominance();
+        let _ = m.write();
+
+        // 2. Loop with ONLY standalone Bitcast/Trunc/ZExt: nothing hoists and no preheader split.
+        let (mut m2, e2, x2, y2, sink2) = setup_env();
+        let i32t2 = m2.int(32);
+        let i16t2 = m2.int(16);
+        let f32t2 = m2.float();
+        let h2 = m2.new_block();
+        let ex2 = m2.new_block();
+        m2.terminate(e2, Term::Br(h2));
+        let z2 = m2.i32(0);
+        let one2 = m2.i32(1);
+        let lim2 = m2.i32(8);
+        let phi2 = m2.phi(h2, i32t2);
+        let bc2 = m2.cast(h2, Cast::Bitcast, x2, f32t2);
+        let bc2_i = m2.cast(h2, Cast::Bitcast, bc2, i32t2);
+        let tr2 = m2.cast(h2, Cast::Trunc, y2, i16t2);
+        let ze2 = m2.cast(h2, Cast::ZExt, tr2, i32t2);
+        let s2 = m2.bin(h2, Bin::Add, phi2, bc2_i);
+        let s2b = m2.bin(h2, Bin::Add, s2, ze2);
+        m2.call(h2, sink2, vec![s2b]);
+        let ni2 = m2.bin(h2, Bin::Add, phi2, one2);
+        m2.set_phi(phi2, vec![(z2, e2), (ni2, h2)]);
+        let c2 = m2.cmp(h2, pred::IULT, ni2, lim2);
+        m2.terminate(h2, Term::CondBr(c2, h2, ex2));
+        m2.terminate(ex2, Term::Ret);
+
+        let stats2 = m2.hoist_invariant_alu();
+        assert_eq!(stats2, LicmStats::default());
+        for v in [bc2, bc2_i, tr2, ze2] {
+            assert_eq!(inst_block(&m2, v), Some(h2));
+        }
+        m2.assert_ssa_dominance();
     }
 
     #[test]
