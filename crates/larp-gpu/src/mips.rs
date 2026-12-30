@@ -561,8 +561,13 @@ static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 const AHEAD_MAX_QUEUE: usize = 16_384;
 
-fn ahead_pool() -> Option<&'static crate::texevents::WorkerPool<Weak<Hosted>>> {
-    static POOL: OnceLock<Option<crate::texevents::WorkerPool<Weak<Hosted>>>> = OnceLock::new();
+enum MipAheadJob {
+    Background(Weak<Hosted>),
+    Drain(Arc<crate::texevents::DrainBatch<Arc<Hosted>>>),
+}
+
+fn ahead_pool() -> Option<&'static crate::texevents::WorkerPool<MipAheadJob>> {
+    static POOL: OnceLock<Option<crate::texevents::WorkerPool<MipAheadJob>>> = OnceLock::new();
     POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         let count = crate::texevents::texevent_threads_for(logical).min(4);
@@ -571,12 +576,17 @@ fn ahead_pool() -> Option<&'static crate::texevents::WorkerPool<Weak<Hosted>>> {
             "larp-mips-ahead",
             Some(AHEAD_MAX_QUEUE),
             crate::host::frame_thread,
-            |weak: Weak<Hosted>| {
-                if !ahead_allowed_under(crate::commit_pressure::current()) || crate::host::ending_latched() {
-                    return;
+            |job: MipAheadJob| match job {
+                MipAheadJob::Background(weak) => {
+                    if !ahead_allowed_under(crate::commit_pressure::current()) || crate::host::ending_latched() {
+                        return;
+                    }
+                    if let Some(hosted) = weak.upgrade() {
+                        hosted.make_ahead();
+                    }
                 }
-                if let Some(hosted) = weak.upgrade() {
-                    hosted.make_ahead();
+                MipAheadJob::Drain(batch) => {
+                    batch.work(|hosted| hosted.make_ahead());
                 }
             },
         ) {
@@ -625,10 +635,53 @@ fn push_ahead(targets: Vec<Weak<Hosted>>) {
     }
     let Some(pool) = ahead_pool() else { return };
     for target in targets {
-        if !pool.push(target) {
+        if !pool.push(MipAheadJob::Background(target)) {
             break;
         }
     }
+}
+
+fn collect_unmade_for_drain(ops: &[Op]) -> Vec<Arc<Hosted>> {
+    let mut seen = crate::host::FastSet::default();
+    let mut out = Vec::new();
+    let mut consider = |hosted: &Arc<Hosted>| {
+        if hosted.made().is_some() || hosted.unmade() {
+            return;
+        }
+        if seen.insert(Arc::as_ptr(hosted) as usize) {
+            out.push(hosted.clone());
+        }
+    };
+    for op in ops {
+        match op {
+            Op::Upload { into, .. } => consider(into),
+            Op::Copy { from, into, .. } => {
+                consider(from);
+                consider(into);
+            }
+            Op::Shows { hosted, .. } => consider(hosted),
+        }
+    }
+    out
+}
+
+/// Cooperatively creates unmade host textures referenced by `ops` across the
+/// `larp-mips-ahead` worker pool and the submit thread so `Host::mips_send`
+/// avoids serializing D3D12 texture creation during streaming bursts.
+pub(crate) fn make_parallel(ops: &[Op]) {
+    let targets = collect_unmade_for_drain(ops);
+    if targets.len() < 2 {
+        return;
+    }
+    crate::texevents::drain_parallel(
+        targets,
+        ahead_pool(),
+        MipAheadJob::Drain,
+        |hosted| hosted.make_ahead(),
+        |hosted| {
+            let _ = hosted.texture(crate::texevents::Maker::Drain);
+        },
+    );
 }
 
 fn queue(ops: impl IntoIterator<Item = Op>, ahead: &mut Vec<Weak<Hosted>>) {
@@ -4602,6 +4655,24 @@ mod bare_object_tests {
         evicted.clear();
         assert!(w2.upgrade().is_none());
         assert!(w3.upgrade().is_some());
+    }
+
+    #[test]
+    fn collect_unmade_for_drain_dedups_targets_across_ops() {
+        let h1 = Arc::new(Hosted::described(Default::default(), [0; 14], 0));
+        let h2 = Arc::new(Hosted::described(Default::default(), [0; 14], 0));
+        let h3 = Arc::new(Hosted::described(Default::default(), [0; 14], 0));
+        let ops = vec![
+            Op::Copy { from: h1.clone(), into: h2.clone(), subresources: vec![(0, 0)] },
+            Op::Shows { handle: 1, hosted: h2.clone() },
+            Op::Shows { handle: 2, hosted: h3.clone() },
+            Op::Copy { from: h2.clone(), into: h1.clone(), subresources: vec![(0, 0)] },
+        ];
+        let targets = collect_unmade_for_drain(&ops);
+        assert_eq!(targets.len(), 3);
+        assert!(Arc::ptr_eq(&targets[0], &h1));
+        assert!(Arc::ptr_eq(&targets[1], &h2));
+        assert!(Arc::ptr_eq(&targets[2], &h3));
     }
 }
 

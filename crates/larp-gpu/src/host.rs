@@ -12858,7 +12858,7 @@ impl Host {
                 }
 
                 let mut pieces_consumed = false;
-                if heap.is_none()
+                if (heap.is_none() || heap_scattered)
                     && Self::can_join_up_and_pieces(
                         sparse_moved,
                         self.tiles_sent.load(Ordering::Relaxed),
@@ -13658,6 +13658,7 @@ impl Host {
             stage.record(SubmitStage::TextureMips);
             return;
         }
+        crate::mips::make_parallel(&ops);
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -13746,7 +13747,7 @@ impl Host {
             uma_known(),
             crate::mips::ahead_allowed_under(crate::commit_pressure::current()),
         );
-        let copied: std::collections::HashSet<usize> = if engine || early_late {
+        let copied: FastSet<usize> = if engine || early_late {
             ops.iter()
                 .filter_map(|op| match op {
                     Op::Copy { from, into, .. } => Some([
@@ -13760,7 +13761,7 @@ impl Host {
         } else {
             Default::default()
         };
-        let early_late_excluded: std::collections::HashSet<usize> = if early_late {
+        let early_late_excluded: FastSet<usize> = if early_late {
             build_early_late_excluded(ops.iter().map(|op| match op {
                 Op::Upload { into, .. } => MipOpKey::Upload(std::sync::Arc::as_ptr(into) as usize),
                 Op::Copy { from, into, .. } => MipOpKey::Copy {
@@ -13774,7 +13775,7 @@ impl Host {
         };
         let mut on_copy: Option<CopySmall> = None;
         let mut no_copy_list = false;
-        let mut engine_textures: std::collections::HashSet<usize> = Default::default();
+        let mut engine_textures: FastSet<usize> = Default::default();
         let mut engine_copies = 0usize;
         let mut engine_kept = 0usize;
         let mut early_at = 0u64;
@@ -27210,9 +27211,9 @@ enum MipOpKey {
 /// Precomputes the full-batch exclusion set for `early_late` COPY routing:
 /// every `Op::Copy` endpoint (`from` and `into`), every `Op::Shows` target,
 /// and every `Op::Upload` target appearing more than once in `ops`.
-fn build_early_late_excluded(ops: impl IntoIterator<Item = MipOpKey>) -> std::collections::HashSet<usize> {
-    let mut excluded = std::collections::HashSet::new();
-    let mut seen_uploads = std::collections::HashSet::new();
+fn build_early_late_excluded(ops: impl IntoIterator<Item = MipOpKey>) -> FastSet<usize> {
+    let mut excluded = FastSet::default();
+    let mut seen_uploads = FastSet::default();
     for op in ops {
         match op {
             MipOpKey::Upload(key) => {
@@ -27235,7 +27236,7 @@ fn build_early_late_excluded(ops: impl IntoIterator<Item = MipOpKey>) -> std::co
 fn has_duplicate_subresources(subresources: impl IntoIterator<Item = u32>) -> bool {
     let mut seen_small = [0u32; 16];
     let mut count = 0usize;
-    let mut overflow: Option<std::collections::HashSet<u32>> = None;
+    let mut overflow: Option<FastSet<u32>> = None;
     for sub in subresources {
         if let Some(set) = &mut overflow {
             if !set.insert(sub) {
@@ -27247,7 +27248,7 @@ fn has_duplicate_subresources(subresources: impl IntoIterator<Item = u32>) -> bo
             seen_small[count] = sub;
             count += 1;
         } else {
-            let mut set: std::collections::HashSet<u32> = seen_small.into_iter().collect();
+            let mut set: FastSet<u32> = seen_small.into_iter().collect();
             if !set.insert(sub) {
                 return true;
             }

@@ -362,144 +362,271 @@ pub(crate) fn build_plan(
     dst_size: u64,
     src_size_of: impl Fn(usize) -> u64,
 ) -> Result<ScatterPlan, ScatterReject> {
-    let mut active: Vec<usize> = Vec::with_capacity(spans.len());
-    for (i, q) in spans.iter().enumerate() {
-        let src_size = src_size_of(q.src_id);
-        if q.at.checked_add(q.len).is_none_or(|end| end > dst_size) {
-            return Err(ScatterReject::OutOfBounds);
-        }
-        if q.offset.checked_add(q.len).is_none_or(|end| end > src_size) {
-            return Err(ScatterReject::OutOfBounds);
-        }
-        // Mandatory polish #2: skip zero-length spans before partitioning.
-        if q.len > 0 {
-            active.push(i);
-        }
-    }
-    if active.is_empty() {
-        return Ok(ScatterPlan {
-            entries: Vec::new(),
-            steps: Vec::new(),
-            total_bytes: 0,
-            raw_runs: 0,
-        });
+    struct TempBucket {
+        src_id: usize,
+        src_win: u64,
+        dst_win: u64,
+        small: Vec<ScatterEntry>,
+        bulk: Vec<ScatterEntry>,
     }
 
-    let raw_runs = crate::host::copy_runs_core(active.len(), |k| {
-        let q = &spans[active[k]];
-        (0usize, q.at, q.len)
-    });
-    let raw_runs_count = raw_runs.len();
+    #[derive(Default)]
+    struct BuildPlanScratch {
+        active: Vec<usize>,
+        run_aligned: Vec<usize>,
+        run_unaligned: Vec<usize>,
+        buckets: Vec<TempBucket>,
+        bucket_used: usize,
+    }
 
-    let mut split_runs: Vec<(Vec<usize>, Vec<usize>)> = Vec::with_capacity(raw_runs_count);
-    let mut total_unaligned = 0usize;
-    let mut total_bytes = 0u64;
-    for run in raw_runs {
-        let mut run_aligned = Vec::with_capacity(run.len());
-        let mut run_unaligned = Vec::new();
-        for k in run {
-            let orig_idx = active[k];
-            let q = &spans[orig_idx];
-            total_bytes = total_bytes.saturating_add(q.len);
-            if ((q.at | q.offset | q.len) & 3) == 0 {
-                run_aligned.push(orig_idx);
-            } else {
-                run_unaligned.push(orig_idx);
+    impl BuildPlanScratch {
+        fn reset_for_call(&mut self) {
+            self.active.clear();
+            self.run_aligned.clear();
+            self.run_unaligned.clear();
+            self.bucket_used = 0;
+        }
+
+        fn trim_outliers(&mut self) {
+            const MAX_RETAIN_IDX: usize = 32_768;
+            const MAX_RETAIN_ENTRIES: usize = 16_384;
+            if self.active.capacity() > MAX_RETAIN_IDX {
+                self.active = Vec::new();
             }
-        }
-        total_unaligned += run_unaligned.len();
-        if total_unaligned > MAX_UNALIGNED_FALLBACK {
-            return Err(ScatterReject::Unaligned);
-        }
-        split_runs.push((run_aligned, run_unaligned));
-    }
-
-    let mut entries: Vec<ScatterEntry> = Vec::new();
-    let mut steps: Vec<StepPlan> = Vec::with_capacity(split_runs.len());
-    let mut bucket_index: std::collections::HashMap<(usize, u64, u64), usize> =
-        std::collections::HashMap::new();
-
-    for (run_aligned, run_unaligned) in split_runs {
-        if run_aligned.len() <= DIRECT_COPY_RUN_MAX {
-            let mut combined = run_aligned;
-            combined.extend(run_unaligned);
-            if !combined.is_empty() {
-                steps.push(StepPlan::DirectCopy(combined));
+            if self.run_aligned.capacity() > MAX_RETAIN_IDX {
+                self.run_aligned = Vec::new();
             }
-            continue;
-        }
-
-        bucket_index.clear();
-        struct TempBucket {
-            src_id: usize,
-            src_win: u64,
-            dst_win: u64,
-            small: Vec<ScatterEntry>,
-            bulk: Vec<ScatterEntry>,
-        }
-        let mut temp_buckets: Vec<TempBucket> = Vec::new();
-
-        for orig_idx in run_aligned {
-            let q = spans[orig_idx];
-            split_span_into_entries(q, |src_id, src_win, dst_win, entry, is_small| {
-                let key = (src_id, src_win, dst_win);
-                let idx = if let Some(&existing) = bucket_index.get(&key) {
-                    existing
-                } else {
-                    let next = temp_buckets.len();
-                    bucket_index.insert(key, next);
-                    temp_buckets.push(TempBucket {
-                        src_id,
-                        src_win,
-                        dst_win,
-                        small: Vec::new(),
-                        bulk: Vec::new(),
-                    });
-                    next
-                };
-                if is_small {
-                    temp_buckets[idx].small.push(entry);
-                } else {
-                    temp_buckets[idx].bulk.push(entry);
+            if self.run_unaligned.capacity() > MAX_RETAIN_IDX {
+                self.run_unaligned = Vec::new();
+            }
+            if self.buckets.len() > 8 {
+                self.buckets.truncate(8);
+            }
+            for b in &mut self.buckets {
+                b.small.clear();
+                b.bulk.clear();
+                if b.small.capacity() > MAX_RETAIN_ENTRIES {
+                    b.small = Vec::new();
                 }
-            });
-        }
-
-        let mut buckets: Vec<BucketPlan> = Vec::with_capacity(temp_buckets.len());
-        for tb in temp_buckets {
-            let small_base = u32::try_from(entries.len()).map_err(|_| ScatterReject::EntryOverflow)?;
-            let small_count = u32::try_from(tb.small.len()).map_err(|_| ScatterReject::EntryOverflow)?;
-            entries.extend_from_slice(&tb.small);
-            let bulk_base = u32::try_from(entries.len()).map_err(|_| ScatterReject::EntryOverflow)?;
-            let bulk_count = u32::try_from(tb.bulk.len()).map_err(|_| ScatterReject::EntryOverflow)?;
-            entries.extend_from_slice(&tb.bulk);
-            // Ensure byte offset `(entries.len()) * 16` stays inside u32 for HLSL `Load4`.
-            if entries.len() > (u32::MAX as usize) / std::mem::size_of::<ScatterEntry>() {
-                return Err(ScatterReject::EntryOverflow);
+                if b.bulk.capacity() > MAX_RETAIN_ENTRIES {
+                    b.bulk = Vec::new();
+                }
             }
-            buckets.push(BucketPlan {
-                src_id: tb.src_id,
-                src_win: tb.src_win,
-                dst_win: tb.dst_win,
-                small_base,
-                small_count,
-                bulk_base,
-                bulk_count,
-            });
-        }
-        if !buckets.is_empty() {
-            steps.push(StepPlan::Scatter(buckets));
-        }
-        if !run_unaligned.is_empty() {
-            steps.push(StepPlan::DirectCopy(run_unaligned));
         }
     }
 
-    Ok(ScatterPlan {
-        entries,
-        steps,
-        total_bytes,
-        raw_runs: raw_runs_count,
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<BuildPlanScratch> =
+            std::cell::RefCell::new(BuildPlanScratch::default());
+    }
+
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.reset_for_call();
+        scratch.active.reserve(spans.len());
+        for (i, q) in spans.iter().enumerate() {
+            let src_size = src_size_of(q.src_id);
+            if q.at.checked_add(q.len).is_none_or(|end| end > dst_size) {
+                scratch.trim_outliers();
+                return Err(ScatterReject::OutOfBounds);
+            }
+            if q.offset.checked_add(q.len).is_none_or(|end| end > src_size) {
+                scratch.trim_outliers();
+                return Err(ScatterReject::OutOfBounds);
+            }
+            // Mandatory polish #2: skip zero-length spans before partitioning.
+            if q.len > 0 {
+                scratch.active.push(i);
+            }
+        }
+        if scratch.active.is_empty() {
+            scratch.trim_outliers();
+            return Ok(ScatterPlan {
+                entries: Vec::new(),
+                steps: Vec::new(),
+                total_bytes: 0,
+                raw_runs: 0,
+            });
+        }
+        // Single-span fast path: skip copy_runs_core + bucket planning completely.
+        if scratch.active.len() == 1 {
+            let idx = scratch.active[0];
+            let q = spans[idx];
+            scratch.trim_outliers();
+            return Ok(ScatterPlan {
+                entries: Vec::new(),
+                steps: vec![StepPlan::DirectCopy(vec![idx])],
+                total_bytes: q.len,
+                raw_runs: 1,
+            });
+        }
+
+        let raw_runs = crate::host::copy_runs_core(scratch.active.len(), |k| {
+            let q = &spans[scratch.active[k]];
+            (0usize, q.at, q.len)
+        });
+        let raw_runs_count = raw_runs.len();
+
+        // Zero-alloc pre-scan: verify surviving unaligned count and accumulate bytes
+        // + entry capacity estimate before allocating plan vectors.
+        let mut total_unaligned = 0usize;
+        let mut total_bytes = 0u64;
+        let mut est_scatter_spans = 0usize;
+        for run in &raw_runs {
+            let mut aligned_in_run = 0usize;
+            for &k in run {
+                let q = &spans[scratch.active[k]];
+                total_bytes = total_bytes.saturating_add(q.len);
+                if ((q.at | q.offset | q.len) & 3) == 0 {
+                    aligned_in_run += 1;
+                } else {
+                    total_unaligned += 1;
+                    if total_unaligned > MAX_UNALIGNED_FALLBACK {
+                        scratch.trim_outliers();
+                        return Err(ScatterReject::Unaligned);
+                    }
+                }
+            }
+            if aligned_in_run > DIRECT_COPY_RUN_MAX {
+                est_scatter_spans += aligned_in_run;
+            }
+        }
+
+        let mut entries: Vec<ScatterEntry> = Vec::with_capacity(est_scatter_spans);
+        let mut steps: Vec<StepPlan> = Vec::with_capacity(raw_runs_count);
+
+        let BuildPlanScratch {
+            active,
+            run_aligned,
+            run_unaligned,
+            buckets: scratch_buckets,
+            bucket_used,
+        } = &mut *scratch;
+
+        for run in raw_runs {
+            run_aligned.clear();
+            run_unaligned.clear();
+            for k in run {
+                let orig_idx = active[k];
+                let q = &spans[orig_idx];
+                if ((q.at | q.offset | q.len) & 3) == 0 {
+                    run_aligned.push(orig_idx);
+                } else {
+                    run_unaligned.push(orig_idx);
+                }
+            }
+
+            if run_aligned.len() <= DIRECT_COPY_RUN_MAX {
+                let combined_len = run_aligned.len() + run_unaligned.len();
+                if combined_len > 0 {
+                    let mut combined = Vec::with_capacity(combined_len);
+                    combined.extend_from_slice(run_aligned);
+                    combined.extend_from_slice(run_unaligned);
+                    steps.push(StepPlan::DirectCopy(combined));
+                }
+                continue;
+            }
+
+            *bucket_used = 0;
+            for &orig_idx in run_aligned.iter() {
+                let q = spans[orig_idx];
+                split_span_into_entries(q, |src_id, src_win, dst_win, entry, is_small| {
+                    // Usually 1-3 distinct (src_id, src_win, dst_win) buckets; linear scan beats SipHash.
+                    let idx = if let Some(pos) = scratch_buckets[..*bucket_used].iter().position(|b| {
+                        b.src_id == src_id && b.src_win == src_win && b.dst_win == dst_win
+                    }) {
+                        pos
+                    } else {
+                        let next = *bucket_used;
+                        if next < scratch_buckets.len() {
+                            let b = &mut scratch_buckets[next];
+                            b.src_id = src_id;
+                            b.src_win = src_win;
+                            b.dst_win = dst_win;
+                            b.small.clear();
+                            b.bulk.clear();
+                        } else {
+                            scratch_buckets.push(TempBucket {
+                                src_id,
+                                src_win,
+                                dst_win,
+                                small: Vec::new(),
+                                bulk: Vec::new(),
+                            });
+                        }
+                        *bucket_used = next + 1;
+                        next
+                    };
+                    if is_small {
+                        scratch_buckets[idx].small.push(entry);
+                    } else {
+                        scratch_buckets[idx].bulk.push(entry);
+                    }
+                });
+            }
+
+            let mut buckets: Vec<BucketPlan> = Vec::with_capacity(*bucket_used);
+            for tb in &scratch_buckets[..*bucket_used] {
+                let small_base = match u32::try_from(entries.len()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        scratch.trim_outliers();
+                        return Err(ScatterReject::EntryOverflow);
+                    }
+                };
+                let small_count = match u32::try_from(tb.small.len()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        scratch.trim_outliers();
+                        return Err(ScatterReject::EntryOverflow);
+                    }
+                };
+                entries.extend_from_slice(&tb.small);
+                let bulk_base = match u32::try_from(entries.len()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        scratch.trim_outliers();
+                        return Err(ScatterReject::EntryOverflow);
+                    }
+                };
+                let bulk_count = match u32::try_from(tb.bulk.len()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        scratch.trim_outliers();
+                        return Err(ScatterReject::EntryOverflow);
+                    }
+                };
+                entries.extend_from_slice(&tb.bulk);
+                // Ensure byte offset `(entries.len()) * 16` stays inside u32 for HLSL `Load4`.
+                if entries.len() > (u32::MAX as usize) / std::mem::size_of::<ScatterEntry>() {
+                    scratch.trim_outliers();
+                    return Err(ScatterReject::EntryOverflow);
+                }
+                buckets.push(BucketPlan {
+                    src_id: tb.src_id,
+                    src_win: tb.src_win,
+                    dst_win: tb.dst_win,
+                    small_base,
+                    small_count,
+                    bulk_base,
+                    bulk_count,
+                });
+            }
+            if !buckets.is_empty() {
+                steps.push(StepPlan::Scatter(buckets));
+            }
+            if !run_unaligned.is_empty() {
+                steps.push(StepPlan::DirectCopy(run_unaligned.clone()));
+            }
+        }
+
+        scratch.trim_outliers();
+        Ok(ScatterPlan {
+            entries,
+            steps,
+            total_bytes,
+            raw_runs: raw_runs_count,
+        })
     })
 }
 

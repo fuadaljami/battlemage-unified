@@ -1638,7 +1638,7 @@ impl<T> Drop for WorkerPool<T> {
 /// Shared lock-free cursor allowing `larp-textures` workers and the submit
 /// thread to cooperatively drain a batch of unread uploads without blocking
 /// on worker availability.
-struct DrainBatch<T> {
+pub(crate) struct DrainBatch<T> {
     items: Vec<T>,
     next: std::sync::atomic::AtomicUsize,
 }
@@ -1648,7 +1648,7 @@ impl<T> DrainBatch<T> {
         Arc::new(Self { items, next: std::sync::atomic::AtomicUsize::new(0) })
     }
 
-    fn work(&self, mut handle: impl FnMut(&T)) {
+    pub(crate) fn work(&self, mut handle: impl FnMut(&T)) {
         loop {
             let i = self.next.fetch_add(1, Relaxed);
             let Some(item) = self.items.get(i) else { break };
@@ -1661,7 +1661,7 @@ impl<T> DrainBatch<T> {
 /// front of the queue) and the calling thread. If `pool` is absent or all
 /// workers are busy/paused, the calling thread still completes every item
 /// without blocking on workers.
-fn drain_parallel<T: Send + Sync + 'static, J: Send + 'static>(
+pub(crate) fn drain_parallel<T: Send + Sync + 'static, J: Send + 'static>(
     items: Vec<T>,
     pool: Option<&WorkerPool<J>>,
     make_job: impl Fn(Arc<DrainBatch<T>>) -> J,
