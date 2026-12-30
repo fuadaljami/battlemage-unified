@@ -53,6 +53,7 @@ mod bounded_loops;
 mod even_meetings;
 mod guarded_facts;
 mod licm;
+mod store_fuse;
 mod values;
 
 use amd_branches::AmdBranches;
@@ -107,6 +108,10 @@ pub const IDLE_FENCES: u32 = 1 << 17;
 /// (`opt/licm.rs`, Astra Gate 2 GO-WITH-FIX). Excluded from [`MODULE`] and [`ALL`]
 /// so NVIDIA/AMD/Wine have 0-byte DXIL and cache-key delta.
 pub const ALU_LICM: u32 = 1 << 18;
+/// Intel-gated (`INTEL_RAW_STORE_FUSE`) consecutive same-block scalar `rawBufferStore`
+/// fusion (`opt/store_fuse.rs`, Astra Gate 2 GO-WITH-FIX). Excluded from [`MODULE`]
+/// and [`ALL`] so NVIDIA/AMD/Wine have 0-byte DXIL and cache-key delta.
+pub const RAW_STORE_FUSE: u32 = 1 << 19;
 
 /// A scalar load's guarded byte address, with the proof specific to its raw SRV.
 struct BiasProof {
@@ -662,7 +667,9 @@ impl Module {
         branches: AmdBranches,
         override_limits: Option<HeapLimits>,
     ) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | RAW_FUSE) != 0)
+        let effects = (passes
+            & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | RAW_FUSE | RAW_STORE_FUSE)
+            != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
         let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
@@ -721,27 +728,34 @@ impl Module {
             }
             dead_clean = false;
         }
-        if passes & RAW_FUSE != 0 {
+        if passes & (RAW_FUSE | RAW_STORE_FUSE) != 0 {
             let effects = effects.as_deref().expect("effects computed");
-            if passes & DEAD != 0 {
-                if !dead_clean {
-                    self.drop_dead_insts(effects);
-                    dead_clean = true;
-                }
-                if self.shrink_raw_buffer_loads() {
-                    dead_clean = false;
-                }
-            }
             let limits = (passes & BOUNDED_BIAS != 0).then(|| {
                 override_limits.unwrap_or_else(|| HeapLimits {
                     title: crate::emit::view_title_limit(),
                     heap: crate::emit::view_heap_limit(),
                 })
             });
-            let allow_xe2_dyn_pair = passes & FOLD != 0
-                && passes & DEAD != 0
-                && crate::emit::lower::intel_xe2_idiom_gate();
-            if self.fuse_raw_loads(effects, limits, allow_xe2_dyn_pair) {
+            if passes & RAW_FUSE != 0 {
+                if passes & DEAD != 0 {
+                    if !dead_clean {
+                        self.drop_dead_insts(effects);
+                        dead_clean = true;
+                    }
+                    if self.shrink_raw_buffer_loads() {
+                        dead_clean = false;
+                    }
+                }
+                let allow_xe2_dyn_pair = passes & FOLD != 0
+                    && passes & DEAD != 0
+                    && crate::emit::lower::intel_xe2_idiom_gate();
+                if self.fuse_raw_loads(effects, limits, allow_xe2_dyn_pair) {
+                    dead_clean = false;
+                }
+            }
+            if passes & RAW_STORE_FUSE != 0
+                && self.fuse_raw_stores(effects, limits).fused_groups > 0
+            {
                 dead_clean = false;
             }
         }
