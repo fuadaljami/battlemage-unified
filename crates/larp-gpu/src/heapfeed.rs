@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -209,93 +209,9 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// Number of in-flight copy epochs (power of two for bitmask wrap-around).
-const EPOCHS: usize = 8;
-
-/// Cache-line-padded atomic counter of unlocked staging-copy writers active in
-/// a given epoch, avoiding false sharing across adjacent epochs.
-#[repr(align(64))]
-struct EpochSlot(AtomicU32);
-
-impl EpochSlot {
-    const fn new() -> Self {
-        Self(AtomicU32::new(0))
-    }
-}
-
-/// Active unlocked staging-copy writers per epoch (`0..EPOCHS`). Incremented
-/// (`Relaxed`) under `FEED` before unlock whenever [`written`] reserves upload
-/// memory, and decremented (`Release`) by [`InFlightGuard::drop`] once the
-/// unlocked CPU -> WC copy completes. Consumers advance `Feed::epoch` under
-/// `FEED` (after confirming the next epoch is `0`) and spin-wait (`Acquire`)
-/// on the drained epoch outside `FEED` before submitting copies to the GPU.
-static IN_FLIGHT: [EpochSlot; EPOCHS] = [const { EpochSlot::new() }; EPOCHS];
-
-/// RAII guard for an active unlocked staging-copy writer in `slots[epoch]`.
-/// Decrements with `Ordering::Release` on drop so panics or unwinds during
-/// copying can never wedge consumers waiting on `epoch`.
-struct InFlightGuard<'a> {
-    slots: &'a [EpochSlot; EPOCHS],
-    epoch: usize,
-}
-
-impl<'a> InFlightGuard<'a> {
-    /// Registers an active writer in `slots[epoch]`. Must be called while the
-    /// protecting mutex (`FEED`) is held, before releasing it.
-    #[inline]
-    fn enter(slots: &'a [EpochSlot; EPOCHS], epoch: usize) -> Self {
-        slots[epoch].0.fetch_add(1, Ordering::Relaxed);
-        Self { slots, epoch }
-    }
-}
-
-impl Drop for InFlightGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.slots[self.epoch].0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-#[inline]
-fn spin_backoff(spins: &mut u32) {
-    if *spins < 64 {
-        *spins += 1;
-        std::hint::spin_loop();
-    } else {
-        std::thread::yield_now();
-    }
-}
-
-/// Spins (yielding after 64 spins) until every unlocked writer in
-/// `slots[epoch]` has finished copying into staging memory and dropped its
-/// [`InFlightGuard`].
-#[inline]
-fn wait_epoch(slots: &[EpochSlot; EPOCHS], epoch: usize) {
-    let mut spins = 0u32;
-    while slots[epoch].0.load(Ordering::Acquire) != 0 {
-        spin_backoff(&mut spins);
-    }
-}
-
-#[inline]
-fn any_in_flight(slots: &[EpochSlot; EPOCHS]) -> bool {
-    slots.iter().any(|s| s.0.load(Ordering::Acquire) != 0)
-}
-
-/// Waits outside `FEED` until all `EPOCHS` in-flight writer counts reach 0.
-#[inline]
-fn wait_all_in_flight(slots: &[EpochSlot; EPOCHS]) {
-    for ep in 0..EPOCHS {
-        wait_epoch(slots, ep);
-    }
-}
-
-/// What the feed holds, under one lock: an announcement reserves its upload
-/// memory and queues its copy under `FEED` in reservation order, then performs
-/// the CPU -> WC staging copy unlocked while holding an [`InFlightGuard`] for
-/// `Feed::epoch` (except `LARP_HEAP_CHECK=1`, which updates `model` under
-/// `FEED`). Consumers advance `Feed::epoch` on drain and wait outside `FEED`
-/// for all in-flight writers of the drained epoch to finish before submitting.
+/// What the feed holds, under one lock: an announcement takes its bytes and
+/// queues its copy under it, so the copies are queued in the order the
+/// bytes were taken, whatever threads announce.
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
@@ -305,8 +221,6 @@ fn wait_all_in_flight(slots: &[EpochSlot; EPOCHS]) {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
-    /// Active copy epoch (`0..EPOCHS`) assigned to unlocked staging writers.
-    epoch: usize,
     /// An upload crossed a chunk boundary since the last announcement
     /// attempted an early send. Protected by the feed lock.
     early_pending: bool,
@@ -330,7 +244,6 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
-    epoch: 0,
     early_pending: false,
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
@@ -365,18 +278,6 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    // SAFETY (staging lifetime vs unlocked `IN_FLIGHT` writers):
-    // Skip idle-arena trimming while any unlocked staging writer is active as
-    // defense-in-depth on top of `Staging`'s `Usage::reusable(finished)`
-    // invariant (`waiting == 0 && sent_in <= finished`): any piece reserved by
-    // an active writer either still has `waiting > 0` (pre-drain) or was
-    // drained by `drain_for_send(number)` with `number > host::finished()`
-    // while `TakenFeed` holds an owning COM clone of the arena resource until
-    // `IN_FLIGHT[old_ep] == 0`. `Feed::staging` and `Feed::heap` have no
-    // `reset`/`clear`/`end` teardown paths.
-    if any_in_flight(&IN_FLIGHT) {
-        return;
-    }
     let released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim(finished, now),
         Err(_) => return,
@@ -387,14 +288,6 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 }
 
 pub(crate) fn trim_uploads_aggressive(finished: u64, now: u64) {
-    // SAFETY (staging lifetime vs unlocked `IN_FLIGHT` writers):
-    // Wait outside `FEED` for all active unlocked writers to finish before
-    // attempting aggressive trim. Any writer that reserves a piece after
-    // `wait_all_in_flight` holds `waiting > 0` under `FEED` (so
-    // `Staging::trim_aggressive` cannot release its arena), and any arena
-    // drained by `drain_for_send` remains pinned by `TakenFeed`'s COM clone
-    // and `sent_in >= number > finished` until `IN_FLIGHT[old_ep] == 0`.
-    wait_all_in_flight(&IN_FLIGHT);
     let released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim_aggressive(finished, now),
         Err(_) => return,
@@ -486,12 +379,8 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes uniquely reserved
-    // for this thread by `Staging::cut_ref_from` under `FEED`. While the
-    // caller holds `InFlightGuard` (or `FEED` directly in `fill`/check), the
-    // backing arena cannot be reused or trimmed (`waiting > 0` pre-drain;
-    // `TakenFeed` retains owning COM refs and `sent_in > finished` until
-    // `wait_epoch` observes `IN_FLIGHT[old_ep] == 0`).
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
+    // by this thread under the feed's lock.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -555,24 +444,6 @@ impl Feed {
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
-    }
-
-    /// Reserves upload memory for `[from, to)` and queues its copy under `FEED`
-    /// without executing the CPU -> WC staging memcpy. The caller MUST acquire
-    /// an [`InFlightGuard`] for `self.epoch` before releasing `FEED`, copy
-    /// `to - from` bytes from `from` into the returned pointer outside `FEED`,
-    /// and drop the guard once the copy finishes.
-    fn reserve(
-        &mut self,
-        start: usize,
-        from: usize,
-        to: usize,
-        made: &mut Option<Made>,
-    ) -> Result<*mut u8, Want> {
-        let len = (to - from) as u64;
-        let RawPiece { buf, offset, data } = self.staging.cut_ref_from(len, made)?;
-        self.push_queued(buf, offset, (from - start) as u64, len);
-        Ok(data)
     }
 
     /// Title bytes `[from, to)` of the heap into upload memory, and their
@@ -813,53 +684,6 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
     out
 }
 
-const PENDING_INLINE: usize = 8;
-
-/// Stack-first storage for unlocked staging copies reserved in one `FEED`
-/// critical section. Typical announcements split into 1–4 pieces outside
-/// `cards_own`, avoiding heap allocation on the hot path.
-struct PendingCopies {
-    inline: [(usize, *mut u8, usize); PENDING_INLINE],
-    inline_len: usize,
-    spilled: Vec<(usize, *mut u8, usize)>,
-}
-
-impl PendingCopies {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            inline: [(0, std::ptr::null_mut(), 0); PENDING_INLINE],
-            inline_len: 0,
-            spilled: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.inline_len == 0
-    }
-
-    #[inline]
-    fn push(&mut self, src: usize, dst: *mut u8, len: usize) {
-        if self.inline_len < PENDING_INLINE {
-            self.inline[self.inline_len] = (src, dst, len);
-            self.inline_len += 1;
-        } else {
-            self.spilled.push((src, dst, len));
-        }
-    }
-
-    #[inline]
-    fn copy_all(&self) {
-        for &(src, dst, len) in &self.inline[..self.inline_len] {
-            take(src, dst, len);
-        }
-        for &(src, dst, len) in &self.spilled {
-            take(src, dst, len);
-        }
-    }
-}
-
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -871,10 +695,9 @@ impl PendingCopies {
 /// Where a range needs upload memory not yet made, the feed's lock is let
 /// go while it is made ([`Feed`]) and the announcement goes on from that
 /// range with the lock taken again, the ranges worked out again with the
-/// card's own ranges as they are then. Each range's staging cut and queue
-/// entry are reserved under `FEED` in WAW order, and the CPU -> WC staging
-/// copy executes unlocked under [`InFlightGuard`] (except `LARP_HEAP_CHECK=1`,
-/// which copies into the diagnostics model under `FEED`).
+/// card's own ranges as they are then. Each range's bytes are taken and
+/// its copy queued in one section of the lock, so a later copy of the same
+/// bytes holds later bytes.
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -892,13 +715,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
-        let mut pending = PendingCopies::new();
-        let mut iter_copies = 0u64;
-        let mut iter_bytes = 0u64;
-        let mut iter_refused = 0u64;
-        let mut iter_refused_bytes = 0u64;
         let mut feed = feed();
-        #[cfg(feature = "diagnostics")]
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -913,40 +730,21 @@ pub fn written(address: usize, len: usize, event: Event) {
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            #[cfg(feature = "diagnostics")]
-            let locked_check = feed.model.is_some();
-            #[cfg(not(feature = "diagnostics"))]
-            let locked_check = false;
             for (a, b) in pieces {
-                if locked_check {
-                    match feed.queue(start, a, b, &mut made) {
-                        Ok(()) => {
-                            kept += b - a;
-                            iter_copies += 1;
-                            iter_bytes += (b - a) as u64;
-                            // With the check: the differing runs this covers are stated.
-                            #[cfg(feature = "diagnostics")]
-                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                                follow.stated(a, b, event, model, start);
-                            }
-                        }
-                        Err(want) => {
-                            wanted = Some((want, a));
-                            break;
+                match feed.queue(start, a, b, &mut made) {
+                    Ok(()) => {
+                        kept += b - a;
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
+                        // With the check: the differing runs this covers are stated.
+                        #[cfg(feature = "diagnostics")]
+                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                            follow.stated(a, b, event, model, start);
                         }
                     }
-                } else {
-                    match feed.reserve(start, a, b, &mut made) {
-                        Ok(data) => {
-                            pending.push(a, data, b - a);
-                            kept += b - a;
-                            iter_copies += 1;
-                            iter_bytes += (b - a) as u64;
-                        }
-                        Err(want) => {
-                            wanted = Some((want, a));
-                            break;
-                        }
+                    Err(want) => {
+                        wanted = Some((want, a));
+                        break;
                     }
                 }
             }
@@ -954,38 +752,17 @@ pub fn written(address: usize, len: usize, event: Event) {
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
                 if !refused {
-                    iter_refused = 1;
+                    count(REFUSED, 1);
                     refused = true;
                 }
-                iter_refused_bytes = (passed - kept) as u64;
+                count(REFUSED + 1, (passed - kept) as u64);
             }
         }
-        // Register in the current epoch BEFORE releasing `FEED` so any consumer
-        // that drains our reserved copies waits for our unlocked WC memcpy.
-        let guard = (!pending.is_empty()).then(|| InFlightGuard::enter(&IN_FLIGHT, feed.epoch));
         // Try once per new chunk boundary. Keep the request across a staging
         // allocation retry and release the feed lock before trying the send.
         let crossed = wanted.is_none() && std::mem::take(&mut feed.early_pending);
         drop(feed);
-        #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
-        // Perform the CPU -> WC upload-memory copies completely unlocked, then
-        // drop `guard` BEFORE `try_early` or `want.make()` so this thread can
-        // never deadlock on its own `IN_FLIGHT` count.
-        if !pending.is_empty() {
-            pending.copy_all();
-        }
-        drop(guard);
-        if iter_copies > 0 {
-            count(2 * event as usize, iter_copies);
-            count(2 * event as usize + 1, iter_bytes);
-        }
-        if iter_refused > 0 {
-            count(REFUSED, iter_refused);
-        }
-        if iter_refused_bytes > 0 {
-            count(REFUSED + 1, iter_refused_bytes);
-        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else {
@@ -2085,36 +1862,17 @@ impl TakenFeed {
     }
 }
 
-/// Drains queued fed-heap copies for submission `number`, advancing
-/// `Feed::epoch` under `FEED` and waiting outside `FEED` until every unlocked
-/// writer from the drained epoch has completed its staging copy.
-fn drain_for_send(number: u64) -> Option<TakenFeed> {
-    let mut wrap_spins = 0u32;
-    let (taken, old_ep) = loop {
+/// Drains queued fed-heap copies for submission `number` so `Host::submit`
+/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+pub(crate) fn take_for_send(number: u64) -> Option<TakenFeed> {
+    let taken = {
         let mut feed = feed();
-        if feed.queued.is_empty() {
-            QUEUED_BYTES.store(0, Ordering::Relaxed);
-            QUEUED.store(false, Ordering::Release);
-            feed.early_pending = false;
-            return None;
-        }
-        let next_ep = (feed.epoch + 1) & (EPOCHS - 1);
-        if IN_FLIGHT[next_ep].0.load(Ordering::Acquire) != 0 {
-            // Prevent epoch wrap-around collision if a slow writer from
-            // `EPOCHS` drains ago is still finishing its unlocked WC copy.
-            drop(feed);
-            spin_backoff(&mut wrap_spins);
-            continue;
-        }
-        let Some(dest) = feed.heap.as_ref().map(|h| h.shadow.buffer.clone()) else {
-            QUEUED_BYTES.store(0, Ordering::Relaxed);
-            QUEUED.store(false, Ordering::Release);
-            feed.early_pending = false;
-            return None;
-        };
         QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
         feed.early_pending = false;
+        if feed.queued.is_empty() {
+            return None;
+        }
         let queued = std::mem::take(&mut feed.queued);
         let arenas = feed
             .staging
@@ -2124,26 +1882,13 @@ fn drain_for_send(number: u64) -> Option<TakenFeed> {
             |q| (q.buf.arena_index(), q.pieces),
             |arena| feed.staging.taken(arena, number),
         );
-        let old_ep = feed.epoch;
-        feed.epoch = next_ep;
-        // SAFETY: `TakenFeed` retains owning COM refs to every standalone
-        // (`PieceBuf::Own`) and snapshotted arena buffer while `wait_epoch`
-        // spins outside `FEED`, and callers pass `number > host::finished()`
-        // under `Host::submitted`, keeping `Usage::reusable(finished) == false`
-        // until submission `number` finishes on the GPU.
-        break (TakenFeed { queued, arenas, dest }, old_ep);
+        let heap = feed.heap.as_ref()?;
+        TakenFeed { queued, arenas, dest: heap.shadow.buffer.clone() }
     };
-    wait_epoch(&IN_FLIGHT, old_ep);
     if crate::cardzones::times() {
         lie(&taken.queued);
     }
     Some(taken)
-}
-
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<TakenFeed> {
-    drain_for_send(number)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -2151,7 +1896,29 @@ pub(crate) fn take_for_send(number: u64) -> Option<TakenFeed> {
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some(taken) = drain_for_send(number) else { return };
+    let taken = {
+        let mut feed = feed();
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
+        QUEUED.store(false, Ordering::Release);
+        feed.early_pending = false;
+        if feed.queued.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut feed.queued);
+        let arenas = feed
+            .staging
+            .snapshot_arenas(queued.iter().filter_map(|q| q.buf.arena_index()));
+        take_queued_pieces(
+            &queued,
+            |q| (q.buf.arena_index(), q.pieces),
+            |arena| feed.staging.taken(arena, number),
+        );
+        let Some(heap) = &feed.heap else { return };
+        TakenFeed { queued, arenas, dest: heap.shadow.buffer.clone() }
+    };
+    if crate::cardzones::times() {
+        lie(&taken.queued);
+    }
     // Borrow both destination (`&taken.dest`) and source (`taken.source(q)`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = taken
@@ -2544,327 +2311,6 @@ mod tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
-    }
-
-    #[test]
-    fn epoch_stress_unlocked_copy_preserves_bytes_and_waw_order() {
-        use std::sync::Barrier;
-        use std::sync::atomic::AtomicUsize;
-
-        const WRITERS: usize = 8;
-        const WRITES_PER_WRITER: usize = 256; // 2,048 total writes (> 1,000)
-        const BLOCK: usize = 64;
-        const WAW_AT: usize = WRITERS * WRITES_PER_WRITER * BLOCK;
-        const WAW_ROUNDS: usize = 64;
-        const TOTAL_WRITES: usize = WRITERS * WRITES_PER_WRITER + WAW_ROUNDS * 2;
-        const CARD_BYTES: usize = WAW_AT + BLOCK;
-
-        struct SimQueued {
-            offset: u64,
-            at: u64,
-            len: u64,
-            pieces: u32,
-        }
-
-        struct SimFeed {
-            epoch: usize,
-            used: usize,
-            queued: Vec<SimQueued>,
-        }
-
-        struct RawBuf(*mut u8);
-        // SAFETY: writers only write to strictly disjoint byte ranges cut from
-        // `SimFeed::used` under `state`, and the consumer only reads those
-        // ranges after `wait_epoch(&slots, old_ep)` observes `0`.
-        unsafe impl Send for RawBuf {}
-        unsafe impl Sync for RawBuf {}
-
-        let mut staging_vec = vec![0u8; TOTAL_WRITES * BLOCK];
-        let staging_ptr = RawBuf(staging_vec.as_mut_ptr());
-
-        let slots = Arc::new([const { EpochSlot::new() }; EPOCHS]);
-        let state = Arc::new(Mutex::new(SimFeed { epoch: 0, used: 0, queued: Vec::new() }));
-        let stop = Arc::new(AtomicBool::new(false));
-        let epochs_drained = Arc::new(AtomicUsize::new(0));
-        let total_drained_pieces = Arc::new(AtomicUsize::new(0));
-
-        // Consumer thread mirroring `drain_for_send`: advances `epoch` under
-        // lock (backing off on wrap-around collision) and waits outside lock
-        // on `wait_epoch(&slots, old_ep)` before reading staging bytes.
-        let c_slots = Arc::clone(&slots);
-        let c_state = Arc::clone(&state);
-        let c_stop = Arc::clone(&stop);
-        let c_epochs = Arc::clone(&epochs_drained);
-        let c_pieces = Arc::clone(&total_drained_pieces);
-        let c_staging_addr = staging_ptr.0 as usize;
-
-        let consumer = std::thread::spawn(move || {
-            let mut card = vec![0u8; CARD_BYTES];
-            let mut wrap_spins = 0u32;
-            loop {
-                let drained = {
-                    let mut s = c_state.lock().unwrap();
-                    if s.queued.is_empty() {
-                        if c_stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        drop(s);
-                        std::thread::yield_now();
-                        continue;
-                    }
-                    let next_ep = (s.epoch + 1) & (EPOCHS - 1);
-                    if c_slots[next_ep].0.load(Ordering::Acquire) != 0 {
-                        drop(s);
-                        spin_backoff(&mut wrap_spins);
-                        continue;
-                    }
-                    wrap_spins = 0;
-                    let old_ep = s.epoch;
-                    s.epoch = next_ep;
-                    let batch = std::mem::take(&mut s.queued);
-                    (batch, old_ep)
-                };
-
-                let (batch, old_ep) = drained;
-                wait_epoch(&c_slots, old_ep);
-                c_epochs.fetch_add(1, Ordering::Relaxed);
-
-                for q in &batch {
-                    c_pieces.fetch_add(q.pieces as usize, Ordering::Relaxed);
-                    let src_ptr = (c_staging_addr + q.offset as usize) as *const u8;
-                    // SAFETY: `wait_epoch` observed `0` with Acquire ordering,
-                    // synchronizing with every writer's Release decrement in `old_ep`.
-                    let src = unsafe { std::slice::from_raw_parts(src_ptr, q.len as usize) };
-                    assert_eq!(src.len() % BLOCK, 0);
-                    for chunk in src.chunks_exact(BLOCK) {
-                        assert_eq!(
-                            chunk[0], 0xA5,
-                            "observed uninitialized/zeroed leading byte in drained staging copy"
-                        );
-                        assert_eq!(
-                            chunk[BLOCK - 1], 0x5A,
-                            "observed uninitialized/zeroed trailing byte in drained staging copy"
-                        );
-                        assert_ne!(chunk[1], 0, "observed zero payload tag in drained staging copy");
-                    }
-                    let dst_off = q.at as usize;
-                    card[dst_off..dst_off + q.len as usize].copy_from_slice(src);
-                }
-            }
-            card
-        });
-
-        // Phase 1: 8 concurrent writers performing 2,048 unlocked staging copies.
-        let mut writers = Vec::with_capacity(WRITERS);
-        for tid in 0..WRITERS {
-            let w_slots = Arc::clone(&slots);
-            let w_state = Arc::clone(&state);
-            let w_staging_addr = staging_ptr.0 as usize;
-            writers.push(std::thread::spawn(move || {
-                let mut payload = [0u8; BLOCK];
-                for i in 0..WRITES_PER_WRITER {
-                    let tag = ((tid as u8) << 4) | ((i as u8 & 0x0F) | 1);
-                    payload.fill(tag);
-                    payload[0] = 0xA5;
-                    payload[1] = tag;
-                    payload[2] = tid as u8;
-                    payload[3] = (i & 0xFF) as u8;
-                    payload[BLOCK - 1] = 0x5A;
-
-                    let at = ((tid * WRITES_PER_WRITER + i) * BLOCK) as u64;
-                    let (offset, guard) = {
-                        let mut s = w_state.lock().unwrap();
-                        let offset = s.used as u64;
-                        s.used += BLOCK;
-                        if let Some(prev) = s.queued.last_mut()
-                            && let Some(merged_len) = can_coalesce_span(
-                                Some(0),
-                                prev.offset,
-                                prev.at,
-                                prev.len,
-                                prev.pieces,
-                                Some(0),
-                                offset,
-                                at,
-                                BLOCK as u64,
-                            )
-                        {
-                            prev.len = merged_len;
-                            prev.pieces += 1;
-                        } else {
-                            s.queued.push(SimQueued { offset, at, len: BLOCK as u64, pieces: 1 });
-                        }
-                        let guard = InFlightGuard::enter(&w_slots, s.epoch);
-                        (offset, guard)
-                    };
-
-                    // Deliberately yield on a subset of writes to force overlap
-                    // with the consumer and exercise epoch wrap-around waits.
-                    if (tid + i) % 13 == 0 {
-                        std::thread::yield_now();
-                    }
-                    let dst = (w_staging_addr + offset as usize) as *mut u8;
-                    // SAFETY: `offset..offset + BLOCK` is uniquely reserved for
-                    // this thread and protected by `guard`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(payload.as_ptr(), dst, BLOCK);
-                    }
-                    drop(guard);
-                }
-            }));
-        }
-        for w in writers {
-            w.join().unwrap();
-        }
-
-        // Phase 2: Explicit WAW ordering check across 64 rounds where Writer 1
-        // reserves `WAW_AT` FIRST, pauses unlocked while Writer 2 reserves
-        // `WAW_AT` SECOND and finishes writing `winner_tag`, then Writer 1
-        // writes `loser_tag`. Because queue order follows reservation order,
-        // Writer 2's later write MUST win on the card buffer.
-        let mut final_winner_tag = 0u8;
-        for round in 0..WAW_ROUNDS {
-            let reserved_first = Arc::new(Barrier::new(2));
-            let finished_second = Arc::new(Barrier::new(2));
-            let loser_tag = ((round as u8).wrapping_mul(2) | 1).max(1);
-            let winner_tag = (loser_tag.wrapping_add(2) | 1).max(3);
-            final_winner_tag = winner_tag;
-
-            let b1_res = Arc::clone(&reserved_first);
-            let b1_fin = Arc::clone(&finished_second);
-            let s1 = Arc::clone(&state);
-            let sl1 = Arc::clone(&slots);
-            let addr1 = staging_ptr.0 as usize;
-            let t1 = std::thread::spawn(move || {
-                let (offset, guard) = {
-                    let mut s = s1.lock().unwrap();
-                    let offset = s.used as u64;
-                    s.used += BLOCK;
-                    s.queued.push(SimQueued { offset, at: WAW_AT as u64, len: BLOCK as u64, pieces: 1 });
-                    let guard = InFlightGuard::enter(&sl1, s.epoch);
-                    (offset, guard)
-                };
-                b1_res.wait();
-                // Wait until the SECOND reservation has already finished copying!
-                b1_fin.wait();
-                let mut payload = [loser_tag; BLOCK];
-                payload[0] = 0xA5;
-                payload[1] = loser_tag;
-                payload[BLOCK - 1] = 0x5A;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(payload.as_ptr(), (addr1 + offset as usize) as *mut u8, BLOCK);
-                }
-                drop(guard);
-            });
-
-            let b2_res = Arc::clone(&reserved_first);
-            let b2_fin = Arc::clone(&finished_second);
-            let s2 = Arc::clone(&state);
-            let sl2 = Arc::clone(&slots);
-            let addr2 = staging_ptr.0 as usize;
-            let t2 = std::thread::spawn(move || {
-                b2_res.wait();
-                let (offset, guard) = {
-                    let mut s = s2.lock().unwrap();
-                    let offset = s.used as u64;
-                    s.used += BLOCK;
-                    s.queued.push(SimQueued { offset, at: WAW_AT as u64, len: BLOCK as u64, pieces: 1 });
-                    let guard = InFlightGuard::enter(&sl2, s.epoch);
-                    (offset, guard)
-                };
-                let mut payload = [winner_tag; BLOCK];
-                payload[0] = 0xA5;
-                payload[1] = winner_tag;
-                payload[BLOCK - 1] = 0x5A;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(payload.as_ptr(), (addr2 + offset as usize) as *mut u8, BLOCK);
-                }
-                drop(guard);
-                b2_fin.wait();
-            });
-
-            t1.join().unwrap();
-            t2.join().unwrap();
-        }
-
-        stop.store(true, Ordering::Release);
-        let card = consumer.join().unwrap();
-
-        // Keep backing staging buffer alive until after consumer thread joined.
-        drop(staging_vec);
-
-        assert_eq!(total_drained_pieces.load(Ordering::Relaxed), TOTAL_WRITES);
-        assert!(
-            epochs_drained.load(Ordering::Relaxed) >= EPOCHS,
-            "expected at least one full epoch wrap-around (>= {EPOCHS}), got {}",
-            epochs_drained.load(Ordering::Relaxed)
-        );
-        assert!(!any_in_flight(&slots), "all IN_FLIGHT epoch slots must be 0 after drain");
-
-        // Verify every writer's 256 disjoint blocks landed intact in the card buffer.
-        for tid in 0..WRITERS {
-            for i in 0..WRITES_PER_WRITER {
-                let off = (tid * WRITES_PER_WRITER + i) * BLOCK;
-                let tag = ((tid as u8) << 4) | ((i as u8 & 0x0F) | 1);
-                assert_eq!(card[off], 0xA5);
-                assert_eq!(card[off + 1], tag);
-                assert_eq!(card[off + 2], tid as u8);
-                assert_eq!(card[off + 3], (i & 0xFF) as u8);
-                assert_eq!(card[off + BLOCK - 1], 0x5A);
-            }
-        }
-        // Verify WAW ordering: the final round's SECOND reservation won.
-        assert_eq!(card[WAW_AT], 0xA5);
-        assert_eq!(card[WAW_AT + 1], final_winner_tag);
-        assert_eq!(card[WAW_AT + BLOCK - 1], 0x5A);
-    }
-
-    #[test]
-    fn in_flight_guard_decrements_on_panic_so_consumer_never_wedges() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-        use std::sync::Barrier;
-
-        let slots = Arc::new([const { EpochSlot::new() }; EPOCHS]);
-        let ep = 3usize;
-
-        // 1. Direct unwind on the current thread releases `slots[ep]`.
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = InFlightGuard::enter(&slots, ep);
-            assert_eq!(slots[ep].0.load(Ordering::Acquire), 1);
-            panic!("simulated staging copy panic");
-        }));
-        assert!(res.is_err());
-        assert_eq!(slots[ep].0.load(Ordering::Acquire), 0);
-
-        // 2. Consumer blocked in `wait_epoch` unblocks cleanly when a concurrent
-        // writer panics while holding `InFlightGuard`.
-        let entered = Arc::new(Barrier::new(2));
-        let w_slots = Arc::clone(&slots);
-        let w_entered = Arc::clone(&entered);
-        let writer = std::thread::spawn(move || {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                let _guard = InFlightGuard::enter(&w_slots, ep);
-                w_entered.wait();
-                std::thread::yield_now();
-                panic!("simulated concurrent copy panic");
-            }));
-        });
-
-        entered.wait();
-        wait_epoch(&slots, ep);
-        writer.join().unwrap();
-        assert!(!any_in_flight(&slots));
-
-        // 3. `PendingCopies` stays inline up to `PENDING_INLINE` and spills cleanly past it.
-        let mut pending = PendingCopies::new();
-        assert!(pending.is_empty());
-        for i in 0..PENDING_INLINE {
-            pending.push(i, std::ptr::null_mut(), 16);
-        }
-        assert_eq!(pending.inline_len, PENDING_INLINE);
-        assert_eq!(pending.spilled.capacity(), 0);
-        pending.push(PENDING_INLINE, std::ptr::null_mut(), 32);
-        assert_eq!(pending.spilled.len(), 1);
     }
 
     #[test]
