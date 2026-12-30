@@ -714,9 +714,12 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // `COUNTS` and `HELD_US` are only emitted by `heapfeed::line` at DEBUG level.
+    // Avoid 2x QPC `Instant::now()` and 3x contended cross-core atomics per call at INFO.
+    let trace_counts = cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG);
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = trace_counts.then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -734,8 +737,10 @@ pub fn written(address: usize, len: usize, event: Event) {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
+                        if trace_counts {
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                        }
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -762,7 +767,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         // allocation retry and release the feed lock before trying the send.
         let crossed = wanted.is_none() && std::mem::take(&mut feed.early_pending);
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else {

@@ -669,6 +669,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// One-entry fast cache for `(heap_key, chunk) -> view` hits in
+    /// `place` and `stage_lists` (cleared alongside `list_views`).
+    last_list_view: (usize, usize, u32),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -1011,12 +1014,13 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, target_keys, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, target_keys, words, starts, selected, viewed } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -1026,6 +1030,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
     }
 }
 
@@ -1119,6 +1124,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.last_list_view = (0, 0, 0);
         self.tables_gone = true;
     }
 }
@@ -2987,6 +2993,7 @@ impl State {
             lent,
             singles,
             list_views,
+            last_list_view,
             tables_gone,
             upload_blocks,
             part,
@@ -3064,6 +3071,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        *last_list_view = (0, 0, 0);
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -6488,13 +6496,15 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -6525,7 +6535,12 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed): (
+            &mut Vec<u32>,
+            &mut Vec<Placed>,
+            &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>,
+        ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -6640,12 +6655,6 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            // Reuse a thread-local buffer across table placements (`std::mem::take`
-            // keeps re-entrancy via `view_entry` safe).
-            thread_local! {
-                static VIEWED: std::cell::RefCell<Vec<(u32, ResourceType)>> = const { std::cell::RefCell::new(Vec::new()) };
-            }
-            let mut viewed = VIEWED.with(|c| std::mem::take(&mut *c.borrow_mut()));
             viewed.clear();
             // No entry taken as a slot alone: none viewed, so the bytes are not walked.
             let any_slot = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
@@ -6699,7 +6708,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for &(k, kind) in &viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -6707,7 +6716,6 @@ impl State {
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
-            VIEWED.with(|c| *c.borrow_mut() = viewed);
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
             #[cfg(feature = "diagnostics")]
@@ -6789,8 +6797,17 @@ impl State {
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
             }
         }
-        let view = match self.list_views.get(&(heap_key, target)) {
-            Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
+        let cached_view = if self.last_list_view.0 == heap_key && self.last_list_view.1 == target && target != 0 {
+            Some(self.last_list_view.2)
+        } else {
+            self.list_views.get(&(heap_key, target)).copied().inspect(|&v| {
+                if target != 0 {
+                    self.last_list_view = (heap_key, target, v);
+                }
+            })
+        };
+        let view = match cached_view {
+            Some(view) if starts.iter().all(|p| p.chunk == target) => view,
             _ => {
                 once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
                 return None;
@@ -7269,12 +7286,15 @@ impl State {
             return None;
         };
         let chunk = buffer.as_raw() as usize;
-        if !self.list_views.contains_key(&(heap_key, chunk)) {
+        if !(self.last_list_view.0 == heap_key && self.last_list_view.1 == chunk && chunk != 0)
+            && !self.list_views.contains_key(&(heap_key, chunk))
+        {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
             host.raw_at(view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
+            self.last_list_view = (heap_key, chunk, view);
         }
         Some((chunk, offset, to.cast()))
     }
@@ -8231,7 +8251,7 @@ impl State {
             None => None,
         };
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
+            .then(|| host_signature_ref(kind, stride))
             .flatten()
         else {
             why("no host signature");
@@ -8252,7 +8272,21 @@ impl State {
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
         let parts = based
             .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+            .zip(host_signature_ref(DISPATCH, crate::indirect::PART_BYTES as u32));
+        enum IndirectBuf<'a> {
+            Borrowed(&'a ID3D12Resource),
+            Owned(ID3D12Resource),
+        }
+        impl std::ops::Deref for IndirectBuf<'_> {
+            type Target = ID3D12Resource;
+            #[inline]
+            fn deref(&self) -> &ID3D12Resource {
+                match self {
+                    Self::Borrowed(r) => r,
+                    Self::Owned(r) => r,
+                }
+            }
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -8274,8 +8308,9 @@ impl State {
             let bounded = if parts.is_some() {
                 list.leave_mesh();
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+                    .map(|(b, at)| (IndirectBuf::Owned(b), at))
             } else {
-                Some((args.buffer.clone(), offset))
+                Some((IndirectBuf::Borrowed(&args.buffer), offset))
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -8365,7 +8400,7 @@ impl State {
             let counter_buf = counter
                 .as_ref()
                 .map(|(s, _)| &s.buffer)
-                .filter(|&c| c != &bounded);
+                .filter(|&c| c != &*bounded);
             emit_xe_lpg_indirect_args_barrier(list, &bounded, counter_buf);
         }
         // SAFETY: an open list with everything set; the scratch buffer and
@@ -8376,16 +8411,16 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     l.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    l.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    l.ExecuteIndirect(*signature, 1, &*bounded, at, None, 0);
                 }
                 l.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
                 let l = if kind == MESH { list.list_state() } else { list.list() };
                 l.ExecuteIndirect(
-                    &signature,
+                    signature,
                     max,
-                    &bounded,
+                    &*bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -8789,30 +8824,39 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
-    // Each thread keeps the ones it asked for: the lock is taken at a
-    // thread's first ask of a kind only.
+/// once and cached as a `'static` reference (zero COM `AddRef`/`Release`
+/// per indirect draw).
+fn host_signature_ref(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
     thread_local! {
-        static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
+        static LAST: std::cell::Cell<((u32, u32), usize)> = const { std::cell::Cell::new(((0, 0), 0)) };
     }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
-    if mine.is_some() {
-        return mine;
+    let (last_key, last_ptr) = LAST.get();
+    if last_key == (kind, stride) && last_ptr != 0 {
+        // SAFETY: leaked immutable `ID3D12CommandSignature` lives for the process.
+        return Some(unsafe { &*(last_ptr as *const ID3D12CommandSignature) });
     }
-    let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
-    Some(signature)
+    let sig = host_signature_made_ref(kind, stride)?;
+    LAST.set(((kind, stride), std::ptr::from_ref(sig) as usize));
+    Some(sig)
 }
 
-/// [`host_signature`], from the signatures every thread shares.
-fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+/// Owned handle wrapper around [`host_signature_ref`] for one-time callers.
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    host_signature_ref(kind, stride).cloned()
+}
+
+/// [`host_signature_ref`], from the signatures every thread shares.
+fn host_signature_made_ref(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    struct Cached(ID3D12CommandSignature);
+    // SAFETY: D3D12 command signatures are immutable and free-threaded.
+    unsafe impl Send for Cached {}
+    // SAFETY: as above.
+    unsafe impl Sync for Cached {}
+    static MADE: std::sync::Mutex<Vec<((u32, u32), &'static Cached)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+    if let Some(&(_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        return Some(&s.0);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -8840,8 +8884,9 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     let signature = signature?;
     #[cfg(feature = "diagnostics")]
     crate::passes::signature(&signature, kind);
-    made.push(((kind, stride), signature.clone()));
-    Some(signature)
+    let leaked: &'static Cached = Box::leak(Box::new(Cached(signature)));
+    made.push(((kind, stride), leaked));
+    Some(&leaked.0)
 }
 
 /// For the table at `table`, the entries among the shader's half places

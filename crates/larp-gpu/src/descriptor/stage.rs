@@ -1338,20 +1338,22 @@ pub(crate) enum Found {
 
 /// A staged view's slot as a live list takes it ([`take`], [`find`]), and
 /// what the view is. It is used within the bind that took it.
-pub(crate) struct Taken {
-    shows: Shows,
+pub(crate) struct Taken<'a> {
+    shows: Shows<'a>,
     /// Where it was found ([`Found`]); whether it was made now.
     pub(crate) found: Found,
     pub(crate) made: bool,
 }
 
-/// The bind owns the lease. Live list ordering separately protects GPU use.
-enum Shows {
+/// Either a lock-free epoch-protected borrow of a kept view (`KeptRef`, valid
+/// for `&'a Live` with zero CAS or `Arc` traffic) or an owned lease.
+enum Shows<'a> {
+    KeptRef(&'a Kept),
     Kept(Arc<Kept>),
     Framed(Arc<Framed>),
 }
 
-impl Taken {
+impl<'a> Taken<'a> {
     fn kept(kept: &Arc<Kept>, found: Found, made: bool) -> Self {
         Taken { shows: Shows::Kept(kept.clone()), found, made }
     }
@@ -1364,6 +1366,7 @@ impl Taken {
     /// names.
     pub(crate) fn index(&self) -> u32 {
         match &self.shows {
+            Shows::KeptRef(k) => k.staged.index,
             Shows::Kept(k) => k.staged.index,
             Shows::Framed(f) => f.index,
         }
@@ -1371,6 +1374,7 @@ impl Taken {
 
     pub(crate) fn view(&self) -> &View {
         match &self.shows {
+            Shows::KeptRef(k) => &k.view,
             Shows::Kept(k) => &k.view,
             Shows::Framed(f) => &f.view,
         }
@@ -1382,6 +1386,9 @@ impl Taken {
             (copy, *at, *len)
         }
         match &self.shows {
+            Shows::KeptRef(k) => {
+                k.resolved.as_ref().zip(k.range).map(|(c, range)| (r(c), k.stamp, range))
+            }
             Shows::Kept(k) => {
                 k.resolved.as_ref().zip(k.range).map(|(c, range)| (r(c), k.stamp, range))
             }
@@ -1395,6 +1402,7 @@ impl Taken {
     /// kept that ([`Kept::texture`]).
     pub(crate) fn texture(&self) -> Option<&super::host::TextureUse> {
         match &self.shows {
+            Shows::KeptRef(k) => k.texture.as_ref(),
             Shows::Kept(k) => k.texture.as_ref(),
             Shows::Framed(_) => None,
         }
@@ -1405,6 +1413,7 @@ impl Taken {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn why(&self) -> u8 {
         match &self.shows {
+            Shows::KeptRef(k) => k.staged.why,
             Shows::Kept(k) => k.staged.why,
             Shows::Framed(f) => f.why,
         }
@@ -1412,9 +1421,9 @@ impl Taken {
 }
 
 /// What a record's entry of a table's list is.
-pub(crate) enum Got {
+pub(crate) enum Got<'a> {
     /// A staged view.
-    Staged(Taken),
+    Staged(Taken<'a>),
     /// A view to make at a single slot of the list's (no staging slot).
     Direct(View),
     /// A view the host refused: a null view of its kind at a single slot.
@@ -1430,41 +1439,41 @@ pub(crate) enum Got {
 /// those are the draw's): its staged view, found or made now, for the list
 /// `live`, which is live ([`Live::begin`]): what it gives stands until that
 /// list ends. The bind's lease can end as soon as it finishes reading.
-pub(crate) fn take(r: &Record, live: &Live) -> Got {
+pub(crate) fn take<'a>(r: &Record, live: &'a Live) -> Got<'a> {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
-        0 => take_kept(r.i, r.generation),
+        0 => take_kept(r.i, r.generation, live),
         PLACED => {
             if let Some(c) = carried(r)
                 && let Some(taken) = take_carried(&c)
             {
                 return Got::Staged(taken);
             }
-            take_entry(r, true)
+            take_entry(r, true, live)
         }
-        MIP => take_entry(r, true),
+        MIP => take_entry(r, true, live),
         _ => Got::Gone,
     }
 }
 
 /// The staged view record `r` names, if there is one now; none made. For
 /// the list `live`, as [`take`].
-pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
+pub(crate) fn find<'a>(r: &Record, live: &'a Live) -> Option<Taken<'a>> {
     debug_assert!(live.serial() != 0, "a staged view found for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => {
             let e = entry_made(r.i)?;
-            let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
-            Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+            let shows = kept_answering(e, e.key.load(Acquire), r.generation, None, live)?;
+            Some(Taken { shows, found: Found::Table, made: false })
         }
         PLACED => match carried(r).and_then(|c| take_carried(&c)) {
             Some(taken) => Some(taken),
-            None => match take_entry(r, false) {
+            None => match take_entry(r, false, live) {
                 Got::Staged(taken) => Some(taken),
                 _ => None,
             },
         },
-        MIP => match take_entry(r, false) {
+        MIP => match take_entry(r, false, live) {
             Got::Staged(taken) => Some(taken),
             _ => None,
         },
@@ -1477,7 +1486,7 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
 /// and the view there stay until the list ends ([`Live`]), so the view
 /// found by the slot ([`Heap::framed`], stored before the owner) is the
 /// set's.
-fn take_carried(c: &Carried) -> Option<Taken> {
+fn take_carried(c: &Carried) -> Option<Taken<'static>> {
     let heap = heap()?;
     let word = heap.framed.get(c.slot as usize)?;
     let framed = word.lease(word.named())?;
@@ -1575,14 +1584,35 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
 
 /// The kept view entry `e` answers with, its key being `key`, as
 /// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
-/// with no lock. For a live list's look ([`take`], [`find`]): a view whose
-/// place it read is let go only after it ends.
-fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<Arc<Kept>> {
+/// with no lock. Under a live list guard (`live.serial() != 0`), borrows
+/// `&'a Kept` directly via a single `Acquire` load (zero CAS, zero spinlock,
+/// zero `Arc` traffic) because every removal calls `e.view.clear()` strictly
+/// before `retire(Ended::Kept(old))`, which holds `old` alive until `live`
+/// ends.
+fn kept_answering<'a>(
+    e: &Entry,
+    key: u64,
+    generation: u32,
+    words: Option<u64>,
+    live: &'a Live,
+) -> Option<Shows<'a>> {
     if !answers(key, generation) {
         return None;
     }
+    if live.serial() != 0 {
+        // SAFETY: `live` is registered in `ORDER.live` (`live.serial() != 0`)
+        // before this `Acquire` load. Every path that drops an `Arc<Kept>`
+        // from `Entry.kept` (`put_kept` and `sweep_table`) executes
+        // `e.view.clear()` (AcqRel) strictly before retiring that `Arc<Kept>`
+        // through `ORDER`. Any `Kept` retired before `live.begin()` was
+        // already cleared before this load; any `Kept` retired after
+        // `live.begin()` stays pinned in `ORDER.ended` for the full lifetime
+        // `'a` of `live`.
+        let kept: &'a Kept = unsafe { e.view.borrow() }?;
+        return kept_answers(kept, key, generation, words).then_some(Shows::KeptRef(kept));
+    }
     let kept = e.view.lease(e.view.named())?;
-    kept_answers(&kept, key, generation, words).then_some(kept)
+    kept_answers(&kept, key, generation, words).then_some(Shows::Kept(kept))
 }
 
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
@@ -1604,7 +1634,7 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
 }
 
 /// The kept view of table entry `i` at `generation`, found or made now.
-fn take_kept(i: u32, generation: u32) -> Got {
+fn take_kept<'a>(i: u32, generation: u32, live: &'a Live) -> Got<'a> {
     let now = now();
     let Some(e) = entry(i) else {
         // Past the table: made at a single slot of the list's.
@@ -1617,9 +1647,9 @@ fn take_kept(i: u32, generation: u32) -> Got {
             None => Got::Gone,
         };
     };
-    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
+    if let Some(shows) = kept_answering(e, e.key.load(Acquire), generation, None, live) {
         touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return Got::Staged(Taken { shows, found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
@@ -1681,7 +1711,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// ([`PLACED_TABLE`]), found, or with `make` made now, as [`take_kept`]
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
-fn take_entry(r: &Record, make: bool) -> Got {
+fn take_entry<'a>(r: &Record, make: bool, live: &'a Live) -> Got<'a> {
     let Some((i, generation)) = carried_entry(r) else {
         return take_placed(r.i, r.generation, make);
     };
@@ -1690,9 +1720,9 @@ fn take_entry(r: &Record, make: bool) -> Got {
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     let now = now();
-    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
+    if let Some(shows) = kept_answering(e, e.key.load(Acquire), generation, Some(words), live) {
         touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return Got::Staged(Taken { shows, found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
@@ -1765,7 +1795,7 @@ fn is_other(view: &View) -> bool {
 /// (or one its set has no more): of per-frame memory, the binding thread's
 /// own view in its set, else a kept view of placed memory; found, or with
 /// `make` made now.
-fn take_placed(i: u32, generation: u32, make: bool) -> Got {
+fn take_placed(i: u32, generation: u32, make: bool) -> Got<'static> {
     let key = u64::from(generation) << 32 | u64::from(i);
     let framed = with_mine(|m| {
         m.begin();
@@ -1890,7 +1920,7 @@ fn resolve_staged(
 
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot.
-fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
+fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got<'static>> {
     let Some(heap) = heap() else {
         count(N::Direct);
         return Err(Got::Direct(view));
@@ -2139,7 +2169,7 @@ impl Mine {
     /// Makes `view`, a placed buffer view of per-frame memory `range`, in a
     /// slot of the thread's set: it and its place in the set; what the
     /// list's entry is instead if it cannot.
-    fn frame(&mut self, heap: &Heap, view: View, range: (u64, u64)) -> Result<(Arc<Framed>, u32), Got> {
+    fn frame(&mut self, heap: &Heap, view: View, range: (u64, u64)) -> Result<(Arc<Framed>, u32), Got<'static>> {
         let Some(slot) = self.slot(heap) else {
             count(N::Direct);
             return Err(Got::Direct(view));

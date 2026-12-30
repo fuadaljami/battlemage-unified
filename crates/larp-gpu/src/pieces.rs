@@ -110,9 +110,10 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -188,7 +189,11 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    {
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        *shadows = vec![None; slots as usize];
+        SHADOWS_GEN.fetch_add(1, Ordering::Release);
+    }
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -366,6 +371,54 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+/// Bumped under `SHADOWS.write()` whenever any slot changes, allowing
+/// [`answer`] to serve steady-state binds from a per-thread [`SlotCache`]
+/// without taking the shared `SHADOWS` RwLock across all recording workers.
+static SHADOWS_GEN: AtomicU64 = AtomicU64::new(1);
+
+const SHADOW_CACHE_SLOTS: usize = 16;
+
+struct SlotCache<T> {
+    generation: u64,
+    entries: [(u32, Weak<T>); SHADOW_CACHE_SLOTS],
+}
+
+impl<T> SlotCache<T> {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            entries: std::array::from_fn(|_| (u32::MAX, Weak::new())),
+        }
+    }
+
+    #[inline]
+    fn get(&self, generation: u64, slot: u32) -> Option<Arc<T>> {
+        if self.generation != generation {
+            return None;
+        }
+        let (cached_slot, weak) = &self.entries[(slot as usize) & (SHADOW_CACHE_SLOTS - 1)];
+        if *cached_slot == slot {
+            weak.upgrade()
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, generation: u64, slot: u32, value: &Arc<T>) {
+        if self.generation != generation {
+            for entry in &mut self.entries {
+                *entry = (u32::MAX, Weak::new());
+            }
+            self.generation = generation;
+        }
+        self.entries[(slot as usize) & (SHADOW_CACHE_SLOTS - 1)] = (slot, Arc::downgrade(value));
+    }
+}
+
+thread_local! {
+    static SHADOW_CACHE: RefCell<SlotCache<Shadow>> = RefCell::new(SlotCache::new());
+}
+
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }
@@ -418,6 +471,7 @@ impl State {
                                 *e = None;
                             }
                         }
+                        SHADOWS_GEN.fetch_add(1, Ordering::Release);
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
@@ -497,6 +551,7 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
+            SHADOWS_GEN.fetch_add(1, Ordering::Release);
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
@@ -1018,7 +1073,22 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let slot = slot_of(address);
+    let generation = SHADOWS_GEN.load(Ordering::Acquire);
+    let shadow = if let Some(cached) = SHADOW_CACHE.with(|c| c.borrow().get(generation, slot)) {
+        Some(cached)
+    } else {
+        let (shadow, current_gen) = {
+            let shadows = SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+            let shadow = shadows.get(slot as usize)?.clone();
+            let current_gen = SHADOWS_GEN.load(Ordering::Acquire);
+            (shadow, current_gen)
+        };
+        if let Some(ref s) = shadow {
+            SHADOW_CACHE.with(|c| c.borrow_mut().insert(current_gen, slot, s));
+        }
+        shadow
+    };
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
@@ -1671,5 +1741,38 @@ mod small_card_tests {
         assert_eq!(fallback, Some((0, 0)));
         assert_eq!(take_at(&mut b0, 0, 6), Some(0));
         assert_eq!(b0.get(&6), Some(&2));
+    }
+
+    #[test]
+    fn slot_cache_invalidates_on_generation_bump_and_never_pins_strong_refs() {
+        use std::sync::Arc;
+        use super::SlotCache;
+
+        let mut cache = SlotCache::new();
+        let a = Arc::new(11u32);
+        let b = Arc::new(22u32);
+
+        assert!(cache.get(1, 0).is_none());
+        cache.insert(1, 0, &a);
+        cache.insert(1, 3, &b);
+        assert_eq!(cache.get(1, 0).as_deref(), Some(&11));
+        assert_eq!(cache.get(1, 3).as_deref(), Some(&22));
+        // Weak storage must not inflate the strong reference count.
+        assert_eq!(Arc::strong_count(&a), 1);
+
+        // Generation bump invalidates all previously cached slots immediately.
+        assert!(cache.get(2, 0).is_none());
+        assert!(cache.get(2, 3).is_none());
+
+        // Inserting at a new generation clears stale entries from older generations.
+        let c = Arc::new(33u32);
+        cache.insert(2, 0, &c);
+        assert_eq!(cache.get(2, 0).as_deref(), Some(&33));
+        assert!(cache.get(2, 3).is_none());
+        assert_eq!(Arc::weak_count(&b), 0);
+
+        // Dropping the last strong Arc makes Weak::upgrade return None even in the same generation.
+        drop(c);
+        assert!(cache.get(2, 0).is_none());
     }
 }

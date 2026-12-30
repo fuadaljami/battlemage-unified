@@ -2,7 +2,7 @@
 //! reader borrows the Weak. No assumptions about Arc's allocation layout.
 
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicPtr, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicPtr, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Weak};
 
 pub(super) struct Word<T> {
@@ -26,6 +26,27 @@ impl<T> Word<T> {
 
     pub(super) fn named(&self) -> *const T {
         self.ptr.load(Acquire).map_addr(|a| a & !1)
+    }
+
+    /// Borrows the published value with a single lock-free `Acquire` load (zero
+    /// CAS, zero spinlock, zero `Arc` refcount traffic).
+    ///
+    /// # Safety
+    /// The caller must guarantee via an external epoch/quiescent guard (such as
+    /// `&'a stage::Live` registered in `ORDER` before calling `borrow`) that any
+    /// `T` previously published here cannot be dropped while `'a` is alive — i.e.,
+    /// every removal calls `Word::clear()` *before* retiring the owning `Arc<T>`
+    /// through the same epoch lock.
+    pub(super) unsafe fn borrow<'a>(&self) -> Option<&'a T> {
+        let p = self.ptr.load(Acquire).map_addr(|a| a & !1);
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: `publish` stores `Weak::into_raw(Arc::downgrade(owner))`,
+            // which points to the immutable `T` payload kept alive for `'a` by
+            // the caller's epoch invariant.
+            Some(unsafe { &*p })
+        }
     }
 
     pub(super) fn lease(&self, expected: *const T) -> Option<Arc<T>> {
@@ -62,7 +83,7 @@ impl<T> Word<T> {
                 now = self.ptr.load(Relaxed);
                 continue;
             }
-            match self.ptr.compare_exchange_weak(now, std::ptr::null_mut(), Acquire, Relaxed) {
+            match self.ptr.compare_exchange_weak(now, std::ptr::null_mut(), AcqRel, Relaxed) {
                 Ok(named) => {
                     // SAFETY: this CAS exclusively removed the Weak from publish.
                     drop(unsafe { Weak::from_raw(named) });

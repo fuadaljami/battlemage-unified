@@ -5562,7 +5562,7 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+const HELD_LATELY: usize = 64;
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -12344,7 +12344,7 @@ impl Host {
                 cmd: list,
                 cmd7: list7,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 scratch: Mutex::default(),
                 dispatch_args: Default::default(),
                 named: Mutex::default(),
@@ -20249,10 +20249,9 @@ impl HostList {
         let lent = |buffer: &ID3D12Resource| unsafe {
             windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw()))
         };
-        let host = host()?;
-        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
+            let host = host()?;
             let (buffer, data, _) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
@@ -20261,12 +20260,14 @@ impl HostList {
             self.deferred().hold_upload(buffer, len);
             return Some((place, gpu, data));
         }
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
         while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
+            let host = host()?;
             let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
                 SCRATCH_FIRST
             } else {
@@ -20554,8 +20555,10 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        // (A copy is its own line of memory at least; multiplicative hash spreads
+        // pointer addresses uniformly across the 64-entry direct-mapped cache.)
+        let slot = ((copy.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> (usize::BITS - 6)) & (HELD_LATELY - 1);
+        let lately = &self.held_lately[slot];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
@@ -29482,7 +29485,7 @@ mod list7_tests {
             cmd,
             cmd7,
             deferred: Mutex::default(),
-            held_lately: Default::default(),
+            held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             dispatch_args: Default::default(),
             named: Mutex::default(),

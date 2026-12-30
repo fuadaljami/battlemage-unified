@@ -46,30 +46,73 @@ std::arch::global_asm!(
     ".p2align 4",
     ".globl larp_read_in_place",
     ".def larp_read_in_place; .scl 2; .type 32; .endef",
-    ".seh_proc larp_read_in_place",
+    // Pure leaf function (uses only volatile rcx/rdx/r8/rax and xmm0-xmm3):
+    // any access violation or in-page error inside [start, end) redirects
+    // straight to `larp_read_in_place_fault` without unwinding the stack.
     "larp_read_in_place:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
-    ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
-    ".globl larp_read_in_place_at",
-    "larp_read_in_place_at:",
-    "rep movsb",
+    ".globl larp_read_in_place_start",
+    "larp_read_in_place_start:",
+    "cmp r8, 64",
+    "jb 2f",
+    ".p2align 4",
+    "1:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + 32]",
+    "movdqu xmm3, xmmword ptr [rdx + 48]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + 32], xmm2",
+    "movdqu xmmword ptr [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "jae 1b",
+    "2:",
+    "cmp r8, 16",
+    "jb 3f",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "jmp 2b",
+    "3:",
+    "test r8, 8",
+    "jz 4f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "4:",
+    "test r8, 4",
+    "jz 5f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "5:",
+    "test r8, 2",
+    "jz 6f",
+    "movzx eax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "6:",
+    "test r8, 1",
+    "jz 7f",
+    "movzx eax, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "7:",
+    ".globl larp_read_in_place_end",
+    "larp_read_in_place_end:",
     "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".globl larp_read_in_place_fault",
     "larp_read_in_place_fault:",
     "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
     "ret",
-    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -77,8 +120,10 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
-    static larp_read_in_place_at: u8;
+    /// Half-open address range `[start, end)` of faulting copy instructions,
+    /// and the leaf failure return label.
+    static larp_read_in_place_start: u8;
+    static larp_read_in_place_end: u8;
     static larp_read_in_place_fault: u8;
 }
 
@@ -98,7 +143,10 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
+            let rip = context.Rip as usize;
+            let start = std::ptr::addr_of!(larp_read_in_place_start) as usize;
+            let end = std::ptr::addr_of!(larp_read_in_place_end) as usize;
+            if rip < start || rip >= end {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             // Not expected (the source is known readable, the destination
@@ -364,5 +412,55 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_known_matches_every_length_and_alignment() {
+        let src: Vec<u8> = (0..4096 + 32).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        let mut dst = vec![0xA5u8; 4096 + 64];
+        for len in (0..=260).chain([511, 512, 1023, 1024, 4096]) {
+            for s_off in [0usize, 1, 3, 7, 15] {
+                for d_off in [0usize, 1, 4, 8, 15] {
+                    dst.fill(0xA5);
+                    let ok = copy_known(
+                        src[s_off..].as_ptr(),
+                        dst[d_off..].as_mut_ptr(),
+                        len,
+                    );
+                    assert!(ok, "len={len} s_off={s_off} d_off={d_off}");
+                    assert_eq!(&dst[..d_off], &vec![0xA5u8; d_off][..]);
+                    assert_eq!(&dst[d_off..d_off + len], &src[s_off..s_off + len]);
+                    assert_eq!(dst[d_off + len], 0xA5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_known_recovers_cleanly_from_noaccess_page_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+            assert!(!base.is_null());
+            std::ptr::write_bytes(base, 0x5A, 4096);
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(base.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old), 0);
+            let mut dst = vec![0u8; 256];
+            // Faults in 64B loop, 16B loop, 8B, 4B, 2B, and 1B paths.
+            for before_boundary in [0usize, 1, 2, 4, 8, 16, 32, 63, 64, 92, 128] {
+                let src = base.add(4096 - before_boundary);
+                assert!(!copy_known(src, dst.as_mut_ptr(), before_boundary + 1));
+                assert!(!copy_known(src, dst.as_mut_ptr(), before_boundary + 64));
+            }
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
     }
 }
