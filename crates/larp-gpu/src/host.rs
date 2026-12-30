@@ -549,7 +549,10 @@ impl Drop for Host {
                 std::time::Duration::from_millis(5),
                 ending::latched,
             ) {
-                self.teardown_presenter_locked(&mut presenter);
+                self.teardown_presenter_locked(
+                    &mut presenter,
+                    std::time::Duration::from_millis(500),
+                );
             } else if !ending::latched() {
                 tracing::warn!(
                     "Host::drop: presenter lock stayed held past 500 ms; skipping XeFG/XeLL destroy"
@@ -625,7 +628,7 @@ pub(crate) fn shutdown_presenter(timeout: std::time::Duration) {
         }
         return;
     };
-    host.teardown_presenter_locked(&mut presenter);
+    host.teardown_presenter_locked(&mut presenter, timeout);
 }
 
 /// Host objects the title let go of while a submission may still use them
@@ -16866,30 +16869,60 @@ impl Host {
     /// Unconditionally drains in-flight graphics-queue work (even when `!late()`)
     /// and retires all `PRESENT_USES` entries once the GPU wait succeeds.
     /// Returns `true` when GPU quiescence succeeded; returns `false` on device
-    /// loss, shutdown latch, signal error, or timeout (leaving `PRESENT_USES`
-    /// untouched so GPU-referenced resources are not unsafely released).
-    fn quiesce_present_queue(&self, p: Option<&mut Presenter>) -> bool {
-        settle_now(WHY_SYNC);
+    /// loss, shutdown latch, lock timeout, signal error, or fence wait timeout
+    /// (leaving `PRESENT_USES` untouched so GPU-referenced resources are not
+    /// unsafely released).
+    #[must_use]
+    fn quiesce_present_queue(
+        &self,
+        p: Option<&mut Presenter>,
+        timeout: std::time::Duration,
+        allow_settle: bool,
+    ) -> bool {
+        if allow_settle && !SHUTTING_DOWN.load(Ordering::Acquire) {
+            settle_now(WHY_SYNC);
+        }
         if ending::latched() {
             return false;
         }
+        let deadline = std::time::Instant::now() + timeout;
         let graphics = crate::queues::GRAPHICS;
-        let value = {
-            let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-            match self.signal(&mut submitted, graphics) {
-                Ok(v) => v,
-                Err(e) => {
+        let signal_res = {
+            let Some(mut submitted) = try_lock_bounded(
+                &self.submitted,
+                timeout,
+                std::time::Duration::from_millis(5),
+                ending::latched,
+            ) else {
+                if !ending::latched() {
                     tracing::warn!(
-                        error = %e,
-                        "quiesce_present_queue: graphics queue signal failed; skipping PRESENT_USES drain"
+                        timeout_ms = timeout.as_millis() as u64,
+                        "quiesce_present_queue: submission lock stayed held past timeout; skipping PRESENT_USES drain"
                     );
-                    return false;
                 }
+                return false;
+            };
+            self.signal(&mut submitted, graphics)
+        };
+        let value = match signal_res {
+            Ok(v) => v,
+            Err(e) => {
+                if crate::xefg::is_device_loss_hr(e.code()) {
+                    crate::xefg::note_device_lost();
+                }
+                tracing::warn!(
+                    error = %e,
+                    "quiesce_present_queue: graphics queue signal failed; skipping PRESENT_USES drain"
+                );
+                return false;
             }
         };
         let fence = &self.fences[graphics];
         let waited = match fence_progress(fence, "quiesce present queue fence") {
-            FenceProgress::DeviceRemoved => false,
+            FenceProgress::DeviceRemoved => {
+                crate::xefg::note_device_lost();
+                false
+            }
             FenceProgress::Completed(done) if done >= value => true,
             FenceProgress::Completed(_) => {
                 // Process-lifetime auto-reset event (serialized under `self.presenter`)
@@ -16908,14 +16941,16 @@ impl Host {
                     // SAFETY: live fence and process-lifetime event handle.
                     unsafe { fence.SetEventOnCompletion(value, ev).is_ok() }
                 });
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 let mut ok = false;
                 loop {
                     if ending::latched() {
                         break;
                     }
                     match fence_progress(fence, "quiesce present queue fence") {
-                        FenceProgress::DeviceRemoved => break,
+                        FenceProgress::DeviceRemoved => {
+                            crate::xefg::note_device_lost();
+                            break;
+                        }
                         FenceProgress::Completed(done) if done >= value => {
                             ok = true;
                             break;
@@ -16925,6 +16960,7 @@ impl Host {
                     let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
                         tracing::warn!(
                             value,
+                            timeout_ms = timeout.as_millis() as u64,
                             "quiesce_present_queue: timed out waiting for graphics fence; skipping PRESENT_USES drain"
                         );
                         break;
@@ -16957,11 +16993,22 @@ impl Host {
         true
     }
 
-    fn teardown_presenter_locked(&self, presenter: &mut Option<Presenter>) {
+    fn teardown_presenter_locked(
+        &self,
+        presenter: &mut Option<Presenter>,
+        timeout: std::time::Duration,
+    ) {
         if ending::latched() {
             return;
         }
-        self.quiesce_present_queue(presenter.as_mut());
+        if !self.quiesce_present_queue(presenter.as_mut(), timeout, false) {
+            if !ending::latched() {
+                tracing::warn!(
+                    "teardown_presenter_locked: present queue did not quiesce; skipping XeFG/XeLL teardown"
+                );
+            }
+            return;
+        }
         if ending::latched() {
             return;
         }
@@ -26180,7 +26227,14 @@ impl Host {
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
             // As before a resize: nothing of ours still holds a back buffer.
-            self.quiesce_present_queue(Some(p));
+            if !self.quiesce_present_queue(Some(p), std::time::Duration::from_secs(2), true) {
+                tracing::warn!(
+                    hwnd = format_args!("{:p}", p.hwnd.0),
+                    frame,
+                    "swap chain: present queue did not quiesce before dead-window teardown; skipping present"
+                );
+                return None;
+            }
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             crate::xefg::before_resize();
@@ -26207,7 +26261,16 @@ impl Host {
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
-            self.quiesce_present_queue(Some(p));
+            if !self.quiesce_present_queue(Some(p), std::time::Duration::from_secs(2), true) {
+                tracing::warn!(
+                    width,
+                    height,
+                    format = format.0,
+                    frame,
+                    "swap chain: present queue did not quiesce before ResizeBuffers; skipping present"
+                );
+                return None;
+            }
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
             crate::xefg::before_resize();
@@ -26304,7 +26367,18 @@ impl Host {
                 wanted = format_args!("{:#x}", want_flags),
                 "XeSS frame generation: active input flags differ from initial context; settling once to re-init"
             );
-            self.quiesce_present_queue(Some(p));
+            if !self.quiesce_present_queue(Some(p), std::time::Duration::from_secs(2), true) {
+                tracing::warn!(
+                    made = format_args!("{:#x}", crate::xefg::active_flags()),
+                    wanted = format_args!("{:#x}", want_flags),
+                    frame,
+                    "XeSS frame generation: present queue did not quiesce before flag re-init; skipping present"
+                );
+                if let Some(inp) = xefg_inputs.take() {
+                    retire((inp.depth, inp.vectors));
+                }
+                return None;
+            }
             crate::dlssfg::before_resize();
             crate::xefg::before_resize();
             PRESENT_OCCLUDED.store(false, Ordering::Relaxed);

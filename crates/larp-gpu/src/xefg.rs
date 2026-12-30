@@ -433,6 +433,10 @@ fn should_destroy_xell(fg_res: i32, device_lost: bool) -> bool {
     !device_lost && fg_res == SUCCESS
 }
 
+fn should_run_standalone_ffi(global_blocked: bool, local_device_lost: bool) -> bool {
+    !global_blocked && !local_device_lost
+}
+
 fn cutoff_after_present(
     hr: HRESULT,
     device_lost: &AtomicBool,
@@ -1101,8 +1105,10 @@ pub(crate) fn swap_chain(
     // SAFETY: live XeLL context. Enable `bLowLatencyMode` (bit 0) as required by XeSS-FG SDK.
     let sleep_code = unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
     if !sleep_mode_ok(sleep_code) {
-        // SAFETY: XeFG has not acquired this context. The host creates a standard swap chain.
-        unsafe { (api.xell_destroy)(xell) };
+        if !device_lost_or_ending() {
+            // SAFETY: XeFG has not acquired this context. The host creates a standard swap chain.
+            unsafe { (api.xell_destroy)(xell) };
+        }
         failed(format!("XeLL low-latency mode refused ({sleep_code})"));
         tracing::warn!(sleep_code, low_latency = false, "XeLL low latency unavailable, using standard swap chain");
         return None;
@@ -1118,8 +1124,10 @@ pub(crate) fn swap_chain(
     // SAFETY: live D3D12 device and stack out-pointer.
     let fg_code = unsafe { (api.create)(device.as_raw(), &mut fg) };
     if fg_code != SUCCESS || fg.is_null() {
-        // SAFETY: live XeLL context created above; release on failure path.
-        unsafe { (api.xell_destroy)(xell) };
+        if !device_lost_or_ending() {
+            // SAFETY: live XeLL context created above; release on failure path.
+            unsafe { (api.xell_destroy)(xell) };
+        }
         failed(format!("not supported on this device ({fg_code})"));
         tracing::warn!(code = fg_code, "XeSS frame generation: not supported on this device; presenting without it");
         return None;
@@ -1175,21 +1183,23 @@ pub(crate) fn swap_chain(
         }
     };
     if code != SUCCESS || chain.is_null() {
-        // SAFETY: destroy XeFG before XeLL (XeFG holds a reference to XeLL).
-        let fg_res = unsafe { (api.destroy)(fg) };
-        if should_destroy_xell(fg_res, device_lost_or_ending()) {
-            let xell_res = unsafe { (api.xell_destroy)(xell) };
-            if xell_res != SUCCESS {
+        if !device_lost_or_ending() {
+            // SAFETY: destroy XeFG before XeLL (XeFG holds a reference to XeLL).
+            let fg_res = unsafe { (api.destroy)(fg) };
+            if should_destroy_xell(fg_res, device_lost_or_ending()) {
+                let xell_res = unsafe { (api.xell_destroy)(xell) };
+                if xell_res != SUCCESS {
+                    tracing::warn!(
+                        xell_res,
+                        "XeSS frame generation: xell_destroy returned non-zero status on init failure"
+                    );
+                }
+            } else if !device_lost_or_ending() {
                 tracing::warn!(
-                    xell_res,
-                    "XeSS frame generation: xell_destroy returned non-zero status on init failure"
+                    fg_res,
+                    "XeSS frame generation: destroy failed during init cleanup; leaking XeLL handle to avoid UAF"
                 );
             }
-        } else if !device_lost_or_ending() {
-            tracing::warn!(
-                fg_res,
-                "XeSS frame generation: destroy failed during init cleanup; leaking XeLL handle to avoid UAF"
-            );
         }
         failed(format!("its swap chain not made ({code}, init_flags={flags:#x})"));
         tracing::warn!(
@@ -1220,22 +1230,24 @@ pub(crate) fn swap_chain(
     let swap_chain = match cast {
         Ok(sc) => sc,
         Err(e) => {
-            // `IDXGISwapChain4` has already been dropped so refcount is 0.
-            // Destroy `xell` only if `fg` destroy succeeds so XeFG cannot UAF XeLL.
-            let fg_res = unsafe { (api.destroy)(fg) };
-            if should_destroy_xell(fg_res, device_lost_or_ending()) {
-                let xell_res = unsafe { (api.xell_destroy)(xell) };
-                if xell_res != SUCCESS {
+            if !device_lost_or_ending() {
+                // `IDXGISwapChain4` has already been dropped so refcount is 0.
+                // Destroy `xell` only if `fg` destroy succeeds so XeFG cannot UAF XeLL.
+                let fg_res = unsafe { (api.destroy)(fg) };
+                if should_destroy_xell(fg_res, device_lost_or_ending()) {
+                    let xell_res = unsafe { (api.xell_destroy)(xell) };
+                    if xell_res != SUCCESS {
+                        tracing::warn!(
+                            xell_res,
+                            "XeSS frame generation: xell_destroy returned non-zero status on cast failure"
+                        );
+                    }
+                } else if !device_lost_or_ending() {
                     tracing::warn!(
-                        xell_res,
-                        "XeSS frame generation: xell_destroy returned non-zero status on cast failure"
+                        fg_res,
+                        "XeSS frame generation: destroy failed on cast failure; leaking XeLL handle to avoid UAF"
                     );
                 }
-            } else if !device_lost_or_ending() {
-                tracing::warn!(
-                    fg_res,
-                    "XeSS frame generation: destroy failed on cast failure; leaking XeLL handle to avoid UAF"
-                );
             }
             failed(format!("swap chain cast failed ({e})"));
             tracing::warn!(error = %e, "XeSS frame generation: IDXGISwapChain3 cast failed");
@@ -1706,9 +1718,32 @@ static MARKER_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 impl Running {
     fn mark_id(&mut self, api: &Api, id: u32, marker: u32, close_submit: bool) -> bool {
+        let xell = self.xell;
+        self.mark_id_with(id, marker, close_submit, device_lost_or_ending(), || {
+            // SAFETY: RUNNING pins XeLL and serializes each transition with its SDK call.
+            unsafe { (api.xell_marker)(xell, id, marker as i32) }
+        })
+    }
+
+    fn mark_id_with(
+        &mut self,
+        id: u32,
+        marker: u32,
+        close_submit: bool,
+        blocked: bool,
+        emit: impl FnOnce() -> i32,
+    ) -> bool {
+        if blocked {
+            if marker == XELL_PRESENT_START || marker == XELL_PRESENT_END {
+                self.cycle.present_marked = false;
+            }
+            if close_submit {
+                self.cycle.submit = SubmitPhase::Closed;
+            }
+            return false;
+        }
         tracing::trace!(id, marker, generation = self.cycle.generation, "XeLL marker");
-        // SAFETY: RUNNING pins XeLL and serializes each transition with its SDK call.
-        if unsafe { (api.xell_marker)(self.xell, id, marker as i32) } != SUCCESS {
+        if emit() != SUCCESS {
             if marker == XELL_PRESENT_START || marker == XELL_PRESENT_END {
                 self.cycle.present_marked = false;
             }
@@ -1733,7 +1768,7 @@ fn try_marker_id(
     transition: impl FnOnce(&mut MarkerCycle) -> Option<u32>,
     on_mark_err: impl FnOnce(&mut MarkerCycle),
 ) -> Option<FrameToken> {
-    if !presents() {
+    if !presents() || device_lost_or_ending() {
         return None;
     }
     // Ownership is published after API initialization. Never load libraries or wait here.
@@ -1909,7 +1944,7 @@ unsafe impl Sync for StandaloneXell {}
 
 impl Drop for StandaloneXell {
     fn drop(&mut self) {
-        if !self.device_lost.load(Acquire) && !crate::host::ending_latched() {
+        if should_run_standalone_ffi(device_lost_or_ending(), self.device_lost.load(Acquire)) {
             // SAFETY: sole remaining owner (`Arc::strong_count == 0`), device alive, not ending.
             let code = unsafe { (self.api.destroy)(self.handle) };
             if code != SUCCESS {
@@ -1921,7 +1956,7 @@ impl Drop for StandaloneXell {
 
 impl StandaloneXell {
     fn try_mark(&self, id: u32, marker: u32) -> bool {
-        if crate::host::ending_latched() || self.device_lost.load(Acquire) {
+        if !should_run_standalone_ffi(device_lost_or_ending(), self.device_lost.load(Acquire)) {
             return false;
         }
         let Some(_ffi) = marker_lock(&self.ffi_lock, &STANDALONE_MARKER_BUSY) else {
@@ -2019,7 +2054,10 @@ fn standalone_ensure_active_slow(device: &ID3D12Device) {
             // Intel XeLL SDK 1.3 Dev Guide: drain GPU queues before xellSetSleepMode (outside ffi_lock).
             crate::host::settle_for_suspend();
             let _ffi = ll.ffi_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if crate::host::ending_latched() || presents() || STANDALONE_UNAVAILABLE.load(Acquire) {
+            if !should_run_standalone_ffi(device_lost_or_ending(), ll.device_lost.load(Acquire))
+                || presents()
+                || STANDALONE_UNAVAILABLE.load(Acquire)
+            {
                 return;
             }
             if STANDALONE_IN_FLIGHT_SLEEP.load(Acquire) != 0 {
@@ -2065,7 +2103,7 @@ fn standalone_ensure_active_slow(device: &ID3D12Device) {
     };
     // Intel XeLL SDK 1.3 Dev Guide: drain GPU queues before xellSetSleepMode (outside ffi_lock).
     crate::host::settle_for_suspend();
-    if crate::host::ending_latched()
+    if device_lost_or_ending()
         || presents()
         || STANDALONE_UNAVAILABLE.load(Acquire)
         || STANDALONE_IN_FLIGHT_SLEEP.load(Acquire) != 0
@@ -2085,7 +2123,7 @@ fn standalone_ensure_active_slow(device: &ID3D12Device) {
         (api.set_sleep_mode)(handle, &SleepParams { minimum_interval_us: 0, bits: 1 })
     };
     if !sleep_mode_ok(sleep_code) {
-        if !crate::host::ending_latched() {
+        if !device_lost_or_ending() {
             // SAFETY: unpublished handle.
             unsafe { (api.destroy)(handle) };
         }
@@ -2094,7 +2132,7 @@ fn standalone_ensure_active_slow(device: &ID3D12Device) {
         return;
     }
     if !verify_sleep_mode_enabled(api, handle) {
-        if !crate::host::ending_latched() {
+        if !device_lost_or_ending() {
             // SAFETY: unpublished handle.
             unsafe { (api.destroy)(handle) };
         }
@@ -2116,7 +2154,7 @@ fn standalone_ensure_active_slow(device: &ID3D12Device) {
     if slot.is_some()
         || presents()
         || STANDALONE_UNAVAILABLE.load(Acquire)
-        || crate::host::ending_latched()
+        || device_lost_or_ending()
     {
         drop(slot);
         drop(ll);
@@ -2147,7 +2185,7 @@ pub(crate) fn standalone_pause() {
             ll.evidence.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
-    if crate::host::ending_latched() {
+    if device_lost_or_ending() {
         STANDALONE_NEEDS_DISABLE.store(false, Release);
         return;
     }
@@ -2158,14 +2196,16 @@ pub(crate) fn standalone_pause() {
         STANDALONE_NEEDS_DISABLE.store(false, Release);
         return;
     };
-    if !ll.low_latency_on.load(Acquire) {
+    if !should_run_standalone_ffi(device_lost_or_ending(), ll.device_lost.load(Acquire))
+        || !ll.low_latency_on.load(Acquire)
+    {
         STANDALONE_NEEDS_DISABLE.store(false, Release);
         return;
     }
     // Intel XeLL SDK 1.3 Dev Guide: drain GPU queues before xellSetSleepMode (outside ffi_lock).
     crate::host::settle_for_suspend();
     let _ffi = ll.ffi_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::host::ending_latched() {
+    if !should_run_standalone_ffi(device_lost_or_ending(), ll.device_lost.load(Acquire)) {
         STANDALONE_NEEDS_DISABLE.store(false, Release);
         return;
     }
@@ -2206,7 +2246,7 @@ pub(crate) fn destroy_standalone() {
     STANDALONE_NEEDS_DISABLE.store(false, Release);
     let taken = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(ll) = taken else { return };
-    if crate::host::ending_latched() {
+    if !should_run_standalone_ffi(device_lost_or_ending(), ll.device_lost.load(Acquire)) {
         ll.device_lost.store(true, Release);
         return;
     }
@@ -2228,11 +2268,13 @@ pub(crate) fn destroy_standalone() {
 }
 
 fn standalone_simulation_start() -> Option<FrameToken> {
-    if !STANDALONE_ACTIVE.load(Acquire) || crate::host::ending_latched() {
+    if !STANDALONE_ACTIVE.load(Acquire) || device_lost_or_ending() {
         return None;
     }
     let ll = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    if !STANDALONE_ACTIVE.load(Acquire) || crate::host::ending_latched() {
+    if !STANDALONE_ACTIVE.load(Acquire)
+        || !should_run_standalone_ffi(device_lost_or_ending(), ll.device_lost.load(Acquire))
+    {
         return None;
     }
     let id = alloc_xell_id();
@@ -2240,11 +2282,15 @@ fn standalone_simulation_start() -> Option<FrameToken> {
     let code = {
         let _zone = larp_tracy::zone!("xellSleep (standalone)");
         let _guard = SleepGuard::enter(&STANDALONE_IN_FLIGHT_SLEEP);
+        if !should_run_standalone_ffi(device_lost_or_ending(), ll.device_lost.load(Acquire)) {
+            ll.pipeline.lock().unwrap_or_else(|e| e.into_inner()).on_sim_start_failed(id);
+            return None;
+        }
         // SAFETY: `ll` keeps the handle alive; `SleepGuard` excludes `xellSetSleepMode` & `Drop`;
         // zero locks are held so `Present` on the presenter thread can wake `xellSleep`.
         unsafe { (ll.api.sleep)(ll.handle, id) }
     };
-    if crate::host::ending_latched() {
+    if !should_run_standalone_ffi(device_lost_or_ending(), ll.device_lost.load(Acquire)) {
         return None;
     }
     if code == SUCCESS {
@@ -2279,7 +2325,7 @@ fn standalone_simulation_start() -> Option<FrameToken> {
 }
 
 fn standalone_simulation_end(frame: FrameToken) {
-    if !STANDALONE_ACTIVE.load(Acquire) || crate::host::ending_latched() {
+    if !STANDALONE_ACTIVE.load(Acquire) || device_lost_or_ending() {
         return;
     }
     let Some(ll) = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
@@ -2325,7 +2371,7 @@ pub fn frame_posted(token: u64) {
 }
 
 fn standalone_render_submit_start() {
-    if !STANDALONE_ACTIVE.load(Acquire) || crate::host::ending_latched() {
+    if !STANDALONE_ACTIVE.load(Acquire) || device_lost_or_ending() {
         return;
     }
     let Some(ll) = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
@@ -2357,7 +2403,7 @@ pub(crate) struct StandalonePresentToken {
 /// Presenter thread: right before a direct `Standard` `Present`, emit `RENDERSUBMIT_END`
 /// and `PRESENT_START` when the frame has confirmed `SIM_START | SIM_END | RENDERSUBMIT_START`.
 pub(crate) fn standalone_before_present() -> Option<StandalonePresentToken> {
-    if !STANDALONE_ACTIVE.load(Acquire) || crate::host::ending_latched() {
+    if !STANDALONE_ACTIVE.load(Acquire) || device_lost_or_ending() {
         return None;
     }
     let ll = STANDALONE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
@@ -2434,6 +2480,9 @@ pub fn simulation_end(frame: Option<FrameToken>) {
 }
 
 pub(crate) fn render_submit_start() {
+    if device_lost_or_ending() {
+        return;
+    }
     if !presents() {
         standalone_render_submit_start();
         return;
@@ -2549,6 +2598,9 @@ pub(crate) fn tag(
     let frame_ms = r.cycle.seal(Instant::now());
     tracing::trace!(id, frame_ms, "XeLL active frame");
     let mut running = sleep(api, &presenter, running, id);
+    if device_lost_or_ending() {
+        return None;
+    }
     let r = running.as_mut().expect("presenter pins the running context");
     let want = asked();
     let turned_off = r.last_want > 0 && want == 0;
@@ -2741,10 +2793,16 @@ fn sleep(
     mut running: MutexGuard<'static, Option<Running>>,
     id: u32,
 ) -> MutexGuard<'static, Option<Running>> {
+    if device_lost_or_ending() {
+        return running;
+    }
     let r = running.as_mut().expect("live presenter");
     let Some(token) = r.cycle.reserve_sleep(id) else { return running };
     let xell = r.xell;
     drop(running);
+    if device_lost_or_ending() {
+        return held();
+    }
     let (code, ms) = {
         let _zone = larp_tracy::zone!("xellSleep");
         let started = Instant::now();
@@ -2753,6 +2811,9 @@ fn sleep(
         (code, started.elapsed().as_secs_f32() * 1000.0)
     };
     let mut running = held();
+    if device_lost_or_ending() {
+        return running;
+    }
     let r = running.as_mut().expect("presenter pins the running context");
     if !r.cycle.finish_sleep(token, code) {
         return running;
@@ -2767,6 +2828,9 @@ fn sleep(
 }
 
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
+    if device_lost_or_ending() {
+        return;
+    }
     if r.enabled != on {
         // SAFETY: live context.
         unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
@@ -3733,5 +3797,57 @@ mod tests {
         assert!(cutoff_after_present(S_OK, &lost3, &presents3, true));
         assert!(lost3.load(Acquire));
         assert!(!presents3.load(Acquire));
+    }
+
+    #[test]
+    fn xefg_mark_id_and_standalone_ffi_gates_skip_on_device_lost_or_ending() {
+        assert!(should_run_standalone_ffi(false, false));
+        assert!(!should_run_standalone_ffi(true, false));
+        assert!(!should_run_standalone_ffi(false, true));
+        assert!(!should_run_standalone_ffi(true, true));
+
+        let mut running = Running {
+            fg: null_mut(),
+            xell: null_mut(),
+            cycle: MarkerCycle::new(1),
+            flags: 0,
+            ui_mode: UI_MODE_AUTO,
+            ui_composition: UiComposition::Unavailable,
+            interpolated: 1,
+            last_want: 0,
+            most: 1,
+            enabled: false,
+            smoothed_ms: None,
+            breaker: FgFailureBreaker::default(),
+            meter: Meter::new(),
+        };
+        running.cycle.present_marked = true;
+        running.cycle.submit = SubmitPhase::Presenting;
+
+        // Blocked by device loss or ending: closure must not execute, state closes cleanly.
+        let mut called = false;
+        assert!(!running.mark_id_with(1, XELL_PRESENT_START, true, true, || {
+            called = true;
+            SUCCESS
+        }));
+        assert!(!called);
+        assert!(!running.cycle.present_marked);
+        assert!(running.cycle.submit == SubmitPhase::Closed);
+
+        // Unblocked: closure executes and reports success.
+        running.cycle.present_marked = true;
+        running.cycle.submit = SubmitPhase::Presenting;
+        assert!(running.mark_id_with(1, XELL_PRESENT_START, true, false, || {
+            called = true;
+            SUCCESS
+        }));
+        assert!(called);
+        assert!(running.cycle.present_marked);
+        assert!(running.cycle.submit == SubmitPhase::Presenting);
+
+        // Unblocked with FFI failure: closes submit and clears present_marked.
+        assert!(!running.mark_id_with(1, XELL_PRESENT_END, true, false, || -1));
+        assert!(!running.cycle.present_marked);
+        assert!(running.cycle.submit == SubmitPhase::Closed);
     }
 }
