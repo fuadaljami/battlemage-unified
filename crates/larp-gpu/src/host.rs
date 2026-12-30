@@ -19490,26 +19490,10 @@ impl HostList {
         if let Some((buffer, ..)) = constants {
             overflow.buffers.push_consts(bind.spares.give_const_collecting(buffer));
         }
-        let mut leases = {
-            let mut guard = self.leases.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::replace(&mut *guard, [None, None, None])
-        };
-        let mut behind_after = self.behind_after_lease.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for slot in &mut leases {
+        for slot in self.leases.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
             crate::allocators::Lease::handoff(slot);
         }
-        crate::allocators::Lease::handoff(&mut behind_after);
-        if leases.iter().any(Option::is_some) {
-            let mut guard = self.leases.lock().unwrap_or_else(|e| e.into_inner());
-            for (dst, src) in guard.iter_mut().zip(leases) {
-                if src.is_some() {
-                    *dst = src;
-                }
-            }
-        }
-        if let Some(lease) = behind_after {
-            *self.behind_after_lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease);
-        }
+        crate::allocators::Lease::handoff(&mut self.behind_after_lease.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     /// Exclusive owner of a cancelled recording. No asynchronous submission

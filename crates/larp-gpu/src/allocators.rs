@@ -138,28 +138,6 @@ fn handoff_releases_exclusive_lease_before_pooling() {
     assert_eq!((s.leases, s.recording, s.taken), (0, false, false));
 }
 
-fn handoff_commit<T>(
-    free: &Mutex<[Vec<Idle<T>>; 3]>,
-    kind: usize,
-    pooled: T,
-    cap: usize,
-    reset: impl FnOnce(&T),
-) {
-    let idle = if cap == usize::MAX {
-        // Unbounded pool (#2246): reset off-lock on `larp-land` so recording
-        // threads pop an already-reset `Idle::Ready` allocator.
-        reset(&pooled);
-        Idle::Ready(pooled)
-    } else {
-        Idle::NeedsReset(pooled)
-    };
-    let mut guard = free.lock().unwrap_or_else(|e| e.into_inner());
-    if guard[kind].len() < cap {
-        guard[kind].push(idle);
-    }
-    // If another handoff filled the bucket, guard drops before idle.
-}
-
 impl Lease {
     /// Transfer a closed list's exclusive allocator to the next borrower.
     /// Shared, still-recording and over-cap leases stay for normal retirement.
@@ -177,7 +155,11 @@ impl Lease {
         if !handoff_state(&pooled.state, || drop(slot.take())) {
             return;
         }
-        handoff_commit(&FREE, kind, pooled, cap, |p| reset_allocator(p));
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        if free[kind].len() < cap {
+            free[kind].push(Idle::NeedsReset(pooled));
+        }
+        // If another handoff filled the bucket, FREE drops before pooled.
     }
 
     pub(crate) fn recording(&self) -> bool {
@@ -395,173 +377,6 @@ mod tests {
         assert!(!super::checkout_exclusive_state(&mut state, 42));
         assert_eq!((state.leases, state.recording, state.taken, state.frame), (1, true, false, 42));
     }
-
-    #[test]
-    fn handoff_pushes_ready_when_unbounded_and_needs_reset_when_bounded() {
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        use std::sync::Mutex;
-
-        let free: Mutex<[Vec<super::Idle<usize>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
-        let resets = AtomicUsize::new(0);
-
-        // Unbounded pool (Intel #2246): resets outside `FREE` lock and pushes `Idle::Ready`.
-        super::handoff_commit(&free, super::DIRECT, 11, usize::MAX, |&id| {
-            assert_eq!(id, 11);
-            assert!(free.try_lock().is_ok(), "reset must run outside FREE lock");
-            resets.fetch_add(1, Relaxed);
-        });
-        assert_eq!(resets.load(Relaxed), 1);
-        {
-            let guard = free.lock().unwrap();
-            assert_eq!(guard[super::DIRECT].len(), 1);
-            assert!(matches!(guard[super::DIRECT][0], super::Idle::Ready(11)));
-        }
-
-        // Bounded pool: skips reset on handoff and pushes `Idle::NeedsReset`.
-        super::handoff_commit(&free, super::DIRECT, 22, 4, |_| {
-            panic!("bounded handoff must defer reset to borrower");
-        });
-        {
-            let guard = free.lock().unwrap();
-            assert_eq!(guard[super::DIRECT].len(), 2);
-            assert!(matches!(guard[super::DIRECT][1], super::Idle::NeedsReset(22)));
-        }
-
-        // Bounded pool already at cap: skips reset and drops excess without pushing.
-        super::handoff_commit(&free, super::DIRECT, 33, 2, |_| {
-            panic!("over-cap handoff must not reset");
-        });
-        assert_eq!(free.lock().unwrap()[super::DIRECT].len(), 2);
-    }
-
-    #[test]
-    fn tls_batch_pop_respects_half_headroom_and_never_drains_free_dry() {
-        let mut empty: Vec<super::Idle<usize>> = Vec::new();
-        let mut stash = Vec::new();
-        assert!(super::batch_pop_ready(&mut empty, &mut stash).is_none());
-        assert!(stash.is_empty());
-
-        for free_len in [1usize, 2, 3, 4, 5, 7, 15, 16, 32] {
-            let mut bucket: Vec<super::Idle<usize>> = (0..free_len).map(super::Idle::Ready).collect();
-            let mut stash = Vec::new();
-            let got = super::batch_pop_ready(&mut bucket, &mut stash);
-            let expected_taken = super::TLS_READY_BATCH.min(free_len / 2).max(1);
-            assert!(matches!(got, Some(super::Idle::Ready(_))), "free_len={free_len}");
-            assert_eq!(stash.len(), expected_taken - 1, "free_len={free_len}");
-            assert_eq!(bucket.len(), free_len - expected_taken, "free_len={free_len}");
-            if free_len >= 2 {
-                assert!(!bucket.is_empty(), "must not drain FREE dry for free_len={free_len}");
-            }
-        }
-
-        // Mixed tail: only contiguous `Idle::Ready` entries are batch-popped; `NeedsReset` never enters TLS.
-        let mut mixed = vec![
-            super::Idle::NeedsReset(0),
-            super::Idle::Ready(1),
-            super::Idle::Ready(2),
-            super::Idle::Ready(3),
-            super::Idle::Ready(4),
-        ];
-        let mut stash = Vec::new();
-        let got = super::batch_pop_ready(&mut mixed, &mut stash);
-        assert!(matches!(got, Some(super::Idle::Ready(4))));
-        assert_eq!(stash, vec![3]);
-        assert_eq!(mixed.len(), 3);
-        assert!(matches!(mixed[0], super::Idle::NeedsReset(0)));
-
-        // Top is `NeedsReset`: pops one for immediate reset without stashing anything.
-        let mut top_needs_reset = vec![super::Idle::Ready(1), super::Idle::NeedsReset(2)];
-        let mut stash = Vec::new();
-        let got = super::batch_pop_ready(&mut top_needs_reset, &mut stash);
-        assert!(matches!(got, Some(super::Idle::NeedsReset(2))));
-        assert!(stash.is_empty());
-        assert_eq!(top_needs_reset.len(), 1);
-    }
-
-    #[test]
-    fn tls_ready_cache_drop_on_thread_exit_returns_all_entries_without_dropping() {
-        use std::cell::RefCell;
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        use std::sync::Mutex;
-
-        static TEST_ALIVE: AtomicU64 = AtomicU64::new(0);
-        static TEST_FREE: Mutex<[Vec<super::Idle<Tracked>>; 3]> =
-            Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
-
-        struct Tracked;
-        impl Tracked {
-            fn new() -> Self {
-                TEST_ALIVE.fetch_add(1, Relaxed);
-                Self
-            }
-        }
-        impl Drop for Tracked {
-            fn drop(&mut self) {
-                TEST_ALIVE.fetch_sub(1, Relaxed);
-            }
-        }
-
-        thread_local! {
-            static TEST_READY: RefCell<super::ReadyCache<Tracked>> =
-                const { RefCell::new(super::ReadyCache::new(&TEST_FREE)) };
-        }
-
-        {
-            let mut free = TEST_FREE.lock().unwrap();
-            for _ in 0..16 {
-                free[super::DIRECT].push(super::Idle::Ready(Tracked::new()));
-            }
-            for _ in 0..6 {
-                free[super::COMPUTE].push(super::Idle::Ready(Tracked::new()));
-            }
-        }
-        assert_eq!(TEST_ALIVE.load(Relaxed), 22);
-
-        std::thread::spawn(|| {
-            let direct_immediate = TEST_READY.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                let mut free = TEST_FREE.lock().unwrap();
-                let got = super::batch_pop_ready(&mut free[super::DIRECT], &mut cache.by_kind[super::DIRECT]);
-                assert_eq!(cache.by_kind[super::DIRECT].len(), 7);
-                assert_eq!(free[super::DIRECT].len(), 8);
-                got
-            });
-            let compute_immediate = TEST_READY.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                let mut free = TEST_FREE.lock().unwrap();
-                let got = super::batch_pop_ready(&mut free[super::COMPUTE], &mut cache.by_kind[super::COMPUTE]);
-                assert_eq!(cache.by_kind[super::COMPUTE].len(), 2);
-                assert_eq!(free[super::COMPUTE].len(), 3);
-                got
-            });
-            // Return the two immediate allocations as normal completed leases;
-            // leave the 7 + 2 stashed entries in TLS until thread exit drops `TEST_READY`.
-            let mut free = TEST_FREE.lock().unwrap();
-            if let Some(idle) = direct_immediate {
-                free[super::DIRECT].push(idle);
-            }
-            if let Some(idle) = compute_immediate {
-                free[super::COMPUTE].push(idle);
-            }
-        })
-        .join()
-        .unwrap();
-
-        // Thread exit must have drained all 9 cached entries back into `TEST_FREE` with zero drops.
-        assert_eq!(TEST_ALIVE.load(Relaxed), 22, "zero allocators may be dropped on thread exit");
-        {
-            let mut free = TEST_FREE.lock().unwrap();
-            assert_eq!(free[super::DIRECT].len(), 16);
-            assert_eq!(free[super::COMPUTE].len(), 6);
-            assert!(free[super::DIRECT].iter().all(|i| matches!(i, super::Idle::Ready(_))));
-            assert!(free[super::COMPUTE].iter().all(|i| matches!(i, super::Idle::Ready(_))));
-            // Clean up test static pool.
-            for bucket in free.iter_mut() {
-                bucket.clear();
-            }
-        }
-        assert_eq!(TEST_ALIVE.load(Relaxed), 0);
-    }
 }
 
 impl Taken {
@@ -587,67 +402,8 @@ impl Drop for Taken {
     }
 }
 
-const TLS_READY_BATCH: usize = 8;
-
-/// Batch-pops up to `min(8, ready_len / 2).max(1)` contiguous `Idle::Ready`
-/// entries from the tail of `bucket`: returns one for the immediate checkout
-/// and stashes the rest in the caller's TLS `stash`. Never stashes
-/// `Idle::NeedsReset` and never drains `FREE` dry while headroom exists.
-fn batch_pop_ready<T>(bucket: &mut Vec<Idle<T>>, stash: &mut Vec<T>) -> Option<Idle<T>> {
-    let tail_ready = bucket
-        .iter()
-        .rev()
-        .take(TLS_READY_BATCH * 2)
-        .take_while(|idle| matches!(idle, Idle::Ready(_)))
-        .count();
-    if tail_ready == 0 {
-        return bucket.pop();
-    }
-    let count = TLS_READY_BATCH.min(tail_ready / 2).max(1);
-    let immediate = bucket.pop()?;
-    for _ in 1..count {
-        if let Some(Idle::Ready(pooled)) = bucket.pop() {
-            stash.push(pooled);
-        }
-    }
-    Some(immediate)
-}
-
-/// Per-thread `Idle::Ready`-only allocator cache for unbounded `per_list()`
-/// pools. Drains all cached entries back into `FREE` on thread exit so zero
-/// allocators are ever dropped (`#2246`).
-struct ReadyCache<T: 'static = Arc<Pooled>> {
-    by_kind: [Vec<T>; 3],
-    target: &'static Mutex<[Vec<Idle<T>>; 3]>,
-}
-
-impl<T: 'static> ReadyCache<T> {
-    const fn new(target: &'static Mutex<[Vec<Idle<T>>; 3]>) -> Self {
-        Self { by_kind: [Vec::new(), Vec::new(), Vec::new()], target }
-    }
-
-    fn drain_to_target(&mut self) {
-        if self.by_kind.iter().all(Vec::is_empty) {
-            return;
-        }
-        let mut free = self.target.lock().unwrap_or_else(|e| e.into_inner());
-        for (kind, cached) in self.by_kind.iter_mut().enumerate() {
-            for pooled in cached.drain(..) {
-                free[kind].push(Idle::Ready(pooled));
-            }
-        }
-    }
-}
-
-impl<T: 'static> Drop for ReadyCache<T> {
-    fn drop(&mut self) {
-        self.drain_to_target();
-    }
-}
-
 thread_local! {
     static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
-    static READY: RefCell<ReadyCache> = const { RefCell::new(ReadyCache::new(&FREE)) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -724,12 +480,10 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     true
 }
 
-/// Resets a popped `Idle::NeedsReset` allocator outside `FREE` or creates a
-/// new one when the pool was empty, without locking `pooled.state`.
-fn finish_take_idle_or_new(
-    kind: usize,
-    kept: Option<Idle<Arc<Pooled>>>,
-) -> windows::core::Result<Arc<Pooled>> {
+/// Pops an idle allocator of `kind` (resetting outside `FREE` if `NeedsReset`)
+/// or creates a new one, without locking `pooled.state`.
+fn take_idle_or_new(kind: usize) -> windows::core::Result<Arc<Pooled>> {
+    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
     match kept {
         // Outside FREE, before claim and before any command list can open.
         Some(idle) => Ok(idle.borrow_reset(|p| reset_allocator(p))),
@@ -753,37 +507,11 @@ fn finish_take_idle_or_new(
     }
 }
 
-/// Pops an idle allocator of `kind` (resetting outside `FREE` if `NeedsReset`)
-/// or creates a new one, without locking `pooled.state`.
-fn take_idle_or_new(kind: usize) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
-    finish_take_idle_or_new(kind, kept)
-}
-
-/// Pops from this thread's `READY` cache on unbounded `per_list()` pools,
-/// refilling via `batch_pop_ready` on miss without draining `FREE` dry.
-fn take_exclusive_idle_or_new(kind: usize) -> windows::core::Result<Arc<Pooled>> {
-    if idle_cap() != usize::MAX {
-        return take_idle_or_new(kind);
-    }
-    let kept = READY
-        .try_with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if let Some(pooled) = cache.by_kind[kind].pop() {
-                return Some(Idle::Ready(pooled));
-            }
-            let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-            batch_pop_ready(&mut free[kind], &mut cache.by_kind[kind])
-        })
-        .unwrap_or_else(|_| FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop());
-    finish_take_idle_or_new(kind, kept)
-}
-
 /// Exclusive checkout for `per_list()`: pops/creates outside `FREE` and applies
 /// `taken = false`, `recording = true`, `leases += 1`, and `frame` accounting
 /// under one `lock(&pooled)`.
 fn take_exclusive(kind: usize, frame: u64) -> windows::core::Result<Arc<Pooled>> {
-    let pooled = take_exclusive_idle_or_new(kind)?;
+    let pooled = take_idle_or_new(kind)?;
     let frame_changed = {
         let mut state = lock(&pooled);
         checkout_exclusive_state(&mut state, frame)
