@@ -325,8 +325,8 @@ fn d1_test_harnesses_do_not_enter_sources_or_cache_keys() {
 
     // Exact source bucket cardinalities so accidental additions are caught immediately.
     // Phase 2A added 3 core modules: mesh_once.rs, opt/even_meetings.rs, opt/values.rs.
-    // Priority 4A/4B added opt/licm.rs, opt/store_fuse.rs.
-    assert_eq!(core.len(), 41, "core sources() count changed unexpectedly");
+    // Priority 4A added opt/licm.rs.
+    assert_eq!(core.len(), 40, "core sources() count changed unexpectedly");
     assert_eq!(scoped.len(), 8, "scoped_sources() count changed unexpectedly");
     assert_eq!(aux.len(), 5, "aux_sources() count changed unexpectedly");
 

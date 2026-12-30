@@ -900,12 +900,6 @@ impl Shader {
             if super::intel_forms() & super::INTEL_ALU_LICM != 0 {
                 passes |= super::bitcode::opt::ALU_LICM;
             }
-            if super::intel_forms() & super::INTEL_RAW_STORE_FUSE != 0 {
-                passes |= super::bitcode::opt::RAW_STORE_FUSE;
-                if super::intel_forms() & super::INTEL_BOUNDED_BIAS != 0 {
-                    passes |= super::bitcode::opt::BOUNDED_BIAS;
-                }
-            }
             passes |= self.table_passes(super::intel_forms());
             self.m.optimise(passes);
         }
