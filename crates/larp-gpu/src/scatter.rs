@@ -34,6 +34,7 @@ pub(crate) const BULK_CHUNK: u32 = 16_384;
 /// Maximum X-dimension workgroups per D3D12 `Dispatch` call.
 pub(crate) const MAX_GROUPS: u32 = 65_535;
 /// Minimum queued heapfeed copies before routing to `HeapScatter`.
+#[allow(dead_code)]
 pub(crate) const MIN_SCATTER_COPIES: usize = 64;
 /// Maximum surviving unaligned copies allowed before failing closed to `copy_queue`.
 pub(crate) const MAX_UNALIGNED_FALLBACK: usize = 32;
@@ -384,6 +385,17 @@ pub(crate) fn build_plan(
             raw_runs: 0,
         });
     }
+    // Single-span fast path: skip copy_runs_core + bucket planning completely.
+    if active.len() == 1 {
+        let idx = active[0];
+        let q = spans[idx];
+        return Ok(ScatterPlan {
+            entries: Vec::new(),
+            steps: vec![StepPlan::DirectCopy(vec![idx])],
+            total_bytes: q.len,
+            raw_runs: 1,
+        });
+    }
 
     let raw_runs = crate::host::copy_runs_core(active.len(), |k| {
         let q = &spans[active[k]];
@@ -416,8 +428,6 @@ pub(crate) fn build_plan(
 
     let mut entries: Vec<ScatterEntry> = Vec::new();
     let mut steps: Vec<StepPlan> = Vec::with_capacity(split_runs.len());
-    let mut bucket_index: std::collections::HashMap<(usize, u64, u64), usize> =
-        std::collections::HashMap::new();
 
     for (run_aligned, run_unaligned) in split_runs {
         if run_aligned.len() <= DIRECT_COPY_RUN_MAX {
@@ -429,7 +439,6 @@ pub(crate) fn build_plan(
             continue;
         }
 
-        bucket_index.clear();
         struct TempBucket {
             src_id: usize,
             src_win: u64,
@@ -437,17 +446,18 @@ pub(crate) fn build_plan(
             small: Vec<ScatterEntry>,
             bulk: Vec<ScatterEntry>,
         }
-        let mut temp_buckets: Vec<TempBucket> = Vec::new();
+        let mut temp_buckets: Vec<TempBucket> = Vec::with_capacity(4);
 
         for orig_idx in run_aligned {
             let q = spans[orig_idx];
             split_span_into_entries(q, |src_id, src_win, dst_win, entry, is_small| {
-                let key = (src_id, src_win, dst_win);
-                let idx = if let Some(&existing) = bucket_index.get(&key) {
-                    existing
+                // Usually 1-3 distinct (src_id, src_win, dst_win) buckets; linear scan beats SipHash.
+                let idx = if let Some(pos) = temp_buckets.iter().position(|b| {
+                    b.src_id == src_id && b.src_win == src_win && b.dst_win == dst_win
+                }) {
+                    pos
                 } else {
                     let next = temp_buckets.len();
-                    bucket_index.insert(key, next);
                     temp_buckets.push(TempBucket {
                         src_id,
                         src_win,
@@ -503,6 +513,23 @@ pub(crate) fn build_plan(
     })
 }
 
+/// Returns the combined `(SyncBefore, AccessBefore)` enhanced-barrier state
+/// needed to make all writes in `plan` visible to subsequent lists in the same
+/// `ExecuteCommandLists` submission.
+#[inline]
+pub(crate) fn post_barrier_state(
+    plan: &ScatterPlan,
+) -> Option<(D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS)> {
+    let mut sync = D3D12_BARRIER_SYNC(0);
+    let mut access = D3D12_BARRIER_ACCESS(0);
+    for step in &plan.steps {
+        let (s, a) = step_barrier_state(step);
+        sync |= s;
+        access |= a;
+    }
+    (sync.0 != 0).then_some((sync, access))
+}
+
 /// Returns the `(Sync, Access)` enhanced-barrier state for a `StepPlan`.
 #[inline]
 fn step_barrier_state(step: &StepPlan) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
@@ -535,6 +562,7 @@ impl ScatterStats {
 /// Pre-step 0 and post-final barriers are intentionally omitted because the
 /// standalone `ExecuteCommandLists` boundary enforces full pipeline sync, L2
 /// flush, `COMMON` entry, and placed-resource aliasing coherence.
+#[allow(dead_code)]
 pub(crate) fn record_scatter_list(
     list: &ID3D12GraphicsCommandList7,
     pipeline: Option<&ScatterPipeline>,
@@ -543,6 +571,29 @@ pub(crate) fn record_scatter_list(
     plan: &ScatterPlan,
     spans: &[SpanInput],
     src_buffers: &[&ID3D12Resource],
+) -> ScatterStats {
+    record_scatter_list_with_post_barrier(
+        list,
+        pipeline,
+        dst_buf,
+        entries_va,
+        plan,
+        spans,
+        src_buffers,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_scatter_list_with_post_barrier(
+    list: &ID3D12GraphicsCommandList7,
+    pipeline: Option<&ScatterPipeline>,
+    dst_buf: &ID3D12Resource,
+    entries_va: u64,
+    plan: &ScatterPlan,
+    spans: &[SpanInput],
+    src_buffers: &[&ID3D12Resource],
+    emit_post_barrier: bool,
 ) -> ScatterStats {
     // SAFETY: `dst_buf` is a live buffer resource.
     let dst_va = unsafe { dst_buf.GetGPUVirtualAddress() };
@@ -644,6 +695,30 @@ pub(crate) fn record_scatter_list(
         }
     }
 
+    if emit_post_barrier && let Some((sync_before, access_before)) = post_barrier_state(plan) {
+        let mut barrier = D3D12_BUFFER_BARRIER {
+            SyncBefore: sync_before,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: access_before,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            pResource: std::mem::ManuallyDrop::new(Some(dst_buf.clone())),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &barrier,
+            },
+        };
+        // SAFETY: `list` is open and `barrier` stays alive through `Barrier`.
+        unsafe {
+            list.Barrier(&[group]);
+            std::mem::ManuallyDrop::drop(&mut barrier.pResource);
+        }
+    }
+
     stats
 }
 
@@ -693,9 +768,8 @@ pub(crate) fn prepare<'a>(
     // SAFETY: live D3D12 buffer resource.
     let dst_size = unsafe { dst_buf.GetDesc() }.Width;
 
-    // Deduplicate source buffers by raw COM pointer and cache `GetDesc().Width`.
-    let mut ptr_to_id: std::collections::HashMap<usize, usize> =
-        std::collections::HashMap::with_capacity(8);
+    // Deduplicate source buffers by raw COM pointer via linear scan (typically 1-2 staging arenas).
+    let mut src_raws: Vec<usize> = Vec::with_capacity(8);
     let mut src_buffers: Vec<&'a ID3D12Resource> = Vec::with_capacity(8);
     let mut src_sizes: Vec<u64> = Vec::with_capacity(8);
     let mut spans: Vec<SpanInput> = Vec::with_capacity(taken.queued.len());
@@ -703,11 +777,11 @@ pub(crate) fn prepare<'a>(
     for q in &taken.queued {
         let src = taken.source(q);
         let raw = src.as_raw() as usize;
-        let src_id = if let Some(&id) = ptr_to_id.get(&raw) {
+        let src_id = if let Some(id) = src_raws.iter().position(|&r| r == raw) {
             id
         } else {
             let id = src_buffers.len();
-            ptr_to_id.insert(raw, id);
+            src_raws.push(raw);
             src_buffers.push(src);
             // SAFETY: live upload buffer resource.
             let width = unsafe { src.GetDesc() }.Width;
@@ -778,6 +852,21 @@ mod tests {
         let code = crate::host::compile(HLSL, s!("main"), s!("cs_5_1"))
             .expect("HeapScatter cs_5_1 HLSL must compile via D3DCompile");
         assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn single_span_fast_path_emits_direct_copy_without_entries() {
+        let spans = [SpanInput {
+            src_id: 0,
+            offset: 64,
+            at: 256,
+            len: 128,
+        }];
+        let plan = build_plan(&spans, 4096, |_| 4096).expect("single valid span");
+        assert!(plan.entries.is_empty());
+        assert_eq!(plan.raw_runs, 1);
+        assert_eq!(plan.total_bytes, 128);
+        assert_eq!(plan.steps, vec![StepPlan::DirectCopy(vec![0])]);
     }
 
     #[test]
