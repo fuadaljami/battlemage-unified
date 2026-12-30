@@ -3685,8 +3685,6 @@ pub const INTEL_EARLY_DEPTH_RECOVER: u32 = 1 << 21;
 /// Mode 1 lifts loop invariants. Mode 2 also shares duplicate branch reads.
 pub const INTEL_HOST_TABLE_HOIST: u32 = 1 << 22;
 pub const INTEL_HOST_TABLE_LCA: u32 = 1 << 23;
-/// Total-invariant-ALU loop-invariant code motion (`opt/licm.rs`, Astra Gate 2 GO-WITH-FIX).
-pub const INTEL_ALU_LICM: u32 = 1 << 24;
 
 fn table_forms(intel: bool, wine: bool, mode: Option<&str>) -> u32 {
     if !cfg!(windows) || !intel || wine {
@@ -3725,8 +3723,7 @@ pub(super) fn xe2_forms(intel: bool, wine: bool, xe_hpg: bool, min_wave: u32) ->
     let mut forms = INTEL_SIZE_UNIFORM
         | INTEL_BARRIER_GROUP
         | INTEL_LEGACY_MUL_CONST
-        | INTEL_ATOMIC_ADD_REDUCE
-        | INTEL_ALU_LICM;
+        | INTEL_ATOMIC_ADD_REDUCE;
     // Zero means the capability probe did not succeed.
     // `INTEL_WAVE16_EXTENDED` stays off by default after Virage regression testing.
     if !xe_hpg && (1..=16).contains(&min_wave) {
@@ -22148,8 +22145,7 @@ mod intel_form_tests {
         let base = INTEL_SIZE_UNIFORM
             | INTEL_BARRIER_GROUP
             | INTEL_LEGACY_MUL_CONST
-            | INTEL_ATOMIC_ADD_REDUCE
-            | INTEL_ALU_LICM;
+            | INTEL_ATOMIC_ADD_REDUCE;
         assert_eq!(xe2_forms(true, false, true, 8), if cfg!(windows) { base } else { 0 });
         assert_eq!(xe2_forms(true, false, true, 8) & INTEL_MESH_ALLOC_COUNTS, 0);
         assert_eq!(xe2_forms(false, false, false, 16), 0);
