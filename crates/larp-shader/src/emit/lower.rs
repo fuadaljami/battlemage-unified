@@ -3729,15 +3729,14 @@ pub(super) fn xe2_forms(intel: bool, wine: bool, xe_hpg: bool, min_wave: u32) ->
     let mut forms = INTEL_SIZE_UNIFORM
         | INTEL_BARRIER_GROUP
         | INTEL_LEGACY_MUL_CONST
-        | INTEL_ATOMIC_ADD_REDUCE;
+        | INTEL_ATOMIC_ADD_REDUCE
+        | INTEL_ALU_LICM
+        | INTEL_RAW_STORE_FUSE
+        | INTEL_LDS_COMPACT;
     // Zero means the capability probe did not succeed.
     // `INTEL_WAVE16_EXTENDED` stays off by default after Virage regression testing.
     if !xe_hpg && (1..=16).contains(&min_wave) {
-        forms |= INTEL_WAVE16_AGNOSTIC
-            | INTEL_WAVE16_WIDE_SKIP
-            | INTEL_ALU_LICM
-            | INTEL_RAW_STORE_FUSE
-            | INTEL_LDS_COMPACT;
+        forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
     }
     forms
 }
@@ -22159,30 +22158,26 @@ mod intel_form_tests {
         let base = INTEL_SIZE_UNIFORM
             | INTEL_BARRIER_GROUP
             | INTEL_LEGACY_MUL_CONST
-            | INTEL_ATOMIC_ADD_REDUCE;
-        let p4 = INTEL_ALU_LICM | INTEL_RAW_STORE_FUSE | INTEL_LDS_COMPACT;
+            | INTEL_ATOMIC_ADD_REDUCE
+            | INTEL_ALU_LICM
+            | INTEL_RAW_STORE_FUSE
+            | INTEL_LDS_COMPACT;
         assert_eq!(xe2_forms(true, false, true, 8), if cfg!(windows) { base } else { 0 });
         assert_eq!(xe2_forms(true, false, true, 8) & INTEL_MESH_ALLOC_COUNTS, 0);
-        assert_eq!(xe2_forms(true, false, true, 8) & p4, 0);
         assert_eq!(xe2_forms(false, false, false, 16), 0);
         assert_eq!(xe2_forms(true, true, false, 16), 0);
         for min in [0, 32, 64] {
             assert_eq!(xe2_forms(true, false, false, min), if cfg!(windows) { base } else { 0 });
             assert_eq!(xe2_forms(true, false, false, min) & INTEL_MESH_ALLOC_COUNTS, 0);
-            assert_eq!(xe2_forms(true, false, false, min) & p4, 0);
         }
         for min in [8, 16] {
-            let xe2 = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP | p4;
-            assert_eq!(xe2_forms(true, false, false, min), if cfg!(windows) { base | xe2 } else { 0 });
+            let wave16 = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
+            assert_eq!(xe2_forms(true, false, false, min), if cfg!(windows) { base | wave16 } else { 0 });
             assert_eq!(xe2_forms(true, false, false, min) & INTEL_MESH_ALLOC_COUNTS, 0);
             assert_eq!(xe2_forms(true, false, false, min) & INTEL_WAVE16_EXTENDED, 0);
             assert_eq!(
                 xe2_forms(true, false, false, min) & INTEL_ATOMIC_ADD_REDUCE,
                 if cfg!(windows) { INTEL_ATOMIC_ADD_REDUCE } else { 0 }
-            );
-            assert_eq!(
-                xe2_forms(true, false, false, min) & p4,
-                if cfg!(windows) { p4 } else { 0 }
             );
         }
     }
