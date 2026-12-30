@@ -3689,8 +3689,6 @@ pub const INTEL_HOST_TABLE_LCA: u32 = 1 << 23;
 pub const INTEL_ALU_LICM: u32 = 1 << 24;
 /// Consecutive same-block scalar rawBufferStore fusion (`opt/store_fuse.rs`, Astra Gate 2 GO-WITH-FIX).
 pub const INTEL_RAW_STORE_FUSE: u32 = 1 << 25;
-/// Constant-slot sparse compute LDS compaction (`opt/lds_compact.rs`, Astra Gate 2 GO-WITH-FIX).
-pub const INTEL_LDS_COMPACT: u32 = 1 << 26;
 
 fn table_forms(intel: bool, wine: bool, mode: Option<&str>) -> u32 {
     if !cfg!(windows) || !intel || wine {
@@ -3731,8 +3729,7 @@ pub(super) fn xe2_forms(intel: bool, wine: bool, xe_hpg: bool, min_wave: u32) ->
         | INTEL_LEGACY_MUL_CONST
         | INTEL_ATOMIC_ADD_REDUCE
         | INTEL_ALU_LICM
-        | INTEL_RAW_STORE_FUSE
-        | INTEL_LDS_COMPACT;
+        | INTEL_RAW_STORE_FUSE;
     // Zero means the capability probe did not succeed.
     // `INTEL_WAVE16_EXTENDED` stays off by default after Virage regression testing.
     if !xe_hpg && (1..=16).contains(&min_wave) {
@@ -4934,7 +4931,6 @@ impl<'a> Lower<'a> {
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 if !own_barriers {
                                     s.lds_dwords += 2 * group.div_ceil(64);
-                                    s.lds_synthetic = true;
                                 }
                                 // by hash: a dword for each lane read of the block that has
                                 // the most, per console wave
@@ -4948,7 +4944,6 @@ impl<'a> Lower<'a> {
                                     if most > 1 {
                                         batch_slots = Some((s.lds_dwords, most));
                                         s.lds_dwords += most * group.div_ceil(64);
-                                        s.lds_synthetic = true;
                                     }
                                 }
                             }
@@ -4960,7 +4955,6 @@ impl<'a> Lower<'a> {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
-                s.lds_synthetic = true;
             }
             // a stripped form: one dword per host wave of a group when `halves.is_some()`
             // (console Wave64 split across Wave32 host waves with `wave_base`), otherwise
@@ -4968,7 +4962,6 @@ impl<'a> Lower<'a> {
             if group > 32 && !fixed.left.is_empty() {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += if halves.is_some() { group.div_ceil(32) } else { 1 };
-                s.lds_synthetic = true;
             }
             if console_lanes
                 || (one_wave && s.lds_dwords > 0)
@@ -22160,8 +22153,7 @@ mod intel_form_tests {
             | INTEL_LEGACY_MUL_CONST
             | INTEL_ATOMIC_ADD_REDUCE
             | INTEL_ALU_LICM
-            | INTEL_RAW_STORE_FUSE
-            | INTEL_LDS_COMPACT;
+            | INTEL_RAW_STORE_FUSE;
         assert_eq!(xe2_forms(true, false, true, 8), if cfg!(windows) { base } else { 0 });
         assert_eq!(xe2_forms(true, false, true, 8) & INTEL_MESH_ALLOC_COUNTS, 0);
         assert_eq!(xe2_forms(false, false, false, 16), 0);
