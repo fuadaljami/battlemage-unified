@@ -52,6 +52,7 @@ mod amd_branches;
 mod bounded_loops;
 mod even_meetings;
 mod guarded_facts;
+mod licm;
 mod values;
 
 use amd_branches::AmdBranches;
@@ -102,6 +103,10 @@ pub const UMIN_FOLD: u32 = 1 << 16;
 /// any UAV fence and no UAV atomic exists in the module. Excluded from
 /// [`MODULE`] and [`ALL`] so NVIDIA/AMD/Wine have 0-byte DXIL delta.
 pub const IDLE_FENCES: u32 = 1 << 17;
+/// Intel-gated (`INTEL_ALU_LICM`) total-invariant-ALU loop-invariant code motion
+/// (`opt/licm.rs`, Astra Gate 2 GO-WITH-FIX). Excluded from [`MODULE`] and [`ALL`]
+/// so NVIDIA/AMD/Wine have 0-byte DXIL and cache-key delta.
+pub const ALU_LICM: u32 = 1 << 18;
 
 /// A scalar load's guarded byte address, with the proof specific to its raw SRV.
 struct BiasProof {
@@ -758,6 +763,14 @@ impl Module {
         {
             let _ = self.prune();
             let _ = self.simplify_cfg(None);
+            dead_clean = false;
+        }
+        if passes & ALU_LICM != 0 && self.hoist_invariant_alu().hoisted > 0 {
+            if passes & REUSE != 0
+                && let Some(effects) = effects.as_deref()
+            {
+                self.merge(passes & REUSE, effects);
+            }
             dead_clean = false;
         }
         if branches == AmdBranches::Plain && passes & FOLD != 0 && self.branch_on_plain_conditions() {

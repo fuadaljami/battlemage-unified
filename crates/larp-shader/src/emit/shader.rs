@@ -897,6 +897,9 @@ impl Shader {
             if super::intel_forms() & super::INTEL_BARRIER_GROUP != 0 {
                 passes |= super::bitcode::opt::IDLE_FENCES;
             }
+            if super::intel_forms() & super::INTEL_ALU_LICM != 0 {
+                passes |= super::bitcode::opt::ALU_LICM;
+            }
             passes |= self.table_passes(super::intel_forms());
             self.m.optimise(passes);
         }
