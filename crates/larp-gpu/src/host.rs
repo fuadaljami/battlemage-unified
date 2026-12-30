@@ -20598,8 +20598,40 @@ impl HostList {
 
     /// Keeps a pipeline state object alive until the list is reset (even if
     /// `LARP_PIPELINE_TRIM` trims it from its `PsoSlot::Trimmable` slot).
+    #[allow(dead_code)]
     pub(crate) fn keep_pipeline(&self, pso: &ID3D12PipelineState) {
-        self.keep(pso);
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(pso.as_raw() as usize) {
+            deferred.kept.push(windows::core::IUnknown::from(pso.clone()));
+        }
+    }
+
+    /// Keeps a pipeline state object and its root signature alive until the
+    /// list is reset under one deferred lock (avoiding COM `QueryInterface`
+    /// via direct `IUnknown::from` `AddRef`), and records `name` in
+    /// `self.pipelines` only on the first bind of that PSO on this list.
+    pub(crate) fn keep_pipeline_and_root(
+        &self,
+        pso: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+        name: &str,
+    ) {
+        let pso_id = pso.as_raw() as usize;
+        let root_id = root.as_raw() as usize;
+        let first_pso = {
+            let mut deferred = self.deferred();
+            let first = deferred.kept_ids.insert(pso_id);
+            if first {
+                deferred.kept.push(windows::core::IUnknown::from(pso.clone()));
+            }
+            if deferred.kept_ids.insert(root_id) {
+                deferred.kept.push(windows::core::IUnknown::from(root.clone()));
+            }
+            first
+        };
+        if first_pso {
+            self.used_pipeline(name);
+        }
     }
 
     #[cfg(test)]

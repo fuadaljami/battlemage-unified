@@ -565,7 +565,7 @@ fn ahead_pool() -> Option<&'static crate::texevents::WorkerPool<Weak<Hosted>>> {
     static POOL: OnceLock<Option<crate::texevents::WorkerPool<Weak<Hosted>>>> = OnceLock::new();
     POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let count = crate::texevents::texevent_threads_for(logical).min(4);
+        let count = crate::texevents::texevent_threads_for(logical).min(6);
         match crate::texevents::WorkerPool::start(
             count,
             "larp-mips-ahead",

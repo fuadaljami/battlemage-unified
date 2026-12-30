@@ -1503,7 +1503,9 @@ fn read_late(late: &Late, mode: ReadMode) {
 }
 
 pub(crate) fn texevent_threads_for(logical: usize) -> usize {
-    if logical >= 8 {
+    if logical >= 12 {
+        6
+    } else if logical >= 8 {
         4
     } else if logical >= 4 {
         2
@@ -5950,8 +5952,10 @@ mod worker_pool_tests {
         assert_eq!(texevent_threads_for(4), 2);
         assert_eq!(texevent_threads_for(7), 2);
         assert_eq!(texevent_threads_for(8), 4);
-        assert_eq!(texevent_threads_for(16), 4);
-        assert_eq!(texevent_threads_for(32), 4);
+        assert_eq!(texevent_threads_for(11), 4);
+        assert_eq!(texevent_threads_for(12), 6);
+        assert_eq!(texevent_threads_for(16), 6);
+        assert_eq!(texevent_threads_for(32), 6);
     }
 
     #[test]

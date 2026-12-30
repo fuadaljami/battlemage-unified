@@ -81,7 +81,7 @@ fn wanted(groups: [u32; 3], mode: Mode) -> bool {
     }
 }
 
-const PAGE: u64 = 64 << 10;
+const PAGE: u64 = 4 << 10;
 const SLOT: u64 = 16;
 
 // Recording is single-writer, just like the underlying command list.
