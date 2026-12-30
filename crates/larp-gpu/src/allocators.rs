@@ -25,6 +25,286 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::s;
+
+/// Whether direct command allocators were pre-created and pre-filled at device
+/// creation before any GPU title work ran (`LARP_PREWARM_ALLOCATORS`).
+static PREWARMED: AtomicBool = AtomicBool::new(false);
+static RUNTIME_MADE_AFTER_PREWARM: AtomicU64 = AtomicU64::new(0);
+
+/// Returns true when startup allocator pre-warming succeeded for this device.
+pub(crate) fn prewarmed() -> bool {
+    PREWARMED.load(Relaxed)
+}
+
+fn prewarm_count_for(
+    asked: Option<&str>,
+    is_intel: bool,
+    is_xe_hpg: bool,
+    small_card: bool,
+    on_wine: bool,
+    per_list_enabled: bool,
+) -> usize {
+    if let Some(raw) = asked.map(str::trim) {
+        if matches!(raw, "0" | "off" | "false") {
+            return 0;
+        }
+        if let Ok(n) = raw.parse::<usize>() {
+            return n.min(4096);
+        }
+    }
+    if is_intel && !is_xe_hpg && !on_wine && per_list_enabled {
+        if small_card { 512 } else { 1024 }
+    } else {
+        0
+    }
+}
+
+fn prewarm_runs_for(cut_target: u32) -> u32 {
+    let base = if cut_target == 0 { 1024 } else { cut_target };
+    // Each compute dispatch with fresh 32-bit root constants grows Intel's
+    // per-allocator indirect/command-memory pool (~128 B/run). 640-1536 runs
+    // pre-grows past 64 KiB into the 128 KiB backing piece before title GPU work.
+    (base.saturating_mul(3) / 4).clamp(640, 1536)
+}
+
+const SMALL_PREWARM_COUNT: usize = 64;
+const SMALL_PREWARM_RUNS: u32 = 64;
+
+struct ResetQueue {
+    pending: Mutex<[Vec<Arc<Pooled>>; NUM_KINDS]>,
+    more: std::sync::Condvar,
+}
+
+static RESET_QUEUE: OnceLock<Arc<ResetQueue>> = OnceLock::new();
+
+fn reset_queue() -> &'static Arc<ResetQueue> {
+    RESET_QUEUE.get_or_init(|| {
+        let q = Arc::new(ResetQueue {
+            pending: Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
+            more: std::sync::Condvar::new(),
+        });
+        for i in 0..2 {
+            let shared = q.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("larp-alloc-reset-{i}"))
+                .spawn(move || {
+                    loop {
+                        let next = {
+                            let mut guard = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if crate::host::ending_latched() {
+                                    return;
+                                }
+                                // Prioritize SMALL_DIRECT (submit thread) and DIRECT (recording threads).
+                                let popped = guard[SMALL_DIRECT]
+                                    .pop()
+                                    .or_else(|| guard[DIRECT].pop())
+                                    .or_else(|| guard[COPY].pop())
+                                    .or_else(|| guard[COMPUTE].pop());
+                                if let Some(p) = popped {
+                                    break p;
+                                }
+                                guard = shared.more.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        if crate::host::ending_latched() {
+                            return;
+                        }
+                        finish_free(next);
+                    }
+                });
+        }
+        q
+    })
+}
+
+fn pop_pending_reset(kind: usize) -> Option<Arc<Pooled>> {
+    let q = RESET_QUEUE.get()?;
+    q.pending.lock().unwrap_or_else(|e| e.into_inner())[kind].pop()
+}
+
+fn pending_reset_count() -> usize {
+    RESET_QUEUE.get().map_or(0, |q| {
+        q.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(Vec::len)
+            .sum()
+    })
+}
+
+/// Pre-creates and pre-fills direct `ID3D12CommandAllocator`s before any title
+/// GPU work executes so Intel Arc's driver grows each allocator's command and
+/// indirect-state memory upfront rather than while other lists run on the GPU.
+/// The dummy list is never submitted to any queue.
+pub(crate) fn prewarm_direct(
+    device: &ID3D12Device,
+    is_intel: bool,
+    is_xe_hpg: bool,
+    small_card: bool,
+    on_wine: bool,
+) {
+    let per_list_enabled = per_list_for(
+        std::env::var("LARP_ALLOCATOR_PER_LIST").ok().as_deref(),
+        is_intel,
+        is_xe_hpg,
+    );
+    let count = prewarm_count_for(
+        std::env::var("LARP_PREWARM_ALLOCATORS").ok().as_deref(),
+        is_intel,
+        is_xe_hpg,
+        small_card,
+        on_wine,
+        per_list_enabled,
+    );
+    if count == 0 {
+        return;
+    }
+    let cut_target = crate::list::prewarm_cut_target(is_intel, is_xe_hpg);
+    let runs = prewarm_runs_for(cut_target);
+    let started = std::time::Instant::now();
+
+    let res: windows::core::Result<(Vec<Arc<Pooled>>, Vec<Arc<Pooled>>)> = (|| {
+        const DUMMY_CS: &str = r#"
+cbuffer P : register(b0) { uint4 a; uint b; };
+ByteAddressBuffer s0 : register(t0);
+ByteAddressBuffer s1 : register(t1);
+RWByteAddressBuffer u0 : register(u0);
+RWByteAddressBuffer u1 : register(u1);
+[numthreads(1, 1, 1)]
+void main() { if (a.w == 0x7fffffffu) u0.Store(0, s0.Load(0) ^ s1.Load(0) ^ u1.Load(0) ^ b); }
+"#;
+        let root = crate::host::root_signature_from_params(
+            device,
+            &[
+                crate::host::root_param_constants(0, 5),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+            ],
+        )?;
+        let code = crate::host::compile(DUMMY_CS, s!("main"), s!("cs_5_1"))?;
+        // SAFETY: `root` and `code` remain live through `CreateComputePipelineState`.
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })?
+        };
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut dummy_buf: Option<ID3D12Resource> = None;
+        // SAFETY: standard committed 256-byte default buffer creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut dummy_buf,
+            )?;
+        }
+        let dummy_buf = dummy_buf.ok_or_else(windows::core::Error::empty)?;
+        // SAFETY: live default buffer.
+        let dummy_va = unsafe { dummy_buf.GetGPUVirtualAddress() };
+        let list: ID3D12GraphicsCommandList = closed_list(DIRECT, device)?;
+        let zeros = [0u32; 5];
+        let fill_batch = |batch_count: usize, batch_runs: u32, kind: usize| -> windows::core::Result<Vec<Arc<Pooled>>> {
+            let mut out = Vec::with_capacity(batch_count);
+            for _ in 0..batch_count {
+                // SAFETY: plain allocator creation and CPU-only pre-fill (never executed on GPU).
+                unsafe {
+                    let allocator: ID3D12CommandAllocator =
+                        device.CreateCommandAllocator(KINDS[kind])?;
+                    list.Reset(&allocator, Some(&pso))?;
+                    list.SetComputeRootSignature(&root);
+                    list.SetComputeRoot32BitConstants(0, 5, zeros.as_ptr().cast(), 0);
+                    list.SetComputeRootShaderResourceView(1, dummy_va);
+                    list.SetComputeRootShaderResourceView(2, dummy_va);
+                    list.SetComputeRootUnorderedAccessView(3, dummy_va);
+                    list.SetComputeRootUnorderedAccessView(4, dummy_va);
+                    for n in 0..batch_runs {
+                        list.SetComputeRoot32BitConstant(0, n, 3);
+                        list.Dispatch(1, 1, 1);
+                    }
+                    list.Close()?;
+                    allocator.Reset()?;
+                    out.push(Arc::new(Pooled {
+                        allocator,
+                        kind,
+                        state: Mutex::default(),
+                    }));
+                }
+            }
+            Ok(out)
+        };
+        let made_direct = fill_batch(count, runs, DIRECT)?;
+        let made_small = fill_batch(SMALL_PREWARM_COUNT, SMALL_PREWARM_RUNS, SMALL_DIRECT)?;
+        Ok((made_direct, made_small))
+    })();
+
+    match res {
+        Ok((made_direct, made_small)) => {
+            let n = made_direct.len();
+            let ns = made_small.len();
+            COUNTS[ALIVE].fetch_add((n + ns) as u64, Relaxed);
+            {
+                let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+                free[DIRECT].reserve(n);
+                for pooled in made_direct {
+                    free[DIRECT].push(Idle::Ready(pooled));
+                }
+                free[SMALL_DIRECT].reserve(ns);
+                for pooled in made_small {
+                    free[SMALL_DIRECT].push(Idle::Ready(pooled));
+                }
+            }
+            PREWARMED.store(true, Relaxed);
+            // Eagerly start the async resetter threads now while still at startup.
+            let _ = reset_queue();
+            tracing::info!(
+                count = n,
+                small_count = ns,
+                runs,
+                cut_target,
+                ms = started.elapsed().as_millis() as u64,
+                "command allocators: pre-warmed direct + small_direct allocator pools ahead of GPU work (LARP_PREWARM_ALLOCATORS=0 disables)"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                count,
+                runs,
+                "command allocators: pre-warming failed; keeping conservative Intel list-cut ceiling"
+            );
+        }
+    }
+}
 
 /// Whether each opened host list takes its own dedicated allocator instead of
 /// sharing one per thread/frame (`LARP_ALLOCATOR_PER_LIST`; on by default on
@@ -62,14 +342,17 @@ fn per_list() -> bool {
     })
 }
 
-/// The kinds of allocator: direct, copy, and hardware compute (`LARP_ASYNC_COMPUTE_QUEUE`).
+/// The kinds of allocator: direct (title), copy, hardware compute, and small direct (layer sends).
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 pub(crate) const COMPUTE: usize = 2;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
+pub(crate) const SMALL_DIRECT: usize = 3;
+const NUM_KINDS: usize = 4;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; NUM_KINDS] = [
     D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_COMMAND_LIST_TYPE_COPY,
     D3D12_COMMAND_LIST_TYPE_COMPUTE,
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
 ];
 
 /// One allocator and what it is used for.
@@ -210,7 +493,8 @@ impl<T> Idle<T> {
     }
 }
 
-static FREE: Mutex<[Vec<Idle<Arc<Pooled>>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Idle<Arc<Pooled>>>; NUM_KINDS]> =
+    Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
 
 #[test]
 fn borrower_resets_handed_off_allocator_before_use() {
@@ -263,8 +547,7 @@ fn reset_allocator(pooled: &Pooled) {
     COUNTS[RESET].fetch_add(1, Relaxed);
 }
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-fn free(pooled: Arc<Pooled>) {
+fn finish_free(pooled: Arc<Pooled>) {
     reset_allocator(&pooled);
     let kind = pooled.kind;
     let cap = idle_cap();
@@ -281,10 +564,24 @@ fn free(pooled: Arc<Pooled>) {
     drop(excess);
 }
 
+/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// When pre-warming is active, offloads `ID3D12CommandAllocator::Reset()` to
+/// the background resetter pool so submit/recording/lander threads never block.
+fn free(pooled: Arc<Pooled>) {
+    if PREWARMED.load(Relaxed) && !crate::host::ending_latched() {
+        let q = reset_queue();
+        let kind = pooled.kind;
+        q.pending.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+        q.more.notify_one();
+        return;
+    }
+    finish_free(pooled);
+}
+
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 3],
+    by_kind: [Vec<Arc<Pooled>>; NUM_KINDS],
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -295,7 +592,29 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::{drain_preserving_capacity, global_idle_cap, per_list_for};
+    use super::{
+        drain_preserving_capacity, global_idle_cap, per_list_for, prewarm_count_for,
+        prewarm_runs_for,
+    };
+
+    #[test]
+    fn prewarm_defaults_and_overrides() {
+        assert_eq!(prewarm_count_for(None, true, false, false, false, true), 1024);
+        assert_eq!(prewarm_count_for(None, true, false, true, false, true), 512);
+        // Alchemist, non-Intel, Wine/Proton, and shared-allocator mode stay at 0 by default.
+        assert_eq!(prewarm_count_for(None, true, true, false, false, true), 0);
+        assert_eq!(prewarm_count_for(None, false, false, false, false, true), 0);
+        assert_eq!(prewarm_count_for(None, true, false, false, true, true), 0);
+        assert_eq!(prewarm_count_for(None, true, false, false, false, false), 0);
+        // Explicit env overrides win.
+        assert_eq!(prewarm_count_for(Some("0"), true, false, false, false, true), 0);
+        assert_eq!(prewarm_count_for(Some("off"), true, false, false, false, true), 0);
+        assert_eq!(prewarm_count_for(Some("1536"), true, false, false, false, true), 1536);
+        assert_eq!(prewarm_runs_for(1024), 768);
+        assert_eq!(prewarm_runs_for(0), 768);
+        assert_eq!(prewarm_runs_for(192), 640);
+        assert_eq!(prewarm_runs_for(4096), 1536);
+    }
 
     #[test]
     fn global_idle_cap_leaves_battlemage_and_non_intel_unbounded_and_caps_alchemist_small_card_shared() {
@@ -379,7 +698,7 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new(), Vec::new()] }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -449,21 +768,38 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
         // Outside FREE, before claim and before any command list can open.
         Some(idle) => idle.borrow_reset(|p| reset_allocator(p)),
         None => {
-            let Some(host) = crate::host::host() else {
-                return Err(windows::core::Error::empty());
-            };
-            crate::made::at(
-                match kind {
-                    COPY => "copy command allocator",
-                    COMPUTE => "compute command allocator",
-                    _ => "command allocator",
-                },
-                0,
-            );
-            // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-            COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            if let Some(pending) = pop_pending_reset(kind) {
+                reset_allocator(&pending);
+                pending
+            } else {
+                let Some(host) = crate::host::host() else {
+                    return Err(windows::core::Error::empty());
+                };
+                crate::made::at(
+                    match kind {
+                        COPY => "copy command allocator",
+                        COMPUTE => "compute command allocator",
+                        SMALL_DIRECT => "small direct command allocator",
+                        _ => "command allocator",
+                    },
+                    0,
+                );
+                // SAFETY: plain object creation.
+                let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+                COUNTS[ALIVE].fetch_add(1, Relaxed);
+                if (kind == DIRECT || kind == SMALL_DIRECT) && PREWARMED.load(Relaxed) {
+                    let extra = RUNTIME_MADE_AFTER_PREWARM.fetch_add(1, Relaxed) + 1;
+                    if extra <= 4 || extra.is_power_of_two() {
+                        tracing::warn!(
+                            kind,
+                            extra,
+                            alive = COUNTS[ALIVE].load(Relaxed),
+                            "command allocators: created direct allocator at runtime after pre-warm pool drained (raise LARP_PREWARM_ALLOCATORS)"
+                        );
+                    }
+                }
+                Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            }
         }
     };
     lock(&pooled).taken = taken;
@@ -538,7 +874,8 @@ pub(crate) fn counts() -> (u64, usize) {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(Vec::len)
-        .sum::<usize>();
+        .sum::<usize>()
+        + pending_reset_count();
     (COUNTS[ALIVE].load(Relaxed), free)
 }
 

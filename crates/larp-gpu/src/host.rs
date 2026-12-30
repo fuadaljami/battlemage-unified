@@ -5314,6 +5314,16 @@ fn create() -> windows::core::Result<Host> {
             None
         };
         tracing::info!("host device: D3D12 device made");
+        let small_card_hint = adapter_desc
+            .as_ref()
+            .is_some_and(|d| (d.DedicatedVideoMemory as u64) > 0 && (d.DedicatedVideoMemory as u64) <= (8u64 << 30));
+        crate::allocators::prewarm_direct(
+            &device,
+            is_intel(),
+            is_intel_xe_hpg(),
+            small_card_hint,
+            on_wine(),
+        );
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -12451,11 +12461,18 @@ impl Host {
     /// submission has finished, or a new one. [`keep_small`] keeps it once
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
-        self.small_list_of(crate::allocators::DIRECT)
+        let kind = if crate::allocators::prewarmed() {
+            crate::allocators::SMALL_DIRECT
+        } else {
+            crate::allocators::DIRECT
+        };
+        self.small_list_of(kind)
     }
 
     fn small_list_of(&self, alloc_kind: usize) -> Option<Small> {
-        if alloc_kind != crate::allocators::DIRECT {
+        let direct_pool = alloc_kind == crate::allocators::DIRECT
+            || alloc_kind == crate::allocators::SMALL_DIRECT;
+        if !direct_pool {
             let list = self.closed_list7(alloc_kind)?;
             return match crate::submitzones::host(|| crate::allocators::open(alloc_kind, &list)) {
                 Ok(lease) => Some((lease, list)),
@@ -12489,7 +12506,7 @@ impl Host {
                 drop(held);
                 list
             }
-            None => self.closed_list7(crate::allocators::DIRECT)?,
+            None => self.closed_list7(alloc_kind)?,
         };
         match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
             Ok(lease) => Some((lease, list)),

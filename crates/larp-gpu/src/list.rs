@@ -519,50 +519,70 @@ pub(crate) fn keep_command_memory() -> bool {
 }
 
 const INTEL_LIST_CUT_MAX: u32 = 192;
+const INTEL_PREWARMED_LIST_CUT: u32 = 1536;
 const INTEL_ALCHEMIST_LIST_CUT: u32 = 512;
 const INTEL_BUDGET_BYTES: u64 = 65_536;
 const ESTIMATED_BYTES_PER_UNIT: u64 = 340;
 const INTEL_REPLAY_OVERHEAD: u32 = 8;
 const BARRIER_MAX_UNITS: u32 = 64;
 
-fn list_cut_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> u32 {
-    let clamp_intel = is_intel && !is_xe_hpg;
+fn list_cut_for_mode(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool, prewarmed: bool) -> u32 {
+    let battlemage = is_intel && !is_xe_hpg;
     match asked.map(str::trim) {
         Some(v) => {
             let asked = v.parse::<u32>().unwrap_or(0);
-            if clamp_intel && asked > INTEL_LIST_CUT_MAX {
+            if battlemage && !prewarmed && asked > INTEL_LIST_CUT_MAX {
                 INTEL_LIST_CUT_MAX
             } else {
                 asked
             }
         }
-        None if clamp_intel => INTEL_LIST_CUT_MAX,
+        None if battlemage && prewarmed => INTEL_PREWARMED_LIST_CUT,
+        None if battlemage => INTEL_LIST_CUT_MAX,
         None if is_intel && is_xe_hpg => INTEL_ALCHEMIST_LIST_CUT,
         None => 0,
     }
 }
 
-/// Work-unit cap per host list (`LARP_LIST_CUT`, default `192` on Intel Arc Battlemage
-/// Xe2 and Meteor Lake UMA under Windows (`is_intel && !is_xe_hpg`), `512` on discrete
-/// Intel Arc Alchemist Xe-HPG (`0x56xx`), `0` = no cut on every other host) so no
-/// Battlemage host list / allocator runs past the first 64 KiB piece of its command
-/// memory (the fork's `ed0a635e`, as [`keep_command_memory`]). On Battlemage, an explicit
-/// override above `192` is clamped down to `192` (`0` still disables). With 0, [`maybe_cut`]
-/// returns at once: a title's list is recorded into the host lists it was before.
+#[cfg(test)]
+fn list_cut_for(asked: Option<&str>, is_intel: bool, is_xe_hpg: bool) -> u32 {
+    list_cut_for_mode(asked, is_intel, is_xe_hpg, false)
+}
+
+/// Target cut limit used when sizing startup allocator pre-fill runs on Intel.
+pub(crate) fn prewarm_cut_target(is_intel: bool, is_xe_hpg: bool) -> u32 {
+    list_cut_for_mode(
+        std::env::var("LARP_LIST_CUT").ok().as_deref(),
+        is_intel,
+        is_xe_hpg,
+        true,
+    )
+}
+
+/// Work-unit cap per host list (`LARP_LIST_CUT`, default `1024` on pre-warmed
+/// Intel Arc Battlemage, `192` if pre-warming is disabled, `512` on discrete
+/// Intel Arc Alchemist Xe-HPG (`0x56xx`), `0` = no cut on every other host).
 fn list_cut() -> u32 {
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
         let is_intel = crate::host::is_intel();
         let is_xe_hpg = crate::host::is_intel_xe_hpg();
-        let units = list_cut_for(std::env::var("LARP_LIST_CUT").ok().as_deref(), is_intel, is_xe_hpg);
+        let prewarmed = crate::allocators::prewarmed();
+        let units = list_cut_for_mode(
+            std::env::var("LARP_LIST_CUT").ok().as_deref(),
+            is_intel,
+            is_xe_hpg,
+            prewarmed,
+        );
         if units > 0 {
             let eff = effective_cut_limit(units, is_intel);
             tracing::warn!(
                 units,
                 eff,
+                prewarmed,
                 mesh = list_cut_mesh(),
                 kept = crate::mesh_rest::kept_units(),
-                "title lists are cut into host lists of this many units (4 a draw, `mesh` a mesh dispatch, `kept` a kept mesh draw, 1 a title call), so that none runs past the first piece of its command memory (LARP_LIST_CUT=0: not; LARP_LIST_CUT_MESH / LARP_LIST_CUT_MESH_KEPT)"
+                "title lists are cut into host lists of this many units (4 a draw, `mesh` a mesh dispatch, `kept` a kept mesh draw, 1 a title call) (LARP_LIST_CUT=0: not; LARP_LIST_CUT_MESH / LARP_LIST_CUT_MESH_KEPT)"
             );
         }
         units
@@ -5301,6 +5321,12 @@ mod list_cut_tests {
         assert_eq!(list_cut_for(Some("256"), true, false), 192);
         assert_eq!(list_cut_for(Some(" 768 "), true, false), 192);
         assert_eq!(list_cut_for(Some("1024"), false, false), 1024);
+
+        // Pre-warmed Battlemage defaults to 1536 and honors explicit overrides unclamped.
+        assert_eq!(list_cut_for_mode(None, true, false, true), 1536);
+        assert_eq!(list_cut_for_mode(Some("768"), true, false, true), 768);
+        assert_eq!(list_cut_for_mode(Some("1536"), true, false, true), 1536);
+        assert_eq!(list_cut_for_mode(Some("0"), true, false, true), 0);
 
         // LARP_LIST_CUT_MESH defaults to 16 and clamps 4..=256.
         assert_eq!(list_cut_mesh_for(None), 16);
