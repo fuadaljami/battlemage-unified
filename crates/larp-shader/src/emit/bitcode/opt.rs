@@ -52,6 +52,7 @@ mod amd_branches;
 mod bounded_loops;
 mod even_meetings;
 mod guarded_facts;
+mod lds_compact;
 mod licm;
 mod store_fuse;
 mod values;

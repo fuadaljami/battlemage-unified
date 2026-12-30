@@ -162,6 +162,7 @@ impl<'a> Lower<'a> {
         let start = self.s.m.i32(2036 / 4);
         let word = self.s.m.bin(entry, Bin::Add, start, offset);
         let lds = self.s.lds();
+        self.s.lds_synthetic = true;
         let ptr = self.s.m.element(entry, lds, word);
         let depths = self.s.m.i32(0x7c00_7c00);
         self.s.m.atomic(entry, super::super::bitcode::Rmw::Xchg, ptr, depths);

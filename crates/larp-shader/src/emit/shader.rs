@@ -349,6 +349,9 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// True whenever synthetic scratch (lane-pairs, wave64 exchange/batch/halves/gone_slot,
+    /// or rayquery synthetic border) occupies LDS; excluded from constant-slot compaction.
+    pub lds_synthetic: bool,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -437,6 +440,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            lds_synthetic: false,
             lds: None,
             main,
             entry,
@@ -457,6 +461,7 @@ impl Shader {
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
+            self.lds_synthetic = true;
             Some((self.lds(), 0, mode))
         } else {
             None
@@ -908,6 +913,18 @@ impl Shader {
             }
             passes |= self.table_passes(super::intel_forms());
             self.m.optimise(passes);
+            if !self.pixel
+                && self.mesh.is_none()
+                && self.threads.is_some()
+                && !self.lds_synthetic
+                && super::intel_forms() & super::INTEL_LDS_COMPACT != 0
+                && let Some(res) = self
+                    .m
+                    .compact_constant_lds(passes & super::bitcode::opt::DEAD != 0)
+            {
+                self.lds_dwords = res.new_dwords;
+                self.lds = res.new_global;
+            }
         }
         // Group waits a wave can jump over (#1445): one console wave takes every branch as a whole.
         let several = self.host_threads().is_some_and(|t| t.iter().product::<u32>() > 64);
