@@ -143,11 +143,12 @@ fn handoff_commit<T>(
     kind: usize,
     pooled: T,
     cap: usize,
+    eager_reset: bool,
     reset: impl FnOnce(&T),
 ) {
-    let idle = if cap == usize::MAX {
-        // Unbounded pool (#2246): reset off-lock on `larp-land` so recording
-        // threads pop an already-reset `Idle::Ready` allocator.
+    let idle = if eager_reset && cap == usize::MAX {
+        // Unbounded `per_list()` pool (#2246): reset off-lock on `larp-land` so
+        // recording threads pop an already-reset `Idle::Ready` allocator.
         reset(&pooled);
         Idle::Ready(pooled)
     } else {
@@ -177,7 +178,7 @@ impl Lease {
         if !handoff_state(&pooled.state, || drop(slot.take())) {
             return;
         }
-        handoff_commit(&FREE, kind, pooled, cap, |p| reset_allocator(p));
+        handoff_commit(&FREE, kind, pooled, cap, cap == usize::MAX && per_list(), |p| reset_allocator(p));
     }
 
     pub(crate) fn recording(&self) -> bool {
@@ -404,8 +405,8 @@ mod tests {
         let free: Mutex<[Vec<super::Idle<usize>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
         let resets = AtomicUsize::new(0);
 
-        // Unbounded pool (Intel #2246): resets outside `FREE` lock and pushes `Idle::Ready`.
-        super::handoff_commit(&free, super::DIRECT, 11, usize::MAX, |&id| {
+        // Unbounded `per_list()` pool (Intel #2246): resets outside `FREE` lock and pushes `Idle::Ready`.
+        super::handoff_commit(&free, super::DIRECT, 11, usize::MAX, true, |&id| {
             assert_eq!(id, 11);
             assert!(free.try_lock().is_ok(), "reset must run outside FREE lock");
             resets.fetch_add(1, Relaxed);
@@ -417,21 +418,32 @@ mod tests {
             assert!(matches!(guard[super::DIRECT][0], super::Idle::Ready(11)));
         }
 
-        // Bounded pool: skips reset on handoff and pushes `Idle::NeedsReset`.
-        super::handoff_commit(&free, super::DIRECT, 22, 4, |_| {
+        // Unbounded `!per_list()` pool (NVIDIA/AMD/Wine): skips reset on handoff and pushes `Idle::NeedsReset`.
+        super::handoff_commit(&free, super::DIRECT, 12, usize::MAX, false, |_| {
+            panic!("non-per_list handoff must defer reset to borrower");
+        });
+        assert_eq!(resets.load(Relaxed), 1);
+        {
+            let guard = free.lock().unwrap();
+            assert_eq!(guard[super::DIRECT].len(), 2);
+            assert!(matches!(guard[super::DIRECT][1], super::Idle::NeedsReset(12)));
+        }
+
+        // Bounded pool: skips reset on handoff even when `eager_reset` is set and pushes `Idle::NeedsReset`.
+        super::handoff_commit(&free, super::DIRECT, 22, 4, true, |_| {
             panic!("bounded handoff must defer reset to borrower");
         });
         {
             let guard = free.lock().unwrap();
-            assert_eq!(guard[super::DIRECT].len(), 2);
-            assert!(matches!(guard[super::DIRECT][1], super::Idle::NeedsReset(22)));
+            assert_eq!(guard[super::DIRECT].len(), 3);
+            assert!(matches!(guard[super::DIRECT][2], super::Idle::NeedsReset(22)));
         }
 
         // Bounded pool already at cap: skips reset and drops excess without pushing.
-        super::handoff_commit(&free, super::DIRECT, 33, 2, |_| {
+        super::handoff_commit(&free, super::DIRECT, 33, 3, true, |_| {
             panic!("over-cap handoff must not reset");
         });
-        assert_eq!(free.lock().unwrap()[super::DIRECT].len(), 2);
+        assert_eq!(free.lock().unwrap()[super::DIRECT].len(), 3);
     }
 
     #[test]
