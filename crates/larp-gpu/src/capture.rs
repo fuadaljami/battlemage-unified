@@ -331,6 +331,44 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+/// Minimum readback buffer byte width required to safely map the full
+/// `[footprint.Offset .. footprint.Offset + RowPitch * Height)` byte span.
+///
+/// D3D12's `GetCopyableFootprints` `pTotalBytes` omits tail row-pitch padding
+/// on the final row, so non-256B-aligned widths (e.g. `1366x768`, `3440x1440`)
+/// would otherwise allocate fewer than `Offset + RowPitch * Height` bytes.
+fn readback_alloc_bytes(
+    total: u64,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> Option<u64> {
+    if total == 0 {
+        return None;
+    }
+    let rows_bytes = u64::from(footprint.Footprint.RowPitch)
+        .checked_mul(u64::from(footprint.Footprint.Height))?;
+    let span_end = footprint.Offset.checked_add(rows_bytes)?;
+    Some(total.max(span_end))
+}
+
+/// Validates that a mapped readback buffer of `buffer_width` bytes covers the
+/// full `[footprint.Offset .. footprint.Offset + RowPitch * Height)` span.
+fn readback_mapped_span(
+    buffer_width: u64,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> Option<(usize, usize)> {
+    let offset_u64 = footprint.Offset;
+    let len_u64 = u64::from(footprint.Footprint.RowPitch)
+        .checked_mul(u64::from(footprint.Footprint.Height))?;
+    let end_u64 = offset_u64.checked_add(len_u64)?;
+    if end_u64 > buffer_width {
+        return None;
+    }
+    let offset = usize::try_from(offset_u64).ok()?;
+    let len = usize::try_from(len_u64).ok()?;
+    offset.checked_add(len)?;
+    Some((offset, len))
+}
+
 /// Records a copy of `texture` (in the copy-source state) into a
 /// readback buffer.
 pub(crate) fn read_back(
@@ -366,11 +404,9 @@ pub(crate) fn read_back_reusing(
             Some(&mut total),
         );
     }
-    if total == 0 {
-        return None;
-    }
+    let alloc_bytes = readback_alloc_bytes(total, &footprint)?;
     let buffer = match slot.as_ref() {
-        Some((existing, cap)) if *cap >= total => existing.clone(),
+        Some((existing, cap)) if *cap >= alloc_bytes => existing.clone(),
         _ => {
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_READBACK,
@@ -378,7 +414,7 @@ pub(crate) fn read_back_reusing(
             };
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: total,
+                Width: alloc_bytes,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -405,7 +441,7 @@ pub(crate) fn read_back_reusing(
             }
             let created = created?;
             crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &created);
-            *slot = Some((created.clone(), total));
+            *slot = Some((created.clone(), alloc_bytes));
             created
         }
     };
@@ -454,13 +490,14 @@ fn read_back_of(
             Some(&mut total),
         );
     }
+    let alloc_bytes = readback_alloc_bytes(total, &footprint)?;
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_READBACK,
         ..Default::default()
     };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: total,
+        Width: alloc_bytes,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -520,15 +557,27 @@ pub(crate) fn save_read_back(
             return;
         }
     };
+    // SAFETY: querying resource desc of a live readback buffer.
+    let buffer_width = unsafe { buffer.GetDesc().Width };
+    let Some((offset, len)) = readback_mapped_span(buffer_width, footprint) else {
+        tracing::warn!(
+            frame,
+            width = f.Width,
+            height = f.Height,
+            pitch = f.RowPitch,
+            offset = footprint.Offset,
+            buffer_width,
+            "capture: readback buffer shorter than footprint; skipping save"
+        );
+        return;
+    };
     let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
+    // SAFETY: the copy finished (every submission is waited for); `offset + len <= buffer_width`.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>().add(offset), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
     }
@@ -1264,14 +1313,29 @@ fn dump_one(
     }
     let Some((buffer, footprint)) = read else { return };
     let f = footprint.Footprint;
+    // SAFETY: querying resource desc of a live readback buffer.
+    let buffer_width = unsafe { buffer.GetDesc().Width };
+    let Some((offset, len)) = readback_mapped_span(buffer_width, &footprint) else {
+        tracing::warn!(
+            frame,
+            ?resource,
+            width = f.Width,
+            height = f.Height,
+            pitch = f.RowPitch,
+            offset = footprint.Offset,
+            buffer_width,
+            "capture: target readback buffer shorter than footprint; skipping dump"
+        );
+        return;
+    };
     let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished; the mapping spans the footprint's rows.
+    // SAFETY: the copy finished; `offset + len <= buffer_width`.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>().add(offset), len);
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -1317,14 +1381,31 @@ fn stencil_values(
 ) {
     let f = footprint.Footprint;
     let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+    if h == 0 || w == 0 || w > pitch {
+        return;
+    }
+    // SAFETY: querying resource desc of a live readback buffer.
+    let buffer_width = unsafe { buffer.GetDesc().Width };
+    let Some((offset, len)) = readback_mapped_span(buffer_width, footprint) else {
+        tracing::warn!(
+            frame,
+            ?resource,
+            width = f.Width,
+            height = f.Height,
+            pitch = f.RowPitch,
+            offset = footprint.Offset,
+            buffer_width,
+            "capture: stencil readback buffer shorter than footprint; skipping"
+        );
+        return;
+    };
     let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished; the mapping spans the footprint's rows of
-    // one byte a texel, the last row without its padding.
+    // SAFETY: the copy finished; `offset + len <= buffer_width` and `w <= pitch`.
     unsafe {
-        if h == 0 || w == 0 || buffer.Map(0, None, Some(&mut data)).is_err() {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * (h - 1) + w);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>().add(offset), len);
         let mut values = [0u32; 256];
         let mut bits = [0u32; 8];
         // Left, top, right, bottom of the texels with bit 3.
@@ -2198,15 +2279,25 @@ pub(crate) fn save_bench_shot_read_back(
         return;
     };
     let f = footprint.Footprint;
-    let offset = footprint.Offset as usize;
     let pitch = f.RowPitch as usize;
-    let height = f.Height as usize;
-    let Some(len) = pitch.checked_mul(height) else {
+    // SAFETY: querying resource desc of a live readback buffer.
+    let buffer_width = unsafe { buffer.GetDesc().Width };
+    let Some((offset, len)) = readback_mapped_span(buffer_width, footprint) else {
+        tracing::warn!(
+            frame,
+            filename = %ticket.filename,
+            width = f.Width,
+            height = f.Height,
+            pitch = f.RowPitch,
+            offset = footprint.Offset,
+            buffer_width,
+            "bench: readback buffer shorter than footprint; skipping shot"
+        );
         return;
     };
     let mut data = std::ptr::null_mut();
     // SAFETY: `Host::present` executed the copy list synchronously (`slot = None`)
-    // and waited on the GPU fence before calling this function.
+    // and waited on the GPU fence before calling this function; `offset + len <= buffer_width`.
     let raw = unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             tracing::warn!(
@@ -2235,12 +2326,22 @@ pub(crate) fn save_bench_shot_read_back(
         paper_white: crate::hdr::paper_white(),
         raw,
     };
-    if let Err(e) = tx.send(job) {
-        tracing::warn!(
-            frame,
-            filename = %e.0.ticket.filename,
-            "bench: PNG encoder worker disconnected"
-        );
+    match tx.try_send(job) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(job)) => {
+            tracing::warn!(
+                frame,
+                filename = %job.ticket.filename,
+                "bench: PNG encoder queue full; dropping shot without blocking"
+            );
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(job)) => {
+            tracing::warn!(
+                frame,
+                filename = %job.ticket.filename,
+                "bench: PNG encoder worker disconnected"
+            );
+        }
     }
 }
 
@@ -2280,15 +2381,24 @@ pub(crate) fn save_snapshot_read_back(
         return;
     };
     let f = footprint.Footprint;
-    let offset = footprint.Offset as usize;
     let pitch = f.RowPitch as usize;
-    let height = f.Height as usize;
-    let Some(len) = pitch.checked_mul(height) else {
+    // SAFETY: querying resource desc of a live readback buffer.
+    let buffer_width = unsafe { buffer.GetDesc().Width };
+    let Some((offset, len)) = readback_mapped_span(buffer_width, footprint) else {
+        tracing::warn!(
+            frame,
+            width = f.Width,
+            height = f.Height,
+            pitch = f.RowPitch,
+            offset = footprint.Offset,
+            buffer_width,
+            "snapshot: readback buffer shorter than footprint; skipping F12 snapshot"
+        );
         return;
     };
     let mut data = std::ptr::null_mut();
     // SAFETY: `Host::present` executed `&p.copy` synchronously (`slot = None`)
-    // and waited on the GPU fence before calling this function.
+    // and waited on the GPU fence before calling this function; `offset + len <= buffer_width`.
     let raw = unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             tracing::warn!(frame, "snapshot: failed to map readback buffer");
@@ -3049,5 +3159,78 @@ mod snapshot_tests {
         ] {
             assert!(txt.contains(needle), "missing {needle:?} in:\n{txt}");
         }
+    }
+
+    #[test]
+    fn readback_alloc_and_bounds_cover_non_256b_aligned_sdr_and_hdr_footprints() {
+        let make_fp = |width: u32, height: u32, bpp: u32, offset: u64, fmt: DXGI_FORMAT| {
+            let unpadded = width * bpp;
+            let pitch = unpadded.div_ceil(256) * 256;
+            // D3D12 GetCopyableFootprints pTotalBytes omits tail padding on the last row.
+            let d3d_total = offset
+                .saturating_add(u64::from(pitch) * u64::from(height - 1))
+                .saturating_add(u64::from(unpadded));
+            let fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: fmt,
+                    Width: width,
+                    Height: height,
+                    Depth: 1,
+                    RowPitch: pitch,
+                },
+            };
+            (fp, d3d_total)
+        };
+
+        let cases = [
+            // Non-256B-aligned SDR 1366x768 RGBA8 (5464 -> 5632 pitch, 168B tail delta)
+            ("1366x768 SDR", 1366, 768, 4, 0, DXGI_FORMAT_R8G8B8A8_UNORM),
+            // Non-256B-aligned SDR 3440x1440 RGBA8 (13760 -> 13824 pitch, 64B tail delta)
+            ("3440x1440 SDR", 3440, 1440, 4, 512, DXGI_FORMAT_R8G8B8A8_UNORM),
+            // Non-256B-aligned HDR 1366x768 RGBA16F (10928 -> 11008 pitch, 80B tail delta)
+            ("1366x768 HDR", 1366, 768, 8, 512, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        ];
+
+        for (label, w, h, bpp, offset, fmt) in cases {
+            let (fp, d3d_total) = make_fp(w, h, bpp, offset, fmt);
+            let full_span =
+                offset + u64::from(fp.Footprint.RowPitch) * u64::from(fp.Footprint.Height);
+            assert!(
+                d3d_total < full_span,
+                "{label}: test case must exercise unpadded final row"
+            );
+
+            let alloc = readback_alloc_bytes(d3d_total, &fp).expect("valid alloc");
+            assert!(
+                alloc >= full_span,
+                "{label}: alloc {alloc} must cover full offset + pitch*height {full_span}"
+            );
+
+            // Exact allocated buffer passes bounds validation.
+            let (got_off, got_len) =
+                readback_mapped_span(alloc, &fp).expect("allocated buffer must validate");
+            assert_eq!(got_off, offset as usize);
+            assert_eq!(
+                got_len,
+                fp.Footprint.RowPitch as usize * fp.Footprint.Height as usize
+            );
+
+            // Undersized buffer (such as raw unpadded d3d_total or full_span - 1) is rejected.
+            assert!(
+                readback_mapped_span(d3d_total, &fp).is_none(),
+                "{label}: raw D3D total ({d3d_total}) must be rejected as undersized"
+            );
+            assert!(
+                readback_mapped_span(full_span - 1, &fp).is_none(),
+                "{label}: full_span - 1 must be rejected"
+            );
+        }
+
+        // Zero total and overflow cases are rejected cleanly.
+        let (fp, _) = make_fp(1366, 768, 4, u64::MAX - 16, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(readback_alloc_bytes(0, &fp).is_none());
+        assert!(readback_alloc_bytes(1024, &fp).is_none());
+        assert!(readback_mapped_span(u64::MAX, &fp).is_none());
     }
 }

@@ -17012,7 +17012,7 @@ impl Host {
         if ending::latched() {
             return;
         }
-        crate::dlssfg::before_resize();
+        crate::dlssfg::before_resize_bounded(timeout);
         crate::slfg::resizing();
         crate::xefg::before_resize();
         crate::xefg::standalone_on_resize();
@@ -26249,6 +26249,9 @@ impl Host {
             *presenter = None;
             crate::xefg::destroy();
         }
+        if SHUTTING_DOWN.load(Ordering::Acquire) {
+            return None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -26324,6 +26327,9 @@ impl Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
+                    if crate::xefg::is_device_loss_hr(e.code()) {
+                        crate::xefg::note_device_lost();
+                    }
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
                     return None;
                 }
@@ -26374,6 +26380,12 @@ impl Host {
                     frame,
                     "XeSS frame generation: present queue did not quiesce before flag re-init; skipping present"
                 );
+                if let Some(inp) = xefg_inputs.take() {
+                    retire((inp.depth, inp.vectors));
+                }
+                return None;
+            }
+            if SHUTTING_DOWN.load(Ordering::Acquire) {
                 if let Some(inp) = xefg_inputs.take() {
                     retire((inp.depth, inp.vectors));
                 }
@@ -26514,14 +26526,20 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                if let Some(inp) = xefg_inputs.take() {
-                    retire((inp.depth, inp.vectors));
+            let back = match p.swap_chain.GetBuffer::<ID3D12Resource>(index) {
+                Ok(back) => back,
+                Err(e) => {
+                    if crate::xefg::is_device_loss_hr(e.code()) {
+                        crate::xefg::note_device_lost();
+                    }
+                    if let Some(inp) = xefg_inputs.take() {
+                        retire((inp.depth, inp.vectors));
+                    }
+                    if let crate::hudless::XefgHudless::Captured(tex, lease) = xefg_hudless_captured {
+                        retire((tex, lease));
+                    }
+                    return None;
                 }
-                if let crate::hudless::XefgHudless::Captured(tex, lease) = xefg_hudless_captured {
-                    retire((tex, lease));
-                }
-                return None;
             };
             // Release deferred holds on any already-finished present-ahead lists so
             // 6-slot hudless GPU leases are never pinned by idle slots.
@@ -27296,6 +27314,9 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::overlay::perf::presented();
     if result.0 == 0 {
         return;
+    }
+    if crate::xefg::is_device_loss_hr(result) {
+        crate::xefg::note_device_lost();
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());

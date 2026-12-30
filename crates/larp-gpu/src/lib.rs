@@ -253,5 +253,5 @@ pub mod hud_layout;
 /// process/allocator teardown.
 pub fn shutdown() {
     host::shutdown_presenter(std::time::Duration::from_millis(500));
-    crate::mips::stop_compaction_worker();
+    crate::mips::stop_compaction_worker_bounded(std::time::Duration::from_millis(500));
 }

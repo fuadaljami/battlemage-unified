@@ -2348,9 +2348,18 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(2);
+        self.wait_for(Duration::from_secs(2));
+    }
+
+    /// Waits until every list of ours has run, bounded by `limit` and aborted
+    /// immediately on `ending_latched()` or `u64::MAX` device removal.
+    fn wait_for(&self, limit: Duration) {
+        let until = Instant::now() + limit;
         // SAFETY: our fence.
         loop {
+            if crate::host::ending_latched() {
+                break;
+            }
             let done = unsafe { self.fence.GetCompletedValue() };
             if done == u64::MAX {
                 tracing::warn!(
@@ -3654,6 +3663,29 @@ fn layer_saw(
     }
 }
 
+fn try_lock_bounded<T>(
+    mutex: &Mutex<T>,
+    timeout: Duration,
+    poll_interval: Duration,
+    abort: impl Fn() -> bool,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if abort() {
+            return None;
+        }
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return None;
+        };
+        std::thread::sleep(rem.min(poll_interval));
+    }
+}
+
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
@@ -3668,6 +3700,43 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    p.latency_waitable = None;
+}
+
+/// Bounded variant of [`before_resize`] for process shutdown: clears queue
+/// pacing counters, acquires [`PRESENTING`] with bounded 5 ms polling (aborting
+/// on `ending_latched()`), clears pending frame state, and skips `p.wait()` if
+/// `ending_latched()` or lock acquisition timed out.
+pub(crate) fn before_resize_bounded(timeout: Duration) {
+    QUEUE_EACH.store(0, Release);
+    QUEUE_REACHED.store(0, Release);
+    let deadline = Instant::now() + timeout;
+    let Some(mut presenting) = try_lock_bounded(
+        &PRESENTING,
+        timeout,
+        Duration::from_millis(5),
+        crate::host::ending_latched,
+    ) else {
+        if !crate::host::ending_latched() {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "dlssfg: before_resize_bounded timed out waiting for PRESENTING lock; skipping wait"
+            );
+        }
+        return;
+    };
+    let Some(p) = presenting.as_mut() else { return };
+    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+    p.waiting.clear();
+    p.released = 0;
+    p.anchor = None;
+    p.anew = true;
+    p.earlier = None;
+    if !crate::host::ending_latched()
+        && let Some(rem) = deadline.checked_duration_since(Instant::now())
+    {
+        p.wait_for(rem);
+    }
     p.latency_waitable = None;
 }
 
@@ -4780,6 +4849,39 @@ mod proxy_and_xess_selection_tests {
         retire_collect(&mut retiring, 3);
         assert_eq!(retiring.len(), 1);
         assert_eq!(retiring[0].0, 5);
+    }
+
+    #[test]
+    fn try_lock_bounded_respects_timeout_and_abort() {
+        use super::try_lock_bounded;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let m = Arc::new(Mutex::new(7u32));
+        // Uncontended acquires immediately.
+        let g = try_lock_bounded(&m, Duration::from_millis(50), Duration::from_millis(5), || false);
+        assert_eq!(*g.as_deref().unwrap(), 7);
+        drop(g);
+
+        // Held mutex times out cleanly without deadlocking.
+        let _held = m.lock().unwrap();
+        let started = Instant::now();
+        let missed =
+            try_lock_bounded(&m, Duration::from_millis(25), Duration::from_millis(5), || false);
+        assert!(missed.is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Abort predicate exits immediately even with a long timeout.
+        let aborted = Arc::new(AtomicBool::new(true));
+        let start_abort = Instant::now();
+        let skipped = try_lock_bounded(&m, Duration::from_secs(5), Duration::from_millis(5), || {
+            aborted.load(Ordering::Acquire)
+        });
+        assert!(skipped.is_none());
+        assert!(start_abort.elapsed() < Duration::from_millis(50));
     }
 }
 

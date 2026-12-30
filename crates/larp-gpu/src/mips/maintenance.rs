@@ -43,6 +43,8 @@ struct WakeState {
 
 static WAKE: LazyLock<(Mutex<WakeState>, Condvar)> =
     LazyLock::new(|| (Mutex::new(WakeState::default()), Condvar::new()));
+static WORKER_EXITED: LazyLock<(Mutex<bool>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(true), Condvar::new()));
 static WORKER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
 /// Permanently latched once `stop()` or fatal teardown runs; never cleared
@@ -265,6 +267,10 @@ fn ensure_worker_started() {
         }
         state.pending = None;
     }
+    {
+        let mut exited = WORKER_EXITED.0.lock().unwrap_or_else(|e| e.into_inner());
+        *exited = false;
+    }
     match std::thread::Builder::new()
         .name("larp-mip-compaction".into())
         .spawn(worker_loop)
@@ -274,6 +280,9 @@ fn ensure_worker_started() {
             WORKER_STARTED.store(true, Ordering::Release);
         }
         Err(e) => {
+            let mut exited = WORKER_EXITED.0.lock().unwrap_or_else(|e| e.into_inner());
+            *exited = true;
+            WORKER_EXITED.1.notify_all();
             tracing::warn!(error = %e, "mips: failed to spawn compaction worker");
         }
     }
@@ -306,10 +315,37 @@ pub(super) fn seal() {
     WORKER_STOPPING.store(true, Ordering::Release);
 }
 
+fn wait_worker_exit(signal: &(Mutex<bool>, Condvar), limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    let mut exited = signal.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !*exited {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        let (guard, result) = signal
+            .1
+            .wait_timeout(exited, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        exited = guard;
+        if result.timed_out() && !*exited {
+            return false;
+        }
+    }
+    true
+}
+
 /// Stops and joins the background compaction worker cleanly before device or
 /// allocator teardown, dropping any unpublished destinations outside all locks.
 /// Permanently seals worker admission (never reopened outside `#[cfg(test)]`).
 pub(super) fn stop() {
+    let _ = stop_bounded(None);
+}
+
+/// Stops the background compaction worker, optionally bounding the wait for it
+/// to exit to `timeout`. When `timeout` is `Some(d)` and the worker does not
+/// signal exit in time, detaches the thread handle so process exit cannot
+/// deadlock and skips draining `READY`.
+pub(super) fn stop_bounded(timeout: Option<std::time::Duration>) -> bool {
     WORKER_STOPPING.store(true, Ordering::Release);
     {
         let mut state = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -322,15 +358,37 @@ pub(super) fn stop() {
         .unwrap_or_else(|e| e.into_inner())
         .take();
     WORKER_STARTED.store(false, Ordering::Release);
-    if let Some(handle) = handle {
-        let _ = handle.join();
-    }
-    let leftover = {
-        let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *ready)
+    let worker_exited = match handle {
+        None => *WORKER_EXITED.0.lock().unwrap_or_else(|e| e.into_inner()),
+        Some(handle) => match timeout {
+            None => {
+                let _ = handle.join();
+                true
+            }
+            Some(limit) => {
+                let exited = wait_worker_exit(&WORKER_EXITED, limit);
+                if exited {
+                    let _ = handle.join();
+                } else {
+                    tracing::warn!(
+                        timeout_ms = limit.as_millis() as u64,
+                        "mips: compaction worker did not exit within timeout; detaching handle"
+                    );
+                    drop(handle);
+                }
+                exited
+            }
+        },
     };
-    drop(leftover);
+    if worker_exited {
+        let leftover = {
+            let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *ready)
+        };
+        drop(leftover);
+    }
     WORKER_EMPTY_FRAME.store(u64::MAX, Ordering::Release);
+    worker_exited
 }
 
 #[cfg(test)]
@@ -345,6 +403,16 @@ fn worker_stopping() -> bool {
 }
 
 fn worker_loop() {
+    struct WorkerExitSignal;
+    impl Drop for WorkerExitSignal {
+        fn drop(&mut self) {
+            let mut exited = WORKER_EXITED.0.lock().unwrap_or_else(|e| e.into_inner());
+            *exited = true;
+            WORKER_EXITED.1.notify_all();
+        }
+    }
+    let _exit_signal = WorkerExitSignal;
+
     // Lower priority once so background relocation never preempts title or list threads.
     // SAFETY: modifies only the current background thread's priority.
     unsafe {
@@ -872,5 +940,35 @@ mod tests {
         // Explicit test-only reset restores clean state for sibling tests.
         reset_for_test();
         assert!(!worker_stopping());
+    }
+
+    #[test]
+    fn wait_worker_exit_times_out_and_stop_bounded_joins_exited_worker() {
+        static BOUNDED_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = BOUNDED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Timeout path returns false promptly when signal is never raised.
+        let never = (Mutex::new(false), Condvar::new());
+        let start = std::time::Instant::now();
+        assert!(!wait_worker_exit(&never, std::time::Duration::from_millis(20)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+        // Signaled path returns true promptly.
+        let sig = Arc::new((Mutex::new(false), Condvar::new()));
+        let sig_bg = sig.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            *sig_bg.0.lock().unwrap() = true;
+            sig_bg.1.notify_all();
+        });
+        assert!(wait_worker_exit(&sig, std::time::Duration::from_millis(500)));
+        let _ = t.join();
+
+        // Live worker exits and is joined within a bounded timeout.
+        reset_for_test();
+        ensure_worker_started();
+        assert!(stop_bounded(Some(std::time::Duration::from_millis(500))));
+        assert!(!WORKER_STARTED.load(Ordering::Acquire));
+        reset_for_test();
     }
 }

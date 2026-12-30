@@ -437,6 +437,19 @@ pub fn title_ending() -> bool {
     ENDING.load(Ordering::Acquire)
 }
 
+/// Claims the one-shot shutdown callback under `slot`, runs it before dropping
+/// the lock (so e.g. `relaunch` finishes before any exit path), and returns
+/// `true` strictly for the winning caller.
+fn claim_and_run_once(slot: &Mutex<Option<Box<dyn FnOnce() + Send>>>, how: &str) -> bool {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(cb) = guard.take() else {
+        return false;
+    };
+    tracing::info!("title: ending ({how})");
+    cb();
+    true
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
@@ -444,15 +457,22 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         return;
     }
     tracing::info!("title: constraining then suspending ({why})");
-    // Whoever comes first (the routines or the deadline) runs `then`; the
-    // other waits for it, so the process never ends halfway through.
+    // Whoever comes first (the routines or the deadline) claims `then`, runs
+    // it while holding the lock so `relaunch` completes before exit, releases
+    // the lock, and proceeds to `end()`. The losing thread returns immediately
+    // without double-calling `end()` or `save_pipeline_cache()`.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
     let finish = move |how: &str, timed_out: bool| {
-        let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
-        tracing::info!("title: ending ({how})");
-        if let Some(then) = then.take() {
-            then();
+        if !claim_and_run_once(&then, how) {
+            return;
         }
+        // Failsafe: bypass all locks, GPU teardown, and pipeline-cache saving
+        // so `TerminateProcess` is guaranteed even if `end()` stalls.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            // SAFETY: last-resort process termination if clean exit stalls.
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        });
         end(timed_out);
     };
     let late = finish.clone();
@@ -697,5 +717,21 @@ mod wndproc_tests {
         );
         assert_eq!(classify_sizemove(hwnd, wm::WM_KILLFOCUS, 0, 0), SizeMoveAction::StopTimer);
         assert_eq!(classify_sizemove(hwnd, wm::WM_NCDESTROY, 0, 0), SizeMoveAction::StopTimer);
+    }
+
+    #[test]
+    fn claim_and_run_once_wins_exactly_once_and_drops_lock_after_cb() {
+        let ran = std::sync::Arc::new(AtomicUsize::new(0));
+        let ran_cb = ran.clone();
+        let slot: std::sync::Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> =
+            std::sync::Arc::new(Mutex::new(Some(Box::new(move || {
+                ran_cb.fetch_add(1, Ordering::SeqCst);
+            }))));
+
+        assert!(claim_and_run_once(&slot, "suspended"));
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        // Lock must already be dropped and subsequent callers must lose immediately.
+        assert!(!claim_and_run_once(&slot, "timed out"));
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 }

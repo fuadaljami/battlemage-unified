@@ -2764,9 +2764,15 @@ pub(crate) fn seal_compaction_worker() {
 }
 
 /// Stops and joins the background compaction worker cleanly before device or
-/// allocator teardown (`Host::drop` / `larp_gpu::shutdown`).
+/// allocator teardown (`Host::drop` / tests).
 pub(crate) fn stop_compaction_worker() {
     maintenance::stop();
+}
+
+/// Stops and joins the background compaction worker cleanly within `timeout`,
+/// detaching the handle if it does not exit in time (`larp_gpu::shutdown`).
+pub(crate) fn stop_compaction_worker_bounded(timeout: std::time::Duration) {
+    let _ = maintenance::stop_bounded(Some(timeout));
 }
 
 /// Checks whether sampled-only textures should migrate between Card and L0 `ASIDE`,
