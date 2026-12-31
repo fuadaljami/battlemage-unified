@@ -84,9 +84,14 @@ pub(crate) const COMPUTE: usize = 1;
 pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
 
 /// Policy for `LARP_ASYNC_COMPUTE_QUEUE=0|auto|1`.
-/// Defaults to `auto` strictly on discrete Intel Arc Alchemist (`is_intel_xe_hpg()`),
-/// and `0` (`DIRECT`) on Battlemage (Xe2), NVIDIA, and AMD (`#2246` / `3885d975`
-/// XeSS-FG `CCS0` RT-BLAS TDR guardrail).
+/// Defaults to `0` (`DIRECT`) across all adapters — including discrete Intel Arc
+/// Alchemist (`0x56xx`), Battlemage (`0xe20b`), NVIDIA, and AMD (`#2246` / `3885d975`
+/// XeSS-FG `CCS0` RT-BLAS TDR guardrail; Alchemist `0x56xx` `DIRECT` default).
+/// `auto` enables hardware `COMPUTE` (`CCS0`) only on non-Intel, non-UMA adapters
+/// while frame generation is inactive (`!is_intel && !fg_active`); on Intel adapters,
+/// both unset/invalid and `auto` resolve to `DIRECT`. Explicit `1`/`on`/`true`/`yes`
+/// remains available as a diagnostic override on confirmed discrete adapters when
+/// `LARP_ONE_QUEUE` is not set.
 /// Known Intel UMA IDs (`0x7dxx` / `0x64a0` / `0xb080`), confirmed UMA adapters
 /// (`uma == Some(true)`), and Intel adapters whose `ARCHITECTURE1` query failed/is
 /// unknown (`is_intel && uma != Some(false)`) fail closed to `DIRECT` across default,
@@ -94,7 +99,6 @@ pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE
 fn parse_real_compute_queue(
     value: Option<&str>,
     is_intel: bool,
-    is_xe_hpg: bool,
     fg_active: bool,
     uma: Option<bool>,
     known_intel_uma: bool,
@@ -105,8 +109,8 @@ fn parse_real_compute_queue(
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => false,
         Some("1" | "on" | "true" | "yes") => true,
-        Some("auto") => !fg_active,
-        _ => is_xe_hpg && !fg_active,
+        Some("auto") => !is_intel && !fg_active,
+        _ => false,
     }
 }
 
@@ -133,23 +137,25 @@ pub(crate) fn real_compute_queue() -> bool {
     *ON.get_or_init(|| {
         let raw = std::env::var("LARP_ASYNC_COMPUTE_QUEUE").ok();
         let is_intel = crate::host::is_intel();
-        let xe_hpg = crate::host::is_intel_xe_hpg();
         let uma = crate::host::uma_known();
         let known_intel_uma = crate::host::is_intel_known_uma();
         let uma_vetoed = known_intel_uma || uma == Some(true) || (is_intel && uma != Some(false));
         let fg_active = fg_active_for_compute_queue();
-        let on = !one()
+        let one_queue = one();
+        let is_auto = raw
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
+        let on = !one_queue
             && parse_real_compute_queue(
                 raw.as_deref(),
                 is_intel,
-                xe_hpg,
                 fg_active,
                 uma,
                 known_intel_uma,
             );
         if on {
             tracing::info!(
-                mode = raw.as_deref().map(str::trim).unwrap_or("auto"),
+                mode = raw.as_deref().map(str::trim).unwrap_or("default"),
                 "host queues: hardware COMPUTE queue enabled (CCS0, D3D12_COMMAND_LIST_TYPE_COMPUTE)"
             );
         } else if uma_vetoed
@@ -161,12 +167,16 @@ pub(crate) fn real_compute_queue() -> bool {
             })
         {
             tracing::info!(
-                mode = raw.as_deref().map(str::trim).unwrap_or("auto"),
+                mode = raw.as_deref().map(str::trim).unwrap_or("default"),
                 uma = ?uma,
                 known_intel_uma,
                 "host queues: hardware COMPUTE queue vetoed on UMA or unconfirmed Intel adapter (using DIRECT queue)"
             );
-        } else if (raw.as_deref().map(str::trim) == Some("auto") || (raw.is_none() && xe_hpg)) && fg_active {
+        } else if !one_queue && is_auto && is_intel {
+            tracing::info!(
+                "host queues: hardware COMPUTE queue disabled under auto on Intel adapter (using DIRECT queue; set LARP_ASYNC_COMPUTE_QUEUE=1 to force)"
+            );
+        } else if !one_queue && is_auto && fg_active {
             tracing::info!(
                 "host queues: hardware COMPUTE queue deferred to DIRECT while FG is active (LARP_ASYNC_COMPUTE_QUEUE=auto)"
             );
@@ -573,55 +583,69 @@ mod tests {
     use super::{parse_one_queue, parse_real_compute_queue};
 
     #[test]
-    fn async_compute_queue_policy_defaults_auto_only_on_alchemist_and_vetoes_uma() {
+    fn async_compute_queue_policy_defaults_direct_on_intel_and_vetoes_uma() {
         use crate::host::{INTEL, is_intel_known_uma_device, is_xe_hpg_device};
 
-        // Default unset on confirmed discrete Intel (`uma == Some(false)`):
-        // strictly auto on Alchemist 0x56xx (CCS0 iff FG inactive), 0 on Battlemage (0xe20b).
-        assert!(parse_real_compute_queue(None, true, is_xe_hpg_device(INTEL, 0x56a0), false, Some(false), false));
-        assert!(!parse_real_compute_queue(None, true, is_xe_hpg_device(INTEL, 0x56a0), true, Some(false), false));
-        assert!(!parse_real_compute_queue(None, true, is_xe_hpg_device(INTEL, 0xe20b), false, Some(false), false));
-        assert!(!parse_real_compute_queue(None, true, is_xe_hpg_device(INTEL, 0xe20b), true, Some(false), false));
-
-        // Non-Intel (NVIDIA/AMD) & Wine controls (`is_intel == false`): explicit overrides unchanged
-        // when not confirmed UMA (`uma == None` or `Some(false)`).
-        for uma in [None, Some(false)] {
-            assert!(!parse_real_compute_queue(None, false, false, false, uma, false));
-            assert!(!parse_real_compute_queue(None, false, false, true, uma, false));
-            assert!(parse_real_compute_queue(Some("auto"), false, false, false, uma, false));
-            assert!(!parse_real_compute_queue(Some("auto"), false, false, true, uma, false));
-            assert!(parse_real_compute_queue(Some("1"), false, false, true, uma, false));
-            assert!(!parse_real_compute_queue(Some("0"), false, false, false, uma, false));
-        }
-        // Non-Intel confirmed UMA (e.g. AMD APU) still vetoes separate compute.
-        assert!(!parse_real_compute_queue(Some("1"), false, false, false, Some(true), false));
-        assert!(!parse_real_compute_queue(Some("auto"), false, false, false, Some(true), false));
-
-        // Confirmed discrete Intel (`0x56a0` Alchemist, `0xe20b` B580): explicit overrides work
-        // ONLY when `uma == Some(false)`. When `uma == None` (ARCHITECTURE1 failed) or `Some(true)`,
-        // Intel fails closed to DIRECT even under `=1` or `=auto`.
-        for dev_id in [0x56a0u32, 0xe20bu32] {
-            let xe_hpg = is_xe_hpg_device(INTEL, dev_id);
+        // Confirmed discrete Intel (`uma == Some(false)`): Alchemist (`0x56a0` A770,
+        // `0x56a1` A750, `0x56a5` A580, `0x5690` mobile 56xx) and Battlemage (`0xe20b`).
+        // Both unset/invalid AND `auto` resolve to `false` (`DIRECT`), regardless of FG.
+        for dev_id in [0x56a0u32, 0x56a1u32, 0x56a5u32, 0x5690u32, 0xe20bu32] {
             let known_uma = is_intel_known_uma_device(INTEL, dev_id);
             assert!(!known_uma, "{dev_id:#06x} must not be known Intel UMA");
-            // Explicit overrides on confirmed discrete (`Some(false)`).
-            assert!(!parse_real_compute_queue(Some("0"), true, xe_hpg, false, Some(false), false));
-            assert!(!parse_real_compute_queue(Some("off"), true, xe_hpg, false, Some(false), false));
-            assert!(parse_real_compute_queue(Some("1"), true, xe_hpg, true, Some(false), false));
-            assert!(parse_real_compute_queue(Some("auto"), true, xe_hpg, false, Some(false), false));
-            assert!(!parse_real_compute_queue(Some("auto"), true, xe_hpg, true, Some(false), false));
-            // Fail closed on unknown (`None`) or confirmed UMA (`Some(true)`).
+            if dev_id != 0xe20b {
+                assert!(is_xe_hpg_device(INTEL, dev_id), "{dev_id:#06x} should classify as Xe-HPG");
+            }
+            for mode in [None, Some(""), Some("invalid"), Some("safe"), Some("auto"), Some(" AUTO "), Some("0"), Some("off")] {
+                for fg in [false, true] {
+                    assert!(
+                        !parse_real_compute_queue(mode, true, fg, Some(false), known_uma),
+                        "Discrete Intel {dev_id:#06x} mode={mode:?} fg={fg} must stay DIRECT"
+                    );
+                }
+            }
+            // Explicit diagnostic `1`/`on`/`true`/`yes` remains available on confirmed discrete
+            // Intel when `LARP_ONE_QUEUE` is not set.
+            for mode in [Some("1"), Some("on"), Some("true"), Some("yes")] {
+                for fg in [false, true] {
+                    assert!(
+                        parse_real_compute_queue(mode, true, fg, Some(false), known_uma),
+                        "Discrete Intel {dev_id:#06x} explicit mode={mode:?} fg={fg} should allow diagnostic CCS0"
+                    );
+                    let one_on = parse_one_queue(Some("1"));
+                    assert!(one_on);
+                    assert!(
+                        !(!one_on && parse_real_compute_queue(mode, true, fg, Some(false), known_uma)),
+                        "LARP_ONE_QUEUE=1 must still veto forced CCS0"
+                    );
+                }
+            }
+            // Fail closed on unknown (`None`) or confirmed UMA (`Some(true)`), even under `=1`.
             for uma in [None, Some(true)] {
-                for mode in [None, Some("auto"), Some("1"), Some("on"), Some("0")] {
+                for mode in [None, Some("invalid"), Some("auto"), Some("1"), Some("on"), Some("0")] {
                     for fg in [false, true] {
                         assert!(
-                            !parse_real_compute_queue(mode, true, xe_hpg, fg, uma, false),
+                            !parse_real_compute_queue(mode, true, fg, uma, false),
                             "Intel {dev_id:#06x} uma={uma:?} mode={mode:?} fg={fg} must fail closed"
                         );
                     }
                 }
             }
         }
+
+        // Non-Intel (NVIDIA/AMD) & Wine controls (`is_intel == false`): unset/invalid stays DIRECT,
+        // `auto` remains `!fg_active`, and explicit overrides stay unchanged when not confirmed UMA.
+        for uma in [None, Some(false)] {
+            assert!(!parse_real_compute_queue(None, false, false, uma, false));
+            assert!(!parse_real_compute_queue(None, false, true, uma, false));
+            assert!(!parse_real_compute_queue(Some("invalid"), false, false, uma, false));
+            assert!(parse_real_compute_queue(Some("auto"), false, false, uma, false));
+            assert!(!parse_real_compute_queue(Some("auto"), false, true, uma, false));
+            assert!(parse_real_compute_queue(Some("1"), false, true, uma, false));
+            assert!(!parse_real_compute_queue(Some("0"), false, false, uma, false));
+        }
+        // Non-Intel confirmed UMA (e.g. AMD APU) still vetoes separate compute.
+        assert!(!parse_real_compute_queue(Some("1"), false, false, Some(true), false));
+        assert!(!parse_real_compute_queue(Some("auto"), false, false, Some(true), false));
 
         // Known Intel UMA IDs (`0x7dxx`, `0x64a0` 130V, `0xb080` B390): ALWAYS vetoed across
         // `uma = None | Some(true) | Some(false)` and ALL modes (`None`, `auto`, `1`, `0`).
@@ -631,10 +655,10 @@ mod tests {
             assert!(!xe_hpg, "{dev_id:#06x} must not be Xe-HPG");
             assert!(known_uma, "{dev_id:#06x} must be recognized as known Intel UMA");
             for uma in [None, Some(true), Some(false)] {
-                for mode in [None, Some("auto"), Some("1"), Some("on"), Some("true"), Some("yes"), Some("0")] {
+                for mode in [None, Some("invalid"), Some("auto"), Some("1"), Some("on"), Some("true"), Some("yes"), Some("0")] {
                     for fg in [false, true] {
                         assert!(
-                            !parse_real_compute_queue(mode, true, xe_hpg, fg, uma, known_uma),
+                            !parse_real_compute_queue(mode, true, fg, uma, known_uma),
                             "Known Intel UMA {dev_id:#06x} uma={uma:?} mode={mode:?} fg={fg} must veto compute queue"
                         );
                     }
