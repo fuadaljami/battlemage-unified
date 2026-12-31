@@ -2312,13 +2312,27 @@ fn depth_copy_brackets_enabled() -> bool {
     )
 }
 
-/// Resolve the whole-texture host layout for `copy` from per-list
-/// `whole_layout_entry` observations (`earlier` cut parts + active `host` list)
-/// and, if no entry in this title list named `copy`, the texture's submitted
-/// `layouts()` fallback (only when it contains a single `WHOLE` entry).
-fn resolve_whole_layout(
+/// Resolves whether a `CopyResource` operand (`ACCESS_COPY_DEST` or
+/// `ACCESS_COPY_SOURCE`) needs an Enhanced-Barrier layout bracket from
+/// per-list `whole_layout_entry` observations (`earlier` cut parts + active
+/// `host` list) and, for `ACCESS_COPY_SOURCE` only when no entry in this
+/// title list named the texture, the texture's submitted `layouts()` fallback
+/// (only when it contains a single `WHOLE` read-only layout).
+///
+/// Matches [`subresource_copy_bracket_layout`]:
+/// - A ranged/subresource barrier in this title list (`Some(None)`) blocks
+///   fallback to `submitted_layouts`.
+/// - `LAYOUT_UNDEFINED` is never bracketed (avoiding a `[to -> UNDEFINED]`
+///   post-copy barrier that discards written contents).
+/// - `ACCESS_COPY_DEST` never falls back to stale cross-list `submitted_layouts`.
+/// - Off-Intel (`depth_brackets == false`), `ACCESS_COPY_DEST` is always `None`
+///   and `ACCESS_COPY_SOURCE` brackets only `LAYOUT_SHADER_RESOURCE`,
+///   `LAYOUT_DIRECT_SHADER_RESOURCE`, and `LAYOUT_DEPTH_STENCIL_READ`.
+fn resolve_copy_resource_bracket(
     list_entries: impl IntoIterator<Item = Option<Option<u32>>>,
     submitted_layouts: impl FnOnce() -> Vec<([u32; 6], u32)>,
+    access: u32,
+    depth_brackets: bool,
 ) -> Option<u32> {
     let mut stated: Option<Option<u32>> = None;
     for entry in list_entries {
@@ -2327,23 +2341,46 @@ fn resolve_whole_layout(
         }
     }
     match stated {
-        Some(layout) => layout,
-        None => match submitted_layouts().as_slice() {
-            [(sub, layout)] if *sub == crate::barriers::WHOLE => Some(*layout),
+        Some(None) => None,
+        Some(Some(layout)) => {
+            if layout == crate::barriers::LAYOUT_UNDEFINED {
+                return None;
+            }
+            match access {
+                crate::barriers::ACCESS_COPY_DEST => (depth_brackets
+                    && !crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_DEST))
+                .then_some(layout),
+                crate::barriers::ACCESS_COPY_SOURCE => {
+                    copy_resource_src_bracket(Some(layout), depth_brackets)
+                }
+                _ => None,
+            }
+        }
+        None => match access {
+            crate::barriers::ACCESS_COPY_DEST => None,
+            crate::barriers::ACCESS_COPY_SOURCE => match submitted_layouts().as_slice() {
+                [(sub, layout)]
+                    if *sub == crate::barriers::WHOLE
+                        && crate::barriers::is_read_layout(*layout) =>
+                {
+                    copy_resource_src_bracket(Some(*layout), depth_brackets)
+                }
+                _ => None,
+            },
             _ => None,
         },
     }
 }
 
-/// The whole-texture host layout most recently stated by a title barrier
-/// earlier in this same title command list (`earlier` cut parts + active
-/// `host` list), falling back to `copy.layouts()` when no barrier in this
-/// title list named `copy` (only when `copy.layouts()` has a single `WHOLE`
-/// entry). Returns `None` if the latest barrier named only a subresource
-/// range or submitted layouts are not a single `WHOLE` entry.
-fn title_list_whole_layout(
+/// Resolves the `CopyResource` Enhanced-Barrier layout bracket for `copy`
+/// from barriers stated earlier in this title command list (`earlier` cut
+/// parts + active `host` list) and, for `ACCESS_COPY_SOURCE` only, a single
+/// `WHOLE` read-only `copy.layouts()` fallback.
+fn title_list_copy_resource_bracket(
     this: This,
     copy: &std::sync::Arc<crate::resource::HostTexture>,
+    access: u32,
+    depth_brackets: bool,
 ) -> Option<u32> {
     if this.is_null() {
         return None;
@@ -2355,12 +2392,12 @@ fn title_list_whole_layout(
         .iter()
         .map(|part| part.host.whole_layout_entry(copy))
         .chain(list.host.as_ref().map(|host| host.whole_layout_entry(copy)));
-    resolve_whole_layout(entries, || copy.layouts())
+    resolve_copy_resource_bracket(entries, || copy.layouts(), access, depth_brackets)
 }
 
 /// Resolves whether a `CopyResource` source texture with whole-resource
 /// `layout` needs an Enhanced-Barrier `ACCESS_COPY_SOURCE` bracket.
-/// On Intel (`depth_brackets == true`), any layout that does not hold
+/// On Intel (`depth_brackets == true`), any defined layout that does not hold
 /// `ACCESS_COPY_SOURCE` is bracketed. Off-Intel with Enhanced Barriers,
 /// only read-only layouts that no longer hold `ACCESS_COPY_SOURCE` after
 /// `dea7e7a` (`LAYOUT_SHADER_RESOURCE`, `LAYOUT_DIRECT_SHADER_RESOURCE`,
@@ -2368,6 +2405,9 @@ fn title_list_whole_layout(
 /// emit unnecessary depth/write brackets.
 fn copy_resource_src_bracket(layout: Option<u32>, depth_brackets: bool) -> Option<u32> {
     let layout = layout?;
+    if layout == crate::barriers::LAYOUT_UNDEFINED {
+        return None;
+    }
     if depth_brackets {
         (!crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)).then_some(layout)
     } else {
@@ -2393,6 +2433,7 @@ fn copy_resource_src_bracket(layout: Option<u32>, depth_brackets: bool) -> Optio
 /// parallel secondary command list never mis-brackets from a stale write layout).
 /// For `ACCESS_COPY_DEST`: brackets only when `in_list` is present and does not
 /// hold `ACCESS_COPY_DEST` (never from `submitted` alone).
+/// Never brackets `LAYOUT_UNDEFINED`.
 fn subresource_copy_bracket_layout(
     in_list: Option<u32>,
     submitted: Option<u32>,
@@ -2408,7 +2449,8 @@ fn subresource_copy_bracket_layout(
         crate::barriers::ACCESS_COPY_DEST => in_list?,
         _ => return None,
     };
-    (!crate::barriers::holds(resolved, access)).then_some(resolved)
+    ((resolved != crate::barriers::LAYOUT_UNDEFINED) && !crate::barriers::holds(resolved, access))
+        .then_some(resolved)
 }
 
 fn resolve_subresource_copy_bracket(
@@ -2482,13 +2524,26 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         }
         let depth_brackets = depth_copy_brackets_enabled();
         let dst_bracket = (depth_brackets && dst_copy.rest().is_none())
-            .then(|| title_list_whole_layout(this, &dst_copy))
-            .flatten()
-            .filter(|&layout| !crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_DEST));
+            .then(|| {
+                title_list_copy_resource_bracket(
+                    this,
+                    &dst_copy,
+                    crate::barriers::ACCESS_COPY_DEST,
+                    depth_brackets,
+                )
+            })
+            .flatten();
         let src_bracket = src_copy
             .rest()
             .is_none()
-            .then(|| copy_resource_src_bracket(title_list_whole_layout(this, &src_copy), depth_brackets))
+            .then(|| {
+                title_list_copy_resource_bracket(
+                    this,
+                    &src_copy,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                    depth_brackets,
+                )
+            })
             .flatten();
         let bracket_count = u32::from(dst_bracket.is_some()) + u32::from(src_bracket.is_some());
         maybe_cut(this, copy_resource_units(bracket_count, crate::host::is_intel()));
@@ -5089,7 +5144,6 @@ mod copy_bracket_tests {
             LAYOUT_UNORDERED_ACCESS,
             LAYOUT_COPY_DEST,
             LAYOUT_DEPTH_STENCIL_WRITE,
-            LAYOUT_UNDEFINED,
         ] {
             assert_eq!(
                 subresource_copy_bracket_layout(None, Some(stale), ACCESS_COPY_SOURCE),
@@ -5105,7 +5159,6 @@ mod copy_bracket_tests {
         // COPY_DEST: NEVER brackets from stale cross-list submitted layout when
         // `in_list` is empty; brackets only when stated in-list as non-COPY_DEST.
         for stale in [
-            LAYOUT_UNDEFINED,
             LAYOUT_RENDER_TARGET,
             LAYOUT_SHADER_RESOURCE,
             LAYOUT_DEPTH_STENCIL_WRITE,
@@ -5191,6 +5244,27 @@ mod copy_bracket_tests {
         }
         assert_eq!(copy_resource_src_bracket(None, true), None);
         assert_eq!(copy_resource_src_bracket(None, false), None);
+    }
+    #[test]
+    fn subresource_copy_bracket_never_brackets_undefined() {
+        use super::subresource_copy_bracket_layout;
+        use crate::barriers::{
+            ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE,
+            LAYOUT_UNDEFINED,
+        };
+
+        for access in [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE] {
+            for submitted in [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED] {
+                assert_eq!(
+                    subresource_copy_bracket_layout(Some(LAYOUT_UNDEFINED), Some(submitted), access),
+                    None
+                );
+            }
+            assert_eq!(
+                subresource_copy_bracket_layout(None, Some(LAYOUT_UNDEFINED), access),
+                None
+            );
+        }
     }
 }
 
@@ -5742,37 +5816,266 @@ mod list_cut_tests {
 
     #[test]
     fn title_list_whole_layout_fallback_vs_ranged_entry() {
-        use crate::barriers::WHOLE;
+        use crate::barriers::{
+            ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_DIRECT_GENERIC_READ, LAYOUT_SHADER_RESOURCE, WHOLE,
+        };
+        const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 
-        // No entry in list -> falls back to submitted layouts iff single WHOLE entry.
-        assert_eq!(resolve_whole_layout([None, None], || vec![(WHOLE, 4)]), Some(4));
+        // No entry in list -> COPY_SOURCE falls back to submitted layouts iff single WHOLE read entry.
         assert_eq!(
-            resolve_whole_layout([None], || vec![([0, 0, 0, 0, 0, 0], 4), ([1, 0, 0, 0, 0, 0], 8)]),
+            resolve_copy_resource_bracket(
+                [None, None],
+                || vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+                ACCESS_COPY_SOURCE,
+                true,
+            ),
+            Some(LAYOUT_SHADER_RESOURCE)
+        );
+        assert_eq!(
+            resolve_copy_resource_bracket(
+                [None],
+                || vec![
+                    ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                    ([1, 0, 0, 0, 0, 0], LAYOUT_DEPTH_STENCIL_READ),
+                ],
+                ACCESS_COPY_SOURCE,
+                true,
+            ),
             None
         );
-        assert_eq!(resolve_whole_layout([None], || vec![([0, 0, 0, 0, 0, 0], 4)]), None);
+        assert_eq!(
+            resolve_copy_resource_bracket(
+                [None],
+                || vec![([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)],
+                ACCESS_COPY_SOURCE,
+                true,
+            ),
+            None
+        );
 
         // Earlier whole entry followed by no entry keeps earlier whole layout without falling back.
         assert_eq!(
-            resolve_whole_layout([Some(Some(4)), None], || vec![(WHOLE, 19)]),
-            Some(4)
+            resolve_copy_resource_bracket(
+                [Some(Some(LAYOUT_DEPTH_STENCIL_WRITE)), None],
+                || vec![(WHOLE, LAYOUT_DIRECT_GENERIC_READ)],
+                ACCESS_COPY_SOURCE,
+                true,
+            ),
+            Some(LAYOUT_DEPTH_STENCIL_WRITE)
+        );
+        assert_eq!(
+            resolve_copy_resource_bracket(
+                [Some(Some(LAYOUT_DEPTH_STENCIL_WRITE)), None],
+                || vec![(WHOLE, LAYOUT_DIRECT_GENERIC_READ)],
+                ACCESS_COPY_DEST,
+                true,
+            ),
+            Some(LAYOUT_DEPTH_STENCIL_WRITE)
         );
 
         // Ranged entry blocks fallback to submitted WHOLE layout.
-        assert_eq!(resolve_whole_layout([Some(None)], || vec![(WHOLE, 4)]), None);
         assert_eq!(
-            resolve_whole_layout([Some(Some(4)), Some(None)], || vec![(WHOLE, 4)]),
+            resolve_copy_resource_bracket(
+                [Some(None)],
+                || vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+                ACCESS_COPY_SOURCE,
+                true,
+            ),
             None
         );
         assert_eq!(
-            resolve_whole_layout([Some(None), None], || vec![(WHOLE, 4)]),
+            resolve_copy_resource_bracket(
+                [Some(Some(LAYOUT_DEPTH_STENCIL_WRITE)), Some(None)],
+                || vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+                ACCESS_COPY_SOURCE,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_copy_resource_bracket(
+                [Some(None), None],
+                || vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+                ACCESS_COPY_SOURCE,
+                true,
+            ),
             None
         );
 
         // Ranged entry followed by whole entry resolves to the whole entry.
         assert_eq!(
-            resolve_whole_layout([Some(None), Some(Some(8))], || vec![(WHOLE, 4)]),
-            Some(8)
+            resolve_copy_resource_bracket(
+                [Some(None), Some(Some(LAYOUT_SHADER_RESOURCE))],
+                || vec![(WHOLE, LAYOUT_DEPTH_STENCIL_READ)],
+                ACCESS_COPY_SOURCE,
+                true,
+            ),
+            Some(LAYOUT_SHADER_RESOURCE)
+        );
+    }
+
+    #[test]
+    fn copy_resource_dst_never_brackets_from_submitted_layouts() {
+        use crate::barriers::{ACCESS_COPY_DEST, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, WHOLE};
+        const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+
+        for depth_brackets in [true, false] {
+            for submitted in [
+                LAYOUT_UNDEFINED,
+                LAYOUT_SHADER_RESOURCE,
+                LAYOUT_DEPTH_STENCIL_WRITE,
+            ] {
+                assert_eq!(
+                    resolve_copy_resource_bracket(
+                        [None],
+                        || vec![(WHOLE, submitted)],
+                        ACCESS_COPY_DEST,
+                        depth_brackets,
+                    ),
+                    None
+                );
+                assert_eq!(
+                    resolve_copy_resource_bracket(
+                        [None, None],
+                        || vec![(WHOLE, submitted)],
+                        ACCESS_COPY_DEST,
+                        depth_brackets,
+                    ),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn copy_resource_dst_brackets_in_list_except_undefined() {
+        use crate::barriers::{
+            ACCESS_COPY_DEST, LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_UNDEFINED, WHOLE,
+        };
+        const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+
+        assert_eq!(
+            resolve_copy_resource_bracket(
+                [Some(Some(LAYOUT_DEPTH_STENCIL_WRITE))],
+                || vec![(WHOLE, LAYOUT_COMMON)],
+                ACCESS_COPY_DEST,
+                true,
+            ),
+            Some(LAYOUT_DEPTH_STENCIL_WRITE)
+        );
+        assert_eq!(
+            resolve_copy_resource_bracket(
+                [Some(Some(LAYOUT_DEPTH_STENCIL_WRITE))],
+                || vec![(WHOLE, LAYOUT_COMMON)],
+                ACCESS_COPY_DEST,
+                false,
+            ),
+            None
+        );
+
+        // Explicit in-list LAYOUT_UNDEFINED must never bracket on Intel or off-Intel.
+        for depth_brackets in [true, false] {
+            assert_eq!(
+                resolve_copy_resource_bracket(
+                    [Some(Some(LAYOUT_UNDEFINED))],
+                    || vec![(WHOLE, LAYOUT_COMMON)],
+                    ACCESS_COPY_DEST,
+                    depth_brackets,
+                ),
+                None
+            );
+        }
+
+        // Layouts that already hold ACCESS_COPY_DEST are skipped on Intel too.
+        for held in [LAYOUT_COPY_DEST, LAYOUT_COMMON] {
+            assert_eq!(
+                resolve_copy_resource_bracket(
+                    [Some(Some(held))],
+                    || vec![(WHOLE, LAYOUT_DEPTH_STENCIL_WRITE)],
+                    ACCESS_COPY_DEST,
+                    true,
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn copy_resource_src_submitted_fallback_requires_read_layout() {
+        use crate::barriers::{
+            ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_DIRECT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED,
+            LAYOUT_UNORDERED_ACCESS, WHOLE,
+        };
+        const LAYOUT_RENDER_TARGET: u32 = 2;
+        const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+
+        // `in_list = None`: rejects UNDEFINED and all non-read layouts on Intel and off-Intel.
+        for depth_brackets in [true, false] {
+            for non_read in [
+                LAYOUT_UNDEFINED,
+                LAYOUT_DEPTH_STENCIL_WRITE,
+                LAYOUT_RENDER_TARGET,
+                LAYOUT_UNORDERED_ACCESS,
+                LAYOUT_COPY_DEST,
+            ] {
+                assert_eq!(
+                    resolve_copy_resource_bracket(
+                        [None],
+                        || vec![(WHOLE, non_read)],
+                        ACCESS_COPY_SOURCE,
+                        depth_brackets,
+                    ),
+                    None
+                );
+            }
+            // `in_list = None`: preserves read layouts on both Intel and non-Intel.
+            for read_layout in [
+                LAYOUT_SHADER_RESOURCE,
+                LAYOUT_DIRECT_SHADER_RESOURCE,
+                LAYOUT_DEPTH_STENCIL_READ,
+            ] {
+                assert_eq!(
+                    resolve_copy_resource_bracket(
+                        [None],
+                        || vec![(WHOLE, read_layout)],
+                        ACCESS_COPY_SOURCE,
+                        depth_brackets,
+                    ),
+                    Some(read_layout)
+                );
+            }
+            // Explicit in-list LAYOUT_UNDEFINED must never bracket.
+            assert_eq!(
+                resolve_copy_resource_bracket(
+                    [Some(Some(LAYOUT_UNDEFINED))],
+                    || vec![(WHOLE, LAYOUT_COMMON)],
+                    ACCESS_COPY_SOURCE,
+                    depth_brackets,
+                ),
+                None
+            );
+        }
+
+        // Explicit in-list write layout brackets on Intel only (off-Intel unchanged).
+        assert_eq!(
+            resolve_copy_resource_bracket(
+                [Some(Some(LAYOUT_DEPTH_STENCIL_WRITE))],
+                || vec![(WHOLE, LAYOUT_COMMON)],
+                ACCESS_COPY_SOURCE,
+                true,
+            ),
+            Some(LAYOUT_DEPTH_STENCIL_WRITE)
+        );
+        assert_eq!(
+            resolve_copy_resource_bracket(
+                [Some(Some(LAYOUT_DEPTH_STENCIL_WRITE))],
+                || vec![(WHOLE, LAYOUT_COMMON)],
+                ACCESS_COPY_SOURCE,
+                false,
+            ),
+            None
         );
     }
 
