@@ -230,7 +230,7 @@ export default function PlayPage() {
       await ipc.saveLaunchPrefs({ ...base, dispatchOverlap: next });
       await ctx.refreshBootstrap();
       const label =
-        next === "all" ? "All (Fastest)" : next === "skinning" ? "Skinning (Safe)" : "Off";
+        next === "all" ? "All (Experimental)" : next === "skinning" ? "Skinning (Recommended)" : "Off";
       ctx.notify(`Compute Overlap: ${label}`);
     } catch (e) {
       ctx.notify(errText(e));
@@ -969,7 +969,7 @@ export default function PlayPage() {
                           </span>
                         </div>
                         <p className="text-[11px] leading-snug text-[var(--text-muted)]">
-                          Runs independent Intel Arc compute jobs in parallel (+40–68% FPS, no re-warm). Switch to Skinning or Off if a scene flickers.
+                          Overlaps Intel Arc skinning compute dispatches safely (Recommended on Arc B580; All is experimental and can regress FPS or flicker).
                         </p>
                         <div
                           role="group"
@@ -980,8 +980,8 @@ export default function PlayPage() {
                           {(
                             [
                               { id: "off", label: "Off" },
-                              { id: "skinning", label: "Skinning (Safe)" },
-                              { id: "all", label: "All (Fastest)" },
+                              { id: "skinning", label: "Skinning (Recommended)" },
+                              { id: "all", label: "All (Experimental)" },
                             ] as const
                           ).map((opt) => {
                             const active = dispatchOverlapMode === opt.id;
