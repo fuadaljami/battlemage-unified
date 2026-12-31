@@ -2315,6 +2315,15 @@ impl HostTexture {
         } else {
             layout
         };
+        #[cfg(feature = "diagnostics")]
+        if crate::host::d3d12_debug_on() {
+            let name = format!(
+                "tex_{}x{}_f{}_m{}_a{}_fl{:#x}_init{}",
+                desc.Width, desc.Height, desc.Format.0, desc.MipLevels, desc.DepthOrArraySize, flags, initial_layout,
+            );
+            // SAFETY: a plain SetName call on a live resource with a null-terminated UTF-16 string.
+            let _ = unsafe { texture.SetName(&windows::core::HSTRING::from(name)) };
+        }
         let bytes = host_bytes(desc);
         let pooled = crate::poolheap::pooled(&texture);
         let simultaneous = flags & (windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 as u32) != 0;

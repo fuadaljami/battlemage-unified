@@ -1039,6 +1039,15 @@ pub(crate) fn around_texture(
 }
 
 fn around_raw(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+    #[cfg(feature = "diagnostics")]
+    if layout == LAYOUT_UNDEFINED {
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SEEN.load(std::sync::atomic::Ordering::Relaxed) < 16
+            && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16
+        {
+            tracing::warn!(fn_name = "around_raw", resource = resource as usize, ?sub, access, "diag: UNDEFINED barrier");
+        }
+    }
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
@@ -1183,6 +1192,15 @@ fn around_copy_dest_raw(
     layout: u32,
     generic_read_fallback: bool,
 ) -> [Texture; 2] {
+    #[cfg(feature = "diagnostics")]
+    if layout == LAYOUT_UNDEFINED {
+        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SEEN.load(std::sync::atomic::Ordering::Relaxed) < 16
+            && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16
+        {
+            tracing::warn!(fn_name = "around_copy_dest_raw", resource = resource as usize, ?sub, access = ACCESS_COPY_DEST, "diag: UNDEFINED barrier");
+        }
+    }
     let (sync, held) = copy_dest_layout_sync_access(layout, generic_read_fallback);
     [
         Texture {
