@@ -270,6 +270,76 @@ fn mesh_raster(
     (raster, state, changed)
 }
 
+/// Front-glass read-only mesh pixel shaders whose depth test compares against a
+/// PS-interpolated `SV_Position.z` prepass copied into `D32_FLOAT_S8X24_UINT`.
+/// On native Windows Intel Xe2-HPG, fixed-function HW depth differs from PS
+/// `SV_Position.z` by `{-1, 0, +1}` ULP, causing pixel holes under `GREATER_EQUAL`
+/// (`1af4`) and `EQUAL` (`c720`).
+const INTEL_GLASS_SHADE_PIXEL: &str = "1af4a50c7fb40c97";
+const INTEL_GLASS_REFRACT_PIXEL: &str = "c720c39d47924869";
+const INTEL_GLASS_DEPTH_BIAS: i32 = 2;
+
+/// Tolerates the `+/-1` ULP Intel Xe2-HPG fixed-function vs PS `SV_Position.z`
+/// depth interpolator mismatch on read-only front-glass mesh passes, appending
+/// a distinct suffix to `state` so mutated Intel PSO blobs never collide with
+/// unmutated cached blobs.
+fn mesh_intel_glass_depth(
+    is_intel: bool,
+    pixel_hash: Option<&str>,
+    depth_format: DXGI_FORMAT,
+    mut raster: D3D12_RASTERIZER_DESC,
+    mut depth: D3D12_DEPTH_STENCIL_DESC,
+    mut state: String,
+) -> (D3D12_RASTERIZER_DESC, D3D12_DEPTH_STENCIL_DESC, String, bool) {
+    if !is_intel
+        || !matches!(
+            depth_format,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_D32_FLOAT
+        )
+        || !depth.DepthEnable.as_bool()
+        || depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO
+        || raster.DepthBias != 0
+    {
+        return (raster, depth, state, false);
+    }
+    match pixel_hash {
+        Some(ps)
+            if ps.eq_ignore_ascii_case(INTEL_GLASS_SHADE_PIXEL)
+                && depth.DepthFunc == D3D12_COMPARISON_FUNC_GREATER_EQUAL =>
+        {
+            raster.DepthBias = INTEL_GLASS_DEPTH_BIAS;
+            raster.DepthBiasClamp = 0.0;
+            state.push_str(" intel glass depth bias +2");
+            (raster, depth, state, true)
+        }
+        Some(ps)
+            if ps.eq_ignore_ascii_case(INTEL_GLASS_REFRACT_PIXEL)
+                && depth.DepthFunc == D3D12_COMPARISON_FUNC_EQUAL =>
+        {
+            depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+            raster.DepthBias = INTEL_GLASS_DEPTH_BIAS;
+            raster.DepthBiasClamp = 0.0;
+            state.push_str(" intel glass depth ge bias +2");
+            (raster, depth, state, true)
+        }
+        _ => (raster, depth, state, false),
+    }
+}
+
+fn depth_stencil1(d: &D3D12_DEPTH_STENCIL_DESC, depth_bounds: bool) -> D3D12_DEPTH_STENCIL_DESC1 {
+    D3D12_DEPTH_STENCIL_DESC1 {
+        DepthEnable: d.DepthEnable,
+        DepthWriteMask: d.DepthWriteMask,
+        DepthFunc: d.DepthFunc,
+        StencilEnable: d.StencilEnable,
+        StencilReadMask: d.StencilReadMask,
+        StencilWriteMask: d.StencilWriteMask,
+        FrontFace: d.FrontFace,
+        BackFace: d.BackFace,
+        DepthBoundsTestEnable: depth_bounds.into(),
+    }
+}
+
 impl GraphicsState {
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
@@ -435,18 +505,7 @@ impl GraphicsState {
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
-        let d = &self.depth;
-        D3D12_DEPTH_STENCIL_DESC1 {
-            DepthEnable: d.DepthEnable,
-            DepthWriteMask: d.DepthWriteMask,
-            DepthFunc: d.DepthFunc,
-            StencilEnable: d.StencilEnable,
-            StencilReadMask: d.StencilReadMask,
-            StencilWriteMask: d.StencilWriteMask,
-            FrontFace: d.FrontFace,
-            BackFace: d.BackFace,
-            DepthBoundsTestEnable: self.depth_bounds.into(),
-        }
+        depth_stencil1(&self.depth, self.depth_bounds)
     }
 
     /// The vertex buffer slots the input layout reads.
@@ -1630,6 +1689,23 @@ impl HostPipeline {
                     "host mesh pipeline: made without conservative rasterization on Windows RDNA 3 (#772)"
                 );
             }
+            let ps_hash = stages.get(1).map(|&(ps, _, _)| ps.hash.as_str());
+            let (raster, depth, state, glass_depth_changed) = mesh_intel_glass_depth(
+                crate::host::is_intel(),
+                ps_hash,
+                g.depth_format,
+                raster,
+                g.depth,
+                state,
+            );
+            if glass_depth_changed {
+                tracing::info!(
+                    ?shaders,
+                    depth_bias = raster.DepthBias,
+                    depth_func = depth.DepthFunc.0,
+                    "host mesh pipeline: Intel glass depth tolerance applied"
+                );
+            }
             let bc = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
@@ -1702,6 +1778,7 @@ impl HostPipeline {
                 pixel_code,
                 g,
                 raster,
+                depth,
                 sample_mask,
                 depth_bounds,
                 &name,
@@ -1734,7 +1811,7 @@ impl HostPipeline {
                 mesh: true,
                 hair_resolve: false,
                 has_depth: g.depth_format.0 != 0,
-                depth_writes: depth_stencil_writes(&g.depth),
+                depth_writes: depth_stencil_writes(&depth),
                 pso: PsoSlot::new(pso, super::make::trim_on()),
                 root,
                 stages: bound,
@@ -2247,7 +2324,8 @@ mod depth_only_ps_tests {
 /// The stream names a triangle topology, which D3D12 does not need for a
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
-/// refuses others). `raster` stands for the state's own ([`mesh_raster`]).
+/// refuses others). `raster` and `depth` stand for the state's own
+/// ([`mesh_raster`], [`mesh_intel_glass_depth`]).
 #[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     device: &ID3D12Device,
@@ -2256,6 +2334,7 @@ fn mesh_pipeline(
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
     raster: D3D12_RASTERIZER_DESC,
+    depth: D3D12_DEPTH_STENCIL_DESC,
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
@@ -2303,7 +2382,10 @@ fn mesh_pipeline(
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
-            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
+            depth: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                depth_stencil1(&depth, true),
+            ),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
@@ -2314,7 +2396,7 @@ fn mesh_pipeline(
         };
         stream_pipeline(device, &mut stream, name, "mesh", reclaimed)
     } else {
-        build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth), reclaimed)
+        build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, depth), reclaimed)
     }
 }
 
@@ -2835,6 +2917,202 @@ mod host_blend_tests {
         let plain = g.describe();
         let (same, state, changed) = mesh_raster(g.rasterizer, plain.clone(), true);
         assert_eq!((same, state, changed), (g.rasterizer, plain, false));
+    }
+
+    #[test]
+    fn intel_glass_depth_leaves_non_intel_unchanged() {
+        let mut g = GraphicsState::default();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.rasterizer.DepthBias = 0;
+
+        for (hash, func) in [
+            (INTEL_GLASS_SHADE_PIXEL, D3D12_COMPARISON_FUNC_GREATER_EQUAL),
+            (INTEL_GLASS_REFRACT_PIXEL, D3D12_COMPARISON_FUNC_EQUAL),
+        ] {
+            g.depth.DepthFunc = func;
+            let asked = g.describe();
+            let (raster, depth, state, changed) = mesh_intel_glass_depth(
+                false,
+                Some(hash),
+                g.depth_format,
+                g.rasterizer,
+                g.depth,
+                asked.clone(),
+            );
+            assert!(!changed, "non-Intel must not mutate {hash}");
+            assert_eq!(raster, g.rasterizer);
+            assert_eq!(depth, g.depth);
+            assert_eq!(state, asked);
+        }
+    }
+
+    #[test]
+    fn intel_glass_depth_biases_shade_pixel_and_splits_blob_key() {
+        let blob_key = |state: &str| {
+            super::super::blobs::name("mesh triangles", b"root", &[b"ms", b"ps"], state)
+        };
+
+        for fmt in [DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D32_FLOAT] {
+            let mut g = GraphicsState::default();
+            g.depth_format = fmt;
+            g.depth.DepthEnable = true.into();
+            g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+            g.rasterizer.DepthBias = 0;
+            g.rasterizer.DepthBiasClamp = 0.25;
+            let asked = g.describe();
+
+            let (raster, depth, state, changed) = mesh_intel_glass_depth(
+                true,
+                Some(INTEL_GLASS_SHADE_PIXEL),
+                g.depth_format,
+                g.rasterizer,
+                g.depth,
+                asked.clone(),
+            );
+            assert!(changed, "format {} must apply bias", fmt.0);
+            assert_eq!(raster.DepthBias, INTEL_GLASS_DEPTH_BIAS);
+            assert_eq!(raster.DepthBiasClamp, 0.0);
+            assert_eq!(depth.DepthFunc, D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+            assert_eq!(depth, g.depth);
+            assert_ne!(blob_key(&state), blob_key(&asked));
+            let restored = D3D12_RASTERIZER_DESC {
+                DepthBias: 0,
+                DepthBiasClamp: 0.25,
+                ..raster
+            };
+            assert_eq!(restored, g.rasterizer);
+        }
+    }
+
+    #[test]
+    fn intel_glass_depth_relaxes_refract_pixel_and_splits_blob_key() {
+        let blob_key = |state: &str| {
+            super::super::blobs::name("mesh triangles", b"root", &[b"ms", b"ps"], state)
+        };
+
+        let mut g = GraphicsState::default();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        g.rasterizer.DepthBias = 0;
+        g.rasterizer.DepthBiasClamp = 0.5;
+        let asked = g.describe();
+
+        let (raster, depth, state, changed) = mesh_intel_glass_depth(
+            true,
+            Some(INTEL_GLASS_REFRACT_PIXEL),
+            g.depth_format,
+            g.rasterizer,
+            g.depth,
+            asked.clone(),
+        );
+        assert!(changed);
+        assert_eq!(depth.DepthFunc, D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+        assert_eq!(raster.DepthBias, INTEL_GLASS_DEPTH_BIAS);
+        assert_eq!(raster.DepthBiasClamp, 0.0);
+        assert_ne!(blob_key(&state), blob_key(&asked));
+        let restored_depth = D3D12_DEPTH_STENCIL_DESC {
+            DepthFunc: D3D12_COMPARISON_FUNC_EQUAL,
+            ..depth
+        };
+        assert_eq!(restored_depth, g.depth);
+    }
+
+    #[test]
+    fn intel_glass_depth_negative_guards_leave_state_untouched() {
+        let base = |func: D3D12_COMPARISON_FUNC| {
+            let mut g = GraphicsState::default();
+            g.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+            g.depth.DepthEnable = true.into();
+            g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            g.depth.DepthFunc = func;
+            g.rasterizer.DepthBias = 0;
+            g
+        };
+
+        let assert_unchanged = |label: &str, g: &GraphicsState, ps: Option<&str>| {
+            let asked = g.describe();
+            let (raster, depth, state, changed) = mesh_intel_glass_depth(
+                true,
+                ps,
+                g.depth_format,
+                g.rasterizer,
+                g.depth,
+                asked.clone(),
+            );
+            assert!(!changed, "{label}: must stay unchanged");
+            assert_eq!(raster, g.rasterizer, "{label}: raster");
+            assert_eq!(depth, g.depth, "{label}: depth");
+            assert_eq!(state, asked, "{label}: state");
+        };
+
+        // Non-zero DepthBias.
+        let mut g = base(D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+        g.rasterizer.DepthBias = 1;
+        assert_unchanged("non-zero bias on 1af4", &g, Some(INTEL_GLASS_SHADE_PIXEL));
+
+        // DepthWriteMask::ALL.
+        let mut g = base(D3D12_COMPARISON_FUNC_EQUAL);
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        assert_unchanged("depth writes on c720", &g, Some(INTEL_GLASS_REFRACT_PIXEL));
+
+        // DepthEnable == false.
+        let mut g = base(D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+        g.depth.DepthEnable = false.into();
+        assert_unchanged("depth disabled on 1af4", &g, Some(INTEL_GLASS_SHADE_PIXEL));
+
+        // Non-D32 depth format.
+        let mut g = base(D3D12_COMPARISON_FUNC_EQUAL);
+        g.depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        assert_unchanged("D24S8 on c720", &g, Some(INTEL_GLASS_REFRACT_PIXEL));
+
+        // Unrelated or missing pixel hash.
+        let g = base(D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+        assert_unchanged("unrelated hash", &g, Some("1111111111111111"));
+        assert_unchanged("no pixel hash", &g, None);
+
+        // Mismatched DepthFunc (1af4 with EQUAL, c720 with GREATER_EQUAL).
+        let g = base(D3D12_COMPARISON_FUNC_EQUAL);
+        assert_unchanged("1af4 with EQUAL", &g, Some(INTEL_GLASS_SHADE_PIXEL));
+        let g = base(D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+        assert_unchanged("c720 with GREATER_EQUAL", &g, Some(INTEL_GLASS_REFRACT_PIXEL));
+    }
+
+    #[test]
+    fn depth_stencil1_preserves_mutated_depth_func_with_depth_bounds() {
+        let mut g = GraphicsState::default();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        g.depth.StencilEnable = true.into();
+        g.depth.StencilReadMask = 0x7f;
+        g.depth.StencilWriteMask = 0x0f;
+
+        let (_, depth, _, changed) = mesh_intel_glass_depth(
+            true,
+            Some(INTEL_GLASS_REFRACT_PIXEL),
+            g.depth_format,
+            g.rasterizer,
+            g.depth,
+            g.describe(),
+        );
+        assert!(changed);
+
+        let d1 = depth_stencil1(&depth, true);
+        assert!(d1.DepthBoundsTestEnable.as_bool());
+        assert_eq!(d1.DepthFunc, D3D12_COMPARISON_FUNC_GREATER_EQUAL);
+        assert_eq!(d1.DepthEnable, depth.DepthEnable);
+        assert_eq!(d1.DepthWriteMask, depth.DepthWriteMask);
+        assert_eq!(d1.StencilEnable, depth.StencilEnable);
+        assert_eq!(d1.StencilReadMask, depth.StencilReadMask);
+        assert_eq!(d1.StencilWriteMask, depth.StencilWriteMask);
+        assert_eq!(d1.FrontFace, depth.FrontFace);
+        assert_eq!(d1.BackFace, depth.BackFace);
     }
 
     #[test]
