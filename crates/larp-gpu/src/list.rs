@@ -2554,20 +2554,6 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let mut to_barriers = Vec::with_capacity(2);
         let mut back_barriers = Vec::with_capacity(2);
         #[cfg(feature = "diagnostics")]
-        if dst_bracket.is_some() || src_bracket.is_some() {
-            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SEEN.load(std::sync::atomic::Ordering::Relaxed) < 16
-                && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16
-            {
-                use windows::core::Interface;
-                tracing::warn!(
-                    dst = dst as usize, dst_host = dst_copy.texture.as_raw() as usize, ?dst_bracket,
-                    src = src as usize, src_host = src_copy.texture.as_raw() as usize, ?src_bracket,
-                    "diag: CopyResource bracket",
-                );
-            }
-        }
-        #[cfg(feature = "diagnostics")]
         let mut diag_brackets = Vec::with_capacity(2);
         if let Some(layout) = dst_bracket {
             let [to_b, back_b] =
@@ -2846,20 +2832,6 @@ extern "system" fn copy_texture_region(
     }
     let mut to_barriers = Vec::with_capacity(2);
     let mut back_barriers = Vec::with_capacity(2);
-    #[cfg(feature = "diagnostics")]
-    if dst_bracket.is_some() || src_bracket.is_some() {
-        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if SEEN.load(std::sync::atomic::Ordering::Relaxed) < 16
-            && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16
-        {
-            let src_host = src_copy.as_ref().map_or(0usize, |sc| sc.texture.as_raw() as usize);
-            tracing::warn!(
-                dst = dst.resource as usize, dst_host = dst_copy.texture.as_raw() as usize, dst_sub, ?dst_bracket,
-                src = src.resource as usize, src_host, src_sub, ?src_bracket,
-                "diag: CopyTextureRegion bracket",
-            );
-        }
-    }
     #[cfg(feature = "diagnostics")]
     let mut diag_brackets = Vec::with_capacity(2);
     if let Some(layout) = dst_bracket {
