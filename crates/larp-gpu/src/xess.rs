@@ -506,12 +506,49 @@ fn exposure_multiplier_for(flags: u32, pre_exposure: f32, force: bool) -> f32 {
 }
 
 /// Converts the title's `pre_exposure` into XeSS's `xessSetExposureMultiplier`.
+/// Guards against smallest positive subnormal `f32` values whose reciprocal
+/// overflows to infinity, falling back to neutral `1.0`.
 fn exposure_multiplier_of(pre_exposure: f32) -> f32 {
     if pre_exposure > 0.0 && pre_exposure.is_finite() {
-        1.0 / pre_exposure
+        let inv = 1.0 / pre_exposure;
+        if inv.is_finite() && inv > 0.0 {
+            inv
+        } else {
+            1.0
+        }
     } else {
         1.0
     }
+}
+
+/// Validates integer render/output extents before recording barriers or calling XeSS.
+/// Rejects zero extents and dimensions exceeding D3D12's 2D texture limit (`16_384`).
+fn valid_dispatch_extents(render: [u32; 2], upscale: [u32; 2]) -> bool {
+    [render[0], render[1], upscale[0], upscale[1]]
+        .into_iter()
+        .all(|v| v > 0 && v <= 16_384)
+}
+
+/// Validates the title's motion-vector scale and `LARP_XESS_MV` multiplier and
+/// computes their product before calling XeSS SDK. Preserves the zero-vector
+/// convention (`0.0 -> 1.0` before applying `mv_mul`) and signed axis flips;
+/// returns `None` if any input or resulting product is non-finite.
+fn resolve_velocity_scale(title_scale: [f32; 2], mv_mul: [f32; 2]) -> Option<[f32; 2]> {
+    let mut out = [0.0f32; 2];
+    for i in 0..2 {
+        let raw = title_scale[i];
+        let mul = mv_mul[i];
+        if !raw.is_finite() || !mul.is_finite() {
+            return None;
+        }
+        let base = if raw == 0.0 { 1.0 } else { raw };
+        let prod = base * mul;
+        if !prod.is_finite() {
+            return None;
+        }
+        out[i] = prod;
+    }
+    Some(out)
 }
 
 const CONTRACT_LOG_PRE_EXPOSURE_INTERVAL: u32 = 600;
@@ -1534,8 +1571,12 @@ struct RuntimeState {
     velocity_scale: Option<[f32; 2]>,
     exposure_multiplier: Option<f32>,
     had_nonzero_jitter: bool,
-    /// Set to `true` under `state` mutex on any failed `xessD3D12Execute` so no
-    /// concurrent caller holding an `Arc<Runtime>` can execute on a broken handle.
+    /// Latched when a dispatch that needed a history reset did not complete
+    /// (`Execute` skipped or failed), so the next valid dispatch still resets history.
+    pending_history_reset: bool,
+    /// Set to `true` under `state` mutex on any failed `xessD3D12Execute` or SDK
+    /// worker abort so no concurrent caller holding an `Arc<Runtime>` can execute
+    /// on a broken handle.
     invalidated: bool,
     history_rules: crate::historyrules::HistoryRules,
     sanitizer: Option<SanitizeScratch>,
@@ -1701,7 +1742,12 @@ fn make_runtime(api: &'static Api, output: Size2, render: Size2, flags: u32) -> 
             }
             let init_ms = init_started.elapsed().as_millis() as u64;
             // SAFETY: initialized XeSS context on this owning thread.
-            unsafe { (api.set_jitter_scale)(context, jitter_scale[0], jitter_scale[1]) };
+            let jitter_code = unsafe { (api.set_jitter_scale)(context, jitter_scale[0], jitter_scale[1]) };
+            if jitter_code != SUCCESS {
+                // SAFETY: context created above on this owning thread.
+                unsafe { (api.destroy_context)(context) };
+                return Err(format!("xessSetJitterScale failed ({jitter_code})"));
+            }
             Ok((
                 context as usize,
                 quality,
@@ -1739,6 +1785,7 @@ fn make_runtime(api: &'static Api, output: Size2, render: Size2, flags: u32) -> 
             velocity_scale: None,
             exposure_multiplier: None,
             had_nonzero_jitter: false,
+            pending_history_reset: false,
             invalidated: false,
             history_rules: crate::historyrules::HistoryRules::default(),
             sanitizer: None,
@@ -1905,6 +1952,226 @@ fn finish_unexecuted_dispatch(
     code
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetterOutcome {
+    NotAttempted,
+    Succeeded,
+    Failed(i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DispatchStepOutcome {
+    vel: SetterOutcome,
+    exp: SetterOutcome,
+    execute: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RuntimeDispatchResult {
+    code: i32,
+    failed_what: &'static str,
+    executed: bool,
+    invalidated: bool,
+}
+
+/// Runs only the needed XeSS setters and then `execute`, stopping immediately
+/// on the first setter failure so `execute` never runs with stale state.
+fn run_setters_and_execute(
+    update_vel: Option<[f32; 2]>,
+    update_exp: Option<f32>,
+    mut set_vel: impl FnMut(f32, f32) -> i32,
+    mut set_exp: impl FnMut(f32) -> i32,
+    mut execute: impl FnMut() -> i32,
+) -> DispatchStepOutcome {
+    let vel = match update_vel {
+        Some([vx, vy]) => {
+            let rc = set_vel(vx, vy);
+            if rc == SUCCESS {
+                SetterOutcome::Succeeded
+            } else {
+                return DispatchStepOutcome {
+                    vel: SetterOutcome::Failed(rc),
+                    exp: SetterOutcome::NotAttempted,
+                    execute: None,
+                };
+            }
+        }
+        None => SetterOutcome::NotAttempted,
+    };
+    let exp = match update_exp {
+        Some(em) => {
+            let rc = set_exp(em);
+            if rc == SUCCESS {
+                SetterOutcome::Succeeded
+            } else {
+                return DispatchStepOutcome {
+                    vel,
+                    exp: SetterOutcome::Failed(rc),
+                    execute: None,
+                };
+            }
+        }
+        None => SetterOutcome::NotAttempted,
+    };
+    let rc = execute();
+    DispatchStepOutcome {
+        vel,
+        exp,
+        execute: Some(rc),
+    }
+}
+
+/// Executes one XeSS dispatch step under `runtime.state`: previews history
+/// rules without mutating upfront, updates each cached setter independently
+/// ONLY on `SUCCESS`, invalidates failed or uncertain cache entries, preserves
+/// pending history resets on failure, and invalidates the runtime on failed
+/// `Execute` or worker abort.
+fn execute_locked_runtime(
+    xess_state: &mut RuntimeState,
+    vel_scale: [f32; 2],
+    exp_mul: Option<f32>,
+    jitter: [f32; 2],
+    title_reset: bool,
+    run_step: impl FnOnce(Option<[f32; 2]>, Option<f32>, bool) -> Result<DispatchStepOutcome, ()>,
+) -> RuntimeDispatchResult {
+    let mut next_had_nonzero_jitter = xess_state.had_nonzero_jitter;
+    let pending_history = xess_state.history_rules.preview(jitter, title_reset);
+    let reset_requested =
+        title_reset || pending_history.why().is_some() || xess_state.pending_history_reset;
+    let reset_history =
+        compute_reset_history(reset_requested, jitter, &mut next_had_nonzero_jitter);
+    let update_vel = if xess_state.velocity_scale != Some(vel_scale) {
+        Some(vel_scale)
+    } else {
+        None
+    };
+    let update_exp = exp_mul.filter(|&em| xess_state.exposure_multiplier != Some(em));
+
+    match run_step(update_vel, update_exp, reset_history) {
+        Ok(outcome) => {
+            match outcome.vel {
+                SetterOutcome::Succeeded => {
+                    if let Some(vel) = update_vel {
+                        xess_state.velocity_scale = Some(vel);
+                    }
+                }
+                SetterOutcome::Failed(_) => {
+                    xess_state.velocity_scale = None;
+                }
+                SetterOutcome::NotAttempted => {}
+            }
+            match outcome.exp {
+                SetterOutcome::Succeeded => {
+                    if let Some(em) = update_exp {
+                        xess_state.exposure_multiplier = Some(em);
+                    }
+                }
+                SetterOutcome::Failed(_) => {
+                    xess_state.exposure_multiplier = None;
+                }
+                SetterOutcome::NotAttempted => {}
+            }
+            match (outcome.vel, outcome.exp, outcome.execute) {
+                (SetterOutcome::Failed(rc), _, _) => {
+                    if reset_history {
+                        xess_state.pending_history_reset = true;
+                    }
+                    RuntimeDispatchResult {
+                        code: rc,
+                        failed_what: "xessSetVelocityScale",
+                        executed: false,
+                        invalidated: false,
+                    }
+                }
+                (_, SetterOutcome::Failed(rc), _) => {
+                    if reset_history {
+                        xess_state.pending_history_reset = true;
+                    }
+                    RuntimeDispatchResult {
+                        code: rc,
+                        failed_what: "xessSetExposureMultiplier",
+                        executed: false,
+                        invalidated: false,
+                    }
+                }
+                (_, _, Some(SUCCESS)) => {
+                    xess_state.had_nonzero_jitter = next_had_nonzero_jitter;
+                    xess_state.pending_history_reset = false;
+                    xess_state.history_rules.commit(pending_history);
+                    RuntimeDispatchResult {
+                        code: SUCCESS,
+                        failed_what: "",
+                        executed: true,
+                        invalidated: false,
+                    }
+                }
+                (_, _, Some(rc)) => {
+                    if reset_history {
+                        xess_state.pending_history_reset = true;
+                    }
+                    // Invalidate the failed runtime UNDER the execution mutex before releasing lock
+                    // so no concurrent caller can reuse this broken handle.
+                    xess_state.invalidated = true;
+                    RuntimeDispatchResult {
+                        code: rc,
+                        failed_what: "xessD3D12Execute",
+                        executed: true,
+                        invalidated: true,
+                    }
+                }
+                (_, _, None) => {
+                    if update_vel.is_some() {
+                        xess_state.velocity_scale = None;
+                    }
+                    if update_exp.is_some() {
+                        xess_state.exposure_multiplier = None;
+                    }
+                    if reset_history {
+                        xess_state.pending_history_reset = true;
+                    }
+                    xess_state.invalidated = true;
+                    RuntimeDispatchResult {
+                        code: -1000,
+                        failed_what: "xessD3D12Execute",
+                        executed: false,
+                        invalidated: true,
+                    }
+                }
+            }
+        }
+        Err(()) => {
+            // Worker panicked or exited mid-call: any attempted setter's SDK state is uncertain.
+            if update_vel.is_some() {
+                xess_state.velocity_scale = None;
+            }
+            if update_exp.is_some() {
+                xess_state.exposure_multiplier = None;
+            }
+            if reset_history {
+                xess_state.pending_history_reset = true;
+            }
+            xess_state.invalidated = true;
+            RuntimeDispatchResult {
+                code: -1000,
+                failed_what: "XeSS SDK worker",
+                executed: false,
+                invalidated: true,
+            }
+        }
+    }
+}
+
+/// Latches `pending_history_reset` on the active runtime (if any) when a
+/// dispatch with `title.reset != 0` is rejected before executing.
+fn preserve_pending_reset(ctx: &Context, title_reset: bool) {
+    if !title_reset {
+        return;
+    }
+    if let Some(runtime) = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        runtime.state.lock().unwrap_or_else(|e| e.into_inner()).pending_history_reset = true;
+    }
+}
+
 /// `ffxDispatch` on a XeSS context: records `xessD3D12Execute` into the title's
 /// host command list, runs optional [`crate::sharpen`], and notifies frame
 /// generation ([`crate::dlssfg::dispatched`]).
@@ -1913,6 +2180,33 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let Some(api) = api() else { return ffx::ERROR };
     // SAFETY: the title's `ffxDispatchDescUpscale`.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    if !valid_dispatch_extents(title.render, title.upscale) {
+        preserve_pending_reset(ctx, title.reset != 0);
+        SKIPPED.fetch_add(1, Relaxed);
+        static SAID_EXTENTS: AtomicBool = AtomicBool::new(false);
+        if !SAID_EXTENTS.swap(true, Relaxed) {
+            tracing::warn!(
+                render = ?title.render,
+                upscale = ?title.upscale,
+                "XeSS: rejecting dispatch with invalid render/upscale extents before work (said once; counted)"
+            );
+        }
+        return ffx::ERROR;
+    }
+    let mv_mul = env_pair("LARP_XESS_MV");
+    let Some([sx, sy]) = resolve_velocity_scale(title.vectors_scale, mv_mul) else {
+        preserve_pending_reset(ctx, title.reset != 0);
+        SKIPPED.fetch_add(1, Relaxed);
+        static SAID_VEL_SCALE: AtomicBool = AtomicBool::new(false);
+        if !SAID_VEL_SCALE.swap(true, Relaxed) {
+            tracing::warn!(
+                vectors_scale = ?title.vectors_scale,
+                mv_mul = ?mv_mul,
+                "XeSS: rejecting dispatch with non-finite velocity scale before SDK entry (said once; counted)"
+            );
+        }
+        return ffx::ERROR;
+    };
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -1953,8 +2247,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         });
         let responsive_mask = selected_mask_slot.and_then(|slot| host[slot]);
         let missing: Vec<usize> = REQUIRED.into_iter().filter(|&i| host[i].is_none()).collect();
-        let mut exec_result: Option<(i32, Arc<Runtime>, *mut c_void)> = None;
-        if missing.is_empty() && title.render[0] > 0 && title.render[1] > 0 && title.upscale[0] > 0 && title.upscale[1] > 0 {
+        let mut exec_result: Option<(RuntimeDispatchResult, Arc<Runtime>, *mut c_void)> = None;
+        if missing.is_empty() {
             let output = Size2 { x: title.upscale[0], y: title.upscale[1] };
             crate::mip_bias::set_scale(render.x, render.y, output.x, output.y);
             crate::mip_bias::set_xess_upscaling(
@@ -2033,21 +2327,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 list.hold(Box::new(Arc::clone(&runtime)));
                 let raw = |i: usize| host[i].map_or(null_mut(), ID3D12Resource::as_raw);
                 let out_raw = raw(OUTPUT);
-                let mv_mul = env_pair("LARP_XESS_MV");
-                let sx = if title.vectors_scale[0] == 0.0 { 1.0 } else { title.vectors_scale[0] } * mv_mul[0];
-                let sy = if title.vectors_scale[1] == 0.0 { 1.0 } else { title.vectors_scale[1] } * mv_mul[1];
                 let exp_mul = exposure_multiplier_for(runtime.flags, title.pre_exposure, pre_exposure_override());
                 let executed = if let Some(mut xess_state) = try_lock_valid_runtime(ctx, &runtime) {
-                    let mut next_had_nonzero_jitter = xess_state.had_nonzero_jitter;
-                    let rule_reset = xess_state
-                        .history_rules
-                        .check(title.jitter, title.reset != 0)
-                        .is_some();
-                    let reset_history = compute_reset_history(
-                        title.reset != 0 || rule_reset,
-                        title.jitter,
-                        &mut next_had_nonzero_jitter,
-                    );
                     let sanitized = host[COLOR].and_then(|color_tex| {
                         record_sanitize(list, &mut xess_state.sanitizer, color_tex, render, title.pre_exposure)
                     });
@@ -2076,7 +2357,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                         );
                     }
                     let color_raw = sanitized.as_ref().map_or_else(|| raw(COLOR), ID3D12Resource::as_raw);
-                    let params = ExecuteParams {
+                    let mut params = ExecuteParams {
                         color: color_raw,
                         velocity: raw(MOTION),
                         depth: raw(DEPTH),
@@ -2086,7 +2367,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                         jitter_x: title.jitter[0],
                         jitter_y: title.jitter[1],
                         exposure_scale_value: 1.0,
-                        reset_history: u32::from(reset_history),
+                        reset_history: 0,
                         input_width: render.x,
                         input_height: render.y,
                         input_color_base: Size2::default(),
@@ -2102,62 +2383,54 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     let cmd_raw = list.list().as_raw();
                     let ctx_addr = xess_state.context as usize;
                     let cmd_addr = cmd_raw as usize;
-                    let params_addr = (&params as *const ExecuteParams) as usize;
-                    let update_vel = if xess_state.velocity_scale != Some([sx, sy]) { Some([sx, sy]) } else { None };
-                    let update_exp = if api.set_exposure_multiplier.is_some()
-                        && xess_state.exposure_multiplier != Some(exp_mul)
-                    {
-                        Some(exp_mul)
-                    } else {
-                        None
-                    };
-                    // Execute strictly on the owning XeSS SDK thread; wait synchronously so
-                    // `cmd_raw` and `params` remain valid for the entire call.
-                    let r = match sdk_worker() {
-                        Ok(worker) => worker
-                            .call(move || {
-                                // SAFETY: initialized XeSS context, open host list, live resources in required states;
-                                // caller holds `runtime.state` mutex and waits synchronously.
-                                unsafe {
-                                    let ctx_ptr = ctx_addr as XessContext;
-                                    if let Some([vx, vy]) = update_vel {
-                                        let _ = (api.set_velocity_scale)(ctx_ptr, vx, vy);
+                    let exp_mul_opt = api.set_exposure_multiplier.map(|_| exp_mul);
+                    let step = execute_locked_runtime(
+                        &mut xess_state,
+                        [sx, sy],
+                        exp_mul_opt,
+                        title.jitter,
+                        title.reset != 0,
+                        |update_vel, update_exp, reset_history| {
+                            params.reset_history = u32::from(reset_history);
+                            let params_addr = (&params as *const ExecuteParams) as usize;
+                            // Execute strictly on the owning XeSS SDK thread; wait synchronously so
+                            // `cmd_raw` and `params` remain valid for the entire call.
+                            sdk_worker()
+                                .map_err(|_| ())?
+                                .call(move || {
+                                    // SAFETY: initialized XeSS context, open host list, live resources in required states;
+                                    // caller holds `runtime.state` mutex and waits synchronously.
+                                    unsafe {
+                                        let ctx_ptr = ctx_addr as XessContext;
+                                        run_setters_and_execute(
+                                            update_vel,
+                                            update_exp,
+                                            |vx, vy| (api.set_velocity_scale)(ctx_ptr, vx, vy),
+                                            |em| match api.set_exposure_multiplier {
+                                                Some(set_exp) => set_exp(ctx_ptr, em),
+                                                None => SUCCESS,
+                                            },
+                                            || (api.execute)(ctx_ptr, cmd_addr as *mut c_void, params_addr as *const ExecuteParams),
+                                        )
                                     }
-                                    if let (Some(set_exp), Some(em)) = (api.set_exposure_multiplier, update_exp) {
-                                        let _ = set_exp(ctx_ptr, em);
-                                    }
-                                    (api.execute)(ctx_ptr, cmd_addr as *mut c_void, params_addr as *const ExecuteParams)
-                                }
-                            })
-                            .unwrap_or(-1000),
-                        Err(_) => -1000,
-                    };
-                    if update_vel.is_some() {
-                        xess_state.velocity_scale = Some([sx, sy]);
-                    }
-                    if update_exp.is_some() {
-                        xess_state.exposure_multiplier = Some(exp_mul);
-                    }
+                                })
+                                .map_err(|_| ())
+                        },
+                    );
                     if let Some(ref tex) = sanitized {
                         restore_sanitize_uav(list, tex);
                     }
-                    if r == SUCCESS {
-                        xess_state.had_nonzero_jitter = next_had_nonzero_jitter;
-                    } else {
-                        // Invalidate the failed runtime UNDER the execution mutex before releasing lock
-                        // so no concurrent caller can reuse this broken handle.
-                        xess_state.invalidated = true;
-                    }
-                    Some(r)
+                    Some(step)
                 } else {
                     None
                 };
-                if let Some(r) = executed {
+                if let Some(step) = executed {
                     let _ = runtime.quality;
-                    exec_result = Some((r, runtime, out_raw));
+                    exec_result = Some((step, runtime, out_raw));
                 }
             }
         } else {
+            preserve_pending_reset(ctx, title.reset != 0);
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -2169,7 +2442,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        let Some((result, runtime, out_raw)) = exec_result else {
+        let Some((step, runtime, out_raw)) = exec_result else {
             code = finish_unexecuted_dispatch(
                 ctx,
                 missing.is_empty(),
@@ -2199,26 +2472,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             return;
         };
         state.after_foreign(list);
-        if result != SUCCESS {
+        if step.code != SUCCESS {
             // Exact `GetDeviceRemovedReason() == S_OK` gate BEFORE any recovery (`14820`):
             // missing host fails closed to DXGI_ERROR_DEVICE_REMOVED; any non-S_OK HRESULT
             // routes straight into device-loss handling.
             let reason = host_device_removed_reason();
             let outcome = {
                 let mut breaker = ctx.recovery.lock().unwrap_or_else(|e| e.into_inner());
-                classify_execute_result(result, reason, &mut breaker)
+                classify_execute_result(step.code, reason, &mut breaker)
             };
             match outcome {
                 ExecuteOutcome::DeviceRemoved(hr) => {
                     // `runtime` is already pinned on `list`; never recover or return FFX_OK on a dead device.
                     crate::host::fail(format_args!(
-                        "XeSS xessD3D12Execute failed ({result}) on a removed host GPU device ({hr})"
+                        "XeSS {} failed ({}) on a removed host GPU device ({hr})",
+                        step.failed_what, step.code
                     ));
                 }
                 ExecuteOutcome::HealthyRecoverable(_) | ExecuteOutcome::BreakerTripped(_) => {
-                    once_failed("xessD3D12Execute", result);
-                    // Order any partial UAV writes by the failed Execute before fallback writes `OUTPUT`.
-                    if !out_raw.is_null() {
+                    once_failed(step.failed_what, step.code);
+                    // Order any partial UAV writes by a failed Execute before fallback writes `OUTPUT`.
+                    if step.executed && !out_raw.is_null() {
                         let barrier = crate::barriers::Texture {
                             sync: [
                                 crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COMPUTE_SHADING,
@@ -2238,9 +2512,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                         };
                         crate::barriers::record_textures(list.list7(), &[barrier]);
                     }
-                    // Invalidate only if this exact failed runtime is still current (preserve concurrent swaps).
-                    // `list.hold` + `Runtime::drop -> host::retire` pin the handle through final GPU fences.
-                    {
+                    // Evict only when the runtime was invalidated or the breaker tripped
+                    // (preserve concurrent swaps and keep healthy runtimes reusable after a
+                    // transient setter failure). `list.hold` + `Runtime::drop -> host::retire`
+                    // pin the handle through final GPU fences.
+                    if step.invalidated || matches!(outcome, ExecuteOutcome::BreakerTripped(_)) {
                         let mut slot = ctx.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &runtime)) {
                             let _ = slot.take();
@@ -2250,7 +2526,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                         static SAID_TRIPPED: AtomicBool = AtomicBool::new(false);
                         if !SAID_TRIPPED.swap(true, Relaxed) {
                             tracing::error!(
-                                result,
+                                result = step.code,
+                                what = step.failed_what,
                                 "XeSS: recovery circuit breaker tripped on healthy device; disabling XeSS context rebuilds and using copy fallback"
                             );
                         }
@@ -2269,7 +2546,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                             code = ffx::OK;
                         }
                         Err(why) => {
-                            tracing::warn!(result, why, "XeSS: healthy-device output recovery copy failed");
+                            tracing::warn!(
+                                result = step.code,
+                                what = step.failed_what,
+                                why,
+                                "XeSS: healthy-device output recovery copy failed"
+                            );
                         }
                     }
                     for &(i, from, to) in &moved {
@@ -3011,6 +3293,7 @@ mod tests {
                     velocity_scale: None,
                     exposure_multiplier: None,
                     had_nonzero_jitter: false,
+                    pending_history_reset: false,
                     invalidated,
                     history_rules: crate::historyrules::HistoryRules::default(),
                     sanitizer: None,
@@ -3085,5 +3368,401 @@ mod tests {
         assert_eq!(code, ffx::OK);
         assert!(fallback_ran);
         assert_eq!(rolled_back, vec![(COLOR, 0x40, 0x10), (OUTPUT, 0x08, 0x20)]);
+    }
+
+    #[test]
+    fn xess_numeric_hardening_guards_subnormal_reciprocal_nonfinite_scales_and_extents() {
+        // Subnormal pre_exposure values whose reciprocal overflows f32 must fall back to 1.0.
+        let min_subnormal = f32::from_bits(1);
+        assert!(min_subnormal > 0.0 && min_subnormal.is_finite());
+        assert!((1.0_f32 / min_subnormal).is_infinite());
+        assert_eq!(exposure_multiplier_of(min_subnormal), 1.0);
+        assert_eq!(exposure_multiplier_of(f32::from_bits(0x0000_00ff)), 1.0);
+
+        let inv_max = 1.0_f32 / f32::MAX;
+        let just_below_inv_max = f32::from_bits(inv_max.to_bits() - 1);
+        assert!((1.0_f32 / just_below_inv_max).is_infinite());
+        assert_eq!(exposure_multiplier_of(just_below_inv_max), 1.0);
+
+        // Positive finite reciprocals remain exact.
+        let min_norm_inv = exposure_multiplier_of(f32::MIN_POSITIVE);
+        assert!(min_norm_inv.is_finite() && min_norm_inv > 0.0);
+        let max_inv = exposure_multiplier_of(f32::MAX);
+        assert!(max_inv.is_finite() && max_inv > 0.0);
+        assert_eq!(exposure_multiplier_of(-0.0), 1.0);
+        assert_eq!(exposure_multiplier_of(f32::NEG_INFINITY), 1.0);
+
+        // Velocity scale: preserves zero-vector convention (0.0 / -0.0 -> 1.0) and signed flips.
+        assert_eq!(resolve_velocity_scale([0.0, 0.0], [1.0, 1.0]), Some([1.0, 1.0]));
+        assert_eq!(resolve_velocity_scale([-0.0, 0.0], [-1.0, 2.0]), Some([-1.0, 2.0]));
+        assert_eq!(resolve_velocity_scale([-1.0, 0.5], [1.0, -2.0]), Some([-1.0, -1.0]));
+        assert_eq!(resolve_velocity_scale([-1920.0, 1080.0], [-1.0, 1.0]), Some([1920.0, 1080.0]));
+
+        // Rejects NaN, +/-Inf inputs, and finite-by-finite multiplication overflow.
+        assert_eq!(resolve_velocity_scale([f32::NAN, 1.0], [1.0, 1.0]), None);
+        assert_eq!(resolve_velocity_scale([1.0, f32::NAN], [1.0, 1.0]), None);
+        assert_eq!(resolve_velocity_scale([f32::INFINITY, 1.0], [1.0, 1.0]), None);
+        assert_eq!(resolve_velocity_scale([1.0, f32::NEG_INFINITY], [1.0, 1.0]), None);
+        assert_eq!(resolve_velocity_scale([1.0, 1.0], [f32::NAN, 1.0]), None);
+        assert_eq!(resolve_velocity_scale([1.0, 1.0], [1.0, f32::INFINITY]), None);
+        assert_eq!(resolve_velocity_scale([f32::MAX, 1.0], [2.0, 1.0]), None);
+        assert_eq!(resolve_velocity_scale([1.0, f32::MIN], [1.0, 2.0]), None);
+        assert_eq!(resolve_velocity_scale([1e30, 1.0], [1e10, 1.0]), None);
+
+        // Integer extents validation rejects zero and >16_384 bounds before work.
+        assert!(valid_dispatch_extents([1280, 720], [1920, 1080]));
+        assert!(valid_dispatch_extents([16_384, 16_384], [16_384, 16_384]));
+        assert!(!valid_dispatch_extents([0, 720], [1920, 1080]));
+        assert!(!valid_dispatch_extents([1280, 0], [1920, 1080]));
+        assert!(!valid_dispatch_extents([1280, 720], [0, 1080]));
+        assert!(!valid_dispatch_extents([1280, 720], [1920, 0]));
+        assert!(!valid_dispatch_extents([16_385, 720], [1920, 1080]));
+        assert!(!valid_dispatch_extents([1280, 720], [1920, 16_385]));
+    }
+
+    #[test]
+    fn xess_setter_cache_advances_only_on_success_and_preserves_reset_on_failure() {
+        let make_state = || RuntimeState {
+            context: null_mut(),
+            velocity_scale: None,
+            exposure_multiplier: None,
+            had_nonzero_jitter: false,
+            pending_history_reset: false,
+            invalidated: false,
+            history_rules: crate::historyrules::HistoryRules::default(),
+            sanitizer: None,
+            contract_tracker: InputContractTracker::default(),
+        };
+        let make_runtime = || {
+            Arc::new(Runtime {
+                state: Mutex::new(make_state()),
+                output: Size2 { x: 1920, y: 1080 },
+                flags: 0,
+                range: (Size2 { x: 1280, y: 720 }, Size2 { x: 1920, y: 1080 }),
+                quality: QUALITY_QUALITY,
+                candidates: Vec::new(),
+                owned: Mutex::new(None),
+            })
+        };
+
+        // 1. Velocity setter fails once (even with a prior cached value): invalidates velocity
+        //    cache, skips exposure setter and Execute, preserves history reset, then retries on
+        //    next call and suppresses both setters once succeeded.
+        {
+            let mut state = make_state();
+            state.velocity_scale = Some([1.0, 1.0]);
+            let (mut vel_calls, mut exp_calls, mut exec_calls) = (0, 0, 0);
+            let res = execute_locked_runtime(
+                &mut state,
+                [2.0, -2.0],
+                Some(0.5),
+                [0.25, -0.25],
+                true,
+                |uv, ue, _| {
+                    Ok(run_setters_and_execute(
+                        uv,
+                        ue,
+                        |_, _| {
+                            vel_calls += 1;
+                            -1
+                        },
+                        |_| {
+                            exp_calls += 1;
+                            SUCCESS
+                        },
+                        || {
+                            exec_calls += 1;
+                            SUCCESS
+                        },
+                    ))
+                },
+            );
+            assert_eq!(res.code, -1);
+            assert_eq!(res.failed_what, "xessSetVelocityScale");
+            assert!(!res.executed);
+            assert!(!res.invalidated);
+            assert_eq!((vel_calls, exp_calls, exec_calls), (1, 0, 0));
+            assert_eq!(state.velocity_scale, None);
+            assert_eq!(state.exposure_multiplier, None);
+            assert!(state.pending_history_reset);
+            assert!(!state.had_nonzero_jitter);
+
+            // Retry with title_reset=false must retry velocity setter AND preserve reset_history=true.
+            let mut saw_reset = false;
+            let res2 = execute_locked_runtime(
+                &mut state,
+                [2.0, -2.0],
+                Some(0.5),
+                [0.25, -0.25],
+                false,
+                |uv, ue, reset| {
+                    saw_reset = reset;
+                    Ok(run_setters_and_execute(
+                        uv,
+                        ue,
+                        |_, _| {
+                            vel_calls += 1;
+                            SUCCESS
+                        },
+                        |_| {
+                            exp_calls += 1;
+                            SUCCESS
+                        },
+                        || {
+                            exec_calls += 1;
+                            SUCCESS
+                        },
+                    ))
+                },
+            );
+            assert_eq!(res2.code, SUCCESS);
+            assert!(res2.executed);
+            assert!(saw_reset);
+            assert_eq!((vel_calls, exp_calls, exec_calls), (2, 1, 1));
+            assert_eq!(state.velocity_scale, Some([2.0, -2.0]));
+            assert_eq!(state.exposure_multiplier, Some(0.5));
+            assert!(!state.pending_history_reset);
+            assert!(state.had_nonzero_jitter);
+
+            // Third call with identical scales suppresses both setters on the valid context.
+            let mut saw_reset_3 = true;
+            let res3 = execute_locked_runtime(
+                &mut state,
+                [2.0, -2.0],
+                Some(0.5),
+                [-0.25, 0.25],
+                false,
+                |uv, ue, reset| {
+                    saw_reset_3 = reset;
+                    Ok(run_setters_and_execute(
+                        uv,
+                        ue,
+                        |_, _| {
+                            vel_calls += 1;
+                            SUCCESS
+                        },
+                        |_| {
+                            exp_calls += 1;
+                            SUCCESS
+                        },
+                        || {
+                            exec_calls += 1;
+                            SUCCESS
+                        },
+                    ))
+                },
+            );
+            assert_eq!(res3.code, SUCCESS);
+            assert!(!saw_reset_3);
+            assert_eq!((vel_calls, exp_calls, exec_calls), (2, 1, 2));
+        }
+
+        // 2. Velocity setter succeeds, exposure setter fails once: velocity cache advances
+        //    independently while exposure cache is invalidated and Execute is skipped; next call
+        //    suppresses velocity setter and retries only exposure setter.
+        {
+            let mut state = make_state();
+            state.exposure_multiplier = Some(1.0);
+            let (mut vel_calls, mut exp_calls, mut exec_calls) = (0, 0, 0);
+            let res = execute_locked_runtime(
+                &mut state,
+                [-1.0, 1.0],
+                Some(4.0),
+                [0.125, -0.125],
+                false,
+                |uv, ue, _| {
+                    Ok(run_setters_and_execute(
+                        uv,
+                        ue,
+                        |_, _| {
+                            vel_calls += 1;
+                            SUCCESS
+                        },
+                        |_| {
+                            exp_calls += 1;
+                            -2
+                        },
+                        || {
+                            exec_calls += 1;
+                            SUCCESS
+                        },
+                    ))
+                },
+            );
+            assert_eq!(res.code, -2);
+            assert_eq!(res.failed_what, "xessSetExposureMultiplier");
+            assert!(!res.executed);
+            assert!(!res.invalidated);
+            assert_eq!((vel_calls, exp_calls, exec_calls), (1, 1, 0));
+            assert_eq!(state.velocity_scale, Some([-1.0, 1.0]));
+            assert_eq!(state.exposure_multiplier, None);
+
+            let res2 = execute_locked_runtime(
+                &mut state,
+                [-1.0, 1.0],
+                Some(4.0),
+                [0.125, -0.125],
+                false,
+                |uv, ue, _| {
+                    Ok(run_setters_and_execute(
+                        uv,
+                        ue,
+                        |_, _| {
+                            vel_calls += 1;
+                            SUCCESS
+                        },
+                        |_| {
+                            exp_calls += 1;
+                            SUCCESS
+                        },
+                        || {
+                            exec_calls += 1;
+                            SUCCESS
+                        },
+                    ))
+                },
+            );
+            assert_eq!(res2.code, SUCCESS);
+            assert_eq!((vel_calls, exp_calls, exec_calls), (1, 2, 1));
+            assert_eq!(state.exposure_multiplier, Some(4.0));
+        }
+
+        // 3. Optional exposure setter absent (`None`): never attempts exposure setter or caches it.
+        {
+            let mut state = make_state();
+            let (mut vel_calls, mut exp_calls, mut exec_calls) = (0, 0, 0);
+            for jitter in [[0.1, 0.2], [-0.1, -0.2]] {
+                let res = execute_locked_runtime(
+                    &mut state,
+                    [1.0, 1.0],
+                    None,
+                    jitter,
+                    false,
+                    |uv, ue, _| {
+                        Ok(run_setters_and_execute(
+                            uv,
+                            ue,
+                            |_, _| {
+                                vel_calls += 1;
+                                SUCCESS
+                            },
+                            |_| {
+                                exp_calls += 1;
+                                SUCCESS
+                            },
+                            || {
+                                exec_calls += 1;
+                                SUCCESS
+                            },
+                        ))
+                    },
+                );
+                assert_eq!(res.code, SUCCESS);
+            }
+            assert_eq!((vel_calls, exp_calls, exec_calls), (1, 0, 2));
+            assert_eq!(state.velocity_scale, Some([1.0, 1.0]));
+            assert_eq!(state.exposure_multiplier, None);
+        }
+
+        // 4. Panic on the SDK worker invalidates all attempted setter caches, marks the runtime
+        //    invalidated, preserves history reset, and causes eviction on next lock.
+        {
+            let runtime = make_runtime();
+            let ctx = Context {
+                runtime: Mutex::new(Some(Arc::clone(&runtime))),
+                refused: Mutex::new(None),
+                recovery: Mutex::new(RecoveryBreaker::default()),
+            };
+            {
+                let mut state = runtime.state.lock().unwrap();
+                state.velocity_scale = Some([1.0, 1.0]);
+                state.exposure_multiplier = Some(1.0);
+                let worker = SdkWorker::spawn("test-xess-panic").unwrap();
+                let res = execute_locked_runtime(
+                    &mut state,
+                    [3.0, 3.0],
+                    Some(2.0),
+                    [0.25, 0.25],
+                    true,
+                    |uv, ue, _| {
+                        worker
+                            .call(move || {
+                                run_setters_and_execute(
+                                    uv,
+                                    ue,
+                                    |_, _| SUCCESS,
+                                    |_| panic!("simulated XeSS setter panic"),
+                                    || SUCCESS,
+                                )
+                            })
+                            .map_err(|_| ())
+                    },
+                );
+                assert_eq!(res.code, -1000);
+                assert_eq!(res.failed_what, "XeSS SDK worker");
+                assert!(!res.executed);
+                assert!(res.invalidated);
+                assert_eq!(state.velocity_scale, None);
+                assert_eq!(state.exposure_multiplier, None);
+                assert!(state.pending_history_reset);
+                assert!(!state.had_nonzero_jitter);
+                assert!(state.invalidated);
+            }
+            assert!(try_lock_valid_runtime(&ctx, &runtime).is_none());
+            assert!(ctx.runtime.lock().unwrap().is_none());
+        }
+
+        // 5. Failed Execute after successful setters invalidates the runtime, preserves pending
+        //    history reset, and prevents reuse via `try_lock_valid_runtime`.
+        {
+            let runtime = make_runtime();
+            let ctx = Context {
+                runtime: Mutex::new(Some(Arc::clone(&runtime))),
+                refused: Mutex::new(None),
+                recovery: Mutex::new(RecoveryBreaker::default()),
+            };
+            {
+                let mut state = runtime.state.lock().unwrap();
+                let res = execute_locked_runtime(
+                    &mut state,
+                    [1.0, 1.0],
+                    Some(0.5),
+                    [0.25, -0.25],
+                    true,
+                    |uv, ue, _| {
+                        Ok(run_setters_and_execute(
+                            uv,
+                            ue,
+                            |_, _| SUCCESS,
+                            |_| SUCCESS,
+                            || -1000,
+                        ))
+                    },
+                );
+                assert_eq!(res.code, -1000);
+                assert_eq!(res.failed_what, "xessD3D12Execute");
+                assert!(res.executed);
+                assert!(res.invalidated);
+                assert!(state.pending_history_reset);
+                assert!(!state.had_nonzero_jitter);
+                assert!(state.invalidated);
+            }
+            assert!(try_lock_valid_runtime(&ctx, &runtime).is_none());
+            assert!(ctx.runtime.lock().unwrap().is_none());
+        }
+
+        // 6. Early rejection helper preserves title.reset on a live runtime without losing it.
+        {
+            let runtime = make_runtime();
+            let ctx = Context {
+                runtime: Mutex::new(Some(Arc::clone(&runtime))),
+                refused: Mutex::new(None),
+                recovery: Mutex::new(RecoveryBreaker::default()),
+            };
+            preserve_pending_reset(&ctx, false);
+            assert!(!runtime.state.lock().unwrap().pending_history_reset);
+            preserve_pending_reset(&ctx, true);
+            assert!(runtime.state.lock().unwrap().pending_history_reset);
+        }
     }
 }
