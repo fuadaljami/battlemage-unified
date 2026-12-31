@@ -53,6 +53,7 @@ struct ActiveBench {
     cam_remakes: u32,
     ped: [u64; 2],
     last_pos: [f32; 3],
+    vel_elapsed_s: f64,
     fov: f32,
     clock_paused: bool,
     weather_frozen: bool,
@@ -193,6 +194,29 @@ fn pack_rot_rad(rot_deg: [f32; 3]) -> [u64; 2] {
     ])
 }
 
+/// Maximum accepted per-axis focus velocity (world units/sec); larger deltas
+/// are treated as teleports/zone cuts and zeroed.
+const MAX_FOCUS_VELOCITY: f32 = 150.0;
+/// Maximum step interval (seconds) accepted for focus velocity calculation so a
+/// long frame hitch during a stepped flight still produces a valid velocity.
+const MAX_FOCUS_ELAPSED_S: f64 = 5.0;
+
+fn compute_focus_velocity(last_pos: [f32; 3], pos: [f32; 3], elapsed_s: f64) -> [f32; 3] {
+    if !(elapsed_s.is_finite() && elapsed_s > 0.0 && elapsed_s <= MAX_FOCUS_ELAPSED_S) {
+        return [0.0; 3];
+    }
+    let v = [
+        ((pos[0] - last_pos[0]) as f64 / elapsed_s) as f32,
+        ((pos[1] - last_pos[1]) as f64 / elapsed_s) as f32,
+        ((pos[2] - last_pos[2]) as f64 / elapsed_s) as f32,
+    ];
+    if v.iter().all(|c| c.is_finite() && c.abs() <= MAX_FOCUS_VELOCITY) {
+        v
+    } else {
+        [0.0; 3]
+    }
+}
+
 struct NativeBenchHost<'a> {
     base: usize,
     thread_id: i32,
@@ -203,8 +227,8 @@ struct NativeBenchHost<'a> {
     cam_remakes: &'a mut u32,
     ped: &'a mut [u64; 2],
     last_pos: &'a mut [f32; 3],
+    vel_elapsed_s: &'a mut f64,
     fov: f32,
-    dt_s: f64,
     clock_paused: &'a mut bool,
     weather_frozen: &'a mut bool,
     ped_frozen: &'a mut bool,
@@ -371,6 +395,7 @@ impl BenchHost for NativeBenchHost<'_> {
             "LARP_BENCH_ROUTE: zone camera ready"
         );
         *self.last_pos = pos;
+        *self.vel_elapsed_s = 0.0;
     }
 
     fn set_camera(&mut self, pos: [f32; 3], rot_deg: [f32; 3]) {
@@ -380,24 +405,22 @@ impl BenchHost for NativeBenchHost<'_> {
         self.apply_cam_transform(pos, rot_deg);
         self.check_cam(pos, rot_deg);
         let p = pack_vec3(pos);
-        let dt = self.dt_s as f32;
-        let vel = if dt > 0.0 && dt < 1.0 {
-            let v = [
-                (pos[0] - self.last_pos[0]) / dt,
-                (pos[1] - self.last_pos[1]) / dt,
-                (pos[2] - self.last_pos[2]) / dt,
-            ];
-            if v.iter().all(|c| c.is_finite() && c.abs() <= 150.0) {
-                v
-            } else {
-                [0.0; 3]
-            }
-        } else {
-            [0.0; 3]
-        };
+        let elapsed_s = *self.vel_elapsed_s;
+        let vel = compute_focus_velocity(*self.last_pos, pos, elapsed_s);
+        let clamped = pos != *self.last_pos && vel == [0.0; 3];
+        if vel != [0.0; 3] || clamped {
+            tracing::debug!(
+                elapsed_s,
+                pos = ?pos,
+                vel = ?vel,
+                clamped,
+                "LARP_BENCH_ROUTE: focus velocity"
+            );
+        }
         let v = pack_vec3(vel);
         self.call(Native::SetFocusPosAndVel, &[p[0], p[1], v[0], v[1]]);
         *self.last_pos = pos;
+        *self.vel_elapsed_s = 0.0;
     }
 
     fn maintain_camera(&mut self, pos: [f32; 3], rot_deg: [f32; 3]) {
@@ -540,6 +563,13 @@ unsafe extern "win64" fn player_ped_hook(ctx: *mut ScriptContext) {
                 } else {
                     wall_dt
                 };
+                if state.runner.status_snapshot().phase_kind == RunnerPhaseKind::Sampling {
+                    if dt_s.is_finite() && dt_s > 0.0 {
+                        state.vel_elapsed_s += dt_s;
+                    }
+                } else {
+                    state.vel_elapsed_s = 0.0;
+                }
                 let mut host = NativeBenchHost {
                     base: state.base,
                     thread_id,
@@ -550,8 +580,8 @@ unsafe extern "win64" fn player_ped_hook(ctx: *mut ScriptContext) {
                     cam_remakes: &mut state.cam_remakes,
                     ped: &mut state.ped,
                     last_pos: &mut state.last_pos,
+                    vel_elapsed_s: &mut state.vel_elapsed_s,
                     fov: state.fov,
-                    dt_s,
                     clock_paused: &mut state.clock_paused,
                     weather_frozen: &mut state.weather_frozen,
                     ped_frozen: &mut state.ped_frozen,
@@ -711,6 +741,7 @@ pub unsafe fn install(
                 cam_remakes: 0,
                 ped: [0, 0],
                 last_pos: [0.0; 3],
+                vel_elapsed_s: 0.0,
                 fov: 50.0,
                 clock_paused: false,
                 weather_frozen: false,
@@ -777,5 +808,44 @@ mod tests {
         assert_eq!(stamp_prefix(report_stem), run_stamp);
         assert_eq!(stamp_prefix(shots_name), run_stamp);
         assert_eq!(stamp_prefix(report_stem), stamp_prefix(shots_name));
+    }
+
+    #[test]
+    fn focus_velocity_uses_accumulated_step_interval_across_ten_50ms_ticks() {
+        let mut elapsed_s = 0.0;
+        for _ in 0..10 {
+            elapsed_s += 0.05;
+        }
+        let vel = compute_focus_velocity([0.0, 0.0, 0.0], [0.0, 22.65, 0.0], elapsed_s);
+        assert_eq!(vel[0], 0.0);
+        assert!((vel[1] - 45.3).abs() < 1e-4, "expected ~45.3, got {}", vel[1]);
+        assert_eq!(vel[2], 0.0);
+    }
+
+    #[test]
+    fn focus_velocity_handles_per_frame_continuous_step() {
+        let vel = compute_focus_velocity([0.0, 0.0, 0.0], [0.0, 2.265, 0.0], 0.05);
+        assert_eq!(vel[0], 0.0);
+        assert!((vel[1] - 45.3).abs() < 1e-4, "expected ~45.3, got {}", vel[1]);
+        assert_eq!(vel[2], 0.0);
+    }
+
+    #[test]
+    fn focus_velocity_handles_long_hitch_over_1s() {
+        let vel = compute_focus_velocity([0.0, 0.0, 0.0], [0.0, 22.65, 0.0], 1.5);
+        assert_eq!(vel[0], 0.0);
+        assert!((vel[1] - 15.1).abs() < 1e-4, "expected ~15.1, got {}", vel[1]);
+        assert_eq!(vel[2], 0.0);
+    }
+
+    #[test]
+    fn focus_velocity_zeros_zone_cut_and_invalid_intervals() {
+        let moved = ([0.0, 0.0, 0.0], [0.0, 22.65, 0.0]);
+        assert_eq!(compute_focus_velocity(moved.0, moved.1, 0.0), [0.0; 3]);
+        assert_eq!(compute_focus_velocity(moved.0, moved.1, f64::NAN), [0.0; 3]);
+        assert_eq!(compute_focus_velocity(moved.0, moved.1, -0.1), [0.0; 3]);
+        assert_eq!(compute_focus_velocity(moved.0, moved.1, 6.0), [0.0; 3]);
+        // Teleport exceeding 150 units/s on any axis returns zero velocity.
+        assert_eq!(compute_focus_velocity([0.0, 0.0, 0.0], [0.0, 500.0, 0.0], 0.5), [0.0; 3]);
     }
 }
