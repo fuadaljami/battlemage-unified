@@ -124,16 +124,15 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use sampler::{CANONICAL_CS_SAMPLERS, StaticSampler, canonical_cs_sampler_index};
+pub use sampler::StaticSampler;
 pub use lower::{
     BARY_CLIP, BARY_CLIP_ROWS, BARY_TRI, BARY_TRI_ROW,
     INTEL_ATOMIC_ADD_REDUCE, INTEL_EARLY_DEPTH_RECOVER, INTEL_HOST_TABLE_HOIST, INTEL_HOST_TABLE_LCA,
-    INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_SIZE_UNIFORM, INTEL_UNIFIED_CS_ROOT,
+    INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_SIZE_UNIFORM,
     INTEL_WAVE16_AGNOSTIC, INTEL_WAVE16_EXTENDED, INTEL_WAVE16_WIDE_SKIP,
     host_barycentrics, host_doubles, host_intel_xe_hpg, host_min_wave, set_bary_approx,
     set_bary_emulate, set_host_barycentrics, set_host_doubles, set_host_intel_xe_hpg,
-    set_host_min_wave, triangle_mode, unified_compute_root, with_mesh_triangles,
-    with_triangle_mode, without_triangle,
+    set_host_min_wave, triangle_mode, with_mesh_triangles, with_triangle_mode, without_triangle,
     INTEL_BOUNDED_BIAS, INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
     INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE,
     INTEL_RAY_ORDERED, INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
@@ -371,9 +370,6 @@ pub struct HostShader {
     pub user_data: Vec<UserData>,
     /// Immediate samplers: the four sampler words of `s<n>`.
     pub samplers: Vec<[u32; 4]>,
-    /// Bit `n`: original dense immediate sampler `n` in [`Self::samplers`] is
-    /// used as a comparison sampler (`0x80` filter bit).
-    pub cmp_samplers: u64,
     /// The same samplers decoded, `s<n>` at position n: the static sampler
     /// descriptions the host's root signature declares.
     pub static_samplers: Vec<StaticSampler>,
@@ -444,24 +440,6 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
-    }
-
-    /// Reconstructs the original dense `s0..sN` static samplers from
-    /// [`Self::samplers`] and [`Self::cmp_samplers`] (preserving the pre-remap
-    /// sampler layout for compute shader replacements when Xe2 canonical
-    /// remapping populated [`Self::static_samplers`] with `s0..s24`).
-    pub fn original_static_samplers(&self) -> Vec<StaticSampler> {
-        self.samplers
-            .iter()
-            .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if n < 64 && self.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
-            .collect()
     }
 }
 
@@ -550,7 +528,6 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         dxil: s.finish(),
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
         samplers: Vec::new(),
-        cmp_samplers: 0,
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
@@ -1579,13 +1556,23 @@ fn emit_program(
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     let wave_size = l.wave_size;
-    let mut shader = HostShader {
+    let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
         user_data: l.user_data,
-        static_samplers: Vec::new(),
+        static_samplers: l
+            .samplers
+            .iter()
+            .enumerate()
+            .map(|(n, &w)| {
+                let mut s = StaticSampler::from_words(w);
+                if l.cmp_samplers >> n & 1 != 0 {
+                    s.filter |= 0x80;
+                }
+                s
+            })
+            .collect(),
         samplers: l.samplers,
-        cmp_samplers: l.cmp_samplers,
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
@@ -1595,10 +1582,6 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
-    };
-    shader.static_samplers = match l.canonical_static_samplers {
-        Some(samplers) => samplers,
-        None => shader.original_static_samplers(),
     };
     Ok((shader, wave_size))
 }

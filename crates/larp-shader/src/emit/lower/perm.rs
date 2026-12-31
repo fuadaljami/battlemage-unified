@@ -361,7 +361,6 @@ mod tests {
                 user_data: l.user_data,
                 static_samplers: Vec::new(),
                 samplers: l.samplers,
-                cmp_samplers: l.cmp_samplers,
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,

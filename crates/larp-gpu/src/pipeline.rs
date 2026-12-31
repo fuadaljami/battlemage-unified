@@ -1537,7 +1537,6 @@ mod dxil_eviction_tests {
             dxil: Vec::new(),
             user_data: Vec::new(),
             samplers: Vec::new(),
-            cmp_samplers: 0,
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),

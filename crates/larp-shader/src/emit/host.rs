@@ -601,7 +601,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         dxil: s.finish(),
         user_data: Vec::new(),
         samplers: Vec::new(),
-        cmp_samplers: 0,
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),

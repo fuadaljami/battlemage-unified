@@ -291,21 +291,6 @@ mod tests {
         assert_eq!(distinct.len(), TITLE.len());
     }
 
-    #[test]
-    fn canonical_cs_samplers_is_exact_bijection_with_title() {
-        let canon = larp_shader::emit::CANONICAL_CS_SAMPLERS;
-        assert_eq!(canon.len(), TITLE.len());
-        let canon_words: Vec<Words> = canon.iter().map(words).collect();
-        let canon_set: std::collections::HashSet<Words> = canon_words.iter().copied().collect();
-        let title_set: std::collections::HashSet<Words> = TITLE.into_iter().collect();
-        assert_eq!(canon_set.len(), TITLE.len(), "CANONICAL_CS_SAMPLERS must have no duplicates");
-        assert_eq!(canon_set, title_set, "CANONICAL_CS_SAMPLERS must be an exact bijection with TITLE");
-        for &w in &TITLE {
-            let count = canon_words.iter().filter(|&&c| c == w).count();
-            assert_eq!(count, 1, "TITLE sampler {w:?} must appear exactly once");
-        }
-    }
-
     /// A blob written by larp 1.2.2 to 1.2.6-rc.1 was named by
     /// `"sampler places"` and the places alone. With the [`GENERATION`] after
     /// the tag, the same root signature names another blob, so those are
