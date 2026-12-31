@@ -866,6 +866,7 @@ mod tests {
             dxil,
             user_data,
             samplers: Vec::new(),
+            cmp_samplers: 0,
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),

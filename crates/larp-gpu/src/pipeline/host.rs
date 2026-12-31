@@ -3436,6 +3436,7 @@ mod host_blend_tests {
                 UserData { index: 1, slot: 2, root: RootType::Table, dword: 0 },
             ],
             samplers: vec![[1, 2, 3, 4], [5, 6, 7, 8]],
+            cmp_samplers: 0,
             static_samplers: vec![
                 StaticSampler {
                     filter: 0x15,
@@ -3698,6 +3699,7 @@ mod host_blend_tests {
                 dxil: vec![1, 2, 3, 4],
                 user_data,
                 samplers: Vec::new(),
+                cmp_samplers: 0,
                 static_samplers,
                 root_cbvs: cbvs,
                 root_srvs: srvs,
@@ -3764,7 +3766,7 @@ mod host_blend_tests {
             true
         ));
 
-        // 4. Verify 41-DW layout, parameter types/flags, 25 static samplers, and exact stage binding indices.
+        // 4. Verify 43-DW layout, parameter types/flags, 25 static samplers, and exact stage binding indices.
         let mut params = Vec::new();
         let mut ranges = Vec::new();
         let mut samplers = Vec::new();
@@ -3817,7 +3819,7 @@ mod host_blend_tests {
         );
         assert_eq!(uavs, vec![(SLOT_FAULTS, 10)]);
 
-        // Zero user-data shader binds None for stage.user_data while sharing the exact same 41-DW root params.
+        // Zero user-data shader binds None for stage.user_data while sharing the exact same 43-DW root params.
         let zero_ud = make_cs(0, vec![], vec![SLOT_SHIFTS], vec![], vec![], false);
         let mut params2 = Vec::new();
         let mut ranges2 = Vec::new();

@@ -1367,6 +1367,7 @@ fn matmul_host() -> HostShader {
         root_uavs: vec![],
         root_indexed_views: vec![],
         samplers: vec![],
+        cmp_samplers: 0,
         static_samplers: vec![],
         half_views: vec![(0, 0), (0, 8), (0, 16)],
         half_accesses: 16,
@@ -1787,6 +1788,19 @@ fn is_nvidia_user_zero_gated(hash: &str, stage: &str) -> bool {
         .any(|&(h, s)| h == hash && s == stage)
 }
 
+/// Prepares the candidate [`HostShader`] that hand-written replacements are
+/// validated and bound against: for compute shaders with immediate samplers,
+/// restores original dense `s0..sN` static samplers from `samplers` +
+/// `cmp_samplers` so replacements never see Xe2's canonical `s0..s24` table,
+/// while leaving the caller's `host` (and any preserved `GC_7` fallback) untouched.
+fn replacement_base_host(stage: &str, host: &HostShader) -> HostShader {
+    let mut base_host = host.clone();
+    if stage == "compute" && !base_host.samplers.is_empty() {
+        base_host.static_samplers = base_host.original_static_samplers();
+    }
+    base_host
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1875,6 +1889,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    let base_host = replacement_base_host(stage, host);
     if policy == ComputePolicy::Gc7Strict {
         let clean_file = !file.digest_set && file.views.is_empty() && !file.heap && file.interface.is_none();
         match gc7_evaluate(
@@ -1883,7 +1898,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             GC7_APPROVED_DIGESTS,
             &file.bytes,
             clean_file,
-            host,
+            &base_host,
         ) {
             Gc7Decision::Allow => {}
             Gc7Decision::SkipIneligibleHost => {
@@ -1918,7 +1933,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
-    let mut with = match with_views(host, &file.views) {
+    let mut with = match with_views(&base_host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -2068,6 +2083,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         dxil: Vec::new(),
         user_data: Vec::new(),
         samplers: Vec::new(),
+        cmp_samplers: 0,
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
@@ -2126,10 +2142,13 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         }
         host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
     }
-    for &(words, compare) in &f.samplers {
+    for (n, &(words, compare)) in f.samplers.iter().enumerate() {
         let mut s = StaticSampler::from_words(words);
         if compare {
             s.filter |= 0x80;
+            if n < 64 {
+                host.cmp_samplers |= 1 << n;
+            }
         }
         host.samplers.push(words);
         host.static_samplers.push(s);
@@ -3635,6 +3654,7 @@ mod shadow_ray_tile_sync_tests {
             dxil: Vec::new(),
             user_data: Vec::new(),
             samplers: Vec::new(),
+            cmp_samplers: 0,
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
@@ -3885,6 +3905,7 @@ mod shadow_ray_tile_sync_tests {
             dxil: orig_dxil.clone(),
             user_data: Vec::new(),
             samplers: Vec::new(),
+            cmp_samplers: 0,
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: vec![252, 253],
@@ -4090,6 +4111,7 @@ mod shadow_ray_tile_sync_tests {
                 UserData { index: 7, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 },
             ],
             samplers: vec![[0; 4]; 8],
+            cmp_samplers: 1 << 7,
             static_samplers,
             root_cbvs: Vec::new(),
             root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
@@ -4286,5 +4308,58 @@ mod shadow_ray_tile_sync_tests {
         // 19acd330dacc8f32 carries the `ud_zero` guard and stays active on NVIDIA.
         assert!(!super::is_nvidia_user_zero_gated("19acd330dacc8f32", "pixel"));
         assert!(!super::is_nvidia_user_zero_gated("0000000000000000", "pixel"));
+    }
+
+    #[test]
+    fn compute_replacement_restores_dense_original_static_samplers_from_canonical_xe2_host() {
+        use larp_shader::emit::{CANONICAL_CS_SAMPLERS, SAMPLER_SPACE};
+        use super::{Binding, Gc7Decision, declared, gc7_evaluate, replacement_base_host, with_views};
+
+        // Start from a valid GC_7 host (8 dense samplers: s0..=6 non-cmp, s7 cmp),
+        // then simulate Xe2 canonical remapping overwriting `static_samplers` with s0..s24.
+        let dense_host = valid_gc7_host();
+        let expected_dense = dense_host.static_samplers.clone();
+        let mut canonical_host = dense_host.clone();
+        canonical_host.static_samplers = CANONICAL_CS_SAMPLERS.to_vec();
+
+        let good_dxil = synth_compute_dxil((6, 6), 5, (32, 32), (8, 4, 1));
+        let good_hex = blake3::hash(&good_dxil).to_hex().to_string();
+        let approved = [(false, good_hex.as_str())];
+
+        // Directly validating the canonical 25-entry host fails GC_7 (s5/s6 are comparison, s7 is not).
+        assert!(matches!(
+            gc7_evaluate(true, false, &approved, &good_dxil, true, &canonical_host),
+            Gc7Decision::Refuse(_)
+        ));
+
+        // `replacement_base_host` restores exact dense s0..=7 for compute replacements.
+        let base_host = replacement_base_host("compute", &canonical_host);
+        assert_eq!(base_host.static_samplers, expected_dense);
+        assert_eq!(
+            gc7_evaluate(true, false, &approved, &good_dxil, true, &base_host),
+            Gc7Decision::Allow
+        );
+
+        let with = with_views(&base_host, &[]).expect("with_views");
+        assert_eq!(with.static_samplers, expected_dense);
+        // `declared` accepts dense s0..=7 and rejects out-of-range s8 (does NOT see canonical s0..s24).
+        let s7 = Binding { kind: 1, space: SAMPLER_SPACE, lower: 7, upper: 7, structure: false };
+        let s8 = Binding { kind: 1, space: SAMPLER_SPACE, lower: 8, upper: 8, structure: false };
+        assert!(declared(&with, &s7, 7));
+        assert!(!declared(&with, &s8, 8));
+
+        // Original canonical host (e.g. preserved on refusal or in GC_7 fallback) stays on s0..s24.
+        assert_eq!(canonical_host.static_samplers.as_slice(), CANONICAL_CS_SAMPLERS.as_slice());
+
+        // Zero-sampler compute shader keeps empty static_samplers (stays eligible for unified root).
+        let mut zero_samp = canonical_host.clone();
+        zero_samp.samplers.clear();
+        zero_samp.cmp_samplers = 0;
+        zero_samp.static_samplers.clear();
+        assert!(replacement_base_host("compute", &zero_samp).static_samplers.is_empty());
+
+        // Non-compute stage leaves static_samplers untouched.
+        let gfx = replacement_base_host("pixel", &canonical_host);
+        assert_eq!(gfx.static_samplers.as_slice(), CANONICAL_CS_SAMPLERS.as_slice());
     }
 }

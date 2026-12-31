@@ -371,6 +371,9 @@ pub struct HostShader {
     pub user_data: Vec<UserData>,
     /// Immediate samplers: the four sampler words of `s<n>`.
     pub samplers: Vec<[u32; 4]>,
+    /// Bit `n`: original dense immediate sampler `n` in [`Self::samplers`] is
+    /// used as a comparison sampler (`0x80` filter bit).
+    pub cmp_samplers: u64,
     /// The same samplers decoded, `s<n>` at position n: the static sampler
     /// descriptions the host's root signature declares.
     pub static_samplers: Vec<StaticSampler>,
@@ -441,6 +444,24 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// Reconstructs the original dense `s0..sN` static samplers from
+    /// [`Self::samplers`] and [`Self::cmp_samplers`] (preserving the pre-remap
+    /// sampler layout for compute shader replacements when Xe2 canonical
+    /// remapping populated [`Self::static_samplers`] with `s0..s24`).
+    pub fn original_static_samplers(&self) -> Vec<StaticSampler> {
+        self.samplers
+            .iter()
+            .enumerate()
+            .map(|(n, &w)| {
+                let mut s = StaticSampler::from_words(w);
+                if n < 64 && self.cmp_samplers >> n & 1 != 0 {
+                    s.filter |= 0x80;
+                }
+                s
+            })
+            .collect()
     }
 }
 
@@ -529,6 +550,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         dxil: s.finish(),
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
         samplers: Vec::new(),
+        cmp_samplers: 0,
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
@@ -1557,26 +1579,13 @@ fn emit_program(
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     let wave_size = l.wave_size;
-    let shader = HostShader {
+    let mut shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
         user_data: l.user_data,
-        static_samplers: match l.canonical_static_samplers {
-            Some(samplers) => samplers,
-            None => l
-                .samplers
-                .iter()
-                .enumerate()
-                .map(|(n, &w)| {
-                    let mut s = StaticSampler::from_words(w);
-                    if l.cmp_samplers >> n & 1 != 0 {
-                        s.filter |= 0x80;
-                    }
-                    s
-                })
-                .collect(),
-        },
+        static_samplers: Vec::new(),
         samplers: l.samplers,
+        cmp_samplers: l.cmp_samplers,
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
@@ -1586,6 +1595,10 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+    };
+    shader.static_samplers = match l.canonical_static_samplers {
+        Some(samplers) => samplers,
+        None => shader.original_static_samplers(),
     };
     Ok((shader, wave_size))
 }

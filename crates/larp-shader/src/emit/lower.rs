@@ -3696,7 +3696,7 @@ pub const INTEL_HOST_TABLE_HOIST: u32 = 1 << 22;
 pub const INTEL_HOST_TABLE_LCA: u32 = 1 << 23;
 /// Native Windows Intel Xe2 unified compute root signature: remap compute-only
 /// (`HwStage::Cs`) immediate static samplers to canonical registers `s0..s24`
-/// (`CANONICAL_CS_SAMPLERS`) so compute pipelines share one 41-DW root signature.
+/// (`CANONICAL_CS_SAMPLERS`) so compute pipelines share one 43-DW root signature.
 pub const INTEL_UNIFIED_CS_ROOT: u32 = 1 << 24;
 
 fn table_forms(intel: bool, wine: bool, mode: Option<&str>) -> u32 {
@@ -24158,6 +24158,26 @@ pub(super) mod exact_f16_tests {
             Some(CANONICAL_CS_SAMPLERS.as_slice())
         );
         assert_eq!(sparse_cs.samplers, vec![samp_s19, samp_s5_cmp]);
+        assert_eq!(sparse_cs.cmp_samplers, 1 << 1);
+        let reconstructed = crate::emit::HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: sparse_cs.samplers.clone(),
+            cmp_samplers: sparse_cs.cmp_samplers,
+            static_samplers: sparse_cs.canonical_static_samplers.clone().unwrap(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+        .original_static_samplers();
+        assert_eq!(reconstructed, vec![CANONICAL_CS_SAMPLERS[19], CANONICAL_CS_SAMPLERS[5]]);
         validate_dxil(&sparse_cs.dxil, "xe2 sparse canonical CS (s5 cmp + s19)");
 
         // 2. Unlisted sampler falls back cleanly to s25+.

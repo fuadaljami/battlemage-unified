@@ -353,7 +353,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -409,6 +409,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, v);
         }
     }
+    word(&mut out, s.cmp_samplers as u32);
+    word(&mut out, (s.cmp_samplers >> 32) as u32);
     word(&mut out, s.static_samplers.len() as u32);
     for t in &s.static_samplers {
         let [u, v, w] = t.address;
@@ -504,6 +506,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
     }
+    let cmp_lo = r.word()?;
+    let cmp_hi = r.word()?;
+    let cmp_samplers = u64::from(cmp_lo) | (u64::from(cmp_hi) << 32);
     let n = r.word()? as usize;
     let mut static_samplers = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -554,6 +559,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         dxil,
         user_data,
         samplers,
+        cmp_samplers,
         static_samplers,
         root_cbvs,
         root_srvs,
@@ -631,6 +637,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
             user_data: Vec::new(),
             samplers: Vec::new(),
+            cmp_samplers: 0,
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
@@ -905,4 +912,46 @@ fn host_amd_and_rdna2_toggle_build_key_while_false_stays_byte_identical() {
         build_for_wave(intel_forms, false, 16),
         "Intel cache key must omit HOST_AMD and HOST_AMD_RDNA2 when false"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn vsh2_roundtrips_cmp_samplers_and_rejects_legacy_vsh1() {
+    use larp_shader::emit::CANONICAL_CS_SAMPLERS;
+
+    let mut original = HostShader {
+        stage: HwStage::Cs,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, 1, 2, 3],
+        user_data: vec![UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 }],
+        samplers: vec![
+            [2 | (2 << 3), 0xC00 << 12, (1 << 20) | (1 << 22) | (2 << 26), 0],
+            [2 | (2 << 3) | (2 << 6) | (3 << 12), 0xC00 << 12, (1 << 20) | (1 << 22) | (2 << 26), 0],
+        ],
+        cmp_samplers: 0x8000_0001_0000_0002u64,
+        static_samplers: CANONICAL_CS_SAMPLERS.to_vec(),
+        root_cbvs: Vec::new(),
+        root_srvs: vec![252, 253],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    let encoded = encode(&original);
+    assert_eq!(&encoded[..4], b"VSH2");
+    assert_eq!(decode(&encoded), Some(original.clone()));
+
+    // Legacy VSH1 magic must never decode under VSH2.
+    let mut legacy = encoded.clone();
+    legacy[..4].copy_from_slice(b"VSH1");
+    assert_eq!(decode(&legacy), None);
+
+    // Restoring dense original static samplers uses persisted samplers + cmp_samplers.
+    original.cmp_samplers = 1 << 1;
+    let dense = original.original_static_samplers();
+    assert_eq!(dense.len(), 2);
+    assert_eq!(dense[0].filter & 0x80, 0);
+    assert_ne!(dense[1].filter & 0x80, 0);
 }
