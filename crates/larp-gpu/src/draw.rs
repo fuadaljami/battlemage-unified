@@ -4339,9 +4339,19 @@ impl State {
         // whole-heap retirement (S2), and piece recycling (D2) cover
         // arbitrarily delayed recordings even without bound descriptor heaps.
         self.begin_piece_use();
+        #[cfg(feature = "diagnostics")]
+        let lighting_cs = compute && crate::cardzones::in_lighting_phase();
+        #[cfg(feature = "diagnostics")]
+        if lighting_cs {
+            crate::cardzones::LIGHTING_CS_DISPATCH.fetch_add(1, Ordering::Relaxed);
+        }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
+            #[cfg(feature = "diagnostics")]
+            if lighting_cs {
+                crate::cardzones::LIGHTING_CS_HEAP_SW.fetch_add(1, Ordering::Relaxed);
+            }
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
             for &h in &self.heaps {
@@ -4362,6 +4372,10 @@ impl State {
         }
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
+            #[cfg(feature = "diagnostics")]
+            if lighting_cs {
+                crate::cardzones::LIGHTING_CS_ROOT_SW.fetch_add(1, Ordering::Relaxed);
+            }
             // SAFETY: an open list and a live root signature (guarded).
             unsafe {
                 if compute {
@@ -4374,6 +4388,10 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso_raw {
+            #[cfg(feature = "diagnostics")]
+            if lighting_cs {
+                crate::cardzones::LIGHTING_CS_PSO_SW.fetch_add(1, Ordering::Relaxed);
+            }
             // SAFETY: an open list and a live pipeline.
             unsafe { list.list_state().SetPipelineState(&*pso) };
             self.host_pipeline = pso_raw;
