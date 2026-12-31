@@ -181,35 +181,6 @@ pub(crate) fn phase() -> &'static str {
     SCOPE.get().unwrap_or(OUTSIDE_PHASES)
 }
 
-#[cfg(feature = "diagnostics")]
-fn coarse_lighting() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_CARD_TIMES_COARSE").is_some_and(|v| v == "1"))
-}
-
-#[cfg(feature = "diagnostics")]
-#[inline(always)]
-fn is_lighting_scope(scope: Option<&'static str>) -> bool {
-    scope.is_some_and(|s| s.starts_with("phase 1:"))
-}
-
-#[cfg(feature = "diagnostics")]
-#[inline(always)]
-pub(crate) fn in_lighting_phase() -> bool {
-    is_lighting_scope(SCOPE.get())
-}
-
-#[cfg(feature = "diagnostics")]
-pub(crate) static LIGHTING_CS_DISPATCH: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "diagnostics")]
-pub(crate) static LIGHTING_CS_ROOT_SW: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "diagnostics")]
-pub(crate) static LIGHTING_CS_PSO_SW: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "diagnostics")]
-pub(crate) static LIGHTING_CS_HEAP_SW: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "diagnostics")]
-static LIGHTING_END_QUERIES: AtomicU64 = AtomicU64::new(0);
-
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,
@@ -321,13 +292,6 @@ fn stamps(count: u32) -> Option<Stamps> {
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 
-#[cfg(feature = "diagnostics")]
-#[inline(always)]
-fn coarse_mark_what(what: u64, scope: Option<&'static str>, coarse_on: bool) -> (u64, bool) {
-    let coarse = coarse_on && is_lighting_scope(scope);
-    (if coarse { 0x1000 } else { what }, coarse)
-}
-
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
 /// named by `name` if the last one was for another kind or under another
 /// phase of the title's.
@@ -337,16 +301,10 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
         return;
     }
     let scope = SCOPE.get();
-    #[cfg(feature = "diagnostics")]
-    let (what, coarse) = coarse_mark_what(what, scope, coarse_lighting());
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        #[cfg(feature = "diagnostics")]
-        let name = if coarse { Cow::Borrowed("phase 1: lighting (coarse)") } else { name() };
-        #[cfg(not(feature = "diagnostics"))]
-        let name = name();
         // Use `list_state()` so GPU timestamp queries do not trigger `HostList::guard()`.
-        marked(list.list_state(), &list.zones, key, scope, name);
+        marked(list.list_state(), &list.zones, key, scope, name());
     }
 }
 
@@ -384,10 +342,6 @@ fn marked(
     if let Some(stamps) = &m.stamps {
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-        #[cfg(feature = "diagnostics")]
-        if is_lighting_scope(scope) {
-            LIGHTING_END_QUERIES.fetch_add(1, Ordering::Relaxed);
-        }
     }
     m.marks.push(Mark { scope, name });
 }
@@ -1277,16 +1231,6 @@ pub(crate) fn report() {
             after_split_lines.join("; ")
         );
     }
-    #[cfg(feature = "diagnostics")]
-    tracing::info!(
-        "lighting bind stats per frame: dispatches={:.1} root_switches={:.1} pso_switches={:.1} heap_switches={:.1} end_queries={:.1} coarse={}",
-        LIGHTING_CS_DISPATCH.swap(0, Ordering::Relaxed) as f64 / frames,
-        LIGHTING_CS_ROOT_SW.swap(0, Ordering::Relaxed) as f64 / frames,
-        LIGHTING_CS_PSO_SW.swap(0, Ordering::Relaxed) as f64 / frames,
-        LIGHTING_CS_HEAP_SW.swap(0, Ordering::Relaxed) as f64 / frames,
-        LIGHTING_END_QUERIES.swap(0, Ordering::Relaxed) as f64 / frames,
-        coarse_lighting(),
-    );
 }
 
 /// The 5 production `ID3D12Device::CreateHeap` call sites in `larp-gpu`.
@@ -2106,28 +2050,5 @@ mod phase_tests {
         assert_eq!(total_inside, gaps.inside.ticks);
         assert_eq!(total_sent, gaps.sent.ticks);
         assert_eq!(total_unsent, gaps.unsent.ticks);
-    }
-
-    #[cfg(feature = "diagnostics")]
-    #[test]
-    fn coarse_lighting_collapses_only_phase_1_keys() {
-        const P1: &str = "phase 1: lighting";
-        const P10: &str = "phase 10: post";
-        let prev = super::title_records(Some(P1));
-        assert!(super::in_lighting_phase());
-        super::title_records(Some(P10));
-        assert!(!super::in_lighting_phase());
-        super::title_records(prev);
-
-        let (w1, c1) = super::coarse_mark_what(0xAAAA, Some(P1), true);
-        let (w2, c2) = super::coarse_mark_what(0xBBBB, Some(P1), true);
-        assert!(c1 && c2 && w1 == 0x1000 && w1 == w2);
-        let k1 = (w1 ^ (P1.as_ptr() as u64).rotate_left(32)) | 1;
-        let k2 = (w2 ^ (P1.as_ptr() as u64).rotate_left(32)) | 1;
-        assert_eq!(k1, k2, "consecutive marks in phase 1 must coalesce to identical key");
-
-        let (w3, c3) = super::coarse_mark_what(0xAAAA, Some(P1), false);
-        let (w4, c4) = super::coarse_mark_what(0xBBBB, Some(P10), true);
-        assert!(!c3 && w3 == 0xAAAA && !c4 && w4 == 0xBBBB);
     }
 }
