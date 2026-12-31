@@ -124,15 +124,16 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use sampler::StaticSampler;
+pub use sampler::{CANONICAL_CS_SAMPLERS, StaticSampler, canonical_cs_sampler_index};
 pub use lower::{
     BARY_CLIP, BARY_CLIP_ROWS, BARY_TRI, BARY_TRI_ROW,
     INTEL_ATOMIC_ADD_REDUCE, INTEL_EARLY_DEPTH_RECOVER, INTEL_HOST_TABLE_HOIST, INTEL_HOST_TABLE_LCA,
-    INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_SIZE_UNIFORM,
+    INTEL_BARRIER_GROUP, INTEL_LEGACY_MUL_CONST, INTEL_SIZE_UNIFORM, INTEL_UNIFIED_CS_ROOT,
     INTEL_WAVE16_AGNOSTIC, INTEL_WAVE16_EXTENDED, INTEL_WAVE16_WIDE_SKIP,
     host_barycentrics, host_doubles, host_intel_xe_hpg, host_min_wave, set_bary_approx,
     set_bary_emulate, set_host_barycentrics, set_host_doubles, set_host_intel_xe_hpg,
-    set_host_min_wave, triangle_mode, with_mesh_triangles, with_triangle_mode, without_triangle,
+    set_host_min_wave, triangle_mode, unified_compute_root, with_mesh_triangles,
+    with_triangle_mode, without_triangle,
     INTEL_BOUNDED_BIAS, INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
     INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE,
     INTEL_RAY_ORDERED, INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
@@ -1560,18 +1561,21 @@ fn emit_program(
         stage: native.stage,
         dxil: l.dxil,
         user_data: l.user_data,
-        static_samplers: l
-            .samplers
-            .iter()
-            .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
-            .collect(),
+        static_samplers: match l.canonical_static_samplers {
+            Some(samplers) => samplers,
+            None => l
+                .samplers
+                .iter()
+                .enumerate()
+                .map(|(n, &w)| {
+                    let mut s = StaticSampler::from_words(w);
+                    if l.cmp_samplers >> n & 1 != 0 {
+                        s.filter |= 0x80;
+                    }
+                    s
+                })
+                .collect(),
+        },
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,

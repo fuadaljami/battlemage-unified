@@ -132,6 +132,10 @@ pub(crate) struct Lowered {
     pub cs_group_size: u32,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
+    /// Canonical static sampler table (`CANONICAL_CS_SAMPLERS` + any `s25+`
+    /// unlisted samplers) when [`INTEL_UNIFIED_CS_ROOT`] remapped a compute
+    /// shader's immediate samplers; `None` for non-canonical or 0-sampler shaders.
+    pub canonical_static_samplers: Option<Vec<super::StaticSampler>>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
 }
@@ -701,6 +705,11 @@ struct Lower<'a> {
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
+    cmp_samplers: u64,
+    /// Unlisted immediate samplers (`s25+`) seen during canonical CS lowering.
+    extra_samplers: Vec<(super::StaticSampler, bool)>,
+    /// Cached [`intel_forms`] bitmask for this lowering attempt.
+    intel: u32,
     descriptors: &'a HashMap<(Site, bool), &'a Source>,
     scalar: &'a HashMap<Site, Address>,
     exports: &'a HashMap<Site, &'a Export>,
@@ -3685,6 +3694,10 @@ pub const INTEL_EARLY_DEPTH_RECOVER: u32 = 1 << 21;
 /// Mode 1 lifts loop invariants. Mode 2 also shares duplicate branch reads.
 pub const INTEL_HOST_TABLE_HOIST: u32 = 1 << 22;
 pub const INTEL_HOST_TABLE_LCA: u32 = 1 << 23;
+/// Native Windows Intel Xe2 unified compute root signature: remap compute-only
+/// (`HwStage::Cs`) immediate static samplers to canonical registers `s0..s24`
+/// (`CANONICAL_CS_SAMPLERS`) so compute pipelines share one 41-DW root signature.
+pub const INTEL_UNIFIED_CS_ROOT: u32 = 1 << 24;
 
 fn table_forms(intel: bool, wine: bool, mode: Option<&str>) -> u32 {
     if !cfg!(windows) || !intel || wine {
@@ -3727,7 +3740,7 @@ pub(super) fn xe2_forms(intel: bool, wine: bool, xe_hpg: bool, min_wave: u32) ->
     // Zero means the capability probe did not succeed.
     // `INTEL_WAVE16_EXTENDED` stays off by default after Virage regression testing.
     if !xe_hpg && (1..=16).contains(&min_wave) {
-        forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
+        forms |= INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP | INTEL_UNIFIED_CS_ROOT;
     }
     forms
 }
@@ -3895,6 +3908,12 @@ pub fn intel_forms() -> u32 {
         forms |= INTEL_BOUNDED_BIAS;
     }
     normalize_intel_forms(forms | xe2_forms(intel, wine, host_intel_xe_hpg(), host_min_wave()))
+}
+
+/// [`INTEL_UNIFIED_CS_ROOT`]: whether native Windows Xe2 unified compute root
+/// signature and canonical compute static sampler remapping are active.
+pub fn unified_compute_root() -> bool {
+    intel_forms() & INTEL_UNIFIED_CS_ROOT != 0
 }
 
 /// [`INTEL_RAW_LOAD_FUSE`]: enable [`super::bitcode::opt::RAW_FUSE`] to fuse consecutive
@@ -5168,6 +5187,9 @@ impl<'a> Lower<'a> {
             slot_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
+            cmp_samplers: 0,
+            extra_samplers: Vec::new(),
+            intel: intel_forms(),
             descriptors: &fixed.descriptors,
             scalar: &fixed.scalar,
             exports: &fixed.exports,
@@ -6740,11 +6762,20 @@ impl<'a> Lower<'a> {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
         let user_data = self.user_reads.values().copied().collect();
-        self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
-        let cmp_samplers = self.s.cmp_samplers;
+        let cmp_samplers = self.cmp_samplers;
+        let canonical_static_samplers = if self.x.native.stage == HwStage::Cs
+            && (self.intel & INTEL_UNIFIED_CS_ROOT) != 0
+            && !self.s.samplers.is_empty()
+        {
+            let mut table = super::CANONICAL_CS_SAMPLERS.to_vec();
+            table.extend(self.extra_samplers.iter().map(|&(s, _)| s));
+            Some(table)
+        } else {
+            None
+        };
         let wide_votes = if self.wide_skip {
             if self.s.wave_size != Some(32) || self.s.lds_dwords != 0 || self.split_lds
                 || self.intra_wave_lds || self.exchange.is_some() || self.halves.is_some()
@@ -6869,6 +6900,7 @@ impl<'a> Lower<'a> {
             dxil,
             user_data,
             samplers: self.samplers,
+            canonical_static_samplers,
         })
     }
 
@@ -13657,7 +13689,7 @@ impl<'a> Lower<'a> {
                 // and without comparison is two static samplers, each of the
                 // kind its operations need (#250).
                 let cmp = props.0 & 0x8000 != 0;
-                let cmps = self.s.cmp_samplers;
+                let cmps = self.cmp_samplers;
                 let found = (0..self.samplers.len())
                     .position(|n| self.samplers[n] == words && (cmps >> n & 1 != 0) == cmp);
                 let n = match found {
@@ -13669,12 +13701,41 @@ impl<'a> Lower<'a> {
                         }
                         self.samplers.push(words);
                         if cmp {
-                            self.s.cmp_samplers |= 1 << n;
+                            self.cmp_samplers |= 1 << n;
                         }
                         n
                     }
                 };
-                Ok(self.s.sampler_handle(self.cur, n as u32))
+                let canonical_cs = self.x.native.stage == HwStage::Cs
+                    && (self.intel & INTEL_UNIFIED_CS_ROOT) != 0;
+                let reg = if canonical_cs {
+                    let mut dec = super::StaticSampler::from_words(words);
+                    if cmp {
+                        dec.filter |= 0x80;
+                    }
+                    match super::sampler::canonical_cs_sampler_index(&dec) {
+                        Some(slot) => slot,
+                        None => {
+                            let target = dec.to_words();
+                            let extra_idx = match self
+                                .extra_samplers
+                                .iter()
+                                .position(|&(s, c)| c == cmp && s.to_words() == target)
+                            {
+                                Some(i) => i,
+                                None => {
+                                    let i = self.extra_samplers.len();
+                                    self.extra_samplers.push((dec, cmp));
+                                    i
+                                }
+                            };
+                            super::CANONICAL_CS_SAMPLERS.len() as u32 + extra_idx as u32
+                        }
+                    }
+                } else {
+                    n as u32
+                };
+                Ok(self.s.sampler_handle(self.cur, reg, cmp))
             }
             Source::Constant(_) => Err("a constant resource descriptor"),
             Source::Built { address, .. } => {
@@ -22153,15 +22214,23 @@ mod intel_form_tests {
         for min in [0, 32, 64] {
             assert_eq!(xe2_forms(true, false, false, min), if cfg!(windows) { base } else { 0 });
             assert_eq!(xe2_forms(true, false, false, min) & INTEL_MESH_ALLOC_COUNTS, 0);
+            assert_eq!(xe2_forms(true, false, false, min) & INTEL_UNIFIED_CS_ROOT, 0);
         }
+        assert_eq!(xe2_forms(true, false, true, 16) & INTEL_UNIFIED_CS_ROOT, 0);
+        assert_eq!(xe2_forms(false, false, false, 16) & INTEL_UNIFIED_CS_ROOT, 0);
+        assert_eq!(xe2_forms(true, true, false, 16) & INTEL_UNIFIED_CS_ROOT, 0);
         for min in [8, 16] {
-            let wave16 = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP;
-            assert_eq!(xe2_forms(true, false, false, min), if cfg!(windows) { base | wave16 } else { 0 });
+            let xe2_only = INTEL_WAVE16_AGNOSTIC | INTEL_WAVE16_WIDE_SKIP | INTEL_UNIFIED_CS_ROOT;
+            assert_eq!(xe2_forms(true, false, false, min), if cfg!(windows) { base | xe2_only } else { 0 });
             assert_eq!(xe2_forms(true, false, false, min) & INTEL_MESH_ALLOC_COUNTS, 0);
             assert_eq!(xe2_forms(true, false, false, min) & INTEL_WAVE16_EXTENDED, 0);
             assert_eq!(
                 xe2_forms(true, false, false, min) & INTEL_ATOMIC_ADD_REDUCE,
                 if cfg!(windows) { INTEL_ATOMIC_ADD_REDUCE } else { 0 }
+            );
+            assert_eq!(
+                xe2_forms(true, false, false, min) & INTEL_UNIFIED_CS_ROOT,
+                if cfg!(windows) { INTEL_UNIFIED_CS_ROOT } else { 0 }
             );
         }
     }
@@ -23897,6 +23966,398 @@ pub(super) mod exact_f16_tests {
             lower_sample(true, 1, true, point_samp),
             lower_sample(false, 1, true, point_samp),
             "unorm sample must refuse rounded_point_samples"
+        );
+    }
+
+    #[test]
+    fn xe2_unified_compute_root_sparse_dxil_validates_and_non_xe2_is_bit_exact() {
+        use super::{SigElement, xe2_forms};
+        use crate::dxbc::{Container, FourCC, u32_at};
+        use crate::emit::{
+            CANONICAL_CS_SAMPLERS, INTEL_UNIFIED_CS_ROOT, SAMPLER_SPACE, StaticSampler,
+            canonical_cs_sampler_index,
+        };
+        use crate::native::{MeshIo, StageIo};
+
+        const fn s_load_dwordx8(dst: u8, base: u8) -> [u32; 2] {
+            [
+                0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+                125 << 25,
+            ]
+        }
+        const fn image_sample_l(vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dim: u8) -> [u32; 2] {
+            [
+                0x3C << 26 | 0x24 << 18 | 1 << 8 | (dim as u32 & 7) << 3,
+                ((ssamp as u32 >> 2) & 0x1F) << 21
+                    | ((srsrc as u32 >> 2) & 0x1F) << 16
+                    | (vdata as u32) << 8
+                    | vaddr as u32,
+            ]
+        }
+        const fn image_sample_c_lz(vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dim: u8) -> [u32; 2] {
+            [
+                0x3C << 26 | 0x2F << 18 | 1 << 8 | (dim as u32 & 7) << 3,
+                ((ssamp as u32 >> 2) & 0x1F) << 21
+                    | ((srsrc as u32 >> 2) & 0x1F) << 16
+                    | (vdata as u32) << 8
+                    | vaddr as u32,
+            ]
+        }
+
+        // Encode console SQ_IMG_SAMP_WORD0-3 for known canonical & unlisted samplers:
+        // s19 = TITLE[24] = [0x15, 3, 3, 1, 0, 1, 1, 0, 0, 12.0]
+        let samp_s19: [u32; 4] = [
+            2 | (2 << 3),                      // addr=[3,3,1], aniso=1, cmp=1
+            0xC00 << 12,                       // min_lod=0, max_lod=12.0
+            (1 << 20) | (1 << 22) | (2 << 26), // filter=0x15
+            0,
+        ];
+        assert_eq!(canonical_cs_sampler_index(&StaticSampler::from_words(samp_s19)), Some(19));
+        // s5 = TITLE[8] (comparison!) = [0x95, 3, 3, 3, 0, 1, 4, 0, 0, 12.0]
+        let samp_s5_cmp: [u32; 4] = [
+            2 | (2 << 3) | (2 << 6) | (3 << 12), // addr=[3,3,3], aniso=1, cmp=4
+            0xC00 << 12,                         // min_lod=0, max_lod=12.0
+            (1 << 20) | (1 << 22) | (2 << 26),   // filter=0x15 -> |= 0x80 => 0x95
+            0,
+        ];
+        let mut s5_dec = StaticSampler::from_words(samp_s5_cmp);
+        s5_dec.filter |= 0x80;
+        assert_eq!(canonical_cs_sampler_index(&s5_dec), Some(5));
+        // Unlisted sampler (max_lod = 8.0, not in TITLE): must fall back to s25.
+        let samp_unlisted: [u32; 4] = [
+            2 | (2 << 3) | (2 << 6),           // addr=[3,3,3], aniso=1, cmp=1
+            0x800 << 12,                       // min_lod=0, max_lod=8.0
+            (1 << 20) | (1 << 22) | (2 << 26), // filter=0x15
+            0,
+        ];
+        let unlisted_dec = StaticSampler::from_words(samp_unlisted);
+        assert_eq!(canonical_cs_sampler_index(&unlisted_dec), None);
+
+        let parse_psv0_sampler_bindings = |dxil: &[u8]| -> Vec<(u32, u32, u32, u32, u32)> {
+            let c = Container::parse(dxil).expect("valid DXBC container");
+            let psv = c.part(FourCC::PSV0).expect("PSV0 part").data;
+            let info_sz = u32_at(psv, 0).unwrap() as usize;
+            let mut pos = 4 + info_sz;
+            let res_cnt = u32_at(psv, pos).unwrap() as usize;
+            pos += 4;
+            if res_cnt == 0 {
+                return Vec::new();
+            }
+            let res_sz = u32_at(psv, pos).unwrap() as usize;
+            pos += 4;
+            let mut out = Vec::new();
+            for i in 0..res_cnt {
+                let at = pos + i * res_sz;
+                let kind = u32_at(psv, at).unwrap();
+                let space = u32_at(psv, at + 4).unwrap();
+                let lower = u32_at(psv, at + 8).unwrap();
+                let upper = u32_at(psv, at + 12).unwrap();
+                let dxil_kind = u32_at(psv, at + 16).unwrap();
+                if kind == 1 {
+                    out.push((kind, space, lower, upper, dxil_kind));
+                }
+            }
+            out
+        };
+
+        let lower_cs = |samplers: &[([u32; 4], bool)], forms: u32| -> (
+            super::Lowered,
+            Vec<(u32, u32, u32, u32, u32)>,
+            Vec<(u32, u32, u32, u32, u32)>,
+        ) {
+            let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.extend_from_slice(&s_load_dwordx8(16, 6));
+            for i in 0..4u8 {
+                words.push(vop1(0x001, i + 1, i as u16));
+            }
+            words.push(vop1(0x001, 0, 0x80)); // v0 = 0
+            for (idx, &(samp, is_cmp)) in samplers.iter().enumerate() {
+                let sbase = 24 + (idx as u8) * 4;
+                for (k, &w) in samp.iter().enumerate() {
+                    words.push(s_mov_b32(sbase + k as u8, 0xFF));
+                    words.push(w);
+                }
+                if is_cmp {
+                    words.extend_from_slice(&image_sample_c_lz(5, 1, 16, sbase, 1));
+                } else {
+                    words.extend_from_slice(&image_sample_l(5, 1, 16, sbase, 1));
+                }
+                // v_add_f32 v0, v0, v5 (VOP2 opcode 0x03: dst=0, vsrc1=5, src0=256+0)
+                words.push((0x03u32 << 25) | (5u32 << 9) | 256);
+            }
+            words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+            words.push(S_ENDPGM);
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                    RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                    RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 },
+                ],
+                used: vec![
+                    UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+                    UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 6, slot: 2 },
+                ],
+                io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let prev_wave = TEST_HOST_WAVE32.replace(Some(true));
+            let prev_forms = TEST_INTEL_FORMS.replace(Some(forms));
+            let lowered = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            let (dx_res, handles) = super::super::shader::last_sampler_diag();
+            TEST_INTEL_FORMS.set(prev_forms);
+            TEST_HOST_WAVE32.set(prev_wave);
+            (lowered, dx_res, handles)
+        };
+
+        // 1. Sparse canonical CS samplers: s19 (non-cmp) emitted before s5 (cmp).
+        let (sparse_cs, dx_res, handles) =
+            lower_cs(&[(samp_s19, false), (samp_s5_cmp, true)], INTEL_UNIFIED_CS_ROOT);
+        assert_eq!(
+            dx_res,
+            vec![
+                (0, SAMPLER_SPACE, 5, 1, 1),  // dense record_id=0, sparse reg=5, cmp=1
+                (1, SAMPLER_SPACE, 19, 1, 0), // dense record_id=1, sparse reg=19, cmp=0
+            ]
+        );
+        assert_eq!(
+            handles,
+            vec![
+                (19, 19, SAMPLER_SPACE, 3, 19),
+                (5, 5, SAMPLER_SPACE, 3, 5),
+            ]
+        );
+        assert_eq!(
+            parse_psv0_sampler_bindings(&sparse_cs.dxil),
+            vec![
+                (1, SAMPLER_SPACE, 5, 5, 14),
+                (1, SAMPLER_SPACE, 19, 19, 14),
+            ]
+        );
+        assert_eq!(
+            sparse_cs.canonical_static_samplers.as_deref(),
+            Some(CANONICAL_CS_SAMPLERS.as_slice())
+        );
+        assert_eq!(sparse_cs.samplers, vec![samp_s19, samp_s5_cmp]);
+        validate_dxil(&sparse_cs.dxil, "xe2 sparse canonical CS (s5 cmp + s19)");
+
+        // 2. Unlisted sampler falls back cleanly to s25+.
+        let (unlisted_cs, dx_res_u, handles_u) =
+            lower_cs(&[(samp_unlisted, false)], INTEL_UNIFIED_CS_ROOT);
+        assert_eq!(dx_res_u, vec![(0, SAMPLER_SPACE, 25, 1, 0)]);
+        assert_eq!(handles_u, vec![(25, 25, SAMPLER_SPACE, 3, 25)]);
+        assert_eq!(
+            parse_psv0_sampler_bindings(&unlisted_cs.dxil),
+            vec![(1, SAMPLER_SPACE, 25, 25, 14)]
+        );
+        let expected_table: Vec<StaticSampler> = CANONICAL_CS_SAMPLERS
+            .iter()
+            .copied()
+            .chain([unlisted_dec])
+            .collect();
+        assert_eq!(unlisted_cs.canonical_static_samplers, Some(expected_table));
+        validate_dxil(&unlisted_cs.dxil, "xe2 unlisted CS sampler (s25)");
+
+        // 3. Zero-sampler CS under INTEL_UNIFIED_CS_ROOT keeps empty static_samplers & bit-exact DXIL.
+        let (zero_base, _, _) = lower_cs(&[], 0);
+        let (zero_xe2, _, _) = lower_cs(&[], INTEL_UNIFIED_CS_ROOT);
+        assert!(zero_xe2.canonical_static_samplers.is_none());
+        assert_eq!(zero_xe2.dxil, zero_base.dxil);
+
+        // 4. Non-Xe2 hosts all have INTEL_UNIFIED_CS_ROOT == 0 and produce bit-exact DXIL vs baseline.
+        let (base_cs, base_dx_res, base_handles) =
+            lower_cs(&[(samp_s19, false), (samp_s5_cmp, true)], 0);
+        assert_eq!(base_dx_res, vec![(0, SAMPLER_SPACE, 0, 1, 0), (1, SAMPLER_SPACE, 1, 1, 1)]);
+        assert_eq!(base_handles, vec![(0, 0, SAMPLER_SPACE, 3, 0), (1, 1, SAMPLER_SPACE, 3, 1)]);
+        assert!(base_cs.canonical_static_samplers.is_none());
+        assert_ne!(sparse_cs.dxil, base_cs.dxil);
+        for (label, forms) in [
+            ("non-intel", xe2_forms(false, false, false, 16)),
+            ("wine", xe2_forms(true, true, false, 16)),
+            ("alchemist", xe2_forms(true, false, true, 16)),
+            ("offline/min_wave=0", xe2_forms(true, false, false, 0)),
+        ] {
+            assert_eq!(forms & INTEL_UNIFIED_CS_ROOT, 0, "{label}");
+            let (with_host_forms, _, _) = lower_cs(&[(samp_s19, false), (samp_s5_cmp, true)], forms);
+            let (without_unified, _, _) =
+                lower_cs(&[(samp_s19, false), (samp_s5_cmp, true)], forms & !INTEL_UNIFIED_CS_ROOT);
+            assert!(with_host_forms.canonical_static_samplers.is_none(), "{label}");
+            assert_eq!(with_host_forms.dxil, without_unified.dxil, "{label} must be bit-exact");
+        }
+
+        // 5. Graphics stages (Ps, Vs, Ms) with immediate samplers have 0-byte DXIL delta
+        //    even when INTEL_UNIFIED_CS_ROOT is set.
+        let build_gfx_sample_code = |stage: HwStage, exp_w0: u32, exp_w1: u32| -> Vec<u32> {
+            let u = |idx: u8| stage.user_sgpr(idx);
+            let mut words = vec![s_mov_b32(u(5), 0x80)];
+            words.extend_from_slice(&s_load_dwordx8(16, u(4)));
+            for (k, &w) in samp_s19.iter().enumerate() {
+                words.push(s_mov_b32(24 + k as u8, 0xFF));
+                words.push(w);
+            }
+            for i in 0..4u8 {
+                words.push(vop1(0x001, i + 1, u(i) as u16));
+            }
+            words.extend_from_slice(&image_sample_l(0, 1, 16, 24, 1));
+            words.extend_from_slice(&[exp_w0, exp_w1, S_ENDPGM]);
+            words
+        };
+        let gfx_layout = vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ];
+        let gfx_used = vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 4,
+            slot: 1,
+        }];
+        let pos_sig = vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        let rt_sig = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        let check_gfx_zero_delta = |label: &str, native: NativeProgram, outputs: Vec<SigElement>, mesh_stride: u32| {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let run = |forms: u32| {
+                let prev_wave = TEST_HOST_WAVE32.replace(Some(true));
+                let prev_forms = TEST_INTEL_FORMS.replace(Some(forms));
+                let l = lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: outputs.clone(),
+                    prims: Vec::new(),
+                    mesh_stride,
+                })
+                .expect("lower");
+                TEST_INTEL_FORMS.set(prev_forms);
+                TEST_HOST_WAVE32.set(prev_wave);
+                l
+            };
+            let off = run(0);
+            let on = run(INTEL_UNIFIED_CS_ROOT);
+            assert!(on.canonical_static_samplers.is_none(), "{label}");
+            assert_eq!(on.samplers, vec![samp_s19], "{label} must actually use an immediate sampler");
+            assert_eq!(on.dxil, off.dxil, "{label} must have 0-byte DXIL delta");
+        };
+
+        // PS (exp mrt0 v0,v0,v0,v0 done vm)
+        let ps_words = build_gfx_sample_code(HwStage::Ps, 0xF800_180F, 0x0000_0000);
+        check_gfx_zero_delta(
+            "Ps",
+            NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 8,
+                layout: gfx_layout.clone(),
+                used: gfx_used.clone(),
+                io: StageIo::Ps {
+                    inputs: Vec::new(),
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    cb_shader_mask: 0xF,
+                    patches: Vec::new(),
+                },
+                code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            },
+            rt_sig,
+            0,
+        );
+        // VS (exp pos0 v0,v0,v0,v0 done)
+        let vs_words = build_gfx_sample_code(HwStage::Vs, 0xF800_08CF, 0x0000_0000);
+        check_gfx_zero_delta(
+            "Vs",
+            NativeProgram {
+                stage: HwStage::Vs,
+                wave64: false,
+                vgprs: 8,
+                layout: gfx_layout.clone(),
+                used: gfx_used.clone(),
+                io: StageIo::Vs { inputs: Vec::new(), outputs: Vec::new() },
+                code: vs_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            },
+            pos_sig.clone(),
+            0,
+        );
+        // MS: s_mov_b32 m0, (1 prim << 12 | 3 verts) + s_sendmsg(GS_ALLOC_REQ) + immediate sampler + exp pos0 done
+        let ms_words = {
+            let mut w = vec![
+                0xBEFC_03FF, 0x0000_1003, // s_mov_b32 m0, (1 << 12) | 3
+                0xBF90_0009,              // s_sendmsg(MSG_GS_ALLOC_REQ)
+            ];
+            w.extend(build_gfx_sample_code(HwStage::Ms, 0xF800_08CF, 0x0000_0000));
+            w
+        };
+        check_gfx_zero_delta(
+            "Ms",
+            NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 8,
+                layout: gfx_layout,
+                used: gfx_used,
+                io: StageIo::Ms(MeshIo {
+                    outputs: Vec::new(),
+                    clip_cntl: 0,
+                    threads: 32,
+                    max_vertices: 32,
+                    max_primitives: 32,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: ms_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            },
+            pos_sig,
+            32,
         );
     }
 }

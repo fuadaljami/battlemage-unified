@@ -326,10 +326,8 @@ pub(crate) struct Shader {
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
-    /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
-    pub samplers: u32,
-    /// Bit n: immediate sampler n is a comparison sampler.
-    pub cmp_samplers: u64,
+    /// Immediate samplers actually used: `(register, is_cmp)` in [`SAMPLER_SPACE`].
+    pub samplers: Vec<(u32, bool)>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -425,8 +423,7 @@ impl Shader {
             mesh: None,
             geometry: None,
             user_data: 0,
-            samplers: 0,
-            cmp_samplers: 0,
+            samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
@@ -672,17 +669,26 @@ impl Shader {
         h
     }
 
-    /// The handle of immediate sampler `n` (a comparison sampler when its
-    /// bit in `cmp_samplers` is set).
-    pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+    /// The handle of immediate sampler `s<reg>` in [`SAMPLER_SPACE`] (`cmp`:
+    /// comparison sampler). Records `(reg, cmp)` once in `self.samplers` and
+    /// asserts no register is bound with conflicting comparison flags.
+    pub fn sampler_handle(&mut self, block: usize, reg: u32, cmp: bool) -> V {
+        if let Some(&(_, existing_cmp)) = self.samplers.iter().find(|&&(r, _)| r == reg) {
+            assert_eq!(
+                existing_cmp, cmp,
+                "immediate sampler s{reg} used with conflicting comparison flags"
+            );
+        } else {
+            self.samplers.push((reg, cmp));
+        }
         let bind = [
-            self.m.i32(n),
-            self.m.i32(n),
+            self.m.i32(reg),
+            self.m.i32(reg),
             self.m.i32(SAMPLER_SPACE),
             self.m.i8(3), // sampler
         ];
         let bind = self.m.aggregate(self.t.bind, &bind);
-        let (i, f) = (self.m.i32(n), self.m.bool(false));
+        let (i, f) = (self.m.i32(reg), self.m.bool(false));
         let h = self.op(
             block,
             "createHandleFromBinding",
@@ -691,12 +697,8 @@ impl Shader {
             217,
             &[bind, i, f],
         );
-        let cmp = if self.cmp_samplers >> n & 1 != 0 {
-            0x8000
-        } else {
-            0
-        };
-        self.annotate(block, h, 14 | cmp, 0)
+        let props0 = 14 | if cmp { 0x8000 } else { 0 };
+        self.annotate(block, h, props0, 0)
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
@@ -957,7 +959,7 @@ impl Shader {
             s.m.md_value(c)
         };
         if self.user_data > 0
-            || self.samplers > 0
+            || !self.samplers.is_empty()
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
@@ -1099,19 +1101,21 @@ impl Shader {
                 uavs = Some(self.m.md_node(list));
             }
             let mut samplers = None;
-            if self.samplers > 0 {
+            if !self.samplers.is_empty() {
                 let ty = self.m.named_struct("struct.SamplerState", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
+                let mut used_samplers = self.samplers.clone();
+                used_samplers.sort_unstable_by_key(|&(reg, _)| reg);
                 let mut list = Vec::new();
-                for n in 0..self.samplers {
-                    let kind = (self.cmp_samplers >> n & 1) as u32;
+                for (id, (reg, cmp)) in used_samplers.into_iter().enumerate() {
+                    let kind = u32::from(cmp);
                     let ops = vec![
-                        Some(i32c(&mut self, n)),
+                        Some(i32c(&mut self, id as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, SAMPLER_SPACE)),
-                        Some(i32c(&mut self, n)),
+                        Some(i32c(&mut self, reg)),
                         Some(i32c(&mut self, 1)),
                         // Sampler kind: 1 comparison.
                         Some(i32c(&mut self, kind)),
@@ -1121,7 +1125,7 @@ impl Shader {
                     bindings.push(Binding {
                         kind: 1,
                         space: SAMPLER_SPACE,
-                        register: n,
+                        register: reg,
                         dxil_kind: 14,
                     });
                 }
@@ -1139,6 +1143,10 @@ impl Shader {
         if let Some(r) = resources {
             self.m.named_md("dx.resources", vec![r]);
         }
+        #[cfg(test)]
+        LAST_SAMPLER_DIAG.with(|d| {
+            *d.borrow_mut() = (self.m.dx_resource_samplers(), self.m.sampler_handles());
+        });
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
         if graphics {
@@ -1703,6 +1711,32 @@ mod tests {
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
     }
+
+    #[test]
+    #[should_panic(expected = "conflicting comparison flags")]
+    fn sampler_handle_panics_on_conflicting_cmp_flag_for_same_register() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        s.sampler_handle(b, 5, false);
+        s.sampler_handle(b, 5, true);
+    }
+}
+
+#[cfg(test)]
+type SamplerDiag = (Vec<(u32, u32, u32, u32, u32)>, Vec<(u32, u32, u32, u32, u32)>);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: `(dx.resources samplers, createHandleFromBinding sampler calls)`
+    /// captured from the most recently finished [`Shader`] on this thread.
+    static LAST_SAMPLER_DIAG: std::cell::RefCell<SamplerDiag> = const {
+        std::cell::RefCell::new((Vec::new(), Vec::new()))
+    };
+}
+
+#[cfg(test)]
+pub(super) fn last_sampler_diag() -> SamplerDiag {
+    LAST_SAMPLER_DIAG.with(|d| d.borrow().clone())
 }
 
 #[cfg(test)]

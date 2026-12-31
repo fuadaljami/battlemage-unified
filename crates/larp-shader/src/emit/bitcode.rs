@@ -1094,6 +1094,64 @@ impl Module {
         }).collect()
     }
 
+    /// For tests: every live `dx.op.createHandleFromBinding` call for sampler class (`resClass == 3`),
+    /// returning `(lower, upper, space, res_class, index)`.
+    #[cfg(test)]
+    pub(super) fn sampler_handles(&self) -> Vec<(u32, u32, u32, u32, u32)> {
+        self.blocks
+            .iter()
+            .flat_map(|b| b.body.iter().copied())
+            .filter_map(|id| {
+                let Op::Call(func, args) = &self.insts.get(id as usize)?.op else { return None };
+                if self.funcs.get(*func as usize)?.name != "dx.op.createHandleFromBinding" {
+                    return None;
+                }
+                let V::Const(bind_id) = *args.get(1)? else { return None };
+                let Const::Aggregate(fields) = &self.consts.get(bind_id as usize)?.1 else { return None };
+                let [lower, upper, space, res_class] = fields.as_slice() else { return None };
+                let res_class = self.int_value(V::Const(*res_class))? as u32;
+                if res_class != 3 {
+                    return None;
+                }
+                let lower = self.int_value(V::Const(*lower))? as u32;
+                let upper = self.int_value(V::Const(*upper))? as u32;
+                let space = self.int_value(V::Const(*space))? as u32;
+                let index = self.int_value(*args.get(2)?)? as u32;
+                Some((lower, upper, space, res_class, index))
+            })
+            .collect()
+    }
+
+    /// For tests: every sampler record in `dx.resources` (`ops[0]` record_id, `ops[3]` space,
+    /// `ops[4]` lowerBound, `ops[5]` rangeSize, `ops[6]` samplerKind).
+    #[cfg(test)]
+    pub(super) fn dx_resource_samplers(&self) -> Vec<(u32, u32, u32, u32, u32)> {
+        let md_u32 = |md: Option<Md>| -> Option<u32> {
+            let MdDef::Value(_, v) = self.mds[md?.0 as usize] else { return None };
+            self.int_value(v).map(|n| n as u32)
+        };
+        let Some((_, roots)) = self.named.iter().find(|(n, _)| n == "dx.resources") else {
+            return Vec::new();
+        };
+        let Some(&root_md) = roots.first() else { return Vec::new() };
+        let MdDef::Node(cats) = &self.mds[root_md.0 as usize] else { return Vec::new() };
+        let Some(Some(samp_list_md)) = cats.get(3) else { return Vec::new() };
+        let MdDef::Node(records) = &self.mds[samp_list_md.0 as usize] else { return Vec::new() };
+        records
+            .iter()
+            .filter_map(|rec| {
+                let MdDef::Node(ops) = &self.mds[(*rec)?.0 as usize] else { return None };
+                Some((
+                    md_u32(*ops.first()?)?,
+                    md_u32(*ops.get(3)?)?,
+                    md_u32(*ops.get(4)?)?,
+                    md_u32(*ops.get(5)?)?,
+                    md_u32(*ops.get(6)?)?,
+                ))
+            })
+            .collect()
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

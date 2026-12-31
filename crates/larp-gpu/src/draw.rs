@@ -2843,6 +2843,54 @@ mod constant_span_tests {
             }
         }
     }
+
+    #[test]
+    fn unified_compute_root_sent_tracks_11_params_and_variable_user_data_lengths() {
+        let mut state = State::default();
+        state.bind_root_if_changed(true, 0x1000, || {});
+
+        // 1. Variable-length user_data transitions on the same unified compute root (param 0):
+        //    growing from ud=8 -> ud=12 -> ud=24 must NEVER skip newly-needed upper dwords
+        //    even when the upper dwords are all zeros.
+        let ud8 = [0u32; 8];
+        let ud12 = [0u32; 12];
+        let ud24 = [0u32; 24];
+        assert_eq!(state.sent.update_constants(true, 0, &ud8), 0..8);
+        assert_eq!(state.sent.update_constants(true, 0, &ud8), 0..0);
+        assert_eq!(state.sent.update_constants(true, 0, &ud12), 0..12);
+        assert_eq!(state.sent.update_constants(true, 0, &ud12), 0..0);
+        assert_eq!(state.sent.update_constants(true, 0, &ud24), 0..24);
+        assert_eq!(state.sent.update_constants(true, 0, &ud24), 0..0);
+        // Shrinking then growing back must also upload all upper dwords cleanly.
+        let mut ud8_mod = [0u32; 8];
+        ud8_mod[2] = 0xDEAD_BEEF;
+        assert_eq!(state.sent.update_constants(true, 0, &ud8_mod), 0..8);
+        let mut ud24_after = [0u32; 24];
+        ud24_after[2] = 0xDEAD_BEEF;
+        assert_eq!(state.sent.update_constants(true, 0, &ud24_after), 0..24);
+
+        // 2. All 11 unified compute root parameters (0..=10) are stored distinctly without
+        //    truncation or aliasing, and invalidated cleanly by begin().
+        for param in 1..=10u32 {
+            let h = state.sent.at(true, param);
+            h.kind = super::Arg::Srv as u8;
+            h.value = 0x1000_0000 + u64::from(param) * 0x100;
+        }
+        assert_eq!(state.sent.had[1].len(), 11);
+        for param in 1..=10u32 {
+            let h = &state.sent.had[1][param as usize];
+            assert_eq!(h.kind, super::Arg::Srv as u8);
+            assert_eq!(h.value, 0x1000_0000 + u64::from(param) * 0x100);
+        }
+        state.sent.forget(true, 10);
+        assert_eq!(state.sent.had[1][10].kind, 0);
+        assert_eq!(state.sent.had[1][9].kind, super::Arg::Srv as u8);
+
+        state.bind_root_if_changed(true, 0x2000, || {});
+        for param in 0..=10usize {
+            assert_eq!(state.sent.had[1][param].kind, 0, "param {param} must clear on root switch");
+        }
+    }
 }
 
 macro_rules! once {
