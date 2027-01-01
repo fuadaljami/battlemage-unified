@@ -219,7 +219,8 @@ where
         }
     }
     staged.sort_unstable_by(|a, b| b.cmp(a));
-    let mut failed_rescue: Option<u64> = None;
+    let mut failed_rescues: Vec<u64> = Vec::new();
+    let mut rescue_err: Option<std::io::Error> = None;
     for &number in &staged {
         if number <= highest {
             continue;
@@ -261,8 +262,13 @@ where
                     %e,
                     "game save: failed to rescue complete staged container; keeping earlier committed versions intact"
                 );
-                failed_rescue = Some(number);
-                break;
+                failed_rescues.push(number);
+                if rescue_err.is_none()
+                    || (!rescue_err.as_ref().is_some_and(is_out_of_reach_io) && is_out_of_reach_io(&e))
+                {
+                    rescue_err = Some(e);
+                }
+                continue;
             }
         }
     }
@@ -286,7 +292,7 @@ where
             }
         }
         for &s in &staged {
-            if Some(s) == failed_rescue {
+            if failed_rescues.contains(&s) {
                 continue;
             }
             let staged_path = dir.join(format!("v{s}.new"));
@@ -294,6 +300,9 @@ where
                 let _ = std::fs::remove_dir_all(&staged_path);
             }
         }
+        // Account for preserved failed rescues so a subsequent `ApplyUpdate` stages past them
+        // instead of colliding with or deleting an unrescued complete `.new` directory.
+        let highest = failed_rescues.iter().copied().fold(highest, u64::max);
         return Ok(Some(Version {
             dir: path,
             highest,
@@ -303,11 +312,11 @@ where
             blob_sizes,
         }));
     }
+    if let Some(err) = rescue_err {
+        return Err(err);
+    }
     if highest == 0 {
         for &s in &staged {
-            if Some(s) == failed_rescue {
-                continue;
-            }
             let staged_path = dir.join(format!("v{s}.new"));
             if layout::validate_container_path(root, &staged_path, false).is_ok() {
                 let _ = std::fs::remove_dir_all(&staged_path);
@@ -2198,6 +2207,203 @@ mod crash_tests {
         assert!(!dir.join("v2.new").exists());
         assert!(!dir.join("v1").exists());
 
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rescue_sole_staged_failure_propagates_error_and_preserves_staged_dir() {
+        let root = scratch("rescue-sole-fail");
+        let dir = container_dir(&root, "Slot");
+        write_staged_version(&dir, 1, "Slot", "sole", &[("a", b"sole-v1")]);
+
+        {
+            let saves = saves_lock();
+            let err = match current_with_rename(&dir, &saves, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated sole rescue failure",
+                ))
+            }) {
+                Err(e) => e,
+                Ok(_) => panic!("sole failed rescue must propagate error instead of returning Ok(None)"),
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        assert!(dir.join("v1.new").is_dir(), "sole v1.new must remain intact on disk");
+        assert!(!dir.join("v1").exists());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_SHARE_READ: u32 = 1;
+            let _held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(dir.join("v1.new").join("0"))
+                .unwrap();
+
+            assert_eq!(
+                containers_checked(&root, &saves_lock()),
+                Err(OUT_OF_REACH),
+                "containers_checked must propagate OUT_OF_REACH when sole v1.new rescue fails"
+            );
+            let update = Update {
+                dir: dir.clone(),
+                name: "Slot".into(),
+                display: Some("overwrite".into()),
+                changes: vec![("a".into(), Some(b"new-data".to_vec()))],
+            };
+            assert_eq!(
+                update.submit_with_space(|_, _| Ok((0, Some(QUOTA)))),
+                NO_ACCESS,
+                "apply_with_space must abort without touching sole v1.new"
+            );
+            assert!(dir.join("v1.new").is_dir());
+            assert!(!dir.join("v1").exists());
+            assert!(!dir.join("v2").exists());
+            assert_eq!(std::fs::read(dir.join("v1.new").join("0")).unwrap(), b"sole-v1");
+        }
+
+        // Also check corrupt committed dir + newer complete .new failing rescue preserves real error.
+        let dir_corrupt = container_dir(&root, "CorruptSlot");
+        std::fs::create_dir_all(dir_corrupt.join("v1")).unwrap();
+        std::fs::write(dir_corrupt.join("v1").join(MANIFEST), b"torn").unwrap();
+        write_staged_version(&dir_corrupt, 2, "CorruptSlot", "two", &[("a", b"v2")]);
+        {
+            let saves = saves_lock();
+            let err = match current_with_rename(&dir_corrupt, &saves, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "locked newer rescue",
+                ))
+            }) {
+                Err(e) => e,
+                Ok(_) => panic!("real rescue error must not be downgraded to InvalidData"),
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        assert!(dir_corrupt.join("v2.new").is_dir());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rescue_two_failed_or_partial_staged_candidates_above_committed_version() {
+        let root = scratch("rescue-two-candidates");
+
+        // (a) v3.new fails, v2.new succeeds -> selects v2, preserves v3.new, bumps highest >= 3.
+        let dir_a = container_dir(&root, "SlotA");
+        commit(&dir_a, 1, "SlotA", "one", &[("a", Source::Data(b"v1"))]).unwrap();
+        write_staged_version(&dir_a, 2, "SlotA", "two", &[("a", b"v2")]);
+        write_staged_version(&dir_a, 3, "SlotA", "three", &[("a", b"v3")]);
+        {
+            let saves = saves_lock();
+            let v = current_with_rename(&dir_a, &saves, |from, to| {
+                if from.file_name().is_some_and(|n| n == "v3.new") {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "v3.new locked",
+                    ))
+                } else {
+                    std::fs::rename(from, to)
+                }
+            })
+            .unwrap()
+            .expect("v2.new should be rescued after v3.new fails");
+            assert_eq!(v.dir, dir_a.join("v2"));
+            assert_eq!(v.highest, 3);
+            assert_eq!(v.display, "two");
+        }
+        assert!(dir_a.join("v2").is_dir());
+        assert!(dir_a.join("v3.new").is_dir(), "failed v3.new must stay intact");
+        assert!(!dir_a.join("v2.new").exists());
+        assert!(!dir_a.join("v1").exists());
+
+        // (b) Both v3.new and v2.new fail -> selects v1, keeps both intact, highest == 3,
+        // and subsequent apply_with_space stages past v3.new (at v4) without deleting preserved .new dirs.
+        let dir_b = container_dir(&root, "SlotB");
+        commit(&dir_b, 1, "SlotB", "one", &[("a", Source::Data(b"v1"))]).unwrap();
+        write_staged_version(&dir_b, 2, "SlotB", "two", &[("a", b"v2")]);
+        write_staged_version(&dir_b, 3, "SlotB", "three", &[("a", b"v3")]);
+        {
+            let saves = saves_lock();
+            let v = current_with_rename(&dir_b, &saves, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "both staged dirs locked",
+                ))
+            })
+            .unwrap()
+            .expect("v1 must remain selected when both staged rescues fail");
+            assert_eq!(v.dir, dir_b.join("v1"));
+            assert_eq!(v.highest, 3);
+        }
+        assert!(dir_b.join("v1").is_dir());
+        assert!(dir_b.join("v2.new").is_dir());
+        assert!(dir_b.join("v3.new").is_dir());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_SHARE_READ: u32 = 1;
+            let _hold_v2 = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(dir_b.join("v2.new").join("0"))
+                .unwrap();
+            let _hold_v3 = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(dir_b.join("v3.new").join("0"))
+                .unwrap();
+
+            let update = Update {
+                dir: dir_b.clone(),
+                name: "SlotB".into(),
+                display: Some("four".into()),
+                changes: vec![("a".into(), Some(b"v4".to_vec()))],
+            };
+            assert_eq!(update.submit_with_space(|_, _| Ok((0, Some(QUOTA)))), S_OK);
+            assert!(dir_b.join("v4").is_dir(), "apply_with_space must stage past v3.new at v4");
+            assert!(dir_b.join("v2.new").is_dir(), "preserved v2.new must not be deleted");
+            assert!(dir_b.join("v3.new").is_dir(), "preserved v3.new must not be deleted");
+            assert_eq!(std::fs::read(dir_b.join("v2.new").join("0")).unwrap(), b"v2");
+            assert_eq!(std::fs::read(dir_b.join("v3.new").join("0")).unwrap(), b"v3");
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rescue_prefers_out_of_reach_error_across_multiple_failed_sole_candidates() {
+        let root = scratch("rescue-prefer-oor");
+        for (slot_name, non_oor_first) in [("NonOorFirst", true), ("OorFirst", false)] {
+            let dir = container_dir(&root, slot_name);
+            write_staged_version(&dir, 1, slot_name, "one", &[("a", b"v1")]);
+            write_staged_version(&dir, 2, slot_name, "two", &[("a", b"v2")]);
+            let saves = saves_lock();
+            let err = match current_with_rename(&dir, &saves, |from, _| {
+                let is_v2 = from.file_name().is_some_and(|n| n == "v2.new");
+                let return_oor = if non_oor_first { !is_v2 } else { is_v2 };
+                if return_oor {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "access denied",
+                    ))
+                } else {
+                    Err(std::io::Error::other("transient non-oor rename error"))
+                }
+            }) {
+                Err(e) => e,
+                Ok(_) => panic!("all sole candidates failing must return Err"),
+            };
+            assert!(
+                is_out_of_reach_io(&err),
+                "{slot_name}: expected OUT_OF_REACH error, got {err:?}"
+            );
+            assert!(dir.join("v1.new").is_dir(), "{slot_name}: v1.new must remain intact");
+            assert!(dir.join("v2.new").is_dir(), "{slot_name}: v2.new must remain intact");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

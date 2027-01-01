@@ -2039,8 +2039,10 @@ unsafe fn extend_noise_history(
         return None;
     }
     // SAFETY: `l.ptr` is non-null and open for write with `l.size >= 0x800`
-    // and `resource.len == 0x800`, so `[0x5F0..0x604)` is strictly in bounds.
-    let words_ptr = (l.ptr + NOISE_WORDS_OFFSET) as *mut u32;
+    // and `resource.len == 0x800`, so `[0x5F0..0x604)` is strictly in bounds
+    // once checked against address wraparound.
+    l.ptr.checked_add(NOISE_BLOCK_BYTES)?;
+    let words_ptr = l.ptr.checked_add(NOISE_WORDS_OFFSET)? as *mut u32;
     let words = unsafe { words_ptr.cast::<[u32; 5]>().read_unaligned() };
     let next = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4247,6 +4249,39 @@ mod tests {
         }
         let expected_seq: Vec<u32> = (1u32..72).map(|f| f % 64).collect();
         assert_eq!(observed, expected_seq);
+    }
+
+    #[test]
+    fn noise_history_rejects_overflowing_buffer_pointers_without_dereference() {
+        use std::sync::Mutex;
+        use super::{
+            NoiseHistory, NOISE_BLOCK_BYTES, NOISE_WORDS_OFFSET, extend_noise_history, lock_at,
+        };
+
+        let state = Mutex::new(NoiseHistory::default());
+        let res = make_mock_resource(NOISE_BLOCK_BYTES, 0x0004);
+
+        for bad_ptr in [
+            usize::MAX - 0x100,
+            usize::MAX - NOISE_WORDS_OFFSET,
+            usize::MAX - NOISE_WORDS_OFFSET + 1,
+        ] {
+            let lock = make_mock_lock(
+                bad_ptr,
+                NOISE_BLOCK_BYTES as u32,
+                [0, NOISE_BLOCK_BYTES as u64],
+                res.as_ptr(),
+                2,
+            );
+            let parsed = unsafe { lock_at(lock.as_ptr()) };
+            assert_eq!(parsed.ptr, bad_ptr);
+            assert!(parsed.resource.is_some());
+            assert_eq!(
+                unsafe { extend_noise_history(&state, lock.as_ptr(), &parsed) },
+                None,
+                "overflowing ptr {bad_ptr:#x} must return None without panic or dereference"
+            );
+        }
     }
 }
 
