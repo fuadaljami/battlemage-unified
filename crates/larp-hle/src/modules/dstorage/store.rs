@@ -16,9 +16,10 @@
 //! written after the data record. Both start with the store's identity: a
 //! magic and the BLAKE3 of the store's format, the BCPack decoder's source
 //! and tables, and this module's sources; another identity empties both.
-//! At the start the index is read whole: a record whose CRC fails or that
-//! points past the data is ignored, a torn record at the end and data no
-//! record names (a run killed while writing) are cut off. A hit reads the
+//! At the start the index is read whole: on the first record whose CRC fails
+//! or whose extent runs past `data.bin`, that record and any trailing records
+//! (along with any torn tail) are discarded, `index.bin` is truncated and
+//! synced before any unindexed tail of `data.bin` is cut off. A hit reads the
 //! record and checks its magic, key, path and CRC before it is served; one
 //! that fails is dropped from the index and decoded again.
 //!
@@ -165,7 +166,7 @@ struct Loc {
 
 impl Loc {
     fn record_len(&self) -> u64 {
-        (RECORD_HEAD + self.path_len as usize + self.len as usize) as u64
+        RECORD_HEAD as u64 + u64::from(self.path_len) + u64::from(self.len)
     }
 }
 
@@ -329,6 +330,14 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
+    load_with(store, dir, || Ok(()))
+}
+
+fn load_with(
+    store: &Store,
+    dir: &Path,
+    after_index_truncate: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<Files> {
     let open = |name: &str| {
         OpenOptions::new()
             .read(true)
@@ -349,10 +358,11 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     };
     if !(ours(&data) && ours(&index)) {
         let had = data.metadata()?.len();
-        data.set_len(0)?;
         index.set_len(0)?;
-        write_all_at(&data, &header, 0)?;
         write_all_at(&index, &header, 0)?;
+        index.sync_data()?;
+        data.set_len(0)?;
+        write_all_at(&data, &header, 0)?;
         tracing::info!(
             dir = %dir.display(),
             emptied_mb = had >> 20,
@@ -369,11 +379,12 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
     let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
-    let (mut data_end, mut bad) = (HEADER, 0u64);
+    let mut data_end = HEADER;
+    let mut valid_records = 0usize;
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
     let mut at = HEADER;
-    while remaining > 0 {
+    'scan: while remaining > 0 {
         let take = remaining.min(INDEX_CHUNK_RECORDS);
         let bytes = take * INDEX_RECORD;
         read_all_at(&index, &mut chunk[..bytes], at)?;
@@ -386,25 +397,34 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 len: word(KEY + 12),
                 crc: word(KEY + 16),
             };
-            if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
-                || loc.offset < HEADER
-                || loc.offset.saturating_add(loc.record_len()) > data_len
-            {
-                bad += 1;
-                continue;
+            let valid_extent = loc.offset >= HEADER
+                && loc
+                    .offset
+                    .checked_add(loc.record_len())
+                    .is_some_and(|end| end <= data_len);
+            if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own || !valid_extent {
+                // Conservatively discard this record and any suffix after it so
+                // no corrupt or dangling whole record survives in `index.bin`
+                // and resurrects when `data.bin` later regrows.
+                break 'scan;
             }
             let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
             // A later record of a key (one stored again after a bad read) wins.
             map.insert(key, loc);
             data_end = data_end.max(loc.offset + loc.record_len());
+            valid_records += 1;
         }
         remaining -= take;
         at += bytes as u64;
     }
-    let index_end = HEADER + (whole * INDEX_RECORD) as u64;
+    let bad = (whole - valid_records) as u64;
+    let index_end = HEADER + (valid_records * INDEX_RECORD) as u64;
+    let torn_index_bytes = index_len - (HEADER + (whole * INDEX_RECORD) as u64);
     if index_len > index_end {
         index.set_len(index_end)?;
+        index.sync_data()?;
     }
+    after_index_truncate()?;
     if data_len > data_end {
         data.set_len(data_end)?;
     }
@@ -416,7 +436,8 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         mb = data_end >> 20,
         cap_gb = store.cap >> 30,
         bad_records = bad,
-        torn_index_bytes = index_len - index_end,
+        torn_index_bytes,
+        truncated_index_bytes = index_len - index_end,
         unindexed_data_bytes = data_len - data_end,
         "dstorage store: read"
     );
@@ -1422,5 +1443,237 @@ mod tests {
         assert_eq!(state.load(Acquire), FAILED);
         assert!(!writing.load(Acquire));
         assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn corrupt_whole_tail_record_truncates_and_never_resurrects_on_reuse() {
+        let dir = TempDir::new("corrupt-tail");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let file = fake_file("G:\\data\\tail.rpf");
+        let mut write_buf = Vec::new();
+
+        let p_a = vec![0x11u8; 512];
+        let p_b = vec![0x22u8; 768];
+        let p_c = vec![0x33u8; 1024];
+        let e_a = make_entry(&file, 0x100, p_a.clone());
+        let e_b = make_entry(&file, 0x200, p_b.clone());
+        let e_c = make_entry(&file, 0x300, p_c);
+
+        append_entry(&store, &mut files, &e_a, &mut write_buf).expect("write a");
+        append_entry(&store, &mut files, &e_b, &mut write_buf).expect("write b");
+        let expected_index_end = files.index_end;
+        let expected_data_end = files.data_end;
+        append_entry(&store, &mut files, &e_c, &mut write_buf).expect("write c");
+
+        // Corrupt a byte inside the whole tail record `c` so its record CRC fails.
+        let mut byte = [0u8; 1];
+        read_all_at(&files.index, &mut byte, expected_index_end + 8).expect("read c record byte");
+        byte[0] ^= 0xFF;
+        write_all_at(&files.index, &byte, expected_index_end + 8).expect("corrupt c record");
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        let reloaded = Store::new(&dir.0, 64 << 20);
+        let mut reloaded_files = load(&reloaded, &dir.0).expect("reload after tail corruption");
+        assert_eq!(reloaded_files.index_end, expected_index_end);
+        assert_eq!(reloaded_files.data_end, expected_data_end);
+        assert_eq!(reloaded_files.index.metadata().unwrap().len(), reloaded_files.index_end);
+        assert_eq!(reloaded_files.data.metadata().unwrap().len(), reloaded_files.data_end);
+        assert_eq!(Wanted { key: e_a.key, file: &file }.get_from(&reloaded).unwrap().bytes(), p_a.as_slice());
+        assert_eq!(Wanted { key: e_b.key, file: &file }.get_from(&reloaded).unwrap().bytes(), p_b.as_slice());
+        assert!(Wanted { key: e_c.key, file: &file }.get_from(&reloaded).is_none());
+
+        // Reuse `c`'s former data/index offsets with a new entry and reopen twice.
+        let p_d = vec![0x44u8; 2048];
+        let e_d = make_entry(&file, 0x400, p_d.clone());
+        append_entry(&reloaded, &mut reloaded_files, &e_d, &mut write_buf).expect("write d");
+        let after_d_index = reloaded_files.index_end;
+        let after_d_data = reloaded_files.data_end;
+        drop(reloaded_files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        for _ in 0..2 {
+            let s = Store::new(&dir.0, 64 << 20);
+            let f = load(&s, &dir.0).expect("reopen after reuse");
+            assert_eq!(f.index_end, after_d_index);
+            assert_eq!(f.data_end, after_d_data);
+            assert_eq!(f.index.metadata().unwrap().len(), f.index_end);
+            assert_eq!(f.data.metadata().unwrap().len(), f.data_end);
+            assert_eq!(Wanted { key: e_a.key, file: &file }.get_from(&s).unwrap().bytes(), p_a.as_slice());
+            assert_eq!(Wanted { key: e_b.key, file: &file }.get_from(&s).unwrap().bytes(), p_b.as_slice());
+            assert!(Wanted { key: e_c.key, file: &file }.get_from(&s).is_none());
+            assert_eq!(Wanted { key: e_d.key, file: &file }.get_from(&s).unwrap().bytes(), p_d.as_slice());
+            drop(f);
+            READER.with(|c| c.borrow_mut().open = None);
+        }
+    }
+
+    #[test]
+    fn interior_bad_record_discards_suffix_preserves_duplicate_winner_and_reuses_cleanly() {
+        let dir = TempDir::new("interior-bad");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let file = fake_file("G:\\data\\interior.rpf");
+        let mut write_buf = Vec::new();
+
+        let p_a1 = vec![0x10u8; 256];
+        let p_a2 = vec![0x19u8; 256];
+        let p_b = vec![0x20u8; 512];
+        let p_c = vec![0x30u8; 512];
+        let e_a1 = make_entry(&file, 0x100, p_a1);
+        let e_a2 = make_entry(&file, 0x100, p_a2.clone());
+        let e_b = make_entry(&file, 0x200, p_b);
+        let e_c = make_entry(&file, 0x300, p_c);
+
+        append_entry(&store, &mut files, &e_a1, &mut write_buf).expect("write a1");
+        // Drop `a1` from the in-memory map so `a2` appends a newer record for the same key.
+        store.index.write().unwrap().remove(&e_a1.key);
+        append_entry(&store, &mut files, &e_a2, &mut write_buf).expect("write a2");
+        let expected_index_end = files.index_end;
+        let expected_data_end = files.data_end;
+        append_entry(&store, &mut files, &e_b, &mut write_buf).expect("write b");
+        append_entry(&store, &mut files, &e_c, &mut write_buf).expect("write c");
+
+        // Corrupt interior record `b` (record index 2, before valid record `c`).
+        let mut byte = [0u8; 1];
+        read_all_at(&files.index, &mut byte, expected_index_end + 4).expect("read b byte");
+        byte[0] ^= 0x55;
+        write_all_at(&files.index, &byte, expected_index_end + 4).expect("corrupt b");
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        let reloaded = Store::new(&dir.0, 64 << 20);
+        let mut reloaded_files = load(&reloaded, &dir.0).expect("reload after interior corruption");
+        assert_eq!(reloaded_files.index_end, expected_index_end);
+        assert_eq!(reloaded_files.data_end, expected_data_end);
+        assert_eq!(reloaded_files.index.metadata().unwrap().len(), reloaded_files.index_end);
+        assert_eq!(reloaded_files.data.metadata().unwrap().len(), reloaded_files.data_end);
+        // Last valid duplicate in the surviving prefix wins.
+        assert_eq!(Wanted { key: e_a1.key, file: &file }.get_from(&reloaded).unwrap().bytes(), p_a2.as_slice());
+        assert!(Wanted { key: e_b.key, file: &file }.get_from(&reloaded).is_none());
+        assert!(Wanted { key: e_c.key, file: &file }.get_from(&reloaded).is_none());
+
+        // Write new entry over reclaimed space and reopen twice.
+        let p_d = vec![0x77u8; 1536];
+        let e_d = make_entry(&file, 0x400, p_d.clone());
+        append_entry(&reloaded, &mut reloaded_files, &e_d, &mut write_buf).expect("write d");
+        let after_d_index = reloaded_files.index_end;
+        drop(reloaded_files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        for _ in 0..2 {
+            let s = Store::new(&dir.0, 64 << 20);
+            let f = load(&s, &dir.0).expect("reopen after interior reuse");
+            assert_eq!(f.index_end, after_d_index);
+            assert_eq!(f.index.metadata().unwrap().len(), f.index_end);
+            assert_eq!(Wanted { key: e_a1.key, file: &file }.get_from(&s).unwrap().bytes(), p_a2.as_slice());
+            assert!(Wanted { key: e_b.key, file: &file }.get_from(&s).is_none());
+            assert!(Wanted { key: e_c.key, file: &file }.get_from(&s).is_none());
+            assert_eq!(Wanted { key: e_d.key, file: &file }.get_from(&s).unwrap().bytes(), p_d.as_slice());
+            drop(f);
+            READER.with(|c| c.borrow_mut().open = None);
+        }
+    }
+
+    #[test]
+    fn full_orphan_index_truncates_to_header_and_never_resurrects() {
+        let dir = TempDir::new("full-orphan");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let file = fake_file("G:\\data\\orphan.rpf");
+        let mut write_buf = Vec::new();
+
+        let e_a = make_entry(&file, 0x100, vec![0xAAu8; 1024]);
+        let e_b = make_entry(&file, 0x200, vec![0xBBu8; 1024]);
+        append_entry(&store, &mut files, &e_a, &mut write_buf).expect("write a");
+        append_entry(&store, &mut files, &e_b, &mut write_buf).expect("write b");
+
+        // Truncate `data.bin` back to the header so every index record is orphaned.
+        files.data.set_len(HEADER).expect("truncate data to header");
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        let reloaded = Store::new(&dir.0, 64 << 20);
+        let mut reloaded_files = load(&reloaded, &dir.0).expect("reload full orphan");
+        assert_eq!(reloaded_files.index_end, HEADER);
+        assert_eq!(reloaded_files.data_end, HEADER);
+        assert_eq!(reloaded_files.index.metadata().unwrap().len(), HEADER);
+        assert_eq!(reloaded_files.data.metadata().unwrap().len(), HEADER);
+        assert!(reloaded.index.read().unwrap().is_empty());
+
+        // Regrow `data.bin` past the old offsets and verify orphaned keys stay dead across two reopens.
+        let p_c = vec![0xCCu8; 4096];
+        let e_c = make_entry(&file, 0x300, p_c.clone());
+        append_entry(&reloaded, &mut reloaded_files, &e_c, &mut write_buf).expect("write c");
+        let expected_index_end = reloaded_files.index_end;
+        drop(reloaded_files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        for _ in 0..2 {
+            let s = Store::new(&dir.0, 64 << 20);
+            let f = load(&s, &dir.0).expect("reopen after orphan reuse");
+            assert_eq!(f.index_end, expected_index_end);
+            assert_eq!(f.index.metadata().unwrap().len(), f.index_end);
+            assert!(Wanted { key: e_a.key, file: &file }.get_from(&s).is_none());
+            assert!(Wanted { key: e_b.key, file: &file }.get_from(&s).is_none());
+            assert_eq!(Wanted { key: e_c.key, file: &file }.get_from(&s).unwrap().bytes(), p_c.as_slice());
+            drop(f);
+            READER.with(|c| c.borrow_mut().open = None);
+        }
+    }
+
+    #[test]
+    fn failure_between_index_and_data_truncation_leaves_index_durably_trimmed() {
+        let dir = TempDir::new("truncate-order");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let file = fake_file("G:\\data\\order.rpf");
+        let mut write_buf = Vec::new();
+
+        let p_a = vec![0x12u8; 512];
+        let p_b = vec![0x34u8; 1024];
+        let e_a = make_entry(&file, 0x100, p_a.clone());
+        let e_b = make_entry(&file, 0x200, p_b);
+        append_entry(&store, &mut files, &e_a, &mut write_buf).expect("write a");
+        let expected_index_end = files.index_end;
+        let expected_data_end = files.data_end;
+        append_entry(&store, &mut files, &e_b, &mut write_buf).expect("write b");
+        let pre_truncate_data_len = files.data.metadata().unwrap().len();
+        assert!(pre_truncate_data_len > expected_data_end);
+
+        // Corrupt `b`'s index record so recovery must truncate both `index.bin` and `data.bin`.
+        let mut byte = [0u8; 1];
+        read_all_at(&files.index, &mut byte, expected_index_end + 12).expect("read b byte");
+        byte[0] ^= 0xFF;
+        write_all_at(&files.index, &byte, expected_index_end + 12).expect("corrupt b");
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        // Inject failure immediately after index truncation + sync, before data truncation.
+        let crashed = Store::new(&dir.0, 64 << 20);
+        let err = load_with(&crashed, &dir.0, || Err(std::io::Error::other("injected crash")));
+        assert!(err.is_err());
+        assert!(crashed.index.read().unwrap().is_empty());
+        assert_eq!(
+            std::fs::metadata(dir.0.join("index.bin")).unwrap().len(),
+            expected_index_end,
+            "index.bin must be truncated before data.bin"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.0.join("data.bin")).unwrap().len(),
+            pre_truncate_data_len,
+            "data.bin must remain untouched when failure occurs before its truncation"
+        );
+
+        // Subsequent normal reload finishes data truncation cleanly with zero dangling records.
+        let recovered = Store::new(&dir.0, 64 << 20);
+        let recovered_files = load(&recovered, &dir.0).expect("recover after injected crash");
+        assert_eq!(recovered_files.index_end, expected_index_end);
+        assert_eq!(recovered_files.data_end, expected_data_end);
+        assert_eq!(recovered_files.index.metadata().unwrap().len(), expected_index_end);
+        assert_eq!(recovered_files.data.metadata().unwrap().len(), expected_data_end);
+        assert_eq!(Wanted { key: e_a.key, file: &file }.get_from(&recovered).unwrap().bytes(), p_a.as_slice());
+        assert!(Wanted { key: e_b.key, file: &file }.get_from(&recovered).is_none());
     }
 }
