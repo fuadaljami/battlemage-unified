@@ -1500,6 +1500,22 @@ fn build_launch_env_plan(
     for (k, v) in validated_custom {
         overrides.push((k.clone(), OsString::from(v)));
     }
+    // Post-resolution CPU profile & Intel async_compute policy (3C-39):
+    // never emit an enabling LARP_ASYNC_COMPUTE_QUEUE on Intel/UMA/unknown GPUs or when
+    // subrender_workers > 5, preserve B580 8 workers, and leave LARP_DSTORAGE_WORKERS untouched.
+    let cpu_prof = crate::cpu_profile::resolve_from_custom_env(validated_custom, hw);
+    if !cpu_prof.async_compute {
+        overrides.retain(|(k, v)| {
+            !(k.eq_ignore_ascii_case(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY)
+                && crate::cpu_profile::is_enabling_async_compute_value(&v.to_string_lossy()))
+        });
+        if cpu_prof.async_compute_vetoed {
+            removals.push(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY);
+        }
+    }
+    for (k, v) in cpu_prof.env_overrides() {
+        overrides.push((k.to_owned(), OsString::from(v)));
+    }
     // One-shot diagnostic / benchmark launch modes remain authoritative.
     match mode {
         LaunchMode::Normal => {}
@@ -3430,6 +3446,53 @@ mod tests {
         assert_eq!(effective.get("LARP_CACHE_DIR").map(String::as_str), Some(r"D:\larp\cache"));
         assert_eq!(effective.get("LARP_SDL").map(String::as_str), Some("0"));
         assert_eq!(effective.get("LARP_CONTROLS").map(String::as_str), Some("mnk"));
+    }
+
+    #[test]
+    fn launch_env_plan_vetoes_intel_async_compute_and_preserves_b580_workers() {
+        use crate::doctor::{GpuVendor, HardwareInfo};
+        use crate::state::LaunchPrefs;
+
+        let b580 = HardwareInfo {
+            gpu_name: Some("Intel(R) Arc(TM) B580 Graphics".to_owned()),
+            vendor: GpuVendor::Intel,
+            vendor_id: 0x8086,
+            device_id: 0xe20b,
+            vram_mb: 12_288,
+            is_uma: false,
+            local_budget_mb: 12_288,
+            driver_version: "32.0.101.9261".to_owned(),
+            rebar_status: "Enabled".to_owned(),
+            logical_cores: 16,
+            total_ram_mb: 32_768,
+            commit_limit_mb: 49_152,
+            os_version: "Windows 11".to_owned(),
+        };
+        let mut custom = BTreeMap::new();
+        custom.insert("LARP_ASYNC_COMPUTE_QUEUE".into(), "1".into());
+        let prefs = LaunchPrefs {
+            custom_env: custom.clone(),
+            ..LaunchPrefs::default()
+        };
+        let resolved = ResolvedPaths {
+            cache_dir: Some(r"D:\larp\cache".into()),
+            ..Default::default()
+        };
+        let (_, removals, effective) = build_launch_env_plan(
+            &resolved,
+            Path::new(r"D:\larp\bin\larp.exe"),
+            &prefs,
+            &custom,
+            &b580,
+            LaunchMode::Normal,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!effective.contains_key("LARP_ASYNC_COMPUTE_QUEUE"));
+        assert!(removals.contains(&"LARP_ASYNC_COMPUTE_QUEUE"));
+        assert!(!effective.contains_key("LARP_SUBRENDER_WORKERS"));
+        assert!(!effective.contains_key("LARP_DSTORAGE_WORKERS"));
     }
 
     #[cfg(windows)]
