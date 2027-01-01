@@ -1541,6 +1541,68 @@ fn compute_psv_stage_refusal(stage: &str, dxil: &[u8]) -> Option<String> {
     }
 }
 
+/// Exact parsed hash for `CS_TraceShadowRays_Full` (`07c93bfb77fecebb`), whose
+/// two-wave `larc_tile_vote[2]` / `larc_tile_part[2][7]` cross-wave reductions
+/// require `[WaveSize(32)]` on a 64-thread workgroup (`[numthreads(64, 1, 1)]`).
+const FULL_SHADOWSUM_COMPUTE_HASH: ReplacementHash = ReplacementHash(0x07c9_3bfb_77fe_cebb);
+
+/// Refuses the `07c93bfb77fecebb` compute replacement unless `PSV0` metadata
+/// proves `cs_6_6+`, compute stage 5, exact `[WaveSize(32)]` (`(32, 32)`), and
+/// `[numthreads(64, 1, 1)]`, and the host wave-lane range supports 32-lane
+/// waves (refusing Wave64-only hosts, Wave16-only hosts, unknown host wave
+/// ranges, and missing/unpinned/incompatible `PSV0` wave-size metadata).
+fn full_shadowsum_wave32_refusal(
+    hash: &str,
+    stage: &str,
+    dxil: &[u8],
+    host: Option<(u32, u32)>,
+) -> Option<String> {
+    if stage != "compute" || ReplacementHash::parse(hash) != Some(FULL_SHADOWSUM_COMPUTE_HASH) {
+        return None;
+    }
+    let Some(meta) = compute_dxil_meta(dxil) else {
+        return Some(
+            "07c93bfb77fecebb requires parseable compute DXIL with PSV0 [WaveSize(32)] metadata"
+                .to_owned(),
+        );
+    };
+    let (sm_maj, sm_min) = meta.shader_model;
+    if sm_maj < 6 || (sm_maj == 6 && sm_min < 6) {
+        return Some(format!(
+            "07c93bfb77fecebb requires cs_6_6+ for [WaveSize(32)], got cs_{sm_maj}_{sm_min}"
+        ));
+    }
+    if meta.psv_stage != Some(5) {
+        return Some(format!(
+            "07c93bfb77fecebb requires PSV0 compute stage 5, got {:?}",
+            meta.psv_stage
+        ));
+    }
+    if meta.wave_lanes != Some((32, 32)) {
+        return Some(format!(
+            "07c93bfb77fecebb requires exact PSV0 [WaveSize(32)] ((32, 32)), got {:?}",
+            meta.wave_lanes
+        ));
+    }
+    if meta.numthreads != Some((64, 1, 1)) {
+        return Some(format!(
+            "07c93bfb77fecebb requires PSV0 numthreads (64, 1, 1), got {:?}",
+            meta.numthreads
+        ));
+    }
+    let Some((hmin, hmax)) = host.filter(|&(lo, hi)| lo != 0 && hi >= lo) else {
+        return Some(
+            "07c93bfb77fecebb requires Wave32, but host supported wave range is unknown".to_owned(),
+        );
+    };
+    if hmin > 32 || hmax < 32 {
+        return Some(format!(
+            "07c93bfb77fecebb requires Wave32, unsupported by host wave range ({hmin}..={hmax})"
+        ));
+    }
+    None
+}
+
 /// Exact parsed compute-only policy hashes for Gather_Classified_7 (`GC_7`)
 /// and loose Gather_Classified_3 (`GC_3`, see `indirect.rs`).
 const GC7_COMPUTE_HASH: ReplacementHash = ReplacementHash(0x90f6_6a7c_e8cd_6085);
@@ -1907,6 +1969,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
     }
     if let Some(why) = compute_psv_stage_refusal(stage, &file.bytes)
+        .or_else(|| full_shadowsum_wave32_refusal(hash, stage, &file.bytes, crate::host::wave_lane_range()))
         .or_else(|| wave_range_refusal(stage, wave_lanes(&file.bytes), crate::host::wave_lane_range()))
     {
         REFUSED.fetch_add(1, Relaxed);
@@ -2060,6 +2123,11 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         tracing::warn!(hash, stage, file = %file.path.display(), "shader replacement refused: {why}");
         None
     };
+    if let Some(why) =
+        full_shadowsum_wave32_refusal(hash, stage, &file.bytes, crate::host::wave_lane_range())
+    {
+        return refuse(why);
+    }
     if larp_shader::spill::is_spilled(native) {
         return refuse("the program does not translate and has a spilled user-data table".to_owned());
     }
@@ -2740,8 +2808,12 @@ mod shadow_ray_tile_sync_tests {
         assert!(source.contains("uint tileFlags = (_315 & 16u) | (_13684 ? 2u : 0u);"));
         assert!(source.contains("tileFlags |= 1u;"));
         assert!(source.contains("heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat(tileFlags);"));
-        // Simple-path vote _13684 must combine both wave32s via larc_tile_vote.
-        assert!(code.contains(&format!("larc_tile_vote[larc_wave] = (_13675 != 0u) ? 1u : 0u;}}{SYNC}bool _13684 = (larc_tile_vote[0u] | larc_tile_vote[1u]) != 0u;")));
+        // Simple-path vote _13684 must combine both wave32s via larc_tile_vote
+        // and order the +672 tile-flags UAV load ahead of the leader's later overwrite.
+        assert!(code.contains("InterlockedAdd(_79[1u], 32u, _107);"));
+        assert!(code.contains(
+            "larc_tile_vote[larc_wave] = (_13675 != 0u) ? 1u : 0u;}AllMemoryBarrierWithGroupSync();bool _13684 = (larc_tile_vote[0u] | larc_tile_vote[1u]) != 0u;"
+        ));
         // Tile agreement votes, min, sums, near-distance min, and count vote must reduce across both wave32s.
         let (_, after_part) = code.split_once("larc_tile_part[larc_wave][6u] = asuint(_14836_w);}").expect("larc_tile_part store");
         let after_part = after_part.strip_prefix(SYNC).expect("sync after larc_tile_part store");
@@ -2759,6 +2831,108 @@ mod shadow_ray_tile_sync_tests {
         // Preserve RT_ONE_QUERY include and Intel committed guard atomics.
         assert!(source.contains("#include \"trace_shadow_rays.hlsli\""));
         assert!(source.contains("#ifdef LARP_COMMITTED_GUARD"));
+        assert!(source.contains("[WaveSize(32)]"));
+        assert!(source.contains("[numthreads(64, 1, 1)]"));
+    }
+
+    #[test]
+    fn full_shadowsum_wave32_refusal_enforces_psv_and_wave32_host() {
+        use super::full_shadowsum_wave32_refusal;
+
+        fn synth_dxil(
+            sm_minor: u32,
+            psv_info: Option<(u32, u8, (u32, u32), (u32, u32, u32))>,
+        ) -> Vec<u8> {
+            let mut dxil_part = vec![0u8; 28];
+            let ver = (5u32 << 16) | (6u32 << 4) | sm_minor; // Compute SM 6.<sm_minor>
+            dxil_part[0..4].copy_from_slice(&ver.to_le_bytes());
+            dxil_part[4..8].copy_from_slice(&7u32.to_le_bytes());
+            dxil_part[8..12].copy_from_slice(b"DXIL");
+            dxil_part[12..16].copy_from_slice(&0x106u32.to_le_bytes());
+            dxil_part[16..20].copy_from_slice(&16u32.to_le_bytes());
+            dxil_part[20..24].copy_from_slice(&4u32.to_le_bytes());
+            dxil_part[24..28].copy_from_slice(&[0x42, 0x43, 0xC0, 0xDE]);
+
+            let mut parts: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"DXIL", dxil_part)];
+            if let Some((info_size, stage_byte, (wmin, wmax), (tx, ty, tz))) = psv_info {
+                let info = info_size as usize;
+                let mut psv = vec![0u8; 4 + info];
+                psv[0..4].copy_from_slice(&info_size.to_le_bytes());
+                if info >= 24 {
+                    psv[4 + 16..4 + 20].copy_from_slice(&wmin.to_le_bytes());
+                    psv[4 + 20..4 + 24].copy_from_slice(&wmax.to_le_bytes());
+                }
+                if info >= 25 {
+                    psv[4 + 24] = stage_byte;
+                }
+                if info >= 48 {
+                    psv[4 + 36..4 + 40].copy_from_slice(&tx.to_le_bytes());
+                    psv[4 + 40..4 + 44].copy_from_slice(&ty.to_le_bytes());
+                    psv[4 + 44..4 + 48].copy_from_slice(&tz.to_le_bytes());
+                }
+                parts.push((b"PSV0", psv));
+            }
+            let header_len = 32 + parts.len() * 4;
+            let mut out = vec![0u8; header_len];
+            out[0..4].copy_from_slice(b"DXBC");
+            out[20..24].copy_from_slice(&1u32.to_le_bytes());
+            out[28..32].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+            for (i, (cc, data)) in parts.into_iter().enumerate() {
+                let off = out.len() as u32;
+                out[32 + i * 4..36 + i * 4].copy_from_slice(&off.to_le_bytes());
+                out.extend_from_slice(cc);
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&data);
+            }
+            let total = out.len() as u32;
+            out[24..28].copy_from_slice(&total.to_le_bytes());
+            out
+        }
+
+        let hash = "07c93bfb77fecebb";
+        let valid_w32 = synth_dxil(6, Some((52, 5, (32, 32), (64, 1, 1))));
+
+        // Wave32-capable hosts accept valid cs_6_6 [WaveSize(32)] [numthreads(64,1,1)] PSV0.
+        for host in [Some((32, 32)), Some((16, 32)), Some((8, 32)), Some((32, 64))] {
+            assert!(
+                full_shadowsum_wave32_refusal(hash, "compute", &valid_w32, host).is_none(),
+                "expected Wave32 accept for host {host:?}"
+            );
+        }
+
+        // Wave64-only, Wave16-only, and unknown/invalid host ranges must refuse.
+        for host in [Some((64, 64)), Some((64, 128)), Some((16, 16)), None, Some((0, 0)), Some((64, 32))] {
+            assert!(
+                full_shadowsum_wave32_refusal(hash, "compute", &valid_w32, host).is_some(),
+                "expected refusal for host {host:?}"
+            );
+        }
+
+        // Missing PSV0, truncated PSV0, unpinned/non-Wave32 PSV0, non-compute stage, wrong numthreads, and SM < 6.6 refuse.
+        let bad_blobs = [
+            ("missing PSV0", synth_dxil(6, None)),
+            ("short PSV0 v0 (12B)", synth_dxil(6, Some((12, 5, (32, 32), (64, 1, 1))))),
+            ("PSV1 missing numthreads (36B)", synth_dxil(6, Some((36, 5, (32, 32), (64, 1, 1))))),
+            ("unpinned (0, 0)", synth_dxil(6, Some((52, 5, (0, 0), (64, 1, 1))))),
+            ("unpinned (0, u32::MAX)", synth_dxil(6, Some((52, 5, (0, u32::MAX), (64, 1, 1))))),
+            ("Wave64 pinned (64, 64)", synth_dxil(6, Some((52, 5, (64, 64), (64, 1, 1))))),
+            ("range (32, 64)", synth_dxil(6, Some((52, 5, (32, 64), (64, 1, 1))))),
+            ("range (16, 32)", synth_dxil(6, Some((52, 5, (16, 32), (64, 1, 1))))),
+            ("Wave16 pinned (16, 16)", synth_dxil(6, Some((52, 5, (16, 16), (64, 1, 1))))),
+            ("non-compute PSV stage", synth_dxil(6, Some((52, 0, (32, 32), (64, 1, 1))))),
+            ("wrong numthreads", synth_dxil(6, Some((52, 5, (32, 32), (32, 1, 1))))),
+            ("SM 6.5", synth_dxil(5, Some((52, 5, (32, 32), (64, 1, 1))))),
+        ];
+        for (label, blob) in &bad_blobs {
+            assert!(
+                full_shadowsum_wave32_refusal(hash, "compute", blob, Some((16, 32))).is_some(),
+                "expected refusal for {label}"
+            );
+        }
+
+        // Scoped strictly to 07c93bfb77fecebb compute; other hashes and stages are unaffected.
+        assert!(full_shadowsum_wave32_refusal("191ecaed66eea3b1", "compute", &bad_blobs[0].1, Some((64, 64))).is_none());
+        assert!(full_shadowsum_wave32_refusal(hash, "pixel", &bad_blobs[0].1, Some((64, 64))).is_none());
     }
 
     #[cfg(windows)]
@@ -2886,6 +3060,14 @@ mod shadow_ray_tile_sync_tests {
         for rel in variants {
             let path = base.join(rel);
             let dxil = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            assert!(
+                super::full_shadowsum_wave32_refusal("07c93bfb77fecebb", "compute", &dxil, Some((16, 32))).is_none(),
+                "{rel} must pass Wave32 PSV gate"
+            );
+            assert!(
+                super::full_shadowsum_wave32_refusal("07c93bfb77fecebb", "compute", &dxil, Some((64, 64))).is_some(),
+                "{rel} must refuse Wave64-only host"
+            );
             let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
                 CS: D3D12_SHADER_BYTECODE {

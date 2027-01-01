@@ -3500,7 +3500,7 @@ void comp_main()
         {
             larc_tile_vote[larc_wave] = (_13675 != 0u) ? 1u : 0u;
         }
-        GroupMemoryBarrierWithGroupSync();
+        AllMemoryBarrierWithGroupSync();
         bool _13684 = (larc_tile_vote[0u] | larc_tile_vote[1u]) != 0u;
         uint _13690 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13697 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);
