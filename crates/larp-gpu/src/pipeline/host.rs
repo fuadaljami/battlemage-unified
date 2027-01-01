@@ -1180,9 +1180,15 @@ fn with_tri_gs_standin_fallback_outcome<T, S>(
         Fallback::Refused(e) if has_tri_gs => e,
         other => return other,
     };
+    if super::blobs::create_cancelled() {
+        return Fallback::Cancelled;
+    }
     let Some(standin) = translate_standin() else {
         return Fallback::Refused(e);
     };
+    if super::blobs::create_cancelled() {
+        return Fallback::Cancelled;
+    }
     retrying(&e);
     match make_standin(&standin) {
         CreateOutcome::Ok(pso) => Fallback::Made(pso, false),
@@ -1517,6 +1523,9 @@ impl HostPipeline {
                         HostCreateOutcome::OutOfMemory(err)
                     }
                     CreateOutcome::OtherError(err) => {
+                        if super::blobs::create_cancelled() {
+                            return HostCreateOutcome::Cancelled;
+                        }
                         TRANSIENT_DRIVER_REFUSAL.set(true);
                         tracing::warn!(error = %err, ?shaders, "host root signature: refused");
                         HostCreateOutcome::OtherError
@@ -1575,6 +1584,9 @@ impl HostPipeline {
                 made
             };
             let (final_made, retried_gc7) = gc7_retry_compute_pso(gc7_fallback.is_some(), made, || {
+                if super::blobs::create_cancelled() {
+                    return CreateOutcome::Cancelled;
+                }
                 let fallback_t = gc7_fallback.expect("has_fallback verified");
                 let Some(fallback_dxil) = fallback_t.code.resident() else {
                     tracing::warn!(?shaders, "host pipeline: GC_7 fallback code missing");

@@ -69,8 +69,9 @@ pub(super) fn shutdown_event() -> Option<windows::Win32::Foundation::HANDLE> {
     }
 }
 
-/// Sets the latch (once; whether this call set it) and the shutdown event.
-/// Takes no lock and never panics.
+/// Sets the latch (once; whether this call set it), signals the shutdown
+/// event, and wakes threads waiting on the leaf `IGC_GATE` condvar (with
+/// poison recovery). Never panics.
 pub(super) fn raise() -> bool {
     crate::mips::seal_compaction_worker();
     let first = !FATAL.swap(true, Ordering::SeqCst);
@@ -78,6 +79,7 @@ pub(super) fn raise() -> bool {
         // SAFETY: our own event, never closed.
         let _ = unsafe { windows::Win32::System::Threading::SetEvent(event) };
     }
+    crate::pipeline::wake_igc_waiters();
     first
 }
 

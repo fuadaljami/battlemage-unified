@@ -1028,6 +1028,54 @@ pub(crate) fn gc7_suppress_warm_skip(hash: &str, stage: &str) -> bool {
     crate::shader_replace::is_gc7_compute(hash, stage)
 }
 
+enum WarmCreate<T> {
+    Made(T),
+    PassedOver,
+    Cancelled,
+    Failed,
+}
+
+fn finish_warm_pipeline<T>(
+    outcome: WarmCreate<T>,
+    blobs_enabled: bool,
+    is_cancelled: impl FnOnce() -> bool,
+    verify: impl FnOnce() -> bool,
+    note: impl FnOnce(),
+    forget: impl FnOnce(),
+) -> PipelineOutcome {
+    match outcome {
+        WarmCreate::Cancelled => PipelineOutcome::Cancelled,
+        WarmCreate::Made(pso) => {
+            let _ = verify();
+            if should_note_warm_manifest(blobs_enabled) {
+                note();
+            }
+            drop(pso);
+            PipelineOutcome::Compiled
+        }
+        WarmCreate::PassedOver => {
+            if is_cancelled() {
+                return PipelineOutcome::Cancelled;
+            }
+            let _ = verify();
+            if should_note_warm_manifest(blobs_enabled) {
+                note();
+            }
+            PipelineOutcome::Cached
+        }
+        WarmCreate::Failed => {
+            if is_cancelled() {
+                return PipelineOutcome::Cancelled;
+            }
+            let checked = verify();
+            if !checked && blobs_enabled {
+                forget();
+            }
+            PipelineOutcome::Failed
+        }
+    }
+}
+
 fn warm_one_pipeline(p: &Pending) -> PipelineOutcome {
     if super::make::is_bad_key(p.key()) || super::make::left_out(p.shaders()).is_some() {
         return PipelineOutcome::Failed;
@@ -1054,42 +1102,39 @@ fn warm_one_pipeline(p: &Pending) -> PipelineOutcome {
     }
 
     super::make::forget_described();
-    let (made, passed) = if blobs_enabled {
+    let (outcome, passed) = if blobs_enabled {
         super::blobs::unless_on_disk_any(|| {
-            super::host::HostPipeline::new(p.shaders(), graphics, quad)
+            super::host::HostPipeline::create(p.shaders(), graphics, quad)
         })
     } else {
-        (super::host::HostPipeline::new(p.shaders(), graphics, quad), false)
+        (super::host::HostPipeline::create(p.shaders(), graphics, quad), false)
+    };
+    let warm_create = match outcome {
+        super::host::HostCreateOutcome::Made(pso) => WarmCreate::Made(pso),
+        super::host::HostCreateOutcome::Cancelled => WarmCreate::Cancelled,
+        _ if super::blobs::create_cancelled() => WarmCreate::Cancelled,
+        super::host::HostCreateOutcome::PassedOver => WarmCreate::PassedOver,
+        _ if passed => WarmCreate::PassedOver,
+        super::host::HostCreateOutcome::TransientReload(_)
+        | super::host::HostCreateOutcome::DeviceRemoved(_)
+        | super::host::HostCreateOutcome::OutOfMemory(_)
+        | super::host::HostCreateOutcome::OtherError => WarmCreate::Failed,
     };
     let name = super::blobs::take_last_name().filter(|_| blobs_enabled);
-    let checked = match (decision, expected.as_deref()) {
-        (super::manifest::Warm::Verify, Some(expected)) => {
-            super::manifest::verified(p.key(), expected, name.as_deref())
-        }
-        _ => true,
-    };
-
     let run_own = super::samplers::take_run_own();
-    if passed {
-        if should_note_warm_manifest(blobs_enabled) {
-            super::manifest::note(p.key(), name, run_own);
-        }
-        return PipelineOutcome::Cached;
-    }
-    if let Some(pso) = made {
-        if should_note_warm_manifest(blobs_enabled) {
-            super::manifest::note(p.key(), name, run_own);
-        }
-        drop(pso);
-        return PipelineOutcome::Compiled;
-    }
-    if offline_cancelled() {
-        return PipelineOutcome::Cancelled;
-    }
-    if !checked && blobs_enabled {
-        super::manifest::forget(p.key());
-    }
-    PipelineOutcome::Failed
+    finish_warm_pipeline(
+        warm_create,
+        blobs_enabled,
+        super::blobs::create_cancelled,
+        || match (decision, expected.as_deref()) {
+            (super::manifest::Warm::Verify, Some(expected)) => {
+                super::manifest::verified(p.key(), expected, name.as_deref())
+            }
+            _ => true,
+        },
+        || super::manifest::note(p.key(), name.clone(), run_own),
+        || super::manifest::forget(p.key()),
+    )
 }
 
 fn warm_pipelines(
@@ -2177,5 +2222,77 @@ mod tests {
         assert_eq!(stage2_warm_decision(Mode::On, cmp_enabled, true, true), Warm::Skip);
         assert!(!should_note_warm_manifest(gfx_enabled));
         assert!(should_note_warm_manifest(cmp_enabled));
+    }
+
+    #[test]
+    fn warm_live_cancel_skips_manifest_verify_note_and_forget() {
+        // Live shutdown/ending cancel while `offline_cancelled()` is false.
+        assert!(!offline_cancelled());
+
+        let verified = AtomicUsize::new(0);
+        let noted = AtomicUsize::new(0);
+        let forgotten = AtomicUsize::new(0);
+        let outcome = finish_warm_pipeline::<u32>(
+            WarmCreate::Cancelled,
+            true,
+            || true,
+            || {
+                verified.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            || {
+                noted.fetch_add(1, Ordering::Relaxed);
+            },
+            || {
+                forgotten.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert!(matches!(outcome, PipelineOutcome::Cancelled));
+        assert_eq!(verified.load(Ordering::Relaxed), 0);
+        assert_eq!(noted.load(Ordering::Relaxed), 0);
+        assert_eq!(forgotten.load(Ordering::Relaxed), 0);
+
+        // Non-Made failure arriving as `create_cancelled() == true` (still with
+        // `offline_cancelled() == false`) also skips verify/note/forget.
+        let outcome_failed_cancelled = finish_warm_pipeline::<u32>(
+            WarmCreate::Failed,
+            true,
+            || true,
+            || {
+                verified.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            || {
+                noted.fetch_add(1, Ordering::Relaxed);
+            },
+            || {
+                forgotten.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert!(matches!(outcome_failed_cancelled, PipelineOutcome::Cancelled));
+        assert_eq!(verified.load(Ordering::Relaxed), 0);
+        assert_eq!(noted.load(Ordering::Relaxed), 0);
+        assert_eq!(forgotten.load(Ordering::Relaxed), 0);
+
+        // Control: non-cancelled unverified failure forgets manifest entry once.
+        let outcome_failed = finish_warm_pipeline::<u32>(
+            WarmCreate::Failed,
+            true,
+            || false,
+            || {
+                verified.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+            || {
+                noted.fetch_add(1, Ordering::Relaxed);
+            },
+            || {
+                forgotten.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert!(matches!(outcome_failed, PipelineOutcome::Failed));
+        assert_eq!(verified.load(Ordering::Relaxed), 1);
+        assert_eq!(noted.load(Ordering::Relaxed), 0);
+        assert_eq!(forgotten.load(Ordering::Relaxed), 1);
     }
 }
