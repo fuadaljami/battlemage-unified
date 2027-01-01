@@ -4169,6 +4169,8 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_idle_lds_reads`].
     static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_nought_for_no_bit`].
+    static NOUGHT_FOR_NO_BIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
@@ -4227,6 +4229,25 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let r = f();
     IDLE_LDS_READS.set(was);
     r
+}
+
+/// Runs `f` with (`on`) scalar `s_ff1_i32_b32` mapping an empty (`-1`) result to `0`
+/// via `r & !(r >>a 31)` (`Bin::AShr`), restoring the prior thread-local value on normal
+/// return, error, or panic. For the programs [`super::by_hash::nought_for_no_bit`] names,
+/// leaving every other program's lowering unchanged.
+pub(super) fn with_nought_for_no_bit<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NOUGHT_FOR_NO_BIT.set(self.0);
+        }
+    }
+    let _guard = Guard(NOUGHT_FOR_NO_BIT.replace(on));
+    f()
+}
+
+fn nought_for_no_bit() -> bool {
+    NOUGHT_FOR_NO_BIT.get()
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -12109,10 +12130,22 @@ impl<'a> Lower<'a> {
             "s_ff1_i32_b32" | "s_bcnt1_i32_b32" => {
                 // First set bit (-1 for zero, as DXIL's), or the bit count.
                 let a = src32(self, 0)?;
-                let op = if name == "s_ff1_i32_b32" { 32 } else { 31 };
+                let first = name == "s_ff1_i32_b32";
+                let op = if first { 32 } else { 31 };
                 let r = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                let r = if first && nought_for_no_bit() {
+                    // Map -1 -> 0 while preserving 0..=31 via arithmetic shift (`Bin::AShr`):
+                    // `r & !(r >>a 31)`. Never `Bin::LShr` (`-1 >>u 31 = 1` -> `0xFFFFFFFE`).
+                    let k31 = self.s.m.i32(31);
+                    let ones = self.s.m.i32(u32::MAX);
+                    let sign = self.s.m.bin(c, Bin::AShr, r, k31);
+                    let keep = self.s.m.bin(c, Bin::Xor, sign, ones);
+                    self.s.m.bin(c, Bin::And, r, keep)
+                } else {
+                    r
+                };
                 (r, None)
             }
             "s_bfe_u32" | "s_bfe_i32" => {
@@ -30297,5 +30330,401 @@ mod gate6_xe2_idiom_tests {
         let (unbarriered_ok, wave_size_ok) = lower_case(&splittable);
         assert!(unbarriered_ok, "all-lane ds_write -> ds_read must flag unbarriered_lds_raw");
         assert_eq!(wave_size_ok, Some(32), "splittable wave64 LDS shader must pin WaveSize(32)");
+    }
+
+    #[test]
+    fn nought_for_no_bit_lowers_s_ff1_b32_with_ashr_and_restores_tls() {
+        use super::{nought_for_no_bit, with_nought_for_no_bit};
+
+        let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+        let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+        let smem_load_x4 = |sdst: u32, sbase: u32| -> [u32; 2] {
+            [(0x3Du32 << 26) | (0x02 << 18) | (sdst << 6) | (sbase >> 1), 125u32 << 25]
+        };
+        let buf_store_dword = |vdata: u32, srsrc: u32| -> [u32; 2] {
+            [(0x38u32 << 26) | (0x1Cu32 << 18), (128u32 << 24) | ((srsrc >> 2) << 16) | (vdata << 8)]
+        };
+
+        let lower_scalar_cs = |op_words: &[u32], on: bool| -> Vec<u8> {
+            // s[0:1] = user-data constants (input word in s0, high word in s1)
+            // s2 = root table pointer (slot 1, UAV descriptor at +0 -> s[8:11])
+            let mut words = Vec::new();
+            words.push(sop1(0x03, 3, 0x80)); // s_mov_b32 s3, 0 (table address high dword)
+            words.extend_from_slice(&smem_load_x4(8, 2)); // s_load_dwordx4 s[8:11], s[2:3], 0
+            words.extend_from_slice(op_words); // writes result to s4
+            words.push(vop1(0x01, 0, 4)); // v_mov_b32 v0, s4
+            words.extend_from_slice(&buf_store_dword(0, 8)); // buffer_store_dword v0, off, s[8:11], 0
+            words.push(0xBF81_0000); // s_endpgm
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 2,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 2,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [32, 1, 1] }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let _g = HostGuard::set(false, false, false, false, 32, true, 0, None);
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = crate::structure::structure(&p).expect("st");
+            let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+            let io = crate::io::raise(&p, &native).expect("io");
+            with_nought_for_no_bit(on, || {
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower")
+                .dxil
+            })
+        };
+
+        // Decode DXIL records: count Bin::AShr (9) vs Bin::LShr (8) and evaluate the shader.
+        let inspect_and_eval = |dxil: &[u8], word: u32| -> (usize, usize, u32) {
+            #[derive(Clone, Copy, Debug)]
+            enum Val {
+                I1(bool),
+                I32(u32),
+                Quad([u32; 4]),
+                Opaque,
+            }
+            impl Val {
+                fn as_u32(self) -> u32 {
+                    match self {
+                        Self::I32(v) => v,
+                        other => panic!("expected i32, got {other:?}"),
+                    }
+                }
+                fn as_bool(self) -> bool {
+                    match self {
+                        Self::I1(v) => v,
+                        other => panic!("expected i1, got {other:?}"),
+                    }
+                }
+            }
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Ty {
+                Void,
+                I1,
+                I32,
+                Func(usize),
+                Other,
+            }
+            let mut types = Vec::new();
+            let mut globals_and_funcs = 0usize;
+            let mut symtab = std::collections::HashMap::<usize, String>::new();
+            let mut consts = Vec::new();
+            let mut cur_cty = 0usize;
+            let mut instrs: Vec<(u64, Vec<u64>)> = Vec::new();
+            let mut in_func = false;
+            dxil_records(dxil, |blk, code, ops| match blk {
+                Some(17) => {
+                    if code == 1 || code == 19 {
+                        return;
+                    }
+                    let ty = match code {
+                        2 => Ty::Void,
+                        7 => match ops[0] {
+                            1 => Ty::I1,
+                            32 => Ty::I32,
+                            _ => Ty::Other,
+                        },
+                        21 => Ty::Func(ops[1] as usize),
+                        _ => Ty::Other,
+                    };
+                    types.push(ty);
+                }
+                Some(8) => {
+                    if code == 7 || code == 8 {
+                        globals_and_funcs += 1;
+                    }
+                }
+                Some(14) => {
+                    if code == 1 && ops.len() > 1 {
+                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                        symtab.insert(ops[0] as usize, s);
+                    }
+                }
+                Some(11) => match code {
+                    1 => cur_cty = ops[0] as usize,
+                    2 => consts.push(match types[cur_cty] {
+                        Ty::I1 => Val::I1(false),
+                        Ty::I32 => Val::I32(0),
+                        _ => Val::Opaque,
+                    }),
+                    3 | 7 => consts.push(Val::Opaque),
+                    4 => {
+                        let raw = ops[0];
+                        let v = if raw & 1 != 0 {
+                            (!(raw >> 1)).wrapping_add(1)
+                        } else {
+                            raw >> 1
+                        };
+                        consts.push(match types[cur_cty] {
+                            Ty::I1 => Val::I1((v & 1) != 0),
+                            _ => Val::I32(v as u32),
+                        });
+                    }
+                    6 => consts.push(Val::I32(ops[0] as u32)),
+                    _ => {}
+                },
+                Some(12) => {
+                    if code == 1 {
+                        in_func = true;
+                    } else if in_func {
+                        instrs.push((code, ops.to_vec()));
+                    }
+                }
+                _ => {}
+            });
+            let mut values = vec![Val::Opaque; globals_and_funcs];
+            values.extend(consts);
+            let mut ff1_ids: Vec<usize> = Vec::new();
+            let mut ashr_on_ff1 = 0usize;
+            let mut lshr_on_ff1 = 0usize;
+            let mut stored = None;
+            for &(code, ref ops) in &instrs {
+                let id = values.len();
+                let arg = |rel: u64| values[id - rel as usize];
+                match code {
+                    2 => {
+                        let lhs_id = id - ops[0] as usize;
+                        let (a, b, op) = (arg(ops[0]).as_u32(), arg(ops[1]).as_u32(), ops[2]);
+                        let r = match op {
+                            0 => a.wrapping_add(b),
+                            1 => a.wrapping_sub(b),
+                            2 => a.wrapping_mul(b),
+                            7 => a.wrapping_shl(b & 31),
+                            8 => {
+                                if ff1_ids.contains(&lhs_id) {
+                                    lshr_on_ff1 += 1;
+                                }
+                                a.wrapping_shr(b & 31)
+                            }
+                            9 => {
+                                if ff1_ids.contains(&lhs_id) {
+                                    ashr_on_ff1 += 1;
+                                    assert_eq!(b, 31, "AShr shift amount must be 31");
+                                }
+                                ((a as i32).wrapping_shr(b & 31)) as u32
+                            }
+                            10 => a & b,
+                            11 => a | b,
+                            12 => a ^ b,
+                            _ => panic!("unexpected binop {op}"),
+                        };
+                        values.push(Val::I32(r));
+                    }
+                    3 => values.push(arg(ops[0])),
+                    10 | 11 | 12 => {}
+                    26 => {
+                        let Val::Quad(q) = arg(ops[0]) else {
+                            panic!("extract non-quad");
+                        };
+                        values.push(Val::I32(q[ops[1] as usize]));
+                    }
+                    28 => {
+                        let (x, y, p) = (arg(ops[0]).as_u32(), arg(ops[1]).as_u32(), ops[2]);
+                        let r = match p {
+                            32 => x == y,
+                            33 => x != y,
+                            34 => x > y,
+                            35 => x >= y,
+                            36 => x < y,
+                            37 => x <= y,
+                            38 => (x as i32) > (y as i32),
+                            39 => (x as i32) >= (y as i32),
+                            40 => (x as i32) < (y as i32),
+                            41 => (x as i32) <= (y as i32),
+                            _ => panic!("unexpected icmp {p}"),
+                        };
+                        values.push(Val::I1(r));
+                    }
+                    29 => {
+                        let (t, f, c) = (arg(ops[0]), arg(ops[1]), arg(ops[2]).as_bool());
+                        values.push(if c { t } else { f });
+                    }
+                    34 => {
+                        let fty = types[ops[2] as usize];
+                        let is_void = matches!(fty, Ty::Func(ret) if types[ret] == Ty::Void);
+                        let callee_id = id - ops[3] as usize;
+                        let name = symtab.get(&callee_id).map(String::as_str).unwrap_or("");
+                        let args: Vec<Val> = ops[4..].iter().map(|&r| arg(r)).collect();
+                        let res = match name {
+                            "dx.op.createHandleFromBinding"
+                            | "dx.op.createHandleFromHeap"
+                            | "dx.op.annotateHandle" => Val::Opaque,
+                            "dx.op.cbufferLoadLegacy.i32" => Val::Quad([word, 0, 0, 0]),
+                            "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32" => {
+                                Val::Quad([0; 4])
+                            }
+                            "dx.op.rawBufferStore.i32" => {
+                                stored = Some(args[4].as_u32());
+                                Val::Opaque
+                            }
+                            "dx.op.binary.i32" => {
+                                let (op, x, y) =
+                                    (args[0].as_u32(), args[1].as_u32(), args[2].as_u32());
+                                Val::I32(match op {
+                                    39 => x.max(y),
+                                    40 => x.min(y),
+                                    _ => panic!("unexpected binary.i32 op {op}"),
+                                })
+                            }
+                            "dx.op.unaryBits.i32" => {
+                                let (op, x) = (args[0].as_u32(), args[1].as_u32());
+                                let out = match op {
+                                    31 => x.count_ones(),
+                                    32 => {
+                                        ff1_ids.push(id);
+                                        if x == 0 {
+                                            u32::MAX
+                                        } else {
+                                            x.trailing_zeros()
+                                        }
+                                    }
+                                    _ => panic!("unexpected unaryBits op {op}"),
+                                };
+                                Val::I32(out)
+                            }
+                            other => panic!("unexpected call {other}"),
+                        };
+                        if !is_void {
+                            values.push(res);
+                        }
+                    }
+                    other => panic!("unexpected opcode {other}"),
+                }
+            }
+            (ashr_on_ff1, lshr_on_ff1, stored.expect("missing store"))
+        };
+
+        // (a) `s_ff1_i32_b32` with `nought_for_no_bit = true`: emits Bin::AShr (NEVER LShr),
+        //     maps 0 (-1) -> 0 and preserves all 32 bit indices 0..=31.
+        let ff1_b32 = [sop1(0x013, 4, 0)]; // s_ff1_i32_b32 s4, s0
+        let dxil_on = lower_scalar_cs(&ff1_b32, true);
+        let dxil_off = lower_scalar_cs(&ff1_b32, false);
+        assert_ne!(dxil_on, dxil_off);
+
+        let (ashr_on, lshr_on, zero_on) = inspect_and_eval(&dxil_on, 0);
+        assert_eq!(ashr_on, 1, "must emit exactly one Bin::AShr");
+        assert_eq!(lshr_on, 0, "must NEVER emit Bin::LShr");
+        assert_eq!(zero_on, 0, "empty mask (-1) must map to 0");
+
+        let (ashr_off, lshr_off, zero_off) = inspect_and_eval(&dxil_off, 0);
+        assert_eq!(ashr_off, 0, "off path must not emit AShr");
+        assert_eq!(lshr_off, 0);
+        assert_eq!(zero_off, u32::MAX, "off path must preserve -1 on zero");
+
+        // Zero-count countdown loop terminates immediately (0 iterations) on empty word:
+        let mut rem = zero_on;
+        let mut iters = 0u32;
+        while rem != 0 {
+            rem -= 1;
+            iters += 1;
+            assert!(iters <= 32, "loop failed to terminate");
+        }
+        assert_eq!(iters, 0);
+
+        for bit in 0u32..32 {
+            let single = 1u32 << bit;
+            let (_, _, got_on) = inspect_and_eval(&dxil_on, single);
+            let (_, _, got_off) = inspect_and_eval(&dxil_off, single);
+            assert_eq!(got_on, bit, "single bit {bit} on");
+            assert_eq!(got_off, bit, "single bit {bit} off");
+            let multi = u32::MAX << bit;
+            let (_, _, got_multi) = inspect_and_eval(&dxil_on, multi);
+            assert_eq!(got_multi, bit, "multi bit {bit} on");
+        }
+
+        // (b) `s_bcnt1_i32_b32` (op 31) and `s_ff1_i32_b64` are completely untouched.
+        let bcnt1_b32 = [sop1(0x00f, 4, 0)]; // s_bcnt1_i32_b32 s4, s0
+        assert_eq!(
+            lower_scalar_cs(&bcnt1_b32, true),
+            lower_scalar_cs(&bcnt1_b32, false),
+            "s_bcnt1_i32_b32 must be byte-identical regardless of nought_for_no_bit"
+        );
+        let ff1_b64 = [sop1(0x014, 4, 0)]; // s_ff1_i32_b64 s4, s[0:1]
+        assert_eq!(
+            lower_scalar_cs(&ff1_b64, true),
+            lower_scalar_cs(&ff1_b64, false),
+            "s_ff1_i32_b64 must be byte-identical regardless of nought_for_no_bit"
+        );
+
+        // (c) Drop guard restores TLS on normal return, nesting, Err return, and unwind panic.
+        assert!(!nought_for_no_bit());
+        let val = with_nought_for_no_bit(true, || {
+            assert!(nought_for_no_bit());
+            let inner = with_nought_for_no_bit(false, || {
+                assert!(!nought_for_no_bit());
+                let res: Result<(), &str> = with_nought_for_no_bit(true, || {
+                    assert!(nought_for_no_bit());
+                    Err("boom")
+                });
+                assert!(res.is_err());
+                assert!(!nought_for_no_bit(), "restored after Err");
+                42
+            });
+            assert!(nought_for_no_bit(), "outer true restored after nested false");
+            inner
+        });
+        assert_eq!(val, 42);
+        assert!(!nought_for_no_bit(), "restored after normal return");
+
+        let caught = std::panic::catch_unwind(|| {
+            with_nought_for_no_bit(true, || {
+                assert!(nought_for_no_bit());
+                panic!("simulated unwind");
+            })
+        });
+        assert!(caught.is_err());
+        assert!(!nought_for_no_bit(), "Drop guard must restore TLS after panic unwind");
+
+        // Nested unwind restores outer `true`, then outer Drop restores `false`.
+        with_nought_for_no_bit(true, || {
+            let inner_panic = std::panic::catch_unwind(|| {
+                with_nought_for_no_bit(false, || {
+                    assert!(!nought_for_no_bit());
+                    panic!("nested unwind");
+                })
+            });
+            assert!(inner_panic.is_err());
+            assert!(nought_for_no_bit(), "nested Drop guard must restore outer true");
+        });
+        assert!(!nought_for_no_bit(), "outer Drop guard must restore false");
     }
 }

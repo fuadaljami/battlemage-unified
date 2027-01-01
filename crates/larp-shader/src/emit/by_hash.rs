@@ -295,6 +295,20 @@ fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
+/// Programs whose scalar `s_ff1_i32_b32` may see a zero word and rely on the empty result
+/// yielding `0` instead of `-1` (`lower::with_nought_for_no_bit`).
+/// Adapted from Darner (`210767a8`), closes GH #24.
+const FIRST_BITS_OF_NOTHING: &[u64] = &[0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512];
+
+/// Whether the program in `c` is one of [`FIRST_BITS_OF_NOTHING`].
+pub(super) fn nought_for_no_bit(c: &Container) -> bool {
+    nought_for_no_bit_of(hash(c))
+}
+
+fn nought_for_no_bit_of(h: u64) -> bool {
+    FIRST_BITS_OF_NOTHING.binary_search(&h).is_ok()
+}
+
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
 /// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
@@ -1134,6 +1148,11 @@ fn rules_digest_with_scoped_and_digest(
         f.bytes(scoped_pairs);
         any = true;
     }
+    if nought_for_no_bit_of(h) {
+        push_tag!(22);
+        f.u64(u64::from_le_bytes(*b"no_bits0"));
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1200,12 +1219,13 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
+            ("FIRST_BITS_OF_NOTHING", FIRST_BITS_OF_NOTHING.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
             ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
             ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
@@ -1551,6 +1571,7 @@ mod tests {
             .chain(OWN_BARRIERS.iter().map(|e| e.0))
             .chain(CUBE_ARRAYS.iter().map(|e| e.0))
             .chain(IDLE_LDS_READS.iter().copied())
+            .chain(FIRST_BITS_OF_NOTHING.iter().copied())
             .chain(ALIKE.iter().copied())
             .chain(HALF_WAVE_LDS.iter().copied())
             .chain(BATCHED_LANE_READS.iter().copied())
@@ -1580,6 +1601,7 @@ mod tests {
                 let eq_vals = rule_of(h1) == rule_of(h2)
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
+                    && nought_for_no_bit_of(h1) == nought_for_no_bit_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
                     && (h1 == WATER_RESOLVE) == (h2 == WATER_RESOLVE)
                     && site_digest(h1) == site_digest(h2);
@@ -1598,6 +1620,100 @@ mod tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    #[test]
+    fn nought_for_no_bit_keys_only_the_two_programs() {
+        assert_eq!(
+            FIRST_BITS_OF_NOTHING,
+            &[0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512]
+        );
+        assert!(
+            FIRST_BITS_OF_NOTHING.windows(2).all(|w| w[0] < w[1]),
+            "FIRST_BITS_OF_NOTHING must stay strictly sorted for binary_search"
+        );
+
+        let mut expected = Feed(blake3::Hasher::new());
+        expected.u64(22);
+        expected.u64(u64::from_le_bytes(*b"no_bits0"));
+        let expected_digest = *expected.0.finalize().as_bytes();
+        assert_ne!(expected_digest, NO_RULES);
+
+        struct Reset {
+            amd: Option<bool>,
+            amd_win: Option<bool>,
+            intel_win: Option<bool>,
+            xe_hpg: Option<bool>,
+            wave32: Option<bool>,
+            forms: Option<u32>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HOST_AMD.set(self.amd);
+                super::super::lower::TEST_HOST_AMD_WINDOWS.set(self.amd_win);
+                super::super::lower::TEST_HOST_INTEL_WINDOWS.set(self.intel_win);
+                super::super::lower::TEST_HOST_INTEL_XE_HPG.set(self.xe_hpg);
+                super::super::lower::TEST_HOST_WAVE32.set(self.wave32);
+                super::super::lower::TEST_INTEL_FORMS.set(self.forms);
+            }
+        }
+        let _r = Reset {
+            amd: super::super::lower::TEST_HOST_AMD.replace(Some(false)),
+            amd_win: super::super::lower::TEST_HOST_AMD_WINDOWS.replace(Some(false)),
+            intel_win: super::super::lower::TEST_HOST_INTEL_WINDOWS.replace(Some(false)),
+            xe_hpg: super::super::lower::TEST_HOST_INTEL_XE_HPG.replace(Some(false)),
+            wave32: super::super::lower::TEST_HOST_WAVE32.replace(Some(true)),
+            forms: super::super::lower::TEST_INTEL_FORMS.replace(Some(0)),
+        };
+
+        let listed = [0x8bb2_72e7_63f7_6148u64, 0x91ca_f91c_fd11_d512];
+        let unlisted = [
+            0u64,
+            u64::MAX,
+            0x8bb2_72e7_63f7_6147,
+            0x8bb2_72e7_63f7_6149,
+            0x91ca_f91c_fd11_d511,
+            0x91ca_f91c_fd11_d513,
+            0x1234_5678_9abc_def0,
+        ];
+        let plain_prog = cs_program(false, [32, 1, 1]);
+        // Verify on NVIDIA Wave32, Intel Wave32, and AMD Wave64 (both retry modes).
+        for &(label, amd, amd_w, intel_w, host_w32, may_retry) in &[
+            ("NV Wave32", false, false, false, true, false),
+            ("Intel Wave32", false, false, true, true, false),
+            ("AMD Wave64", true, true, false, false, false),
+            ("AMD Wave64+retry32", true, true, false, false, true),
+        ] {
+            super::super::lower::TEST_HOST_AMD.set(Some(amd));
+            super::super::lower::TEST_HOST_AMD_WINDOWS.set(Some(amd_w));
+            super::super::lower::TEST_HOST_INTEL_WINDOWS.set(Some(intel_w));
+            super::super::lower::TEST_HOST_WAVE32.set(Some(host_w32));
+
+            for h in listed {
+                assert!(nought_for_no_bit_of(h), "{label}: {h:#018x} must match");
+                let mut tags = Vec::new();
+                let d = rules_digest(h, Some(&plain_prog), Rules::default(), host_w32, Some(&mut tags));
+                assert_eq!(tags, vec![22], "{label}: {h:#018x} tags");
+                assert_eq!(d, expected_digest, "{label}: {h:#018x} rules_digest");
+                assert_eq!(
+                    host_rules_digest(h, Some(&plain_prog), Rules::default(), may_retry),
+                    expected_digest,
+                    "{label}: {h:#018x} host_rules_digest"
+                );
+            }
+            for h in unlisted {
+                assert!(!nought_for_no_bit_of(h), "{label}: {h:#018x} must not match");
+                let mut tags = Vec::new();
+                let d = rules_digest(h, Some(&plain_prog), Rules::default(), host_w32, Some(&mut tags));
+                assert!(!tags.contains(&22), "{label}: {h:#018x} leaked tag 22: {tags:?}");
+                assert_eq!(d, NO_RULES, "{label}: {h:#018x} digest drifted");
+                assert_eq!(
+                    host_rules_digest(h, Some(&plain_prog), Rules::default(), may_retry),
+                    NO_RULES,
+                    "{label}: {h:#018x} host_rules_digest drifted"
+                );
+            }
+        }
     }
 }
 
