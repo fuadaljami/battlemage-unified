@@ -325,6 +325,26 @@ export interface ResolvedPaths {
   manifest: TitleManifest;
 }
 
+export interface ResolvedCpuProfile {
+  preset: "auto" | "safe" | "custom";
+  subrenderWorkers: number;
+  requestedAsyncCompute: boolean;
+  asyncCompute: boolean;
+  asyncComputeVetoed: boolean;
+  vetoReason: string | null;
+  emitSubrenderWorkers: number | null;
+  emitDstorageWorkers: number | null;
+}
+
+export type ResetScope = "debugVars" | "launchPrefs" | "gameSettings";
+
+export interface ResetScopeResult {
+  scope: ResetScope;
+  applied: boolean;
+  cancelled: boolean;
+  message: string;
+}
+
 export interface BootstrapPayload {
   appVersion: string;
   state: LauncherState;
@@ -332,6 +352,7 @@ export interface BootstrapPayload {
   schema: SchemaBundle;
   gameStatus: GameStatusPayload;
   activeEnv: Record<string, string>;
+  effectiveCpuProfile?: ResolvedCpuProfile;
   notice: string | null;
 }
 
@@ -662,6 +683,8 @@ export const ipc = {
     invoke<void>("set_window_chrome", { dark, captionRgb }),
   saveLaunchPrefs: (launch: LaunchPrefs) =>
     invoke<LauncherState>("save_launch_prefs", { launch }),
+  resetScoped: (scope: ResetScope, confirmed: boolean) =>
+    invoke<ResetScopeResult>("reset_scoped", { scope, confirmed }),
   setOnboardingState: (
     firstRunCompleted?: boolean | null,
     setupChecklistDismissed?: boolean | null,

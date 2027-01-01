@@ -32,6 +32,7 @@ import {
 } from "../lib/presets";
 import { errText, fmtBytes, fmtEpoch } from "../lib/format";
 import {
+  effectiveAsyncCompute,
   effectiveDispatchOverlap,
   effectiveLiteRt,
   formatCustomEnvText,
@@ -158,8 +159,12 @@ export default function PlayPage() {
   }, [ctx.state?.launch?.customEnv, customEnvDirty]);
 
   const customEnvParsed = useMemo(
-    () => parseAndValidateCustomEnvText(customEnvText),
-    [customEnvText],
+    () => parseAndValidateCustomEnvText(customEnvText, ctx.hardware),
+    [customEnvText, ctx.hardware],
+  );
+  const asyncComputeState = useMemo(
+    () => effectiveAsyncCompute(ctx.state?.launch, ctx.hardware),
+    [ctx.state?.launch, ctx.hardware],
   );
   const savedCustomEnvCount = Object.keys(ctx.state?.launch?.customEnv ?? {}).length;
 
@@ -1820,7 +1825,7 @@ export default function PlayPage() {
             </span>
           </button>
           <span className="text-[11px] hidden sm:inline" style={{ color: "var(--text-faint)" }}>
-            e.g. LARP_SDL=0 · LARP_CONTROLS=mnk
+            e.g. LARP_DUALSENSE=0 · LARP_CONTROLS=mnk
           </span>
         </div>
         {customEnvOpen && (
@@ -1829,7 +1834,17 @@ export default function PlayPage() {
             style={{ borderTop: "var(--border-width) solid var(--border-subtle)" }}
           >
             <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--text-muted)" }}>
-              One <span className="mono-sm">LARP_KEY=VALUE</span> per line (applied after launcher-managed paths and SDKs; path hijacks and proven-bad Arc traps are blocked). Applied overrides are recorded (privacy-redacted) in incident reports.
+              One allowlisted <span className="mono-sm">LARP_KEY=VALUE</span> per line (applied after launcher-managed paths and SDKs; path overrides, <span className="mono-sm">LARP_LIST_CUT &gt; 192</span>, <span className="mono-sm">TEQUILA_*</span>, and proven-bad traps are blocked). Effective Async Compute:{" "}
+              <span className="mono-sm font-semibold" style={{ color: asyncComputeState.effective ? "var(--ok)" : "var(--text-primary)" }}>
+                {asyncComputeState.effective
+                  ? "ON"
+                  : isIntelGpu
+                    ? "OFF (Intel Arc veto)"
+                    : asyncComputeState.vetoed
+                      ? "OFF (Vetoed)"
+                      : "OFF"}
+              </span>
+              {asyncComputeState.reason ? ` — ${asyncComputeState.reason}` : ""}
             </p>
             <textarea
               value={customEnvText}
@@ -1840,7 +1855,7 @@ export default function PlayPage() {
               }}
               rows={3}
               spellCheck={false}
-              placeholder={"LARP_SDL=0\nLARP_CONTROLS=mnk"}
+              placeholder={"LARP_DUALSENSE=0\nLARP_CONTROLS=mnk"}
               aria-label="Custom LARP environment variables"
               className="w-full rounded-md px-3 py-2 mono-sm text-[12px] leading-relaxed resize-y"
               style={{
@@ -1886,7 +1901,7 @@ export default function PlayPage() {
                 className="l-btn l-btn-ghost !min-h-[28px] !px-2.5 text-[11.5px] disabled:opacity-50"
                 onClick={() => void saveCustomEnv({})}
               >
-                Clear
+                Clear Debug Vars
               </button>
               <button
                 type="button"

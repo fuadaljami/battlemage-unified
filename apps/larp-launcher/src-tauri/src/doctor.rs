@@ -5091,7 +5091,8 @@ mod tests {
                 .unwrap();
         assert_eq!(from_ini, Some(std::path::absolute(&ini_dir).unwrap()));
 
-        // 3. custom_env LARP_PIPELINE_CACHE_DIR wins over INI.
+        // 3. custom_env LARP_PIPELINE_CACHE_DIR is blocked as a managed path override (3C-69),
+        //    so INI pipeline_cache_dir stays authoritative and custom_env cannot hijack cleanup.
         let custom_dir = base.join("from-custom-env");
         let mut custom_env = BTreeMap::new();
         custom_env.insert(
@@ -5101,7 +5102,7 @@ mod tests {
         let from_custom =
             resolve_child_pipelines_dir(Some(&cache), Some(&root), None, Some(&ini), &custom_env)
                 .unwrap();
-        assert_eq!(from_custom, Some(std::path::absolute(&custom_dir).unwrap()));
+        assert_eq!(from_custom, Some(std::path::absolute(&ini_dir).unwrap()));
 
         // 4. Relative path resolves against larp_root (child CWD); "auto"/"off"/"none" are NOT stripped.
         fs::write(&ini, "[layer]\npipeline_cache_dir = auto\n").unwrap();

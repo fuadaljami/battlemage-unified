@@ -22,7 +22,7 @@ use crate::doctor::hidden_command;
 use crate::paths::{ResolvedPaths, resolve_paths, validate_larp_exe};
 use crate::saves::{self, SnapshotInfo, save_history_root};
 use crate::settings_io::{AllSettingsSnapshot, is_any_larp_running, load_all_settings};
-use crate::state::{LauncherState, SessionTelemetry, filter_valid_custom_env, save_state};
+use crate::state::{LauncherState, SessionTelemetry, save_state};
 
 pub const EVENT_STATUS: &str = "larp://status";
 pub const EVENT_LOG: &str = "larp://log";
@@ -854,7 +854,8 @@ impl GameRunner {
         // 3. Env hygiene: scrub all existing `LARP_*`, apply launcher-managed path/SDK/hardware vars,
         // then validated user custom_env strictly after, then one-shot mode overrides.
         let hw = crate::doctor::detect_hardware();
-        let validated_custom = filter_valid_custom_env(&launch_prefs.custom_env);
+        let validated_custom =
+            crate::debug_vars::filter_valid_debug_vars(&launch_prefs.custom_env, Some(&hw));
         let (env_overrides, env_removals, effective_larp_env) = build_launch_env_plan(
             &resolved,
             &larp_exe,
@@ -1140,11 +1141,12 @@ impl GameRunner {
         let drawn_only_flag = drawn_only.unwrap_or(false);
         let args = build_larp_warm_args(shaders_only_flag, drawn_only_flag, effective_jobs);
 
+        let hw = crate::doctor::detect_hardware();
         let mut env_overrides: Vec<(String, OsString)> = build_shared_larp_env(&resolved, &larp_exe)
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.into_os_string()))
             .collect();
-        for (k, v) in filter_valid_custom_env(&launch_prefs.custom_env) {
+        for (k, v) in crate::debug_vars::filter_valid_debug_vars(&launch_prefs.custom_env, Some(&hw)) {
             env_overrides.push((k, OsString::from(v)));
         }
 
@@ -3422,7 +3424,7 @@ mod tests {
             os_version: "Windows 11".to_owned(),
         };
         let mut custom = BTreeMap::new();
-        custom.insert("LARP_SDL".into(), "0".into());
+        custom.insert("LARP_DUALSENSE".into(), "0".into());
         custom.insert("LARP_CONTROLS".into(), "mnk".into());
         let prefs = LaunchPrefs {
             custom_env: custom.clone(),
@@ -3444,7 +3446,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(effective.get("LARP_CACHE_DIR").map(String::as_str), Some(r"D:\larp\cache"));
-        assert_eq!(effective.get("LARP_SDL").map(String::as_str), Some("0"));
+        assert_eq!(effective.get("LARP_DUALSENSE").map(String::as_str), Some("0"));
         assert_eq!(effective.get("LARP_CONTROLS").map(String::as_str), Some("mnk"));
     }
 

@@ -112,134 +112,47 @@ pub struct LaunchPrefs {
 }
 
 /// Launcher-managed path env vars that custom launch options may never hijack.
-pub const CUSTOM_ENV_PATH_DENYLIST: &[&str] = &[
-    "LARP_GAME_DIR",
-    "LARP_DATA_DIR",
-    "LARP_CACHE_DIR",
-    "LARP_SHADER_REPLACE",
-    "LARP_XESS_PATH",
-    "LARP_FSR_PATH",
-    "LARP_DLSS_PATH",
-    "LARP_STREAMLINE_DIR",
-];
+#[allow(dead_code)]
+pub const CUSTOM_ENV_PATH_DENYLIST: &[&str] = crate::debug_vars::MANAGED_PATH_DENYLIST;
 
 /// Proven-bad Intel Arc / B580 trap env vars that are unconditionally blocked.
-pub const CUSTOM_ENV_TRAP_DENYLIST: &[&str] = &[
-    "LARP_UAV_ORDER",
-    "LARP_BARRIER_NARROW",
-    "LARP_OPT_BUFFER_BARRIERS",
-    "LARP_FAST_LEGACY_MUL",
-    "LARP_KEEP_GRAPHICS_PIPELINES",
-    "LARP_INTEL_NO_BUF_CLAMP",
-    "LARP_WAVE_NO_S32_CS",
-];
+#[allow(dead_code)]
+pub const CUSTOM_ENV_TRAP_DENYLIST: &[&str] = crate::debug_vars::TRAP_DENYLIST;
 
-/// Checks whether a custom env variable name matches `^LARP_[A-Z0-9_]+$`.
+/// Checks whether a custom env variable name is in the verified `LARP_*` debug allowlist
+/// (ASCII case-insensitive after trimming).
+#[allow(dead_code)]
 pub fn is_valid_custom_env_key(key: &str) -> bool {
-    let Some(suffix) = key.strip_prefix("LARP_") else {
-        return false;
-    };
-    !suffix.is_empty()
-        && suffix
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    let trimmed = key.trim();
+    trimmed.is_ascii()
+        && crate::debug_vars::lookup_spec(&trimmed.to_ascii_uppercase()).is_some()
 }
 
-/// Validates a single custom `LARP_*` environment variable entry.
-/// Rejects malformed names, empty/control-char values, path hijacks, and proven-bad traps.
+/// Validates a single custom `LARP_*` environment variable entry against the typed allowlist.
+#[allow(dead_code)]
 pub fn validate_custom_env_entry(key: &str, value: &str) -> Result<(String, String), String> {
-    let k = key.trim();
-    if k.contains('\0') || k.contains('\r') || k.contains('\n') {
-        return Err("Custom env key cannot contain NUL or newline characters.".to_owned());
-    }
-    if !is_valid_custom_env_key(k) {
-        return Err(format!(
-            "Invalid env var '{k}': must match ^LARP_[A-Z0-9_]+$ (uppercase ASCII letters, digits, underscores)."
-        ));
-    }
-    if value.contains('\0') || value.contains('\r') || value.contains('\n') {
-        return Err(format!(
-            "Invalid value for {k}: NUL, CR, and LF characters are not allowed."
-        ));
-    }
-    let v = value.trim();
-    if v.is_empty() {
-        return Err(format!("Invalid value for {k}: value cannot be empty."));
-    }
-    if CUSTOM_ENV_PATH_DENYLIST.contains(&k) {
-        return Err(format!(
-            "{k} is managed by the launcher and cannot be overridden in Custom Launch Options."
-        ));
-    }
-    if CUSTOM_ENV_TRAP_DENYLIST.contains(&k) {
-        return Err(format!(
-            "{k} is blocked because it causes proven stability or rendering regressions."
-        ));
-    }
-    let lower_v = v.to_ascii_lowercase();
-    if k == "LARP_RT"
-        && matches!(
-            lower_v.as_str(),
-            "0" | "off" | "false" | "no" | "none" | "disabled"
-        )
-    {
-        return Err(
-            "LARP_RT=off/0/false is blocked (proven stability trap). Use the Lite RT toggle (LARP_RT=gi) instead."
-                .to_owned(),
-        );
-    }
-    if k == "LARP_NO_LIVE_QUADS" && lower_v == "all" {
-        return Err(
-            "LARP_NO_LIVE_QUADS=all is blocked because it causes proven Wave32/Xe2 rendering regressions."
-                .to_owned(),
-        );
-    }
-    Ok((k.to_owned(), v.to_owned()))
+    crate::debug_vars::validate_debug_var_entry(key, value, None)
 }
 
-/// Validates a map of custom `LARP_*` env vars, returning the normalized map or the first error.
+/// Validates a map of custom `LARP_*` env vars, returning the canonicalized map or the first error.
+#[allow(dead_code)]
 pub fn validate_custom_env_map(
     raw: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, String> {
-    let mut out = BTreeMap::new();
-    for (k, v) in raw {
-        let (nk, nv) = validate_custom_env_entry(k, v)?;
-        out.insert(nk, nv);
-    }
-    Ok(out)
+    crate::debug_vars::validate_debug_vars_map(raw, None)
 }
 
 /// Parses newline-delimited `KEY=VALUE` lines (ignoring blank lines and `#`/`;` comments)
-/// and validates every entry against the allow-regex and hard denylist.
+/// and validates every entry against the typed allowlist and hard denylist.
+#[allow(dead_code)]
 pub fn parse_custom_env_lines(input: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut out = BTreeMap::new();
-    for (idx, raw_line) in input.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            return Err(format!(
-                "Line {}: expected KEY=VALUE format (e.g. LARP_SDL=0).",
-                idx + 1
-            ));
-        };
-        let (nk, nv) = validate_custom_env_entry(k, v)?;
-        out.insert(nk, nv);
-    }
-    Ok(out)
+    crate::debug_vars::parse_debug_var_lines(input, None)
 }
 
 /// Returns only valid/allowed entries from a persisted `custom_env` map (defense-in-depth at launch
 /// time if `state.json` was hand-edited on disk).
 pub fn filter_valid_custom_env(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (k, v) in raw {
-        if let Ok((nk, nv)) = validate_custom_env_entry(k, v) {
-            out.insert(nk, nv);
-        }
-    }
-    out
+    crate::debug_vars::filter_valid_debug_vars(raw, None)
 }
 
 /// Returns a privacy-sanitized copy of `env` safe for `incident.json` and `effective-env.txt`.
@@ -895,26 +808,31 @@ mod tests {
 
     #[test]
     fn custom_env_parser_validator_denylist_and_redaction() {
-        // Valid entries accepted (including LARP_LIST_CUT for tester A/B like 512 on Alchemist).
+        // Valid allowlisted entries accepted (LARP_LIST_CUT <= 192 only; > 192 is rejected).
         let parsed = parse_custom_env_lines(
-            "# comment\n; comment\nLARP_SDL=0\nLARP_CONTROLS=mnk\nLARP_LIST_CUT=512\nLARP_RT=gi\n",
+            "# comment\n; comment\nLARP_DUALSENSE=0\nlarp_controls=mnk\nLARP_LIST_CUT=192\nLARP_RT=gi\n",
         )
         .expect("valid custom env lines must parse");
-        assert_eq!(parsed.get("LARP_SDL").map(String::as_str), Some("0"));
+        assert_eq!(parsed.get("LARP_DUALSENSE").map(String::as_str), Some("0"));
         assert_eq!(parsed.get("LARP_CONTROLS").map(String::as_str), Some("mnk"));
-        assert_eq!(parsed.get("LARP_LIST_CUT").map(String::as_str), Some("512"));
+        assert_eq!(parsed.get("LARP_LIST_CUT").map(String::as_str), Some("192"));
         assert_eq!(parsed.get("LARP_RT").map(String::as_str), Some("gi"));
 
-        // Invalid names / empty / control chars rejected.
+        // Invalid names / unlisted keys / empty / control chars / LIST_CUT > 192 rejected.
         for (k, v) in [
             ("PATH", "C:\\evil"),
-            ("larp_sdl", "0"),
+            ("LARP_SDL", "0"),
             ("LARP_", "1"),
             ("LARP_BAD-KEY", "1"),
             ("LARP_EMPTY", "   "),
-            ("LARP_NUL", "a\0b"),
-            ("LARP_CR", "a\rb"),
-            ("LARP_LF", "a\nb"),
+            ("LARP_CONTROLS", "a\0b"),
+            ("LARP_CONTROLS", "a\rb"),
+            ("LARP_CONTROLS", "a\nb"),
+            ("LARP_LIST_CUT", "193"),
+            ("LARP_LIST_CUT", "512"),
+            ("LARP_LIST_CUT", "0"),
+            ("LARP_LIST_CUT", "abc"),
+            ("TEQUILA_RT", "gi"),
         ] {
             assert!(
                 validate_custom_env_entry(k, v).is_err(),
@@ -922,7 +840,7 @@ mod tests {
             );
         }
 
-        // All path hijacks rejected.
+        // All path hijacks rejected (including LARP_PIPELINE_CACHE_DIR).
         for key in CUSTOM_ENV_PATH_DENYLIST {
             assert!(
                 validate_custom_env_entry(key, r"C:\hijack").is_err(),
@@ -954,14 +872,16 @@ mod tests {
         // Non-"all" LARP_NO_LIVE_QUADS is not blocked by the "all" rule.
         assert!(validate_custom_env_entry("LARP_NO_LIVE_QUADS", "none").is_ok());
 
-        // Defense-in-depth filter drops tampered entries while keeping valid ones.
+        // Defense-in-depth filter drops tampered/unlisted entries while keeping valid ones.
         let mut tampered = BTreeMap::new();
-        tampered.insert("LARP_SDL".into(), "0".into());
+        tampered.insert("LARP_DUALSENSE".into(), "0".into());
         tampered.insert("LARP_UAV_ORDER".into(), "1".into());
         tampered.insert("LARP_GAME_DIR".into(), r"C:\evil".into());
+        tampered.insert("LARP_LIST_CUT".into(), "512".into());
+        tampered.insert("TEQUILA_CONTROLS".into(), "mnk".into());
         let filtered = filter_valid_custom_env(&tampered);
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered.get("LARP_SDL").map(String::as_str), Some("0"));
+        assert_eq!(filtered.get("LARP_DUALSENSE").map(String::as_str), Some("0"));
 
         // Privacy sanitization redacts Windows user profile paths.
         let mut raw_priv = BTreeMap::new();

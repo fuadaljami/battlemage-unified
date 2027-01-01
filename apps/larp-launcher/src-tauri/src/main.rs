@@ -2,6 +2,7 @@
 
 mod bench;
 mod cpu_profile;
+mod debug_vars;
 mod dll_search;
 mod doctor;
 mod incidents;
@@ -86,6 +87,7 @@ struct BootstrapPayload {
     schema: &'static SchemaBundle,
     game_status: GameStatusPayload,
     active_env: BTreeMap<String, String>,
+    effective_cpu_profile: cpu_profile::ResolvedCpuProfile,
     notice: Option<String>,
 }
 
@@ -221,6 +223,10 @@ async fn bootstrap(app: State<'_, AppState>) -> Reply<BootstrapPayload> {
         let schema_bundle = schema::cached_schema_bundle()?;
         let game_status = st.runner.status();
         let active_env = collect_active_larp_env();
+        let hw = doctor::detect_hardware();
+        let filtered_custom =
+            debug_vars::filter_valid_debug_vars(&state_val.launch.custom_env, Some(&hw));
+        let effective_cpu_profile = cpu_profile::resolve_from_custom_env(&filtered_custom, &hw);
         Ok(BootstrapPayload {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             state: state_val,
@@ -228,6 +234,7 @@ async fn bootstrap(app: State<'_, AppState>) -> Reply<BootstrapPayload> {
             schema: schema_bundle,
             game_status,
             active_env,
+            effective_cpu_profile,
             notice: st.startup_notice.clone(),
         })
     })
@@ -321,11 +328,71 @@ async fn save_launch_prefs(app: State<'_, AppState>, mut launch: LaunchPrefs) ->
         launch.dispatch_overlap =
             state::normalize_dispatch_overlap(launch.dispatch_overlap.as_deref())
                 .map(str::to_owned);
-        launch.custom_env = state::validate_custom_env_map(&launch.custom_env)?;
+        let hw = doctor::detect_hardware();
+        launch.custom_env = debug_vars::validate_debug_vars_map(&launch.custom_env, Some(&hw))?;
         let mut guard = st.state.lock().unwrap();
         guard.launch = launch;
         save_state(&st.data_dir, &guard)?;
         Ok(guard.clone())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn reset_scoped(
+    app: State<'_, AppState>,
+    scope: debug_vars::ResetScope,
+    confirmed: bool,
+) -> Reply<debug_vars::ResetScopeResult> {
+    let st = app.inner().clone();
+    blocking(move || {
+        if !confirmed {
+            return Ok(debug_vars::ResetScopeResult {
+                scope,
+                applied: false,
+                cancelled: true,
+                message: "Reset cancelled; no settings were modified.".to_owned(),
+            });
+        }
+        match scope {
+            debug_vars::ResetScope::DebugVars | debug_vars::ResetScope::LaunchPrefs => {
+                let mut guard = st.state.lock().unwrap();
+                let res = debug_vars::apply_state_reset_scope(&mut guard.launch, scope, true);
+                save_state(&st.data_dir, &guard)?;
+                Ok(res)
+            }
+            debug_vars::ResetScope::GameSettings => {
+                let _io = st.settings_io.lock().unwrap();
+                let running = st.runner.is_busy();
+                settings_io::ensure_write_unlocked(running)?;
+                let resolved = st.resolved_paths();
+                let hw = doctor::detect_hardware();
+                let scan = sdk::sdk_scan(
+                    resolved.larp_exe.as_deref().map(Path::new),
+                    &st.hash_cache,
+                );
+                let patch = settings_io::compute_preset_patch(
+                    PresetId::Recommended,
+                    &hw,
+                    scan.xess_sr_ready,
+                    scan.xess_fg_ready,
+                );
+                let _ = settings_io::save_settings_patch(
+                    resolved.settings_ini.as_deref().map(Path::new),
+                    resolved.menu_style_ini.as_deref().map(Path::new),
+                    resolved.controls_ini.as_deref().map(Path::new),
+                    &patch,
+                    running,
+                )?;
+                Ok(debug_vars::ResetScopeResult {
+                    scope,
+                    applied: true,
+                    cancelled: false,
+                    message: "Reset game settings to Recommended defaults (launcher launch preferences and debug vars kept)."
+                        .to_owned(),
+                })
+            }
+        }
     })
     .await
 }
@@ -933,12 +1000,15 @@ fn resolve_launcher_pipelines_dir(
     custom_env: &std::collections::BTreeMap<String, String>,
 ) -> Result<Option<PathBuf>, String> {
     let _io = st.settings_io.lock().unwrap();
+    // Defense-in-depth: filter custom_env through the typed allowlist so managed path
+    // overrides (including LARP_PIPELINE_CACHE_DIR) can never redirect cache cleanup/prune.
+    let safe_custom = debug_vars::filter_valid_debug_vars(custom_env, None);
     doctor::resolve_child_pipelines_dir(
         resolved.cache_dir.as_deref().map(Path::new),
         resolved.larp_root.as_deref().map(Path::new),
         resolved.data_dir.as_deref().map(Path::new),
         resolved.settings_ini.as_deref().map(Path::new),
-        custom_env,
+        &safe_custom,
     )
 }
 
@@ -1524,6 +1594,7 @@ fn main() {
             save_ui_prefs,
             set_window_chrome,
             save_launch_prefs,
+            reset_scoped,
             set_onboarding_state,
             set_custom_hero_banner,
             read_custom_hero_banner,
