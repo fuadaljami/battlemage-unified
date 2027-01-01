@@ -371,6 +371,498 @@ static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 
+/// Re-clip cadence (200 ms) while focused in captured gameplay (`keep_clip`).
+const KEEP_CLIP_INTERVAL_US: u64 = 200_000;
+
+/// Win32 IME / dead-key message IDs (explicit constants to avoid feature-gate drift).
+#[cfg(windows)]
+const WM_DEADCHAR: u32 = 0x0103;
+#[cfg(windows)]
+const WM_SYSDEADCHAR: u32 = 0x0107;
+#[cfg(windows)]
+const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+#[cfg(windows)]
+const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
+#[cfg(windows)]
+const WM_IME_COMPOSITION: u32 = 0x010F;
+#[cfg(windows)]
+const WM_IME_SETCONTEXT: u32 = 0x0281;
+#[cfg(windows)]
+const WM_IME_NOTIFY: u32 = 0x0282;
+#[cfg(windows)]
+const WM_IME_CHAR: u32 = 0x0286;
+#[cfg(windows)]
+const WM_IME_REQUEST: u32 = 0x0288;
+#[cfg(windows)]
+const WM_IME_KEYDOWN: u32 = 0x0290;
+#[cfg(windows)]
+const WM_IME_KEYUP: u32 = 0x0291;
+
+/// Physical key pressed while focused, keyed by `scan_code` (with `0xE000`
+/// extended bit) and storing the original pressed virtual key so live layout
+/// switches mid-hold release the original key cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedKey {
+    scan_code: u32,
+    original_vk: u8,
+    dead_key: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct KeyboardTracker {
+    ime_composing: bool,
+    held: Vec<TrackedKey>,
+}
+
+fn is_ime_or_packet_vk(vk: u8) -> bool {
+    matches!(vk, 0xE5 | 0xE7)
+}
+
+fn is_reserved_fn_vk(vk: u8) -> bool {
+    matches!(vk, 0x78..=0x7B)
+}
+
+#[cfg(any(windows, test))]
+fn decode_win32_key(wparam: usize, lparam: isize) -> (u8, u32, bool) {
+    let raw_vk = (wparam & 0xFF) as u8;
+    let scan = ((lparam >> 16) & 0xFF) as u32;
+    let extended = (lparam & (1 << 24)) != 0;
+    let is_repeat = (lparam & (1 << 30)) != 0;
+    let scan_code = if scan == 0 {
+        0
+    } else if extended {
+        0xE000 | scan
+    } else {
+        scan
+    };
+    let resolved_vk = match raw_vk {
+        0x10 => {
+            if scan == 0x36 {
+                0xA1
+            } else {
+                0xA0
+            }
+        }
+        0x11 => {
+            if extended {
+                0xA3
+            } else {
+                0xA2
+            }
+        }
+        0x12 => {
+            if extended {
+                0xA5
+            } else {
+                0xA4
+            }
+        }
+        other => other,
+    };
+    (resolved_vk, scan_code, is_repeat)
+}
+
+impl KeyboardTracker {
+    fn set_ime_composing(&mut self, active: bool) {
+        self.ime_composing = active;
+    }
+
+    fn on_focus_lost(&mut self) {
+        self.ime_composing = false;
+        self.held.clear();
+    }
+
+    fn altgr_held(&self) -> bool {
+        self.held.iter().any(|k| k.original_vk == 0xA2)
+            && self.held.iter().any(|k| k.original_vk == 0xA5)
+    }
+
+    fn on_key_down(
+        &mut self,
+        vk: u8,
+        scan_code: u32,
+        is_repeat: bool,
+        dead_key: bool,
+    ) -> Option<TrackedKey> {
+        if self.ime_composing || vk == 0 || is_ime_or_packet_vk(vk) {
+            return None;
+        }
+        let exists = self.held.iter().any(|k| {
+            if scan_code != 0 {
+                k.scan_code == scan_code
+            } else {
+                k.original_vk == vk
+            }
+        });
+        if exists || is_repeat {
+            return None;
+        }
+        let entry = TrackedKey {
+            scan_code,
+            original_vk: vk,
+            dead_key,
+        };
+        self.held.push(entry);
+        Some(entry)
+    }
+
+    fn on_key_up(&mut self, vk: u8, scan_code: u32) -> Option<TrackedKey> {
+        if scan_code != 0
+            && let Some(pos) = self.held.iter().position(|k| k.scan_code == scan_code)
+        {
+            return Some(self.held.remove(pos));
+        }
+        if let Some(pos) = self.held.iter().position(|k| k.original_vk == vk) {
+            return Some(self.held.remove(pos));
+        }
+        None
+    }
+
+    fn resolve_polled(
+        &mut self,
+        polled: &[KeyState],
+        current_vk_for_scan: impl Fn(u32) -> Option<u8>,
+    ) -> Vec<KeyState> {
+        if self.ime_composing {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(polled.len().max(self.held.len()));
+        let mut consumed = vec![false; polled.len()];
+        let mut next_held = Vec::with_capacity(self.held.len());
+        for entry in self.held.drain(..) {
+            let mapped_vk = (entry.scan_code != 0)
+                .then(|| current_vk_for_scan(entry.scan_code))
+                .flatten();
+            let matched = polled.iter().enumerate().find(|&(i, k)| {
+                !consumed[i]
+                    && (mapped_vk == Some(k.virtual_key) || k.virtual_key == entry.original_vk)
+            });
+            if let Some((idx, k)) = matched {
+                consumed[idx] = true;
+                next_held.push(entry);
+                out.push(KeyState {
+                    scan_code: if entry.scan_code != 0 {
+                        entry.scan_code
+                    } else {
+                        k.scan_code
+                    },
+                    code_point: 0,
+                    virtual_key: entry.original_vk,
+                    dead_key: entry.dead_key || k.dead_key,
+                });
+            }
+        }
+        self.held = next_held;
+        for (idx, k) in polled.iter().enumerate() {
+            if !consumed[idx] && !is_ime_or_packet_vk(k.virtual_key) {
+                out.push(*k);
+            }
+        }
+        out
+    }
+}
+
+/// Suppresses inputs already held across a capture acquisition or focus-regain
+/// boundary until each matching key/button releases (`drop_pause`).
+#[derive(Clone, Debug, Default)]
+struct DropPause {
+    armed: bool,
+    fresh_vks: Vec<u8>,
+    fresh_scans: Vec<u32>,
+    suppressed_vks: Vec<u8>,
+    suppressed_scans: Vec<u32>,
+}
+
+impl DropPause {
+    fn arm(&mut self, already_held: &[TrackedKey]) {
+        self.armed = true;
+        self.fresh_vks.clear();
+        self.fresh_scans.clear();
+        for k in already_held {
+            if !self.suppressed_vks.contains(&k.original_vk) {
+                self.suppressed_vks.push(k.original_vk);
+            }
+            if k.scan_code != 0 && !self.suppressed_scans.contains(&k.scan_code) {
+                self.suppressed_scans.push(k.scan_code);
+            }
+        }
+    }
+
+    fn note_fresh_key_down(&mut self, vk: u8, scan_code: u32) {
+        if self.armed {
+            if vk != 0 && !self.fresh_vks.contains(&vk) {
+                self.fresh_vks.push(vk);
+            }
+            if scan_code != 0 && !self.fresh_scans.contains(&scan_code) {
+                self.fresh_scans.push(scan_code);
+            }
+        }
+        self.suppressed_vks.retain(|&v| v != vk);
+        if scan_code != 0 {
+            self.suppressed_scans.retain(|&s| s != scan_code);
+        }
+    }
+
+    fn note_key_up(&mut self, vk: u8, scan_code: u32) {
+        self.suppressed_vks.retain(|&v| v != vk);
+        self.fresh_vks.retain(|&v| v != vk);
+        if scan_code != 0 {
+            self.suppressed_scans.retain(|&s| s != scan_code);
+            self.fresh_scans.retain(|&s| s != scan_code);
+        }
+    }
+
+    fn filter_keys(&mut self, keys: Vec<KeyState>) -> Vec<KeyState> {
+        if self.armed {
+            self.armed = false;
+            for k in &keys {
+                let is_fresh = self.fresh_vks.contains(&k.virtual_key)
+                    || (k.scan_code != 0 && self.fresh_scans.contains(&k.scan_code));
+                if !is_fresh {
+                    if !self.suppressed_vks.contains(&k.virtual_key) {
+                        self.suppressed_vks.push(k.virtual_key);
+                    }
+                    if k.scan_code != 0 && !self.suppressed_scans.contains(&k.scan_code) {
+                        self.suppressed_scans.push(k.scan_code);
+                    }
+                }
+            }
+            self.fresh_vks.clear();
+            self.fresh_scans.clear();
+        }
+        self.suppressed_vks
+            .retain(|&vk| keys.iter().any(|k| k.virtual_key == vk));
+        self.suppressed_scans
+            .retain(|&sc| keys.iter().any(|k| k.scan_code == sc));
+        if self.suppressed_vks.is_empty() && self.suppressed_scans.is_empty() {
+            return keys;
+        }
+        keys.into_iter()
+            .filter(|k| {
+                !self.suppressed_vks.contains(&k.virtual_key)
+                    && !(k.scan_code != 0 && self.suppressed_scans.contains(&k.scan_code))
+            })
+            .collect()
+    }
+
+    fn clear(&mut self) {
+        self.armed = false;
+        self.fresh_vks.clear();
+        self.fresh_scans.clear();
+        self.suppressed_vks.clear();
+        self.suppressed_scans.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeepClipInputs {
+    hwnd: usize,
+    captured: bool,
+    focused: bool,
+    menu_open: bool,
+    map_open: bool,
+    photo_active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepClipAction {
+    None,
+    Reclip(usize),
+    YieldUnclip,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct KeepClipState {
+    last_clip_us: Option<u64>,
+    clipped: bool,
+}
+
+impl KeepClipState {
+    fn note_clipped(&mut self, now_us: u64) {
+        self.clipped = true;
+        self.last_clip_us = Some(now_us);
+    }
+
+    fn note_unclipped(&mut self) {
+        self.clipped = false;
+        self.last_clip_us = None;
+    }
+
+    fn step(&mut self, inputs: KeepClipInputs, now_us: u64) -> KeepClipAction {
+        let allowed = inputs.hwnd != 0
+            && inputs.captured
+            && inputs.focused
+            && !inputs.menu_open
+            && !inputs.map_open
+            && !inputs.photo_active;
+        if !allowed {
+            self.last_clip_us = None;
+            if self.clipped {
+                self.clipped = false;
+                return KeepClipAction::YieldUnclip;
+            }
+            return KeepClipAction::None;
+        }
+        if !self.clipped
+            || self
+                .last_clip_us
+                .is_none_or(|last| now_us.saturating_sub(last) >= KEEP_CLIP_INTERVAL_US)
+        {
+            self.clipped = true;
+            self.last_clip_us = Some(now_us);
+            KeepClipAction::Reclip(inputs.hwnd)
+        } else {
+            KeepClipAction::None
+        }
+    }
+}
+
+static KEYBOARD_TRACKER: Mutex<KeyboardTracker> = Mutex::new(KeyboardTracker {
+    ime_composing: false,
+    held: Vec::new(),
+});
+static DROP_PAUSE: Mutex<DropPause> = Mutex::new(DropPause {
+    armed: false,
+    fresh_vks: Vec::new(),
+    fresh_scans: Vec::new(),
+    suppressed_vks: Vec::new(),
+    suppressed_scans: Vec::new(),
+});
+static DROP_PAUSE_MB: AtomicU32 = AtomicU32::new(0);
+static LAST_POLL_FOCUSED: AtomicBool = AtomicBool::new(true);
+static KEEP_CLIP: Mutex<KeepClipState> = Mutex::new(KeepClipState {
+    last_clip_us: None,
+    clipped: false,
+});
+
+pub(super) fn ime_composing() -> bool {
+    KEYBOARD_TRACKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ime_composing
+}
+
+fn arm_drop_pause() {
+    let held_snapshot: Vec<TrackedKey> = {
+        KEYBOARD_TRACKER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held
+            .clone()
+    };
+    DROP_PAUSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .arm(&held_snapshot);
+    let held_mb = MOUSE_BUTTONS.load(Ordering::Relaxed) & HELD;
+    DROP_PAUSE_MB.fetch_or(held_mb, Ordering::Relaxed);
+}
+
+pub(super) fn on_focus_poll_lost() {
+    if LAST_POLL_FOCUSED.swap(false, Ordering::Relaxed) {
+        KEYBOARD_TRACKER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_focus_lost();
+        DROP_PAUSE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        DROP_PAUSE_MB.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn on_focus_poll_gained() {
+    if !LAST_POLL_FOCUSED.swap(true, Ordering::Relaxed) {
+        arm_drop_pause();
+    }
+}
+
+#[cfg(windows)]
+fn foreground_vk_for_scan(scan_code: u32) -> Option<u8> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    if scan_code == 0 {
+        return None;
+    }
+    // SAFETY: plain read-only Win32 layout queries.
+    let vk = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        MapVirtualKeyExW(scan_code, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(thread))
+    };
+    u8::try_from(vk).ok().filter(|&v| v != 0)
+}
+
+#[cfg(windows)]
+pub(super) fn resolve_polled_keys(polled: &[KeyState]) -> Vec<KeyState> {
+    KEYBOARD_TRACKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resolve_polled(polled, foreground_vk_for_scan)
+}
+
+pub(super) fn filter_drop_pause_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
+    DROP_PAUSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter_keys(keys)
+}
+
+#[cfg(windows)]
+fn keep_clip_note_clipped(now_us: u64) {
+    KEEP_CLIP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_clipped(now_us);
+}
+
+#[cfg(windows)]
+fn keep_clip_note_unclipped() {
+    KEEP_CLIP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_unclipped();
+}
+
+/// Evaluates the 200 ms `keep_clip` cadence with an injectable `photo_active`
+/// yield predicate (defaults to `false` since `3C-32` / `A02CF1C` is deferred).
+#[cfg(windows)]
+fn keep_clip_with(now_us: u64, photo_active: bool) -> KeepClipAction {
+    let hwnd = capture_hwnd();
+    let captured = is_captured();
+    let focused = hwnd != 0 && os_is_foreground(hwnd);
+    let menu_open = crate::settings::is_open();
+    let map_open = crate::mapmouse::is_map_active();
+    let action = KEEP_CLIP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .step(
+            KeepClipInputs {
+                hwnd,
+                captured,
+                focused,
+                menu_open,
+                map_open,
+                photo_active,
+            },
+            now_us,
+        );
+    match action {
+        KeepClipAction::Reclip(target) => {
+            os_clip_center(target as windows_sys::Win32::Foundation::HWND);
+        }
+        KeepClipAction::YieldUnclip => {
+            os_unclip();
+        }
+        KeepClipAction::None => {}
+    }
+    action
+}
+
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
 }
@@ -758,6 +1250,15 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+/// Physical scan codes (non-extended, `E0 == 0`) for the built-in WASD movement defaults.
+/// Used ONLY when `controls.ini` does not explicitly bind that movement direction.
+const PHYSICAL_MOVE_SCANS: [u32; 4] = [
+    0x0011, // move_up (physical W / AZERTY Z)
+    0x001F, // move_down (physical S)
+    0x001E, // move_left (physical A / AZERTY Q)
+    0x0020, // move_right (physical D)
+];
+
 #[derive(Clone, Debug, PartialEq)]
 struct Bindings {
     // Map of virtual key code -> button bit
@@ -770,6 +1271,11 @@ struct Bindings {
     move_down: Vec<u8>,
     move_left: Vec<u8>,
     move_right: Vec<u8>,
+    /// Per-direction flag (`[up, down, left, right]`): `true` ONLY when the
+    /// direction uses its built-in physical default (not explicitly bound in
+    /// `controls.ini`). Explicit `controls.ini` user binds stay virtual-key
+    /// matched and are never positional-scan-remapped.
+    physical_move: [bool; 4],
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
@@ -991,8 +1497,10 @@ fn key_label(vk: u8, layout_char: Option<char>) -> String {
 /// The character the foreground window's keyboard layout puts on a
 /// punctuation key, if it has one. Layouts are per thread, and the one the
 /// player switches is the game window's, not this thread's.
+/// Queries the foreground window's keyboard layout for a punctuation key's
+/// character and whether it is a dead key (top bit of `MapVirtualKeyExW`).
 #[cfg(windows)]
-fn layout_char(vk: u8) -> Option<char> {
+fn layout_char_info(vk: u8) -> (Option<char>, bool) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
     };
@@ -1000,7 +1508,7 @@ fn layout_char(vk: u8) -> Option<char> {
         GetForegroundWindow, GetWindowThreadProcessId,
     };
     if vk != VK_OEM_102 && !US_KEY_CHARS.iter().any(|&(k, _)| k == vk) {
-        return None;
+        return (None, false);
     }
     // SAFETY: plain queries. No foreground window gives thread 0, which
     // GetKeyboardLayout reads as this thread. The top bit of the result
@@ -1009,12 +1517,32 @@ fn layout_char(vk: u8) -> Option<char> {
         let thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
         MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_CHAR, GetKeyboardLayout(thread))
     };
-    char::from_u32(mapped & 0xFFFF).filter(|&c| c != '\0')
+    let is_dead = (mapped & 0x8000_0000) != 0;
+    (char::from_u32(mapped & 0xFFFF).filter(|&c| c != '\0'), is_dead)
+}
+
+#[cfg(windows)]
+fn layout_char(vk: u8) -> Option<char> {
+    layout_char_info(vk).0
+}
+
+#[cfg(windows)]
+fn layout_is_dead_key(vk: u8) -> bool {
+    #[cfg(test)]
+    if let Some(dead) = TEST_DEAD_KEY.with(std::cell::Cell::get) {
+        return dead(vk);
+    }
+    layout_char_info(vk).1
 }
 
 #[cfg(not(windows))]
 fn layout_char(_vk: u8) -> Option<char> {
     None
+}
+
+#[cfg(not(windows))]
+fn layout_is_dead_key(_vk: u8) -> bool {
+    false
 }
 
 /// [`key_label`] on this machine's layout.
@@ -1031,6 +1559,9 @@ thread_local! {
     /// A keyboard layout for tests, in place of this machine's.
     static TEST_LAYOUT: std::cell::Cell<Option<fn(u8) -> Option<char>>> =
         const { std::cell::Cell::new(None) };
+    /// Dead-key predicate for tests, in place of `MapVirtualKeyExW`.
+    static TEST_DEAD_KEY: std::cell::Cell<Option<fn(u8) -> bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A key name from `controls.ini` (`Grave`, `Semicolon`) as the F10 menu shows
@@ -1043,7 +1574,9 @@ fn normalize_rebind_vk(vk: u8) -> u8 {
     match vk {
         0xA0 | 0xA1 => 0x10, // LShift / RShift -> Shift
         0xA2 | 0xA3 => 0x11, // LCtrl / RCtrl -> Ctrl
-        0xA4 | 0xA5 => 0x12, // LAlt / RAlt -> Alt
+        // Fold only LAlt (0xA4) to generic Alt (0x12); keep RAlt (0xA5) distinct
+        // so AltGr layouts do not collide with generic Alt bindings.
+        0xA4 => 0x12,
         other => other,
     }
 }
@@ -1091,13 +1624,34 @@ pub(crate) fn decode_controls(bytes: &[u8]) -> String {
     }
 }
 
+/// Windows AltGr synthesizes `VK_LCONTROL` (`0xA2`) alongside `VK_RMENU` (`0xA5`).
+fn is_altgr(keys: &[KeyState]) -> bool {
+    keys.iter().any(|k| k.virtual_key == 0xA2) && keys.iter().any(|k| k.virtual_key == 0xA5)
+}
+
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
+    let altgr = is_altgr(keys);
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
+    // While AltGr (`LCtrl` 0xA2 + `RAlt` 0xA5) is active, suppress the synthetic
+    // `0xA2` and do NOT fold `0xA5` into generic `Alt` (0x12).
     match vk {
         0x10 => keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1)),
-        0x11 => keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)),
-        0x12 => keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
+        0x11 => keys.iter().any(|k| {
+            if altgr {
+                matches!(k.virtual_key, 0x11 | 0xA3)
+            } else {
+                matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)
+            }
+        }),
+        0x12 => keys.iter().any(|k| {
+            if altgr {
+                matches!(k.virtual_key, 0x12 | 0xA4)
+            } else {
+                matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)
+            }
+        }),
+        0xA2 if altgr => false,
         _ => keys.iter().any(|k| k.virtual_key == vk),
     }
 }
@@ -1436,6 +1990,7 @@ fn build_bindings_with_diagnostics(custom: &HashMap<String, String>) -> (Binding
         }
     }
 
+    let has_custom = |names: &[&str]| names.iter().any(|n| custom.contains_key(*n));
     let bindings = Bindings {
         buttons,
         focus_vks: key_for_diag(custom, &["focus"], 0x14, &mut diagnostics),
@@ -1445,6 +2000,12 @@ fn build_bindings_with_diagnostics(custom: &HashMap<String, String>) -> (Binding
         move_down: key_for_diag(custom, &["movedown", "move_down"], b'S', &mut diagnostics),
         move_left: key_for_diag(custom, &["moveleft", "move_left"], b'A', &mut diagnostics),
         move_right: key_for_diag(custom, &["moveright", "move_right"], b'D', &mut diagnostics),
+        physical_move: [
+            !has_custom(&["moveup", "move_up"]),
+            !has_custom(&["movedown", "move_down"]),
+            !has_custom(&["moveleft", "move_left"]),
+            !has_custom(&["moveright", "move_right"]),
+        ],
         handbrake_vk: single_key_diag(custom, &["handbrake"], 0x20, &mut diagnostics),
         right_stick_mouse_vk: single_key_diag(
             custom,
@@ -3134,6 +3695,8 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         let prev = CAPTURED.swap(true, Ordering::AcqRel);
         if !prev {
             os_clip_center(hwnd);
+            keep_clip_note_clipped(super::now());
+            arm_drop_pause();
             hide_cursor_on_this_thread(target);
             if prev_hwnd != 0 && prev_hwnd != target && hidden_here != prev_hwnd {
                 os_post_cursor_sync(prev_hwnd);
@@ -3144,6 +3707,8 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             );
         } else if prev_hwnd != target {
             os_clip_center(hwnd);
+            keep_clip_note_clipped(super::now());
+            arm_drop_pause();
             // Win32 ShowCursor maintains a per-thread display count: hide once on
             // this thread (or hand off ownership on the same thread without a second
             // hide) and post WM_NULL to prev_hwnd when it ran on another thread.
@@ -3172,6 +3737,8 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         let hidden_here = thread_hidden_by_hwnd();
         let prev_hwnd = CAPTURE_HWND.swap(0, Ordering::AcqRel);
         let prev = CAPTURED.swap(false, Ordering::AcqRel);
+        keep_clip_note_unclipped();
+        DROP_PAUSE_MB.store(0, Ordering::Relaxed);
         if prev {
             os_unclip();
             if hidden_here != 0 {
@@ -3336,6 +3903,7 @@ pub(super) fn retake_after_release() {
     if hwnd == 0 || !mnk_enabled() {
         return;
     }
+    let _ = keep_clip_with(super::now(), false);
     if crate::settings::is_open() {
         // Promote an F10 press observed before the poll thread opened the menu
         // even when no window message arrives while the menu is open.
@@ -3563,10 +4131,34 @@ pub fn handle_window_message(
     }
 
     match message {
+        WM_IME_STARTCOMPOSITION => {
+            KEYBOARD_TRACKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_ime_composing(true);
+            false
+        }
+        WM_IME_ENDCOMPOSITION => {
+            KEYBOARD_TRACKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_ime_composing(false);
+            false
+        }
+        WM_IME_COMPOSITION
+        | WM_IME_SETCONTEXT
+        | WM_IME_NOTIFY
+        | WM_IME_CHAR
+        | WM_IME_REQUEST
+        | WM_IME_KEYDOWN
+        | WM_IME_KEYUP
+        | WM_DEADCHAR
+        | WM_SYSDEADCHAR => false,
         wm::WM_SIZE | wm::WM_MOVE => {
             let minimized = message == wm::WM_SIZE && wparam == 1; // SIZE_MINIMIZED
             if !minimized && owns_capture(target) {
                 os_clip_center(hwnd);
+                keep_clip_note_clipped(super::now());
             }
             false
         }
@@ -3574,8 +4166,10 @@ pub fn handle_window_message(
             if target != 0 {
                 let _ = register_raw_mouse_for(target);
             }
+            arm_drop_pause();
             if owns_capture(target) {
                 os_clip_center(hwnd);
+                keep_clip_note_clipped(super::now());
             }
             false
         }
@@ -3584,6 +4178,15 @@ pub fn handle_window_message(
                 note_focus_release(target);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                KEYBOARD_TRACKER
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_focus_lost();
+                DROP_PAUSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                DROP_PAUSE_MB.store(0, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
@@ -3595,6 +4198,15 @@ pub fn handle_window_message(
                     note_focus_release(target);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                    KEYBOARD_TRACKER
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_focus_lost();
+                    DROP_PAUSE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    DROP_PAUSE_MB.store(0, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
                     set_capture(hwnd, false);
                 }
@@ -3602,8 +4214,10 @@ pub fn handle_window_message(
                 if target != 0 {
                     let _ = register_raw_mouse_for(target);
                 }
+                arm_drop_pause();
                 if owns_capture(target) {
                     os_clip_center(hwnd);
+                    keep_clip_note_clipped(super::now());
                 }
             }
             false
@@ -3619,6 +4233,15 @@ pub fn handle_window_message(
                 FOCUS_RELEASED.store(false, Ordering::Relaxed);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                KEYBOARD_TRACKER
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_focus_lost();
+                DROP_PAUSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                DROP_PAUSE_MB.store(0, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
@@ -3642,6 +4265,7 @@ pub fn handle_window_message(
         wm::WM_LBUTTONUP => {
             if !is_captured() || owns_capture(target) {
                 MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+                DROP_PAUSE_MB.fetch_and(!MB_LEFT, Ordering::Relaxed);
             }
             false
         }
@@ -3654,6 +4278,7 @@ pub fn handle_window_message(
         wm::WM_RBUTTONUP => {
             if !is_captured() || owns_capture(target) {
                 MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
+                DROP_PAUSE_MB.fetch_and(!MB_RIGHT, Ordering::Relaxed);
             }
             false
         }
@@ -3670,6 +4295,7 @@ pub fn handle_window_message(
         wm::WM_MBUTTONUP => {
             if !is_captured() || owns_capture(target) {
                 MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
+                DROP_PAUSE_MB.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
             }
             false
         }
@@ -3698,8 +4324,10 @@ pub fn handle_window_message(
             if !is_captured() || owns_capture(target) {
                 if hi == 1 {
                     MOUSE_BUTTONS.fetch_and(!MB_X1, Ordering::Relaxed);
+                    DROP_PAUSE_MB.fetch_and(!MB_X1, Ordering::Relaxed);
                 } else if hi == 2 {
                     MOUSE_BUTTONS.fetch_and(!MB_X2, Ordering::Relaxed);
+                    DROP_PAUSE_MB.fetch_and(!MB_X2, Ordering::Relaxed);
                 }
             }
             false
@@ -3716,7 +4344,32 @@ pub fn handle_window_message(
             }
             false
         }
+        wm::WM_SYSKEYUP | wm::WM_KEYUP => {
+            let (vk, scan, _) = decode_win32_key(wparam, lparam);
+            let released = KEYBOARD_TRACKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_key_up(vk, scan);
+            let orig_vk = released.map_or(vk, |k| k.original_vk);
+            DROP_PAUSE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_key_up(orig_vk, scan);
+            false
+        }
         wm::WM_SYSKEYDOWN => {
+            let (vk, scan, is_repeat) = decode_win32_key(wparam, lparam);
+            let dead = layout_is_dead_key(vk);
+            if !is_ime_or_packet_vk(vk) {
+                let mut tracker = KEYBOARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = tracker.on_key_down(vk, scan, is_repeat, dead);
+            }
+            if !is_repeat && !is_ime_or_packet_vk(vk) {
+                DROP_PAUSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_fresh_key_down(vk, scan);
+            }
             // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
             // Release capture when opening the menu and mark it to re-capture on close.
             if wparam == 0x79 /* VK_F10 */ && owns_capture(target) && !menu_open {
@@ -3729,13 +4382,32 @@ pub fn handle_window_message(
             // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
-            let is_repeat = (lparam & (1 << 30)) != 0;
+            let (vk, scan, is_repeat) = decode_win32_key(wparam, lparam);
+            if is_ime_or_packet_vk(vk) {
+                return false;
+            }
+            let dead = layout_is_dead_key(vk);
+            let (ime_active, altgr_active) = {
+                let mut tracker = KEYBOARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = tracker.on_key_down(vk, scan, is_repeat, dead);
+                (tracker.ime_composing, tracker.altgr_held())
+            };
+            if !is_repeat && !ime_active {
+                DROP_PAUSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_fresh_key_down(vk, scan);
+            }
+            if ime_active {
+                return false;
+            }
             if wparam == 0x79 /* VK_F10 */ {
                 if owns_capture(target) && !menu_open {
                     set_capture(hwnd, false);
                     MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
                 }
             } else if !is_repeat
+                && !is_reserved_fn_vk(vk)
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
@@ -3760,7 +4432,7 @@ pub fn handle_window_message(
                     let next = crate::vehicle::cycle_auto_center();
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
-                } else if owns_capture(target) {
+                } else if owns_capture(target) && !dead && !altgr_active {
                     if wparam == 0xDB /* '[' */ {
                         let next = adjust_sensitivity(1.0 / 1.15);
                         tracing::info!(sensitivity = next, "mouse sensitivity decreased");
@@ -3899,6 +4571,34 @@ fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
 
 fn held_f32(keys: &[KeyState], mb: u32, vks: &[u8]) -> f32 {
     if any_bound_vk_held(keys, mb, vks) { 1.0 } else { 0.0 }
+}
+
+/// Evaluates one movement direction (`0=up, 1=down, 2=left, 3=right`).
+///
+/// Uses scan + `E0` extended bit (`PHYSICAL_MOVE_SCANS`) ONLY when the
+/// direction is an explicitly physical built-in default (not overridden in
+/// `controls.ini`). Explicit `controls.ini` user binds stay strictly virtual-key
+/// matched so `AZERTY A` stays `A` (never `Q`) and `QWERTZ Z` stays `Z` (never `Y`).
+fn move_axis_held(cfg: &Bindings, keys: &[KeyState], mb: u32, dir_idx: usize) -> f32 {
+    let vks: &[u8] = match dir_idx {
+        0 => &cfg.move_up,
+        1 => &cfg.move_down,
+        2 => &cfg.move_left,
+        _ => &cfg.move_right,
+    };
+    if cfg.physical_move[dir_idx] {
+        let target_scan = PHYSICAL_MOVE_SCANS[dir_idx];
+        let matched = keys.iter().any(|k| {
+            if k.scan_code != 0 {
+                k.scan_code == target_scan
+            } else {
+                vks.iter().any(|&vk| k.virtual_key == vk)
+            }
+        });
+        if matched { 1.0 } else { 0.0 }
+    } else {
+        held_f32(keys, mb, vks)
+    }
 }
 
 /// Whether `vk` is one of the four movement keys, so a mouse button bound
@@ -4132,11 +4832,23 @@ fn apply_driving_overrides_with_phone(
         }
     };
     let explicit_lmb_trigger = cfg.left_trigger_vk == 0x01 || cfg.right_trigger_vk == 0x01;
-    let half_held = cfg.throttle_half_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk));
+    let half_held = !radial_wheel_active
+        && cfg.throttle_half_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk));
     PARTIAL_THROTTLE_ACTIVE.store(half_held, Ordering::Relaxed);
     let half_scale = partial_throttle_scale();
-    let kbd_brake = apply_partial_throttle(held_f32(keys, mb, &cfg.move_down), half_held, half_scale);
-    let kbd_gas = apply_partial_throttle(held_f32(keys, mb, &cfg.move_up), half_held, half_scale);
+    // While the radial wheel is open, suppress W/S driving gas/brake synthesis
+    // in BOTH cinematic and non-cinematic branches while preserving explicit
+    // trigger binds (`left_trigger_vk`/`right_trigger_vk`) and the LMB->RB guard.
+    let kbd_brake = if radial_wheel_active {
+        0.0
+    } else {
+        apply_partial_throttle(move_axis_held(cfg, keys, mb, 1), half_held, half_scale)
+    };
+    let kbd_gas = if radial_wheel_active {
+        0.0
+    } else {
+        apply_partial_throttle(move_axis_held(cfg, keys, mb, 0), half_held, half_scale)
+    };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel (unless LMB is explicitly bound to a trigger); in
@@ -4320,8 +5032,11 @@ fn mouse_down(bit: u32) {
 /// held is taken with it and can't show again after its up.
 fn polled_mouse_buttons(captured: bool) -> u32 {
     let state = MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
+    let held_now = state & HELD;
+    // Clear post-capture/focus-regain suppression for any button that released.
+    let suppressed = DROP_PAUSE_MB.fetch_and(held_now, Ordering::Relaxed) & held_now;
     if captured {
-        (state | state >> PRESSED_SHIFT) & HELD
+        ((state | state >> PRESSED_SHIFT) & HELD) & !suppressed
     } else {
         0
     }
@@ -4474,8 +5189,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
-    let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
-    let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
+    let mut left_y = move_axis_held(&cfg, keys, mb, 0) - move_axis_held(&cfg, keys, mb, 1);
+    let mut left_x = move_axis_held(&cfg, keys, mb, 3) - move_axis_held(&cfg, keys, mb, 2);
     if driving {
         apply_driving_overrides_with_phone(
             &cfg,
@@ -5395,6 +6110,7 @@ mod tests {
             move_down: vec![b'S'],
             move_left: vec![b'A'],
             move_right: vec![b'D'],
+            physical_move: [true; 4],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
             right_stick_up: vec![b'I'],
@@ -6138,6 +6854,20 @@ mod tests {
             RAW_DY.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
             WHEEL_GAP.store(false, Ordering::Relaxed);
+            KEYBOARD_TRACKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_focus_lost();
+            DROP_PAUSE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            DROP_PAUSE_MB.store(0, Ordering::Relaxed);
+            KEEP_CLIP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_unclipped();
+            crate::mapmouse::set_map_active_for_test(false);
             saved
         }
     }
@@ -6167,6 +6897,20 @@ mod tests {
             RAW_DX.store(self.raw_dx, Ordering::Relaxed);
             RAW_DY.store(self.raw_dy, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            KEYBOARD_TRACKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_focus_lost();
+            DROP_PAUSE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            DROP_PAUSE_MB.store(0, Ordering::Relaxed);
+            KEEP_CLIP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_unclipped();
+            crate::mapmouse::set_map_active_for_test(false);
         }
     }
 
@@ -7153,13 +7897,26 @@ mod tests {
                 want_lt_first_prompt: 0x06,
             },
             Case {
-                name: "rt=X lt=Z normal driving with W/S gas/brake and radial open suppresses RB",
+                name: "rt=X lt=Z normal driving with radial open suppresses W gas and LMB->RB",
                 rt: "X",
                 lt: "Z",
                 seat: Seat::Driving { cinematic: false, radial_open: true },
                 keys: &[b'W'],
                 mb: MB_LEFT,
                 want_lt: 0.0,
+                want_rt: 0.0,
+                want_rb: false,
+                want_rt_first_prompt: 0x01,
+                want_lt_first_prompt: 0x02,
+            },
+            Case {
+                name: "rt=Mouse1 lt=Mouse2 normal driving with radial open keeps explicit triggers",
+                rt: "Mouse1",
+                lt: "Mouse2",
+                seat: Seat::Driving { cinematic: false, radial_open: true },
+                keys: &[b'W', b'S'],
+                mb: MB_LEFT | MB_RIGHT,
+                want_lt: 1.0,
                 want_rt: 1.0,
                 want_rb: false,
                 want_rt_first_prompt: 0x01,
@@ -7691,5 +8448,352 @@ mod tests {
         assert_eq!(format_binding("move_up"), "Ж");
         assert_eq!(binding_text("move_up").as_deref(), Some("Semicolon"));
         assert_eq!(clean_binding("Semicolon").as_deref(), Some("Semicolon"));
+    }
+
+    #[test]
+    fn controls_ini_preserves_virtual_keys_across_us_azerty_qwertz_and_physical_defaults_use_scan_e0() {
+        let ks_scan = |vk: u8, scan_code: u32| KeyState {
+            scan_code,
+            virtual_key: vk,
+            ..Default::default()
+        };
+
+        // 1. Built-in physical defaults (no move_* entries in controls.ini):
+        //    use scan + E0 == 0 so FR AZERTY physical W (scan 0x11, VK 'Z') moves up
+        //    and physical A (scan 0x1E, VK 'Q') moves left, while E0 extended keys
+        //    (0xE011) never alias non-extended scan 0x11.
+        let defaults = build_bindings(&HashMap::new());
+        assert_eq!(defaults.physical_move, [true; 4]);
+        // US QWERTY physical W/A
+        assert_eq!(move_axis_held(&defaults, &[ks_scan(b'W', 0x0011)], 0, 0), 1.0);
+        assert_eq!(move_axis_held(&defaults, &[ks_scan(b'A', 0x001E)], 0, 2), 1.0);
+        // FR AZERTY physical W-position (scan 0x11, VK 'Z') and A-position (scan 0x1E, VK 'Q')
+        assert_eq!(move_axis_held(&defaults, &[ks_scan(b'Z', 0x0011)], 0, 0), 1.0);
+        assert_eq!(move_axis_held(&defaults, &[ks_scan(b'Q', 0x001E)], 0, 2), 1.0);
+        // E0 extended scan (0xE011) must NOT match non-extended physical default 0x0011.
+        assert_eq!(move_axis_held(&defaults, &[ks_scan(b'W', 0xE011)], 0, 0), 0.0);
+
+        // 2. Explicit controls.ini user binds NEVER positional-scan-remap:
+        //    AZERTY A stays A (not Q); QWERTZ Z stays Z (not Y).
+        let azerty_ini = build_bindings(&parse_ini_text("move_left = A\n"));
+        assert!(!azerty_ini.physical_move[2]);
+        assert_eq!(
+            move_axis_held(&azerty_ini, &[ks_scan(b'A', 0x0010)], 0, 2),
+            1.0,
+            "AZERTY user bind move_left=A must fire on VK 'A' (scan 0x10)"
+        );
+        assert_eq!(
+            move_axis_held(&azerty_ini, &[ks_scan(b'Q', 0x001E)], 0, 2),
+            0.0,
+            "AZERTY user bind move_left=A must NOT fire on physical A-position VK 'Q' (scan 0x1E)"
+        );
+
+        let qwertz_ini = build_bindings(&parse_ini_text("aim_key = Z\n"));
+        assert!(
+            bound_vk_held(&[ks_scan(b'Z', 0x0015)], 0, qwertz_ini.left_trigger_vk),
+            "QWERTZ user bind aim_key=Z must fire on VK 'Z' (scan 0x15)"
+        );
+        assert!(
+            !bound_vk_held(&[ks_scan(b'Y', 0x002C)], 0, qwertz_ini.left_trigger_vk),
+            "QWERTZ user bind aim_key=Z must NOT fire on physical Z-position VK 'Y' (scan 0x2C)"
+        );
+    }
+
+    #[test]
+    fn keyboard_tracker_releases_original_pressed_key_across_live_layout_switch_and_e0() {
+        let mut tracker = KeyboardTracker::default();
+
+        // Press physical scan 0x10 under US QWERTY ('Q').
+        assert_eq!(
+            tracker.on_key_down(b'Q', 0x0010, false, false),
+            Some(TrackedKey {
+                scan_code: 0x0010,
+                original_vk: b'Q',
+                dead_key: false,
+            })
+        );
+        // System auto-repeat must not duplicate or change the original pressed VK.
+        assert_eq!(tracker.on_key_down(b'A', 0x0010, true, false), None);
+
+        // Live layout switch to FR AZERTY while held: scan 0x10 now maps to VK 'A'.
+        let polled_azerty = [KeyState {
+            scan_code: 0x0010,
+            virtual_key: b'A',
+            ..Default::default()
+        }];
+        let resolved = tracker.resolve_polled(&polled_azerty, |sc| (sc == 0x0010).then_some(b'A'));
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].virtual_key, b'Q', "must keep original pressed VK while held");
+        assert_eq!(resolved[0].scan_code, 0x0010);
+
+        // WM_KEYUP arrives under FR AZERTY with wparam='A' and scan=0x10 -> releases original 'Q'.
+        assert_eq!(
+            tracker.on_key_up(b'A', 0x0010),
+            Some(TrackedKey {
+                scan_code: 0x0010,
+                original_vk: b'Q',
+                dead_key: false,
+            })
+        );
+        assert!(tracker.held.is_empty());
+
+        // E0 extended bit distinguishes Numpad Enter (0xE01C) vs Main Enter (0x001C)
+        // and Up Arrow (0xE048) vs Numpad 8 (0x0048), and RCtrl (0xE01D) vs LCtrl (0x001D).
+        let (lctrl_vk, lctrl_sc, _) = decode_win32_key(0x11, 0x1D << 16);
+        let (rctrl_vk, rctrl_sc, _) = decode_win32_key(0x11, (0x1D << 16) | (1 << 24));
+        let (lalt_vk, lalt_sc, _) = decode_win32_key(0x12, 0x38 << 16);
+        let (ralt_vk, ralt_sc, _) = decode_win32_key(0x12, (0x38 << 16) | (1 << 24));
+        assert_eq!((lctrl_vk, lctrl_sc), (0xA2, 0x001D));
+        assert_eq!((rctrl_vk, rctrl_sc), (0xA3, 0xE01D));
+        assert_eq!((lalt_vk, lalt_sc), (0xA4, 0x0038));
+        assert_eq!((ralt_vk, ralt_sc), (0xA5, 0xE038));
+
+        assert!(tracker.on_key_down(0x0D, 0x001C, false, false).is_some());
+        assert!(tracker.on_key_down(0x0D, 0xE01C, false, false).is_some());
+        assert_eq!(tracker.held.len(), 2);
+        // Releasing Main Enter (0x001C) leaves Numpad Enter (0xE01C) held.
+        assert_eq!(tracker.on_key_up(0x0D, 0x001C).map(|k| k.scan_code), Some(0x001C));
+        assert_eq!(tracker.held.len(), 1);
+        assert_eq!(tracker.held[0].scan_code, 0xE01C);
+        assert_eq!(tracker.on_key_up(0x0D, 0xE01C).map(|k| k.scan_code), Some(0xE01C));
+        assert!(tracker.held.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ime_altgr_dead_keys_reserved_f9_to_f12_and_repeats_stay_untouched() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        // `isolate_store_for_test` already holds `MOUSE_TEST_LOCK`.
+        let _iso = isolate_store_for_test("ime-altgr-dead-reserved");
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x4101;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+
+        // 1. AltGr (synthetic LCtrl 0xA2 + RAlt 0xA5) does NOT fold into generic Ctrl (0x11)
+        //    or generic Alt (0x12) or LCtrl (0xA2), while keeping RAlt (0xA5) distinct.
+        assert_eq!(normalize_rebind_vk(0xA4), 0x12);
+        assert_eq!(normalize_rebind_vk(0xA5), 0xA5);
+        let altgr_keys = [ks(0xA2), ks(0xA5)];
+        assert!(!key_held(&altgr_keys, 0x11), "AltGr must not trigger generic Ctrl");
+        assert!(!key_held(&altgr_keys, 0xA2), "AltGr must not trigger LCtrl");
+        assert!(!key_held(&altgr_keys, 0x12), "AltGr must not fold 0xA5 into generic Alt");
+        assert!(key_held(&altgr_keys, 0xA5), "explicit RAlt bind stays active");
+        // Real RCtrl alongside AltGr still fires Ctrl; real LAlt alongside AltGr still fires Alt.
+        assert!(key_held(&[ks(0xA2), ks(0xA3), ks(0xA5)], 0x11));
+        assert!(key_held(&[ks(0xA2), ks(0xA4), ks(0xA5)], 0x12));
+
+        // 2. CJK IME composition messages are never swallowed and pause hotkey/key capture.
+        let sens_before = look_sensitivity();
+        assert!(!handle_window_message(hwnd, WM_IME_STARTCOMPOSITION, 0, 0));
+        assert!(ime_composing());
+        assert!(!handle_window_message(hwnd, WM_IME_COMPOSITION, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0xE5 /* VK_PROCESSKEY */, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0xDB, 0));
+        assert_eq!(look_sensitivity(), sens_before, "IME composition must block '[' sensitivity hijack");
+        assert!(resolve_polled_keys(&[ks(b'W')]).is_empty(), "IME composition must suppress gameplay key poll");
+        assert!(!handle_window_message(hwnd, WM_IME_ENDCOMPOSITION, 0, 0));
+        assert!(!ime_composing());
+
+        // 3. Dead keys (WM_DEADCHAR / WM_SYSDEADCHAR and layout dead-key VK 0xDD on DE) stay untouched.
+        struct ResetDead;
+        impl Drop for ResetDead {
+            fn drop(&mut self) {
+                TEST_DEAD_KEY.with(|c| c.set(None));
+            }
+        }
+        let _reset_dead = ResetDead;
+        TEST_DEAD_KEY.with(|c| c.set(Some(|vk| vk == 0xDD)));
+        assert!(!handle_window_message(hwnd, WM_DEADCHAR, 0xB4, 0));
+        assert!(!handle_window_message(hwnd, WM_SYSDEADCHAR, 0xB4, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0xDD, 0x0D << 16));
+        assert_eq!(look_sensitivity(), sens_before, "dead key 0xDD must not trigger ']' sensitivity hijack");
+
+        // 4. Reserved F9 (0x78), F11 (0x7A), F12 (0x7B) and system repeats stay untouched.
+        for reserved in [0x78usize, 0x7A, 0x7B] {
+            assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, reserved, 0));
+            assert!(owns_capture(TEST_RAW));
+        }
+        let on_foot_before = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
+        assert!(
+            !handle_window_message(hwnd, wm::WM_KEYDOWN, 0x74 /* F5 */, 1 << 30),
+            "system repeat bit must be ignored for hotkeys"
+        );
+        assert_eq!(FORCE_ON_FOOT_MODE.load(Ordering::Relaxed), on_foot_before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drop_pause_suppresses_held_keys_and_buttons_across_capture_and_focus_regain() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        // Pure DropPause check: held keys at capture/focus regain stay suppressed until release,
+        // while newly pressed keys pass through immediately.
+        let mut dp = DropPause::default();
+        dp.arm(&[]);
+        // First poll after capture/focus regain sees W held (pre-held) -> suppressed.
+        let filtered = dp.filter_keys(vec![ks(b'W')]);
+        assert!(filtered.is_empty(), "pre-held W must be suppressed");
+        // Pressing D while W is still held lets D through while W remains suppressed.
+        let filtered = dp.filter_keys(vec![ks(b'W'), ks(b'D')]);
+        assert_eq!(filtered.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![b'D']);
+        // Releasing W clears W from suppression.
+        let filtered = dp.filter_keys(vec![ks(b'D')]);
+        assert_eq!(filtered.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![b'D']);
+        // Pressing W again after release passes through normally.
+        let filtered = dp.filter_keys(vec![ks(b'W'), ks(b'D')]);
+        assert_eq!(
+            filtered.iter().map(|k| k.virtual_key).collect::<Vec<_>>(),
+            vec![b'W', b'D']
+        );
+
+        // Mouse button suppression across focus regain: pre-held RMB is suppressed until WM_RBUTTONUP.
+        const TEST_RAW: usize = 0x4202;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        // Hold RMB, then regain focus via WM_SETFOCUS (arms drop_pause on currently held RMB).
+        assert!(!handle_window_message(hwnd, wm::WM_RBUTTONDOWN, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_SETFOCUS, 0, 0));
+        assert_eq!(
+            polled_mouse_buttons(true) & MB_RIGHT,
+            0,
+            "held RMB across focus regain must stay suppressed until release"
+        );
+        // Release RMB, then press freshly -> passes through.
+        assert!(!handle_window_message(hwnd, wm::WM_RBUTTONUP, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_RBUTTONDOWN, 0, 0));
+        assert_ne!(polled_mouse_buttons(true) & MB_RIGHT, 0);
+    }
+
+    #[test]
+    fn radial_wheel_suppresses_ws_driving_triggers_in_both_modes_while_keeping_explicit_triggers() {
+        let mut map = preset_entries(Profile::Classic);
+        map.insert("lt".to_owned(), "Mouse2".to_owned());
+        map.insert("rt".to_owned(), "Mouse1".to_owned());
+        let cfg = build_bindings(&map);
+        let ws = [ks(b'W'), ks(b'S')];
+
+        // Non-cinematic driving with radial wheel open:
+        // W/S must NOT synthesize gas/brake, while explicit LMB/RMB triggers stay intact.
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &ws, 0, true, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!((lt, rt), (0.0, 0.0), "non-cinematic radial wheel must suppress W/S triggers");
+        assert_eq!(buttons & RIGHT_SHOULDER, 0);
+
+        let (mut buttons_mb, mut lt_mb, mut rt_mb, mut ly_mb) = (0u32, 0.0, 0.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &ws,
+            MB_LEFT | MB_RIGHT,
+            true,
+            false,
+            &mut buttons_mb,
+            &mut lt_mb,
+            &mut rt_mb,
+            &mut ly_mb,
+        );
+        assert_eq!((lt_mb, rt_mb), (1.0, 1.0), "explicit LMB/RMB triggers stay intact in radial wheel");
+        assert_eq!(buttons_mb & RIGHT_SHOULDER, 0, "LMB->RB guard stays intact in radial wheel");
+
+        // Cinematic driving with radial wheel open:
+        // W/S must NOT synthesize gas/brake, while existing explicit/mouse triggers stay intact.
+        let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 0.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &ws, 0, true, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
+        assert_eq!((cin_lt, cin_rt), (0.0, 0.0), "cinematic radial wheel must suppress W/S triggers");
+
+        let (mut cin_b2, mut cin_lt2, mut cin_rt2, mut cin_ly2) = (0u32, 1.0, 1.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &ws,
+            MB_LEFT | MB_RIGHT,
+            true,
+            true,
+            &mut cin_b2,
+            &mut cin_lt2,
+            &mut cin_rt2,
+            &mut cin_ly2,
+        );
+        assert_eq!((cin_lt2, cin_rt2), (1.0, 1.0), "cinematic explicit LMB/RMB triggers stay intact");
+
+        // Control: with radial wheel closed, W/S still drives gas/brake in both cinematic & non-cinematic.
+        let (mut b_open, mut lt_open, mut rt_open, mut ly_open) = (0u32, 0.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &ws, 0, false, false, &mut b_open, &mut lt_open, &mut rt_open, &mut ly_open);
+        assert_eq!((lt_open, rt_open), (1.0, 1.0));
+        let (mut b_cin, mut lt_cin, mut rt_cin, mut ly_cin) = (0u32, 0.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &ws, 0, false, true, &mut b_cin, &mut lt_cin, &mut rt_cin, &mut ly_cin);
+        assert_eq!((lt_cin, rt_cin), (1.0, 1.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keep_clip_reclips_every_200ms_and_yields_immediately_to_photo_f10_map_release_and_focus_loss() {
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x4303;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+        keep_clip_note_clipped(1_000_000);
+        let _ = MockOsGuard::take_ops();
+
+        // Within 200 ms: no redundant re-clip.
+        assert_eq!(keep_clip_with(1_199_999, false), KeepClipAction::None);
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // At 200 ms cadence in focused captured gameplay: re-clips cleanly.
+        assert_eq!(keep_clip_with(1_200_000, false), KeepClipAction::Reclip(TEST_RAW));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::ClipCenter(TEST_RAW)]);
+
+        // Immediate yield on injectable photo_active = true (no A02CF1C read).
+        assert_eq!(keep_clip_with(1_210_000, true), KeepClipAction::YieldUnclip);
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::Unclip]);
+        // While photo_active stays true, no further clip or unclip spam.
+        assert_eq!(keep_clip_with(1_500_000, true), KeepClipAction::None);
+        assert!(MockOsGuard::take_ops().is_empty());
+        // Leaving photo mode resumes clip immediately.
+        assert_eq!(keep_clip_with(1_510_000, false), KeepClipAction::Reclip(TEST_RAW));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::ClipCenter(TEST_RAW)]);
+
+        // Immediate yield on F10 menu open.
+        crate::settings::set_menu_open_for_test(true);
+        assert_eq!(keep_clip_with(1_520_000, false), KeepClipAction::YieldUnclip);
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::Unclip]);
+        crate::settings::set_menu_open_for_test(false);
+        assert_eq!(keep_clip_with(1_530_000, false), KeepClipAction::Reclip(TEST_RAW));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::ClipCenter(TEST_RAW)]);
+
+        // Immediate yield on map open.
+        crate::mapmouse::set_map_active_for_test(true);
+        assert_eq!(keep_clip_with(1_540_000, false), KeepClipAction::YieldUnclip);
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::Unclip]);
+        crate::mapmouse::set_map_active_for_test(false);
+        assert_eq!(keep_clip_with(1_550_000, false), KeepClipAction::Reclip(TEST_RAW));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::ClipCenter(TEST_RAW)]);
+
+        // Immediate yield on focus loss.
+        MockOsGuard::set_foreground(0x9999);
+        assert_eq!(keep_clip_with(1_560_000, false), KeepClipAction::YieldUnclip);
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::Unclip]);
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert_eq!(keep_clip_with(1_570_000, false), KeepClipAction::Reclip(TEST_RAW));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::ClipCenter(TEST_RAW)]);
+
+        // Capture release clears clip cleanly without duplicate unclip.
+        assert!(!set_capture(hwnd, false));
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
+        );
+        assert_eq!(keep_clip_with(1_900_000, false), KeepClipAction::None);
+        assert!(MockOsGuard::take_ops().is_empty());
     }
 }

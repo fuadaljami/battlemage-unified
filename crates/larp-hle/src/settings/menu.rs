@@ -177,10 +177,18 @@ impl Rebind {
             }
         }
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
+        // Windows AltGr synthesizes LCtrl (0xA2) alongside RAlt (0xA5); ignore
+        // the synthetic LCtrl so AltGr does not bind as Ctrl.
+        let altgr_active = raw_vks.contains(&0xA2) && raw_vks.contains(&0xA5);
         let fresh = raw_vks
             .iter()
             .copied()
-            .filter(|&vk| vk != 0 && vk != 0x79 && !self.ignored.contains(&vk));
+            .filter(|&vk| {
+                vk != 0
+                    && !matches!(vk, 0x78..=0x7A | 0xE5 | 0xE7)
+                    && !(altgr_active && vk == 0xA2)
+                    && !self.ignored.contains(&vk)
+            });
         let key = fresh
             .clone()
             .find(|&vk| vk != 0x7B && !is_modifier(vk))
@@ -611,18 +619,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return block;
     }
     let mut act = pressed;
-    match s.menu.repeat {
-        _ if pressed & DIRECTIONS != 0 => {
-            let d = pressed & DIRECTIONS;
-            s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
-        }
-        Some((d, _)) if held & d == 0 => s.menu.repeat = None,
-        Some((d, at)) if now >= at => {
-            act |= d;
-            s.menu.repeat = Some((d, now + REPEAT_EVERY));
-        }
-        _ => {}
-    }
+    act |= advance_direction_repeat(&mut s.menu.repeat, pressed, held, now);
     let mut dirty = false;
     if act != 0 {
         s.menu.look.hover = None;
@@ -642,6 +639,46 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         show(s);
     }
     true
+}
+
+/// Advances directional hold-to-repeat state.
+///
+/// When a diagonal (`UP | RIGHT`, etc.) is partially released, repeat narrows
+/// to ONLY the still-held diagonal component(s) rather than stopping or
+/// repeating the released axis.
+fn advance_direction_repeat(
+    repeat: &mut Option<(u32, Instant)>,
+    pressed: u32,
+    held: u32,
+    now: Instant,
+) -> u32 {
+    let held_dirs = held & DIRECTIONS;
+    let pressed_dirs = pressed & DIRECTIONS;
+    if pressed_dirs != 0 {
+        *repeat = Some((pressed_dirs, now + REPEAT_AFTER));
+        return 0;
+    }
+    let Some((dir, at)) = *repeat else {
+        return 0;
+    };
+    let still_held = dir & held_dirs;
+    if still_held == 0 {
+        if held_dirs != 0 {
+            *repeat = Some((held_dirs, now + REPEAT_AFTER));
+        } else {
+            *repeat = None;
+        }
+        return 0;
+    }
+    if still_held != dir {
+        *repeat = Some((still_held, at));
+    }
+    if now >= at {
+        *repeat = Some((still_held, now + REPEAT_EVERY));
+        still_held
+    } else {
+        0
+    }
 }
 
 pub(super) fn close(s: &mut State) {
@@ -1810,5 +1847,59 @@ mod dialog_cap_tests {
         assert!(s.menu.repeat.is_none());
         assert_eq!(s.menu.held, !0);
         assert_eq!(s.menu.note.as_deref(), Some("Rebind cancelled."));
+    }
+
+    #[test]
+    fn diagonal_release_repeats_only_still_held_component() {
+        let t0 = Instant::now();
+        let mut repeat = None;
+
+        // Simultaneous UP + RIGHT diagonal press arms both components.
+        assert_eq!(advance_direction_repeat(&mut repeat, UP | RIGHT, UP | RIGHT, t0), 0);
+        assert_eq!(repeat, Some((UP | RIGHT, t0 + REPEAT_AFTER)));
+
+        // Releasing UP while RIGHT remains held narrows repeat to RIGHT only.
+        let t1 = t0 + Duration::from_millis(120);
+        assert_eq!(advance_direction_repeat(&mut repeat, 0, RIGHT, t1), 0);
+        assert_eq!(repeat, Some((RIGHT, t0 + REPEAT_AFTER)));
+
+        // First repeat tick emits ONLY RIGHT (never released UP).
+        let t2 = t0 + REPEAT_AFTER;
+        assert_eq!(advance_direction_repeat(&mut repeat, 0, RIGHT, t2), RIGHT);
+        assert_eq!(repeat, Some((RIGHT, t2 + REPEAT_EVERY)));
+
+        // Releasing RIGHT clears repeat cleanly.
+        let t3 = t2 + Duration::from_millis(20);
+        assert_eq!(advance_direction_repeat(&mut repeat, 0, 0, t3), 0);
+        assert_eq!(repeat, None);
+
+        // Staggered diagonal: UP held first, then RIGHT added, then RIGHT released
+        // while UP stays held -> re-arms repeat for still-held UP only.
+        let t4 = t3 + Duration::from_millis(50);
+        assert_eq!(advance_direction_repeat(&mut repeat, UP, UP, t4), 0);
+        let t5 = t4 + Duration::from_millis(80);
+        assert_eq!(advance_direction_repeat(&mut repeat, RIGHT, UP | RIGHT, t5), 0);
+        assert_eq!(repeat, Some((RIGHT, t5 + REPEAT_AFTER)));
+        let t6 = t5 + Duration::from_millis(40);
+        assert_eq!(advance_direction_repeat(&mut repeat, 0, UP, t6), 0);
+        assert_eq!(repeat, Some((UP, t6 + REPEAT_AFTER)));
+        assert_eq!(advance_direction_repeat(&mut repeat, 0, UP, t6 + REPEAT_AFTER), UP);
+    }
+
+    #[test]
+    fn rebind_ignores_altgr_synthetic_lctrl_and_reserved_f9_to_f11() {
+        let mut rb = Rebind::new(0);
+        rb.wait_release = false;
+
+        // Reserved F9 (0x78), F10 (0x79), F11 (0x7A) and IME VK_PROCESSKEY (0xE5)
+        // are left untouched during rebind capture.
+        assert_eq!(rb.next_key(&[0x78]), None);
+        assert_eq!(rb.next_key(&[0x79]), None);
+        assert_eq!(rb.next_key(&[0x7A]), None);
+        assert_eq!(rb.next_key(&[0xE5]), None);
+
+        // AltGr (synthetic LCtrl 0xA2 + RAlt 0xA5) released binds RAlt (0xA5), not LCtrl (0xA2).
+        assert_eq!(rb.next_key(&[0xA2, 0xA5]), None);
+        assert_eq!(rb.next_key(&[]), Some(0xA5));
     }
 }

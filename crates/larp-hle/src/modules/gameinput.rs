@@ -1038,8 +1038,45 @@ struct Slot {
     history: VecDeque<Ref>,
 }
 
+/// Holdback window (microseconds) after the LAST real host pad disconnects
+/// before the synthetic fallback pad is exposed again, so a transient dropout
+/// is visible to the title and a quick reconnect does not fight the stand-in.
+const DISCONNECT_HOLDBACK_US: u64 = 1_500_000;
+
+/// Tracks disconnect holdback for the LAST real host pad only.
+/// Multi-pad disconnects while another real pad remains connected never arm holdback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DisconnectHoldback {
+    had_real_pad: bool,
+    until: Option<u64>,
+}
+
+impl DisconnectHoldback {
+    /// Updates holdback given whether any real host pad is connected at `now` (us).
+    /// Returns `true` while the synthetic fallback pad should be held back (`None`).
+    fn update(&mut self, any_real_pad: bool, now: u64) -> bool {
+        if any_real_pad {
+            self.had_real_pad = true;
+            self.until = None;
+            return false;
+        }
+        if self.had_real_pad {
+            self.had_real_pad = false;
+            self.until = Some(now.saturating_add(DISCONNECT_HOLDBACK_US));
+        }
+        if let Some(until) = self.until {
+            if now < until {
+                return true;
+            }
+            self.until = None;
+        }
+        false
+    }
+}
+
 struct State {
     mapped: bool,
+    disconnect_holdback: DisconnectHoldback,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1135,6 +1172,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                disconnect_holdback: DisconnectHoldback::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1180,6 +1218,7 @@ impl Hub {
             source: Mutex::new(Box::new(DummySource)),
             state: Mutex::new(State {
                 mapped: true,
+                disconnect_holdback: DisconnectHoldback::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1423,24 +1462,38 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
+        pads: [Option<PadState>; PADS],
+        keys: Vec<KeyState>,
+        blocked: bool,
+    ) -> Vec<Event> {
+        self.poll_at(devices, pads, keys, blocked, now())
+    }
+
+    fn poll_at(
+        &mut self,
+        devices: &[Device; DEVICES],
         mut pads: [Option<PadState>; PADS],
         mut keys: Vec<KeyState>,
         blocked: bool,
+        now: u64,
     ) -> Vec<Event> {
-        let now = now();
         let mut events = std::mem::take(&mut self.pending);
         #[cfg(windows)]
         mouse::retake_after_release();
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
-        } else if !keys.is_empty() {
-            mouse::note_kbm_activity();
+        } else {
+            keys = mouse::filter_drop_pause_keys(keys);
+            if !keys.is_empty() {
+                mouse::note_kbm_activity();
+            }
         }
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
         }
         let any_pad = pads.iter().any(Option::is_some);
+        let hold_fallback = self.disconnect_holdback.update(any_pad, now);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
@@ -1449,7 +1502,7 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        let fallback = (!any_pad && !hold_fallback).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -2445,14 +2498,21 @@ mod host {
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
         if !focused() {
+            mouse::on_focus_poll_lost();
             return Vec::new();
         }
-        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
+        mouse::on_focus_poll_gained();
+        if mouse::ime_composing() {
+            return Vec::new();
+        }
+        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08),
+        // and no IME VK_PROCESSKEY (0xE5) or VK_PACKET (0xE7) synthetic keys.
         let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
+            .filter(|vk| !(0x10..=0x12).contains(vk) && !matches!(vk, 0xE5 | 0xE7))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        let polled = key_states(held);
+        mouse::resolve_polled_keys(&polled)
     }
 
     #[cfg(test)]
@@ -2481,6 +2541,76 @@ mod host {
             let active = PadState { buttons: A, ..Default::default() };
             assert_eq!(observe_host_pad_into(&activity, 0, &active, 2_000, &used), (true, true));
             assert!(used.load(Ordering::Relaxed));
+        }
+
+        #[test]
+        fn disconnect_holdback_applies_to_last_real_pad_only_and_clears_on_reconnect() {
+            let mut hb = DisconnectHoldback::default();
+            // Boot with no real pads: fallback is never held back.
+            assert!(!hb.update(false, 10_000));
+
+            // Multi-pad: pad 0 + pad 1 connected, pad 0 disconnects while pad 1 remains -> no holdback.
+            assert!(!hb.update(true, 20_000));
+            assert!(!hb.update(true, 30_000));
+
+            // Last real pad disconnects at t=100_000 -> holdback active until t=100_000 + DISCONNECT_HOLDBACK_US.
+            assert!(hb.update(false, 100_000));
+            assert!(hb.update(false, 100_000 + DISCONNECT_HOLDBACK_US - 1));
+            // Once holdback expires, fallback returns cleanly.
+            assert!(!hb.update(false, 100_000 + DISCONNECT_HOLDBACK_US));
+
+            // Reconnect during holdback clears holdback immediately.
+            assert!(!hb.update(true, 2_000_000));
+            assert!(hb.update(false, 2_100_000));
+            assert!(!hb.update(true, 2_200_000));
+            assert!(hb.update(false, 2_300_000));
+
+            // Verify end-to-end in State::poll_at: multi-pad vs last-real-pad disconnect.
+            let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+            let mut state = State {
+                mapped: true,
+                disconnect_holdback: DisconnectHoldback::default(),
+                taps: Default::default(),
+                slots: Default::default(),
+                callbacks: Vec::new(),
+                pending: Vec::new(),
+                running: Vec::new(),
+            };
+            let pad = PadState { buttons: A, ..Default::default() };
+            // Both pads connected -> fallback disconnected.
+            let _ = state.poll_at(&devices, [Some(pad), Some(pad), None, None], Vec::new(), false, 100);
+            assert!(state.slots[0].connected && state.slots[1].connected);
+            assert!(!state.slots[FALLBACK].connected);
+
+            // Disconnect pad 0 while pad 1 remains -> pad 1 stays connected, fallback still off.
+            let _ = state.poll_at(&devices, [None, Some(pad), None, None], Vec::new(), false, 200);
+            assert!(!state.slots[0].connected && state.slots[1].connected);
+            assert!(!state.slots[FALLBACK].connected);
+
+            // Disconnect last real pad (pad 1) -> fallback held back during holdback window.
+            let _ = state.poll_at(&devices, [None, None, None, None], Vec::new(), false, 1_000);
+            assert!(!state.slots[1].connected);
+            assert!(!state.slots[FALLBACK].connected, "fallback must stay held back while last pad just disconnected");
+
+            // Still held back before deadline.
+            let _ = state.poll_at(
+                &devices,
+                [None, None, None, None],
+                Vec::new(),
+                false,
+                1_000 + DISCONNECT_HOLDBACK_US - 1,
+            );
+            assert!(!state.slots[FALLBACK].connected);
+
+            // Past holdback deadline -> fallback resumes.
+            let _ = state.poll_at(
+                &devices,
+                [None, None, None, None],
+                Vec::new(),
+                false,
+                1_000 + DISCONNECT_HOLDBACK_US,
+            );
+            assert!(state.slots[FALLBACK].connected);
         }
     }
 

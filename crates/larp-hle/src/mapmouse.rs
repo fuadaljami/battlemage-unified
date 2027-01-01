@@ -167,6 +167,13 @@ static RAYCAST_OK: AtomicBool = AtomicBool::new(false);
 static LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOGGED_DRAG: AtomicBool = AtomicBool::new(false);
 static LOGGED_ZOOM: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static TEST_MAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn set_map_active_for_test(active: bool) {
+    TEST_MAP_ACTIVE.store(active, Ordering::Release);
+}
 
 /// The Windows cursor over the window, as a share of its client area.
 static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
@@ -325,8 +332,15 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
 /// Whether the title's interactive world map is open and updating (and the
 /// F10 menu is closed).
 pub fn is_map_active() -> bool {
+    if crate::settings::is_open() {
+        return false;
+    }
+    #[cfg(test)]
+    if TEST_MAP_ACTIVE.load(Ordering::Acquire) {
+        return true;
+    }
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 || crate::settings::is_open() {
+    if base == 0 {
         return false;
     }
     let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
@@ -1237,5 +1251,19 @@ mod tests {
         // Non-finite or zero deltas are ignored.
         accumulate_touchpad_drag(&mut slot, f32::NAN, 0.1);
         assert_eq!(slot.unwrap().cur_norm, [0.95, 0.15]);
+    }
+
+    #[test]
+    fn map_active_yields_immediately_while_f10_menu_is_open() {
+        let _held = crate::settings::test_globals();
+        set_map_active_for_test(true);
+        crate::settings::set_menu_open_for_test(false);
+        assert!(is_map_active());
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!is_map_active());
+        crate::settings::set_menu_open_for_test(false);
+        assert!(is_map_active());
+        set_map_active_for_test(false);
+        assert!(!is_map_active());
     }
 }
