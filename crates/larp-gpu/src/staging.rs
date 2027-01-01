@@ -564,16 +564,26 @@ pub(crate) struct Want {
 /// guard keeps VRAM-constrained (e.g. 8 GiB) adapters on host `UPLOAD` memory
 /// once local usage nears budget.
 ///
-/// On native Windows (`on_wine == false`), keeps the existing `UPLOAD` path
-/// unchanged until native Windows ReBAR / 8 GiB VRAM behavior is separately
-/// verified.
+/// On native Windows (`on_wine == false`), enables card-mapped staging only
+/// when `native_card_allowed()` passes (strictly native discrete Intel Arc
+/// Battlemage `8086:e20b`, known non-small card, `Normal` commit pressure, and
+/// valid VRAM figures within `<= 80%` budget and `!over_target`, via
+/// `cardmem::may_place_native_upload`), falling back cleanly to host `UPLOAD`.
+/// All other native adapters (NVIDIA, AMD, Alchemist, Intel UMA, small cards)
+/// stay on the existing `UPLOAD` path unchanged.
 fn allocate_staging<T>(
     on_wine: bool,
-    within_budget: impl FnOnce() -> bool,
+    wine_within_budget: impl FnOnce() -> bool,
+    native_card_allowed: impl FnOnce() -> bool,
     try_card: impl FnOnce() -> Option<T>,
     try_upload: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
-    if on_wine && within_budget() {
+    let use_card = if on_wine {
+        wine_within_budget()
+    } else {
+        native_card_allowed()
+    };
+    if use_card {
         try_card().or_else(try_upload)
     } else {
         try_upload()
@@ -589,6 +599,7 @@ impl Want {
         let (buffer, data) = allocate_staging(
             crate::host::on_wine(),
             || crate::cardmem::may_place(bytes),
+            || crate::cardmem::may_place_native_upload(host, bytes),
             || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
             || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
         )?;
@@ -709,11 +720,17 @@ mod tests {
     }
 
     #[test]
-    fn allocate_staging_gates_card_mapped_on_wine_budget_and_falls_back_to_upload() {
+    fn allocate_staging_gates_card_mapped_on_wine_and_native_b580_with_upload_fallback() {
+        // Wine within budget: prefers card-mapped without calling native gate or upload fallback.
+        let mut native_called = false;
         let mut fallback_called = false;
         let got = allocate_staging(
             true,
             || true,
+            || {
+                native_called = true;
+                false
+            },
             || Some("card_mapped"),
             || {
                 fallback_called = true;
@@ -721,12 +738,14 @@ mod tests {
             },
         );
         assert_eq!(got, Some("card_mapped"));
+        assert!(!native_called, "Wine path must not query the native B580 gate");
         assert!(!fallback_called, "fallback must not run when card-mapped allocation succeeds");
 
-        let got = allocate_staging(true, || true, || None, || Some("upload"));
+        // Wine card-mapped failure -> falls back cleanly to upload.
+        let got = allocate_staging(true, || true, || false, || None, || Some("upload"));
         assert_eq!(got, Some("upload"));
 
-        let got: Option<&str> = allocate_staging(true, || true, || None, || None);
+        let got: Option<&str> = allocate_staging(true, || true, || false, || None, || None);
         assert_eq!(got, None);
 
         // Over local VRAM budget under Wine: must skip card-mapped and stay on host UPLOAD.
@@ -734,6 +753,7 @@ mod tests {
         let got = allocate_staging(
             true,
             || false,
+            || true,
             || {
                 card_called = true;
                 Some("card_mapped")
@@ -743,15 +763,51 @@ mod tests {
         assert_eq!(got, Some("upload"));
         assert!(!card_called, "over-budget Wine path must not try card-mapped allocation");
 
-        // Native Windows: must neither query the Wine budget gate nor try card-mapped.
-        let mut budget_called = false;
+        // Native Windows B580 gate passed: skips Wine budget gate, prefers card-mapped.
+        let mut wine_budget_called = false;
+        let mut fallback_called = false;
+        let got = allocate_staging(
+            false,
+            || {
+                wine_budget_called = true;
+                true
+            },
+            || true,
+            || Some("card_mapped"),
+            || {
+                fallback_called = true;
+                Some("upload")
+            },
+        );
+        assert_eq!(got, Some("card_mapped"));
+        assert!(!wine_budget_called, "native Windows path must not query the Wine budget gate");
+        assert!(!fallback_called, "fallback must not run when native B580 card-mapped succeeds");
+
+        // Native Windows B580 gate passed, card_mapped_buffer returns None -> falls back to upload.
+        let mut upload_called = false;
+        let got = allocate_staging(
+            false,
+            || panic!("native path must not call wine_within_budget"),
+            || true,
+            || None,
+            || {
+                upload_called = true;
+                Some("upload")
+            },
+        );
+        assert_eq!(got, Some("upload"));
+        assert!(upload_called);
+
+        // Native Windows non-B580 / pressure / over-budget: skips card-mapped and stays on UPLOAD.
+        let mut wine_budget_called = false;
         let mut card_called = false;
         let got = allocate_staging(
             false,
             || {
-                budget_called = true;
+                wine_budget_called = true;
                 true
             },
+            || false,
             || {
                 card_called = true;
                 Some("card_mapped")
@@ -759,8 +815,8 @@ mod tests {
             || Some("upload"),
         );
         assert_eq!(got, Some("upload"));
-        assert!(!budget_called, "native Windows path must not query the Wine budget gate");
-        assert!(!card_called, "native Windows path must not try card-mapped allocation");
+        assert!(!wine_budget_called, "native Windows path must not query the Wine budget gate");
+        assert!(!card_called, "gated-off native path must not try card-mapped allocation");
     }
 
     #[test]

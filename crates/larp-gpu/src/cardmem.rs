@@ -496,6 +496,60 @@ fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> b
         .is_ok()
 }
 
+/// Pure testable gate for native discrete Battlemage (`8086:e20b`) write-only
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` placement. Fails closed on any missing or
+/// adverse condition:
+/// - must be native discrete Xe2-HPG (`is_native_discrete_xe2_hpg == true`)
+/// - must have a known non-small card classification (`small_card == Some(false)`)
+/// - commit pressure must be `Normal`
+/// - VRAM `figures` must be known (`Some(f)` with `f.budget > 0`), not over
+///   soft target (`f.used <= f.target()`), and a single atomic reservation on
+///   `placed` must satisfy `used + placed + bytes <= min(budget * 8 / 10, target)`.
+fn may_place_native_upload_for(
+    is_native_discrete_xe2_hpg: bool,
+    small_card: Option<bool>,
+    pressure: crate::commit_pressure::CommitPressure,
+    figures: Option<Figures>,
+    placed: &AtomicU64,
+    bytes: u64,
+) -> bool {
+    if !is_native_discrete_xe2_hpg
+        || small_card != Some(false)
+        || pressure != crate::commit_pressure::CommitPressure::Normal
+    {
+        return false;
+    }
+    let Some(f) = figures else {
+        return false;
+    };
+    let target = f.target();
+    if f.budget == 0 || f.used > target {
+        return false;
+    }
+    let limit = (f.budget / 10 * 8).min(target);
+    reserve_placement(placed, f.used, limit, bytes)
+}
+
+/// Strict native discrete Battlemage (`8086:e20b`) gate for write-only
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` staging and texture-event upload allocations.
+///
+/// Unlike [`may_place`] (used by Wine and shadow copies), this fails closed when
+/// VRAM figures or small-card classification are unavailable, requires `Normal`
+/// commit pressure and `!over_target`, and performs a single atomic reservation
+/// on [`PLACED_SINCE`] (never double-reserving).
+pub(crate) fn may_place_native_upload(host: &crate::host::Host, bytes: u64) -> bool {
+    if !crate::host::is_native_discrete_xe2_hpg() {
+        return false;
+    }
+    let _ = small_card_for_host(host);
+    let small = SMALL_CARD.get();
+    let pressure = crate::commit_pressure::current();
+    if small != Some(false) || pressure != crate::commit_pressure::CommitPressure::Normal {
+        return false;
+    }
+    may_place_native_upload_for(true, small, pressure, figures(), &PLACED_SINCE, bytes)
+}
+
 /// Alias pool sharing mode (`LARP_ALIAS_SHARE=0|buffers|uav|1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AliasShare {
@@ -1172,5 +1226,90 @@ mod tests {
         assert!(!reserve_placement(&placed, 25, 24, 0));
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
         assert_eq!(placed.load(Relaxed), 8);
+    }
+
+    #[test]
+    fn may_place_native_upload_strict_gate_matrix() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        use crate::host::{AMD, INTEL, native_discrete_xe2_hpg_for};
+
+        let gib = |n: u64| n << 30;
+        let mib = |n: u64| n << 20;
+        let b580 = native_discrete_xe2_hpg_for(true, INTEL, 0xe20b, Some(false));
+        assert!(b580);
+
+        // 12 GiB B580 figures: budget = 10 GiB -> 80% = 8 GiB, target = 9.375 GiB.
+        let healthy = Figures { budget: gib(10), system: gib(10), used: gib(4) };
+        let placed = AtomicU64::new(0);
+        // Valid native B580 + known non-small + Normal + within 80% & !over_target -> true,
+        // reserving `bytes` atomically once.
+        assert!(may_place_native_upload_for(b580, Some(false), Normal, Some(healthy), &placed, mib(16)));
+        assert_eq!(placed.load(Relaxed), mib(16));
+
+        // Exact 80% ceiling succeeds; +1 byte past 80% fails without changing `placed`.
+        let placed_edge = AtomicU64::new(0);
+        let room_to_80 = gib(10) / 10 * 8 - gib(4);
+        assert!(may_place_native_upload_for(
+            b580,
+            Some(false),
+            Normal,
+            Some(healthy),
+            &placed_edge,
+            room_to_80
+        ));
+        assert_eq!(placed_edge.load(Relaxed), room_to_80);
+        assert!(!may_place_native_upload_for(b580, Some(false), Normal, Some(healthy), &placed_edge, 1));
+        assert_eq!(placed_edge.load(Relaxed), room_to_80);
+
+        // Fails closed on missing figures (`None`) and zero budget.
+        let placed_none = AtomicU64::new(0);
+        assert!(!may_place_native_upload_for(b580, Some(false), Normal, None, &placed_none, mib(16)));
+        assert!(!may_place_native_upload_for(
+            b580,
+            Some(false),
+            Normal,
+            Some(Figures { budget: 0, system: 0, used: 0 }),
+            &placed_none,
+            0
+        ));
+        assert_eq!(placed_none.load(Relaxed), 0);
+
+        // Fails closed on `over_target` (`used > target`) and projected target overflow.
+        let over_target = Figures { budget: gib(10), system: gib(10), used: healthy.target() + 1 };
+        assert!(!may_place_native_upload_for(b580, Some(false), Normal, Some(over_target), &placed_none, mib(16)));
+        // Tight synthetic budget (512 MiB) where target (256 MiB) < 80% (409.6 MiB).
+        let tight_target = Figures { budget: mib(512), system: mib(512), used: mib(250) };
+        assert!(!may_place_native_upload_for(b580, Some(false), Normal, Some(tight_target), &placed_none, mib(16)));
+
+        // Fails closed on `> 80%` budget even when `used <= target`.
+        let over_80 = Figures { budget: gib(10), system: gib(10), used: gib(8) + 1 };
+        assert!(over_80.used <= over_80.target());
+        assert!(!may_place_native_upload_for(b580, Some(false), Normal, Some(over_80), &placed_none, mib(16)));
+
+        // Fails closed on Tight / Critical commit pressure.
+        assert!(!may_place_native_upload_for(b580, Some(false), Tight, Some(healthy), &placed_none, mib(16)));
+        assert!(!may_place_native_upload_for(b580, Some(false), Critical, Some(healthy), &placed_none, mib(16)));
+
+        // Fails closed on small card (`Some(true)`) and pre-init unknown small card (`None`).
+        assert!(!may_place_native_upload_for(b580, Some(true), Normal, Some(healthy), &placed_none, mib(16)));
+        assert!(!may_place_native_upload_for(b580, None, Normal, Some(healthy), &placed_none, mib(16)));
+
+        // Fails closed on non-B580 adapters: Alchemist, Intel UMA, Wine, NVIDIA, AMD, unknown UMA.
+        let rejected_adapters = [
+            native_discrete_xe2_hpg_for(true, INTEL, 0x56a0, Some(false)),  // Alchemist A770
+            native_discrete_xe2_hpg_for(true, INTEL, 0x7d55, Some(true)),   // Meteor Lake UMA
+            native_discrete_xe2_hpg_for(true, INTEL, 0x64a0, Some(true)),   // Lunar Lake 130V UMA
+            native_discrete_xe2_hpg_for(true, INTEL, 0xb080, Some(true)),   // Panther Lake B390 UMA
+            native_discrete_xe2_hpg_for(true, INTEL, 0xe20b, Some(true)),   // UMA flag true
+            native_discrete_xe2_hpg_for(true, INTEL, 0xe20b, None),         // Pre-init UMA unknown
+            native_discrete_xe2_hpg_for(false, INTEL, 0xe20b, Some(false)), // Wine/Proton
+            native_discrete_xe2_hpg_for(false, 0x10de, 0x2805, Some(false)),// NVIDIA
+            native_discrete_xe2_hpg_for(false, AMD, 0x744c, Some(false)),   // AMD
+        ];
+        for allowed in rejected_adapters {
+            assert!(!allowed);
+            assert!(!may_place_native_upload_for(allowed, Some(false), Normal, Some(healthy), &placed_none, mib(16)));
+        }
+        assert_eq!(placed_none.load(Relaxed), 0);
     }
 }

@@ -1026,6 +1026,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         release_room(state(), len as u64);
         return;
     };
+    let mut buf = Some(buffer);
     let _ = finish_go_up(
         len,
         || {
@@ -1042,10 +1043,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
             else {
                 return false;
             };
+            let Some(from) = buf.take() else {
+                return false;
+            };
             s.copies.push(crate::host::CopyUp {
                 class: crate::host::CopyClass::Pieces,
                 to,
-                from: buffer,
+                from,
                 offset,
                 at: offset_in + at,
                 len: len as u64,
@@ -1053,6 +1057,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
             true
         },
     );
+    // Any unconsumed upload resource (`Unreadable` or `PieceGone`) drops here
+    // AFTER `finish_go_up` has unlocked `STATE`.
+    drop(buf);
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -2478,6 +2485,116 @@ mod system_query_tests {
         assert_eq!(outcome, FinishGoUp::Unreadable);
         #[cfg(feature = "diagnostics")]
         assert_eq!(FRAME[UNREADABLE].load(Relaxed), before_unreadable + 1);
+        assert!(!HAS_COPIES.load(Ordering::Acquire));
+        {
+            let g = state();
+            let s = g.as_ref().unwrap();
+            assert!(s.copies.is_empty());
+            assert_eq!(s.bytes, MOST - 4096);
+        }
+        waiter.join().expect("DRAINED waiter thread panicked");
+        assert!(woke.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn piece_gone_releases_room_wakes_drained_and_drops_upload_after_unlock() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        struct Restore {
+            _live_lock: std::sync::MutexGuard<'static, ()>,
+            prev_state: Option<State>,
+            prev_has_copies: bool,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *state() = self.prev_state.take();
+                HAS_COPIES.store(self.prev_has_copies, Ordering::SeqCst);
+            }
+        }
+
+        struct DropObserver {
+            returned: Arc<AtomicBool>,
+            dropped_after_return: Arc<AtomicBool>,
+            state_unlocked_on_drop: Arc<AtomicBool>,
+        }
+        impl Drop for DropObserver {
+            fn drop(&mut self) {
+                self.dropped_after_return
+                    .store(self.returned.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.state_unlocked_on_drop
+                    .store(STATE.try_lock().is_ok(), Ordering::SeqCst);
+            }
+        }
+
+        let live_lock = crate::descriptor::stage::LIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_has_copies = HAS_COPIES.swap(false, Ordering::SeqCst);
+        let prev_state = state().replace(State::default());
+        let _restore = Restore {
+            _live_lock: live_lock,
+            prev_state,
+            prev_has_copies,
+        };
+
+        {
+            let mut g = state();
+            g.as_mut().unwrap().bytes = MOST;
+        }
+        let waiting = Arc::new(AtomicBool::new(false));
+        let woke = Arc::new(AtomicBool::new(false));
+        let waiting_t = Arc::clone(&waiting);
+        let woke_t = Arc::clone(&woke);
+        let waiter = std::thread::spawn(move || {
+            let mut g = state();
+            waiting_t.store(true, Ordering::Release);
+            while g.as_ref().is_some_and(|s| s.bytes + 4096 > MOST) {
+                g = DRAINED.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            woke_t.store(true, Ordering::Release);
+        });
+        while !waiting.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        drop(state());
+
+        let returned = Arc::new(AtomicBool::new(false));
+        let dropped_after_return = Arc::new(AtomicBool::new(false));
+        let state_unlocked_on_drop = Arc::new(AtomicBool::new(false));
+        let mut buf = Some(DropObserver {
+            returned: Arc::clone(&returned),
+            dropped_after_return: Arc::clone(&dropped_after_return),
+            state_unlocked_on_drop: Arc::clone(&state_unlocked_on_drop),
+        });
+
+        // Mirrors `go_up`: `buf` lives outside `finish_go_up` and is only `.take()`n
+        // when `s.pieces.get(...)` succeeds, so `PieceGone` leaves it intact until
+        // after `finish_go_up` has released `STATE`.
+        let outcome = finish_go_up(
+            4096,
+            || true,
+            |s| {
+                let Some(_) = s.pieces.get(&0xdead_beef) else {
+                    return false;
+                };
+                let _taken = buf.take();
+                true
+            },
+        );
+        assert_eq!(outcome, FinishGoUp::PieceGone);
+        assert!(buf.is_some(), "upload resource must stay alive until finish_go_up unlocks STATE");
+        returned.store(true, Ordering::SeqCst);
+        drop(buf);
+
+        assert!(
+            dropped_after_return.load(Ordering::SeqCst),
+            "upload resource must drop after finish_go_up returns"
+        );
+        assert!(
+            state_unlocked_on_drop.load(Ordering::SeqCst),
+            "STATE must be unlocked when the upload resource drops on PieceGone"
+        );
         assert!(!HAS_COPIES.load(Ordering::Acquire));
         {
             let g = state();
