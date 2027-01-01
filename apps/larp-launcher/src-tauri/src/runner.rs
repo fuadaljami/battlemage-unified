@@ -364,17 +364,21 @@ fn build_windows_cmdline(exe: &Path, args: &[String]) -> Vec<u16> {
     cmd
 }
 
-/// Builds a case-insensitively deduplicated child environment map starting from the current
-/// process environment, scrubbing all inherited `LARP_*` vars, then applying `overrides` in order
-/// and finally removing any keys listed in `removals`.
-fn build_scrubbed_child_env_map(
+/// Builds a case-insensitively deduplicated child environment map from `parent_env`,
+/// unconditionally stripping all ambient `LARP_*` vars (never restoring parent `LARP_*`),
+/// then applying `overrides` in order and finally removing any keys listed in `removals`.
+fn build_scrubbed_child_env_map_from<I>(
+    parent_env: I,
     overrides: &[(String, OsString)],
     removals: &[&str],
-) -> BTreeMap<String, (OsString, OsString)> {
+) -> BTreeMap<String, (OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
     let mut map: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
-    for (k, v) in std::env::vars_os() {
+    for (k, v) in parent_env {
         let upper = k.to_string_lossy().to_ascii_uppercase();
-        if upper.starts_with("LARP_") {
+        if upper.starts_with("LARP_") || upper.starts_with("TEQUILA_") {
             continue;
         }
         map.insert(upper, (k, v));
@@ -387,6 +391,13 @@ fn build_scrubbed_child_env_map(
         map.remove(&rem.to_ascii_uppercase());
     }
     map
+}
+
+fn build_scrubbed_child_env_map(
+    overrides: &[(String, OsString)],
+    removals: &[&str],
+) -> BTreeMap<String, (OsString, OsString)> {
+    build_scrubbed_child_env_map_from(std::env::vars_os(), overrides, removals)
 }
 
 #[cfg(windows)]
@@ -922,7 +933,7 @@ impl GameRunner {
                 EVENT_LOG,
                 LogLinePayload {
                     stream: "launcher".to_owned(),
-                    text: warn,
+                    text: redact_launcher_log_line(&warn),
                 },
             );
         }
@@ -1142,13 +1153,8 @@ impl GameRunner {
         let args = build_larp_warm_args(shaders_only_flag, drawn_only_flag, effective_jobs);
 
         let hw = crate::doctor::detect_hardware();
-        let mut env_overrides: Vec<(String, OsString)> = build_shared_larp_env(&resolved, &larp_exe)
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.into_os_string()))
-            .collect();
-        for (k, v) in crate::debug_vars::filter_valid_debug_vars(&launch_prefs.custom_env, Some(&hw)) {
-            env_overrides.push((k, OsString::from(v)));
-        }
+        let (env_overrides, env_removals, _effective_warm_env) =
+            build_warm_env_plan(&resolved, &larp_exe, &launch_prefs, &hw)?;
 
         // Hold settings_io_lock across pipeline-dir resolution, warm-bad clearing, and
         // child spawn so the resolved snapshot matches the spawned child's settings/env.
@@ -1173,9 +1179,9 @@ impl GameRunner {
                     EVENT_LOG,
                     LogLinePayload {
                         stream: "launcher".to_owned(),
-                        text: format!(
+                        text: redact_launcher_log_line(&format!(
                             "Warning: skipping warm-bad clear & post-warm cache prune (could not resolve pipeline cache dir): {e}"
-                        ),
+                        )),
                     },
                 );
                 None
@@ -1214,7 +1220,7 @@ impl GameRunner {
                 &args,
                 resolved.larp_root.as_deref().map(Path::new),
                 &env_overrides,
-                &[],
+                &env_removals,
                 CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
                 job.as_ref(),
             )
@@ -1226,7 +1232,7 @@ impl GameRunner {
             &args,
             resolved.larp_root.as_deref().map(Path::new),
             &env_overrides,
-            &[],
+            &env_removals,
             0,
         )
         .map_err(|e| format!("Failed to spawn {} warm: {e}", larp_exe.display()))?;
@@ -1237,7 +1243,7 @@ impl GameRunner {
                 EVENT_LOG,
                 LogLinePayload {
                     stream: "launcher".to_owned(),
-                    text: warn,
+                    text: redact_launcher_log_line(&warn),
                 },
             );
         }
@@ -1469,95 +1475,234 @@ fn build_shared_larp_env(resolved: &ResolvedPaths, larp_exe: &Path) -> Vec<(&'st
     vars
 }
 
+/// Unified normalized env-plan builder shared by Play launch (`build_launch_env_plan`)
+/// and Warm (`build_warm_env_plan`), enforcing strict precedence order (3C-81):
+///   (1) scrubbed baseline (ambient `LARP_*` / `TEQUILA_*` removed — never restored),
+///   (2) launcher-managed path/SDK vars (protected — no custom override),
+///   (3) validated GUI settings + `cpu_profile.rs` resolved workers/async,
+///   (4) allowed explicit `3C-69` debug keys (non-managed only),
+///   (5) authoritative one-shot `LaunchMode` (`CardTimes`/`DredOnly`/`DebugDred30s`/`Benchmark`),
+///   (6) immutable policy vetoes LAST (Intel `async_compute: false`, no `LARP_RT=off`,
+///       `LARP_LIST_CUT <= 192`, no `LARP_NO_LIVE_QUADS=all`, no `LARP_TICK_*`, no traps).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_launch_env_plan(
     resolved: &ResolvedPaths,
     larp_exe: &Path,
     launch_prefs: &crate::state::LaunchPrefs,
-    validated_custom: &BTreeMap<String, String>,
+    raw_custom: &BTreeMap<String, String>,
     hw: &crate::doctor::HardwareInfo,
     mode: LaunchMode,
     bench_route: Option<&Path>,
     bench_shots: bool,
 ) -> Result<(Vec<(String, OsString)>, Vec<&'static str>, BTreeMap<String, String>), String> {
-    let mut overrides: Vec<(String, OsString)> = Vec::new();
+    let mut plan: BTreeMap<String, OsString> = BTreeMap::new();
     let mut removals: Vec<&'static str> = Vec::new();
 
-    for (key, val) in build_shared_larp_env(resolved, larp_exe) {
-        overrides.push((key.to_owned(), val.into_os_string()));
+    // Layer (2): Launcher-managed path / SDK vars (immutable by custom debug vars).
+    let managed = build_shared_larp_env(resolved, larp_exe);
+    let mut managed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (key, val) in &managed {
+        managed_keys.insert((*key).to_owned());
+        plan.insert((*key).to_owned(), val.as_os_str().to_os_string());
     }
+
+    // Layer (3): Validated GUI settings + cpu_profile resolved workers/async.
     let rt_env = match launch_prefs.lite_rt {
         Some(true) => Some(("LARP_RT", "gi")),
         Some(false) => None,
         None => rt_env_for_launch(launch_prefs, hw),
     };
     if let Some((key, val)) = rt_env {
-        overrides.push((key.to_owned(), OsString::from(val)));
+        plan.insert(key.to_owned(), OsString::from(val));
     }
     let overlap_hw = (hw.vendor_id != 0).then_some(hw);
     if let Some((key, val)) = dispatch_overlap_env(launch_prefs, overlap_hw) {
-        overrides.push((key.to_owned(), OsString::from(val)));
+        plan.insert(key.to_owned(), OsString::from(val));
     }
-    // User custom launch options apply strictly AFTER scrub + launcher-managed path/SDK vars.
-    for (k, v) in validated_custom {
-        overrides.push((k.clone(), OsString::from(v)));
-    }
-    // Post-resolution CPU profile & Intel async_compute policy (3C-39):
-    // never emit an enabling LARP_ASYNC_COMPUTE_QUEUE on Intel/UMA/unknown GPUs or when
-    // subrender_workers > 5, preserve B580 8 workers, and leave LARP_DSTORAGE_WORKERS untouched.
-    let cpu_prof = crate::cpu_profile::resolve_from_custom_env(validated_custom, hw);
-    if !cpu_prof.async_compute {
-        overrides.retain(|(k, v)| {
-            !(k.eq_ignore_ascii_case(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY)
-                && crate::cpu_profile::is_enabling_async_compute_value(&v.to_string_lossy()))
-        });
-        if cpu_prof.async_compute_vetoed {
-            removals.push(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY);
-        }
-    }
+
+    // Filter custom debug vars through 3C-69 allowlist (defense-in-depth).
+    let filtered_custom = crate::debug_vars::filter_valid_debug_vars(raw_custom, Some(hw));
+    let cpu_prof = crate::cpu_profile::resolve_from_custom_env(&filtered_custom, hw);
     for (k, v) in cpu_prof.env_overrides() {
-        overrides.push((k.to_owned(), OsString::from(v)));
+        plan.insert(k.to_owned(), OsString::from(v));
     }
-    // One-shot diagnostic / benchmark launch modes remain authoritative.
+
+    // Layer (4): Allowed explicit 3C-69 debug keys (non-managed only; cannot override managed
+    // path/SDK vars or bypass cpu_profile vetoes).
+    for (k, v) in &filtered_custom {
+        if managed_keys.contains(k) || crate::debug_vars::is_managed_path_key(k) {
+            continue;
+        }
+        if k == crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY
+            && crate::cpu_profile::is_enabling_async_compute_value(v)
+            && !cpu_prof.async_compute
+        {
+            continue;
+        }
+        if k == crate::cpu_profile::SUBRENDER_WORKERS_ENV_KEY
+            && let Some(pinned) = cpu_prof.emit_subrender_workers
+        {
+            plan.insert(k.clone(), OsString::from(pinned.to_string()));
+            continue;
+        }
+        plan.insert(k.clone(), OsString::from(v));
+    }
+
+    // Layer (5): Authoritative one-shot diagnostic / benchmark launch modes.
     match mode {
         LaunchMode::Normal => {}
         LaunchMode::CardTimes => {
-            overrides.push(("LARP_CARD_TIMES".to_owned(), OsString::from("1")));
+            plan.insert("LARP_CARD_TIMES".to_owned(), OsString::from("1"));
         }
         LaunchMode::DredOnly => {
-            overrides.push(("LARP_D3D12_DRED".to_owned(), OsString::from("1")));
+            plan.insert("LARP_D3D12_DRED".to_owned(), OsString::from("1"));
         }
         LaunchMode::DebugDred30s => {
-            overrides.push(("LARP_D3D12_DEBUG".to_owned(), OsString::from("1")));
-            overrides.push(("LARP_D3D12_DRED".to_owned(), OsString::from("1")));
+            plan.insert("LARP_D3D12_DEBUG".to_owned(), OsString::from("1"));
+            plan.insert("LARP_D3D12_DRED".to_owned(), OsString::from("1"));
         }
         LaunchMode::Benchmark => {
+            plan.remove("LARP_CARD_TIMES");
             removals.push("LARP_CARD_TIMES");
             if let Some(route_path) = bench_route {
-                overrides.push((
+                plan.insert(
                     "LARP_BENCH_ROUTE".to_owned(),
                     route_path.as_os_str().to_os_string(),
-                ));
+                );
             } else {
                 return Err("Benchmark mode requires a route JSON path.".to_owned());
             }
             if bench_shots {
-                overrides.push(("LARP_BENCH_SHOTS".to_owned(), OsString::from("1")));
+                plan.insert("LARP_BENCH_SHOTS".to_owned(), OsString::from("1"));
             } else {
+                plan.remove("LARP_BENCH_SHOTS");
                 removals.push("LARP_BENCH_SHOTS");
             }
         }
     }
 
-    let mut effective_larp_env = BTreeMap::new();
-    for (k, v) in &overrides {
-        effective_larp_env.insert(k.clone(), v.to_string_lossy().into_owned());
+    // Layer (6): Immutable policy vetoes LAST (no earlier layer may defeat these).
+    if !cpu_prof.async_compute {
+        let should_strip = plan
+            .get(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY)
+            .is_some_and(|v| {
+                crate::cpu_profile::is_enabling_async_compute_value(&v.to_string_lossy())
+            });
+        if should_strip {
+            plan.remove(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY);
+        }
+        if should_strip || cpu_prof.async_compute_vetoed || crate::cpu_profile::gpu_vetoes_async_compute(hw) {
+            removals.push(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY);
+        }
     }
-    for &rem in &removals {
-        effective_larp_env.remove(rem);
+    if let Some(rt_val) = plan.get("LARP_RT") {
+        let low = rt_val.to_string_lossy().trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "0" | "off" | "false" | "no" | "none" | "disabled") {
+            plan.remove("LARP_RT");
+            removals.push("LARP_RT");
+        }
+    }
+    for cut_key in ["LARP_LIST_CUT", "LARP_LIST_CUT_MESH"] {
+        if let Some(val) = plan.get(cut_key) {
+            let valid = val
+                .to_string_lossy()
+                .trim()
+                .parse::<i64>()
+                .is_ok_and(|n| (1..=crate::debug_vars::MAX_SAFE_LIST_CUT).contains(&n));
+            if !valid {
+                plan.remove(cut_key);
+                removals.push(cut_key);
+            }
+        }
+    }
+    if let Some(nlq_val) = plan.get("LARP_NO_LIVE_QUADS") {
+        let low = nlq_val.to_string_lossy().trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "all" | "1" | "on" | "true" | "yes") {
+            plan.remove("LARP_NO_LIVE_QUADS");
+            removals.push("LARP_NO_LIVE_QUADS");
+        }
+    }
+    plan.retain(|k, _| {
+        !crate::debug_vars::is_denied_tick_key(k)
+            && !k.starts_with("TEQUILA_")
+            && !crate::debug_vars::is_trap_key(k)
+    });
+    // Re-pin launcher-managed path/SDK vars as authoritative.
+    for (key, val) in managed {
+        plan.insert(key.to_owned(), val.into_os_string());
     }
 
+    let overrides: Vec<(String, OsString)> = plan
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let effective_larp_env: BTreeMap<String, String> = plan
+        .into_iter()
+        .map(|(k, v)| (k, v.to_string_lossy().into_owned()))
+        .collect();
+
     Ok((overrides, removals, effective_larp_env))
+}
+
+/// Resolves the warm process env plan through the exact same normalized builder as Play launch
+/// (`LaunchMode::Normal`) so Play and Warm share identical env precedence and manifest identity.
+#[allow(clippy::type_complexity)]
+fn build_warm_env_plan(
+    resolved: &ResolvedPaths,
+    larp_exe: &Path,
+    launch_prefs: &crate::state::LaunchPrefs,
+    hw: &crate::doctor::HardwareInfo,
+) -> Result<(Vec<(String, OsString)>, Vec<&'static str>, BTreeMap<String, String>), String> {
+    build_launch_env_plan(
+        resolved,
+        larp_exe,
+        launch_prefs,
+        &launch_prefs.custom_env,
+        hw,
+        LaunchMode::Normal,
+        None,
+        false,
+    )
+}
+
+/// Redacts local user paths, usernames, SIDs, env-dump secrets, and bearer/API tokens
+/// before writing or streaming local launcher log lines.
+pub fn redact_launcher_log_line(line: &str) -> String {
+    let mut out = crate::doctor::sanitize_privacy(line);
+    // Redact inline `Authorization: Bearer <secret>` / `Bearer <token>` / `Basic <token>` headers.
+    for marker in ["Bearer ", "bearer ", "BEARER ", "Basic ", "basic ", "BASIC "] {
+        while let Some(pos) = out.find(marker) {
+            let start = pos + marker.len();
+            if out[start..].starts_with("<REDACTED>") {
+                break;
+            }
+            let end = out[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ','))
+                .map_or(out.len(), |rel| start + rel);
+            if end > start {
+                out.replace_range(start..end, "<REDACTED>");
+            } else {
+                break;
+            }
+        }
+    }
+    // Redact common API / PAT secret prefixes (e.g. `ghp_`, `gho_`, `sk-`).
+    for prefix in ["ghp_", "gho_", "github_pat_", "sk-"] {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let start = search_from + rel;
+            let end = out[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ',' | ')'))
+                .map_or(out.len(), |r| start + r);
+            if end - start >= prefix.len() + 8 {
+                out.replace_range(start..end, "<REDACTED>");
+                search_from = start + "<REDACTED>".len();
+            } else {
+                search_from = end;
+            }
+        }
+    }
+    out
 }
 
 fn parse_slash_pair(token: &str) -> Option<(usize, usize)> {
@@ -1721,11 +1866,12 @@ fn pump_warm_stdout<R: std::io::Read>(
             break;
         }
         let trimmed = strip_ansi(line.trim_end_matches(&['\r', '\n'][..]));
+        let redacted = redact_launcher_log_line(&trimmed);
         let _ = app.emit(
             EVENT_LOG,
             LogLinePayload {
                 stream: "warm".to_owned(),
-                text: trimmed.clone(),
+                text: redacted,
             },
         );
         if let Some(ev) = parse_warm_line(&trimmed) {
@@ -1801,7 +1947,9 @@ fn pump_warm_stderr<R: std::io::Read>(reader: R, app: AppHandle) -> Option<Strin
         if n == 0 {
             break;
         }
-        let trimmed = strip_ansi(line.trim_end_matches(&['\r', '\n'][..]));
+        let trimmed = redact_launcher_log_line(&strip_ansi(
+            line.trim_end_matches(&['\r', '\n'][..]),
+        ));
         let trimmed_msg = trimmed.trim();
         if !trimmed_msg.is_empty() {
             last_non_empty = Some(trimmed_msg.to_owned());
@@ -2197,10 +2345,11 @@ pub fn build_larp_run_args(
 
 fn scrub_larp_env(cmd: &mut Command) {
     for (k, _) in std::env::vars_os() {
-        if let Some(s) = k.to_str()
-            && s.to_ascii_uppercase().starts_with("LARP_")
-        {
-            cmd.env_remove(&k);
+        if let Some(s) = k.to_str() {
+            let upper = s.to_ascii_uppercase();
+            if upper.starts_with("LARP_") || upper.starts_with("TEQUILA_") {
+                cmd.env_remove(&k);
+            }
         }
     }
 }
@@ -2234,10 +2383,11 @@ fn spawn_log_pump<R: std::io::Read + Send + 'static>(
                 break;
             }
             let trimmed = strip_ansi(line.trim_end_matches(&['\r', '\n'][..]));
+            let redacted = redact_launcher_log_line(&trimmed);
             if let Ok(mut f) = log_file.lock() {
-                let _ = writeln!(f, "{trimmed}");
+                let _ = writeln!(f, "{redacted}");
                 if trimmed.contains(", commit ") {
-                    crate::incidents::record_header(&logs_dir, &trimmed);
+                    crate::incidents::record_header(&logs_dir, &redacted);
                 }
             }
             if let Some((ref progress, started)) = bench_hook
@@ -2296,7 +2446,7 @@ fn spawn_log_pump<R: std::io::Read + Send + 'static>(
                 EVENT_LOG,
                 LogLinePayload {
                     stream: stream_name.to_owned(),
-                    text: trimmed,
+                    text: redacted,
                 },
             );
             line.clear();
@@ -2683,14 +2833,8 @@ pub fn run_larp_recommend(resolved: &ResolvedPaths) -> Result<RecommendResult, S
         cmd.current_dir(root);
     }
     scrub_larp_env(&mut cmd);
-    if let Some(cache) = resolved.cache_dir.as_deref() {
-        cmd.env("LARP_CACHE_DIR", cache);
-    }
-    if let Some(data) = resolved.data_dir.as_deref() {
-        cmd.env("LARP_DATA_DIR", data);
-    }
-    if let Some(game) = resolved.game_dir.as_deref() {
-        cmd.env("LARP_GAME_DIR", game);
+    for (key, val) in build_shared_larp_env(resolved, &larp_exe) {
+        cmd.env(key, val);
     }
     cmd.arg("recommend");
     if let Some(game_exe) = resolved.game_exe.as_deref() {
@@ -3495,6 +3639,142 @@ mod tests {
         assert!(removals.contains(&"LARP_ASYNC_COMPUTE_QUEUE"));
         assert!(!effective.contains_key("LARP_SUBRENDER_WORKERS"));
         assert!(!effective.contains_key("LARP_DSTORAGE_WORKERS"));
+    }
+
+    #[test]
+    fn unified_env_precedence_play_and_warm_match_and_enforce_immutable_vetoes() {
+        use crate::doctor::{GpuVendor, HardwareInfo};
+        use crate::state::LaunchPrefs;
+
+        let b580 = HardwareInfo {
+            gpu_name: Some("Intel(R) Arc(TM) B580 Graphics".to_owned()),
+            vendor: GpuVendor::Intel,
+            vendor_id: 0x8086,
+            device_id: 0xe20b,
+            vram_mb: 12_288,
+            is_uma: false,
+            local_budget_mb: 12_288,
+            driver_version: "32.0.101.9261".to_owned(),
+            rebar_status: "Enabled".to_owned(),
+            logical_cores: 16,
+            total_ram_mb: 32_768,
+            commit_limit_mb: 49_152,
+            os_version: "Windows 11".to_owned(),
+        };
+
+        // Conflicting/malicious custom_env attempts to hijack managed paths, disable RT,
+        // push LIST_CUT>192, enable async compute on Intel, inject LARP_TICK_*, and override CardTimes.
+        let mut custom = BTreeMap::new();
+        custom.insert("LARP_CACHE_DIR".into(), r"C:\hijack\cache".into());
+        custom.insert("LARP_GAME_DIR".into(), r"C:\hijack\game".into());
+        custom.insert("LARP_PIPELINE_CACHE_DIR".into(), r"C:\hijack\pipes".into());
+        custom.insert("LARP_RT".into(), "off".into());
+        custom.insert("LARP_LIST_CUT".into(), "512".into());
+        custom.insert("LARP_NO_LIVE_QUADS".into(), "all".into());
+        custom.insert("LARP_ASYNC_COMPUTE_QUEUE".into(), "1".into());
+        custom.insert("LARP_TICK_WORLD".into(), "1".into());
+        custom.insert("TEQUILA_CONTROLS".into(), "pad".into());
+        custom.insert("LARP_CARD_TIMES".into(), "0".into());
+        custom.insert("LARP_CONTROLS".into(), "mnk".into());
+
+        let prefs = LaunchPrefs {
+            lite_rt: Some(true),
+            dispatch_overlap: Some("skinning".into()),
+            custom_env: custom.clone(),
+            ..LaunchPrefs::default()
+        };
+        let resolved = ResolvedPaths {
+            cache_dir: Some(r"D:\larp\cache".into()),
+            data_dir: Some(r"D:\larp\data".into()),
+            game_dir: Some(r"G:\Games\Title\Game".into()),
+            ..Default::default()
+        };
+        let exe = Path::new(r"D:\larp\bin\larp.exe");
+
+        // 1. Play (Normal) and Warm resolve IDENTICALLY through the normalized builder.
+        let (play_ov, play_rem, play_eff) = build_launch_env_plan(
+            &resolved,
+            exe,
+            &prefs,
+            &custom,
+            &b580,
+            LaunchMode::Normal,
+            None,
+            false,
+        )
+        .unwrap();
+        let (warm_ov, warm_rem, warm_eff) =
+            build_warm_env_plan(&resolved, exe, &prefs, &b580).unwrap();
+        assert_eq!(play_ov, warm_ov);
+        assert_eq!(play_rem, warm_rem);
+        assert_eq!(play_eff, warm_eff);
+
+        // Managed path vars preserved; forbidden/vetoed keys absent; valid custom kept.
+        assert_eq!(play_eff.get("LARP_CACHE_DIR").map(String::as_str), Some(r"D:\larp\cache"));
+        assert_eq!(play_eff.get("LARP_GAME_DIR").map(String::as_str), Some(r"G:\Games\Title\Game"));
+        assert!(!play_eff.contains_key("LARP_PIPELINE_CACHE_DIR"));
+        assert_eq!(play_eff.get("LARP_RT").map(String::as_str), Some("gi"));
+        assert_eq!(play_eff.get("LARP_DISPATCH_OVERLAP").map(String::as_str), Some("skinning"));
+        assert_eq!(play_eff.get("LARP_CONTROLS").map(String::as_str), Some("mnk"));
+        assert!(!play_eff.contains_key("LARP_LIST_CUT"));
+        assert!(!play_eff.contains_key("LARP_NO_LIVE_QUADS"));
+        assert!(!play_eff.contains_key("LARP_ASYNC_COMPUTE_QUEUE"));
+        assert!(!play_eff.contains_key("LARP_TICK_WORLD"));
+        assert!(!play_eff.contains_key("TEQUILA_CONTROLS"));
+
+        // 2. Authoritative one-shot LaunchMode::CardTimes overrides custom LARP_CARD_TIMES=0.
+        let (ct_ov, ct_rem, ct_eff) = build_launch_env_plan(
+            &resolved,
+            exe,
+            &prefs,
+            &custom,
+            &b580,
+            LaunchMode::CardTimes,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ct_eff.get("LARP_CARD_TIMES").map(String::as_str), Some("1"));
+
+        // 3. Ambient parent LARP_* and TEQUILA_* vars are NEVER restored into child env.
+        let parent_env = vec![
+            (OsString::from("PATH"), OsString::from(r"C:\Windows\System32")),
+            (OsString::from("LARP_RT"), OsString::from("off")),
+            (OsString::from("LARP_ASYNC_COMPUTE_QUEUE"), OsString::from("1")),
+            (OsString::from("LARP_LIST_CUT"), OsString::from("512")),
+            (OsString::from("LARP_CACHE_DIR"), OsString::from(r"C:\ambient\cache")),
+            (OsString::from("TEQUILA_RT"), OsString::from("off")),
+        ];
+        let child_env = build_scrubbed_child_env_map_from(parent_env, &ct_ov, &ct_rem);
+        assert!(child_env.contains_key("PATH"));
+        assert_eq!(
+            child_env.get("LARP_CACHE_DIR").map(|(_, v)| v.to_string_lossy().into_owned()),
+            Some(r"D:\larp\cache".to_owned())
+        );
+        assert_eq!(
+            child_env.get("LARP_RT").map(|(_, v)| v.to_string_lossy().into_owned()),
+            Some("gi".to_owned())
+        );
+        assert!(!child_env.contains_key("LARP_ASYNC_COMPUTE_QUEUE"));
+        assert!(!child_env.contains_key("LARP_LIST_CUT"));
+        assert!(!child_env.contains_key("TEQUILA_RT"));
+    }
+
+    #[test]
+    fn launcher_log_redaction_scrubs_user_paths_secrets_and_bearer_tokens() {
+        let raw = r"WARN path=C:\Users\AliceSecret\AppData\Local\larp\state.json api_key=supersecret123 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig token=ghp_1234567890abcdef";
+        let clean = redact_launcher_log_line(raw);
+        assert!(!clean.contains("AliceSecret"), "username leaked: {clean}");
+        assert!(!clean.contains("supersecret123"), "api_key leaked: {clean}");
+        assert!(!clean.contains("eyJhbGciOiJIUzI1NiJ9"), "bearer token leaked: {clean}");
+        assert!(!clean.contains("ghp_1234567890abcdef"), "PAT leaked: {clean}");
+        assert!(clean.contains("<REDACTED>"), "expected <REDACTED> marker: {clean}");
+
+        let standalone_bearer = "HTTP 401 failed with Bearer secret_token_value_999 and sk-live1234567890abcd";
+        let clean2 = redact_launcher_log_line(standalone_bearer);
+        assert!(!clean2.contains("secret_token_value_999"), "bearer leaked: {clean2}");
+        assert!(!clean2.contains("sk-live1234567890abcd"), "sk token leaked: {clean2}");
+        assert!(clean2.contains("HTTP 401 failed with Bearer <REDACTED>"));
     }
 
     #[cfg(windows)]

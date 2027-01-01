@@ -375,19 +375,23 @@ pub fn save_state(base_dir: &Path, state: &LauncherState) -> Result<(), String> 
     atomic_write(&state_file_path(base_dir), &json)
 }
 
-const REPLACE_RETRY_COUNT: usize = 20;
-const REPLACE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+/// Bounded Windows rename exponential backoff schedule:
+/// `50 + 100 + 200 + 400 + 800 + 1600 + 3200 = 6350 ms` ceiling (stops once next delay
+/// would exceed `REPLACE_MAX_TOTAL_BACKOFF_MS`).
+const REPLACE_INITIAL_BACKOFF_MS: u64 = 50;
+const REPLACE_MAX_TOTAL_BACKOFF_MS: u64 = 6_350;
 
-/// Windows Win32 sharing/lock violation raw OS error codes (`ERROR_SHARING_VIOLATION`,
-/// `ERROR_LOCK_VIOLATION`) treated as transient alongside `PermissionDenied`.
+/// Windows Win32 transient file-lock / scanner raw OS error codes:
+/// `5` (`ERROR_ACCESS_DENIED`), `32` (`ERROR_SHARING_VIOLATION`), `33` (`ERROR_LOCK_VIOLATION`).
+const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
 const WIN32_ERROR_SHARING_VIOLATION: i32 = 32;
 const WIN32_ERROR_LOCK_VIOLATION: i32 = 33;
 
 /// Converts a Windows HRESULT (from `windows::core::Error::code().0`) into a
 /// `std::io::Error`. Decodes `FACILITY_WIN32` (`7`) failure HRESULTs (such as
 /// `0x80070005`, `0x80070020`, `0x80070021`) into their Win32 raw OS error codes
-/// (`5`, `32`, `33`) so `std::io::ErrorKind::PermissionDenied` and sharing/lock
-/// checks match, while retaining non-Win32 HRESULTs intact (L1).
+/// (`5`, `32`, `33`) so transient error classification matches, while retaining
+/// non-Win32 HRESULTs intact (L1).
 fn hresult_to_io_error(hr: i32) -> std::io::Error {
     let bits = hr as u32;
     let is_failure = (bits & 0x8000_0000) != 0;
@@ -399,12 +403,26 @@ fn hresult_to_io_error(hr: i32) -> std::io::Error {
     }
 }
 
+/// Retries ONLY transient Windows OS errors `5` (`ERROR_ACCESS_DENIED`),
+/// `32` (`ERROR_SHARING_VIOLATION`), and `33` (`ERROR_LOCK_VIOLATION`).
+/// Permanent errors abort immediately on attempt 1 without sleeping.
 fn is_retryable_replace_error(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(
-            err.raw_os_error(),
-            Some(WIN32_ERROR_SHARING_VIOLATION | WIN32_ERROR_LOCK_VIOLATION)
-        )
+    match err.raw_os_error() {
+        Some(code) => matches!(
+            code,
+            WIN32_ERROR_ACCESS_DENIED | WIN32_ERROR_SHARING_VIOLATION | WIN32_ERROR_LOCK_VIOLATION
+        ),
+        None => err.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// Computes the next exponential backoff delay if adding it stays within the `6350 ms` ceiling.
+fn next_backoff_delay_ms(total_slept_ms: u64, next_delay_ms: u64) -> Option<u64> {
+    if total_slept_ms.saturating_add(next_delay_ms) <= REPLACE_MAX_TOTAL_BACKOFF_MS {
+        Some(next_delay_ms)
+    } else {
+        None
+    }
 }
 
 fn retry_replace_with<F, S>(mut replace: F, mut sleep: S) -> std::io::Result<()>
@@ -412,13 +430,19 @@ where
     F: FnMut() -> std::io::Result<()>,
     S: FnMut(std::time::Duration),
 {
-    let mut retries = REPLACE_RETRY_COUNT;
+    let mut total_slept_ms: u64 = 0;
+    let mut next_delay_ms: u64 = REPLACE_INITIAL_BACKOFF_MS;
     loop {
         match replace() {
             Ok(()) => return Ok(()),
-            Err(e) if is_retryable_replace_error(&e) && retries > 0 => {
-                retries -= 1;
-                sleep(REPLACE_RETRY_DELAY);
+            Err(e) if is_retryable_replace_error(&e) => {
+                if let Some(delay_ms) = next_backoff_delay_ms(total_slept_ms, next_delay_ms) {
+                    total_slept_ms = total_slept_ms.saturating_add(delay_ms);
+                    next_delay_ms = next_delay_ms.saturating_mul(2);
+                    sleep(std::time::Duration::from_millis(delay_ms));
+                } else {
+                    return Err(e);
+                }
             }
             Err(e) => return Err(e),
         }
@@ -451,9 +475,98 @@ fn stage_temp_file(parent: &Path, target: &Path, bytes: &[u8]) -> Result<PathBuf
     Ok(tmp_path)
 }
 
+fn verify_staged_file(staged: &Path, expected_bytes: &[u8]) -> Result<(), String> {
+    let actual = fs::read(staged)
+        .map_err(|e| format!("Failed reading staged file {} for verification: {e}", staged.display()))?;
+    if actual.len() != expected_bytes.len() || actual.as_slice() != expected_bytes {
+        return Err(format!(
+            "Staged file {} failed byte verification (expected {} bytes, got {} bytes).",
+            staged.display(),
+            expected_bytes.len(),
+            actual.len()
+        ));
+    }
+    Ok(())
+}
+
+fn backup_file_path(parent: &Path, target: &Path) -> PathBuf {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    parent.join(format!(".{file_name}.{pid}.{seq}.prev"))
+}
+
+/// Injectable two-phase staged replacement with verification, recoverable previous version,
+/// bounded exponential retry (`<= 6350 ms` on Win32 5/32/33), and automatic rollback on
+/// mid-swap failure.
+fn swap_staged_with_rollback_ops<V, R, C, S>(
+    target: &Path,
+    staged: &Path,
+    backup: &Path,
+    target_exists: bool,
+    mut verify: V,
+    mut rename_op: R,
+    mut cleanup_backup: C,
+    mut sleep: S,
+) -> Result<(), String>
+where
+    V: FnMut(&Path) -> Result<(), String>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+    C: FnMut(&Path),
+    S: FnMut(std::time::Duration),
+{
+    verify(staged)?;
+
+    if !target_exists {
+        return retry_replace_with(|| rename_op(staged, target), &mut sleep).map_err(|e| {
+            format!(
+                "Failed replacing {} from {}: {e}",
+                target.display(),
+                staged.display()
+            )
+        });
+    }
+
+    // Phase 1: Move existing target to a recoverable same-directory backup.
+    if let Err(e) = retry_replace_with(|| rename_op(target, backup), &mut sleep) {
+        return Err(format!(
+            "Failed preserving previous version of {} at {}: {e}",
+            target.display(),
+            backup.display()
+        ));
+    }
+
+    // Phase 2: Move verified staged replacement into target.
+    match retry_replace_with(|| rename_op(staged, target), &mut sleep) {
+        Ok(()) => {
+            cleanup_backup(backup);
+            Ok(())
+        }
+        Err(swap_err) => {
+            // Mid-swap failure: roll back backup -> target. Never delete backup if rollback fails!
+            match retry_replace_with(|| rename_op(backup, target), &mut sleep) {
+                Ok(()) => Err(format!(
+                    "Failed swapping {} from {} ({swap_err}); rolled back to previous version.",
+                    target.display(),
+                    staged.display()
+                )),
+                Err(rb_err) => Err(format!(
+                    "Failed swapping {} from {} ({swap_err}) and rollback failed ({rb_err}); recoverable previous version preserved at {}.",
+                    target.display(),
+                    staged.display(),
+                    backup.display()
+                )),
+            }
+        }
+    }
+}
+
 /// Atomically writes `bytes` to `target` using a same-directory temporary file,
-/// `sync_all`, and atomic rename/replace with transient `PermissionDenied` retry
-/// backoff (`20 x 25ms`) for AV scanners or concurrent readers/writers.
+/// `sync_all`, staged verification, recoverable previous backup with rollback on
+/// mid-swap failure, and bounded exponential retry backoff (`<= 6350 ms` on Win32 5/32/33).
 pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
@@ -462,22 +575,32 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
 
     let tmp_path = stage_temp_file(parent, target, bytes)?;
+    let backup_path = backup_file_path(parent, target);
+    let target_exists = target.exists();
 
-    if let Err(e) = retry_replace_with(|| replace_file(&tmp_path, target), std::thread::sleep) {
+    let res = swap_staged_with_rollback_ops(
+        target,
+        &tmp_path,
+        &backup_path,
+        target_exists,
+        |p| verify_staged_file(p, bytes),
+        replace_file,
+        |b| {
+            let _ = fs::remove_file(b);
+        },
+        std::thread::sleep,
+    );
+    if res.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed replacing {} from {}: {e}",
-            target.display(),
-            tmp_path.display()
-        ));
     }
-    Ok(())
+    res
 }
 
-/// Non-destructive read-merge-write with transient `PermissionDenied` retry
-/// backoff (`20 x 25ms`). On each attempt `build` re-reads and merges the latest
-/// on-disk contents before staging + `sync_all` + atomic replace, preventing
-/// concurrent F10/launcher saves from clobbering untouched keys.
+/// Non-destructive read-merge-write with bounded exponential retry backoff
+/// (`50 + 100 + 200 + 400 + 800 + 1600 + 3200 = 6350 ms` ceiling on Win32 5/32/33),
+/// staged verification, and rollback on mid-swap failure. On each transient retry, `build`
+/// re-reads and merges the latest on-disk contents before staging so concurrent saves
+/// never clobber untouched keys.
 pub fn atomic_write_merged(
     target: &Path,
     mut build: impl FnMut() -> Result<Vec<u8>, String>,
@@ -488,24 +611,96 @@ pub fn atomic_write_merged(
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
 
-    let mut retries = REPLACE_RETRY_COUNT;
+    let mut total_slept_ms: u64 = 0;
+    let mut next_delay_ms: u64 = REPLACE_INITIAL_BACKOFF_MS;
     loop {
         let bytes = build()?;
         let tmp_path = stage_temp_file(parent, target, &bytes)?;
-        match replace_file(&tmp_path, target) {
-            Ok(()) => return Ok(()),
-            Err(e) if is_retryable_replace_error(&e) && retries > 0 => {
+        if let Err(e) = verify_staged_file(&tmp_path, &bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        let target_exists = target.exists();
+        if !target_exists {
+            match replace_file(&tmp_path, target) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_retryable_replace_error(&e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    if let Some(delay_ms) = next_backoff_delay_ms(total_slept_ms, next_delay_ms) {
+                        total_slept_ms = total_slept_ms.saturating_add(delay_ms);
+                        next_delay_ms = next_delay_ms.saturating_mul(2);
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    return Err(format!(
+                        "Failed replacing {} from {}: {e}",
+                        target.display(),
+                        tmp_path.display()
+                    ));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "Failed replacing {} from {}: {e}",
+                        target.display(),
+                        tmp_path.display()
+                    ));
+                }
+            }
+        }
+
+        let backup_path = backup_file_path(parent, target);
+        match replace_file(target, &backup_path) {
+            Ok(()) => {}
+            Err(e) if is_retryable_replace_error(&e) => {
                 let _ = fs::remove_file(&tmp_path);
-                retries -= 1;
-                std::thread::sleep(REPLACE_RETRY_DELAY);
+                if let Some(delay_ms) = next_backoff_delay_ms(total_slept_ms, next_delay_ms) {
+                    total_slept_ms = total_slept_ms.saturating_add(delay_ms);
+                    next_delay_ms = next_delay_ms.saturating_mul(2);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    continue;
+                }
+                return Err(format!(
+                    "Failed preserving previous version of {} at {}: {e}",
+                    target.display(),
+                    backup_path.display()
+                ));
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!(
-                    "Failed replacing {} from {}: {e}",
+                    "Failed preserving previous version of {} at {}: {e}",
                     target.display(),
-                    tmp_path.display()
+                    backup_path.display()
                 ));
+            }
+        }
+
+        match retry_replace_with(|| replace_file(&tmp_path, target), std::thread::sleep) {
+            Ok(()) => {
+                let _ = fs::remove_file(&backup_path);
+                return Ok(());
+            }
+            Err(swap_err) => {
+                let _ = fs::remove_file(&tmp_path);
+                match retry_replace_with(|| replace_file(&backup_path, target), std::thread::sleep) {
+                    Ok(()) => {
+                        return Err(format!(
+                            "Failed swapping {} from {} ({swap_err}); rolled back to previous version.",
+                            target.display(),
+                            tmp_path.display()
+                        ));
+                    }
+                    Err(rb_err) => {
+                        return Err(format!(
+                            "Failed swapping {} from {} ({swap_err}) and rollback failed ({rb_err}); recoverable previous version preserved at {}.",
+                            target.display(),
+                            tmp_path.display(),
+                            backup_path.display()
+                        ));
+                    }
+                }
             }
         }
     }
@@ -896,51 +1091,133 @@ mod tests {
     }
 
     #[test]
-    fn retry_replace_backs_off_only_on_permission_denied() {
-        let mut attempts = 0usize;
-        let mut sleeps = Vec::new();
+    fn retry_replace_uses_exact_6350ms_exponential_backoff_for_win32_5_32_33_and_aborts_permanent() {
+        // Transient Win32 OS errors 5 (ACCESS_DENIED), 32 (SHARING_VIOLATION), 33 (LOCK_VIOLATION)
+        // succeed with exact exponential backoff 50, 100, 200 ms (<= 6350 ms).
+        let transient_codes = [5i32, 32, 33];
+        let mut idx = 0usize;
+        let mut sleeps_ms = Vec::new();
         retry_replace_with(
             || {
-                attempts += 1;
-                if attempts <= 3 {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "held by scanner",
-                    ))
+                if idx < transient_codes.len() {
+                    let code = transient_codes[idx];
+                    idx += 1;
+                    Err(std::io::Error::from_raw_os_error(code))
                 } else {
                     Ok(())
                 }
             },
-            |d| sleeps.push(d),
+            |d| sleeps_ms.push(d.as_millis() as u64),
         )
-        .expect("should succeed after transient PermissionDenied");
-        assert_eq!(attempts, 4);
-        assert_eq!(sleeps, vec![REPLACE_RETRY_DELAY; 3]);
+        .expect("transient Win32 5/32/33 errors must succeed within ceiling");
+        assert_eq!(sleeps_ms, vec![50, 100, 200]);
+        assert!(sleeps_ms.iter().sum::<u64>() <= REPLACE_MAX_TOTAL_BACKOFF_MS);
 
-        // Non-PermissionDenied errors fail immediately without sleeping.
-        let mut other_sleeps = 0usize;
-        let err = retry_replace_with(
-            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone")),
-            |_| other_sleeps += 1,
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(other_sleeps, 0);
+        // Permanent errors abort immediately on attempt 1 with ZERO sleep.
+        for permanent in [
+            std::io::Error::new(std::io::ErrorKind::NotFound, "gone"),
+            std::io::Error::from_raw_os_error(2),  // ERROR_FILE_NOT_FOUND
+            std::io::Error::from_raw_os_error(3),  // ERROR_PATH_NOT_FOUND
+            std::io::Error::from_raw_os_error(19), // ERROR_WRITE_PROTECT
+            hresult_to_io_error(0x8000_4005_u32 as i32), // E_FAIL
+        ] {
+            let mut attempts = 0usize;
+            let mut sleep_count = 0usize;
+            let err = retry_replace_with(
+                || {
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(
+                        permanent.raw_os_error().unwrap_or(2),
+                    ))
+                },
+                |_| sleep_count += 1,
+            )
+            .unwrap_err();
+            assert_eq!(attempts, 1, "permanent error {err} must abort on attempt 1");
+            assert_eq!(sleep_count, 0, "permanent error {err} must not sleep");
+        }
 
-        // Exhausting all 20 retries returns PermissionDenied.
-        let mut exhausted = 0usize;
+        // Exhausting transient retries follows exact schedule:
+        // 50 + 100 + 200 + 400 + 800 + 1600 + 3200 = 6350 ms, then stops (6400 would exceed ceiling).
+        let mut exhausted_sleeps = Vec::new();
+        let mut exhausted_attempts = 0usize;
         let err = retry_replace_with(
             || {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "stuck",
-                ))
+                exhausted_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(32))
             },
-            |_| exhausted += 1,
+            |d| exhausted_sleeps.push(d.as_millis() as u64),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        assert_eq!(exhausted, REPLACE_RETRY_COUNT);
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(exhausted_sleeps, vec![50, 100, 200, 400, 800, 1600, 3200]);
+        assert_eq!(exhausted_sleeps.iter().sum::<u64>(), 6350);
+        assert_eq!(exhausted_attempts, 8);
+    }
+
+    #[test]
+    fn interrupted_mid_swap_rolls_back_and_preserves_recoverable_previous_version() {
+        let dir = temp_dir("rollback");
+        let target = dir.join("state.json");
+        let staged = dir.join(".state.json.staged");
+        let backup = dir.join(".state.json.prev");
+
+        fs::write(&target, b"{\"version\":\"previous\"}").unwrap();
+        fs::write(&staged, b"{\"version\":\"next\"}").unwrap();
+
+        // Case 1: Mid-swap failure (phase 1 target->backup succeeds, phase 2 staged->target fails
+        // permanently) automatically rolls back backup->target and restores exact previous bytes.
+        let mut sleep_ms = Vec::new();
+        let err = swap_staged_with_rollback_ops(
+            &target,
+            &staged,
+            &backup,
+            true,
+            |p| verify_staged_file(p, b"{\"version\":\"next\"}"),
+            |from, to| {
+                if from == staged && to == target {
+                    // Simulated permanent mid-swap failure.
+                    return Err(std::io::Error::from_raw_os_error(3));
+                }
+                fs::rename(from, to)
+            },
+            |b| {
+                let _ = fs::remove_file(b);
+            },
+            |d| sleep_ms.push(d.as_millis() as u64),
+        )
+        .unwrap_err();
+        assert!(err.contains("rolled back"), "unexpected error: {err}");
+        assert_eq!(sleep_ms, Vec::<u64>::new());
+        assert_eq!(fs::read(&target).unwrap(), b"{\"version\":\"previous\"}");
+        assert!(!backup.exists(), "backup moved back into target on rollback");
+
+        // Case 2: If both swap AND rollback fail, recoverable previous backup is preserved on disk.
+        let mut rb_err_sleeps = Vec::new();
+        let err2 = swap_staged_with_rollback_ops(
+            &target,
+            &staged,
+            &backup,
+            true,
+            |p| verify_staged_file(p, b"{\"version\":\"next\"}"),
+            |from, to| {
+                if from == target && to == backup {
+                    return fs::rename(from, to);
+                }
+                // Both staged->target AND backup->target fail permanently.
+                Err(std::io::Error::from_raw_os_error(3))
+            },
+            |b| {
+                let _ = fs::remove_file(b);
+            },
+            |d| rb_err_sleeps.push(d.as_millis() as u64),
+        )
+        .unwrap_err();
+        assert!(err2.contains("recoverable previous version preserved"));
+        assert!(backup.is_file(), "backup must remain intact when rollback fails");
+        assert_eq!(fs::read(&backup).unwrap(), b"{\"version\":\"previous\"}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
