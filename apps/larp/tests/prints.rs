@@ -26,9 +26,10 @@ fn normalize_rel_path(path: &Path) -> String {
 }
 
 fn is_excluded_rel(rel_norm: &str, excluded: &[&str]) -> bool {
+    let rel_low = rel_norm.to_ascii_lowercase();
     excluded.iter().any(|ex| {
-        let ex_norm = normalize_rel_str(ex);
-        rel_norm == ex_norm || rel_norm.starts_with(&format!("{ex_norm}/"))
+        let ex_low = normalize_rel_str(ex).to_ascii_lowercase();
+        rel_low == ex_low || rel_low.starts_with(&format!("{ex_low}/"))
     })
 }
 
@@ -138,10 +139,10 @@ fn find_direct_prints_in_source(path: &Path, src: &str) -> Vec<String> {
             }
             continue;
         }
-        // Character literal `'x'` or `'\n'` (distinguished from lifetime `'a`)
+        // Character literal `'x'`, `'🔥'`, or `'\''`/`'\n'` (distinguished from lifetime `'a`)
         if b == b'\'' {
-            if i + 2 < len && bytes[i + 1] == b'\\' {
-                let mut k = i + 2;
+            if i + 3 < len && bytes[i + 1] == b'\\' {
+                let mut k = i + 3;
                 while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
                     k += 1;
                 }
@@ -149,9 +150,12 @@ fn find_direct_prints_in_source(path: &Path, src: &str) -> Vec<String> {
                     i = k + 1;
                     continue;
                 }
-            } else if i + 2 < len && bytes[i + 2] == b'\'' {
-                i += 3;
-                continue;
+            } else if let Some(ch) = src[i + 1..].chars().next() {
+                let close = i + 1 + ch.len_utf8();
+                if ch != '\'' && ch != '\n' && close < len && bytes[close] == b'\'' {
+                    i = close + 1;
+                    continue;
+                }
             }
             i += 1;
             continue;
@@ -376,4 +380,37 @@ fn warm_protocol_golden_lines_match_byte_for_byte() {
     }
     let expected = format!("{}\n", golden.join("\n"));
     assert_eq!(actual, expected.as_bytes());
+}
+
+#[test]
+fn mixed_case_windows_exclusions_and_escaped_char_literals_are_handled() {
+    assert!(is_excluded_rel(
+        &normalize_rel_str(r"Crates\Larp-Shader\src\emit.rs"),
+        EXCLUDED_DIRS
+    ));
+    assert!(is_excluded_rel(
+        &normalize_rel_str(r"APPS\LARP-LAUNCHER\src\main.rs"),
+        EXCLUDED_DIRS
+    ));
+    assert!(!is_excluded_rel(
+        &normalize_rel_str(r"Apps\Larp\src\main.rs"),
+        EXCLUDED_DIRS
+    ));
+
+    let src = r#"
+fn demo<'a>(x: &'a str) {
+    let _u = '🔥';
+    let a = '\''; println!("caught"); let b = '\'';
+    let c = '\\'; eprintln!("caught");
+    let _ = (x, a, b, c);
+}
+"#;
+    let violations = find_direct_prints_in_source(Path::new("demo.rs"), src);
+    assert_eq!(
+        violations.len(),
+        2,
+        "expected both println! and eprintln! to be caught: {violations:?}"
+    );
+    assert!(violations[0].contains("println!"));
+    assert!(violations[1].contains("eprintln!"));
 }
