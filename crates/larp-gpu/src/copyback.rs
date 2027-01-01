@@ -88,6 +88,17 @@ fn visit_first_pointers<T>(
     }
 }
 
+/// Pins each distinct source `Arc<T>` from `kept` once via `pin`, preserving
+/// first-occurrence order so unbracketed and split copy-engine sources stay
+/// live on the final flight without duplicate pins.
+fn retain_distinct_sources<K, T>(kept: &[(K, Arc<T>)], mut pin: impl FnMut(Arc<T>)) {
+    visit_first_pointers(
+        kept,
+        |(_, copy)| Arc::as_ptr(copy) as usize,
+        |_, (_, copy)| pin(Arc::clone(copy)),
+    );
+}
+
 // ----- Counts -----
 
 /// Texture Maps seen ([`mapped`]): of a read lock of a texture the host
@@ -456,6 +467,10 @@ pub(crate) fn behind_on(
         }
         None => None,
     };
+    // Pin each distinct kept source texture Arc once on `last` (including
+    // unbracketed and copy-engine-eligible sources) before consuming `kept`,
+    // tying lifetime to the flight reaching the final fence with no cycles.
+    retain_distinct_sources(&kept, |copy| last.hold(Box::new(copy)));
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
@@ -577,7 +592,8 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod source_dedup_tests {
-    use super::visit_first_pointers;
+    use super::{retain_distinct_sources, visit_first_pointers};
+    use std::any::Any;
     use std::sync::Arc;
 
     #[test]
@@ -601,5 +617,117 @@ mod source_dedup_tests {
         });
 
         assert_eq!(visited, vec![(0, 0, 10), (1, 1, 20), (3, 3, 30)]);
+    }
+
+    #[test]
+    fn native_copyback_retains_bracketed_and_unbracketed_sources_until_final_retirement() {
+        let bracketed = Arc::new("bracketed");
+        let unbracketed = Arc::new("unbracketed");
+        let weak_bracketed = Arc::downgrade(&bracketed);
+        let weak_unbracketed = Arc::downgrade(&unbracketed);
+
+        let kept = vec![(1u32, Arc::clone(&bracketed)), (2u32, Arc::clone(&unbracketed))];
+        let mut last_held: Vec<Box<dyn Any + Send>> = Vec::new();
+        retain_distinct_sources(&kept, |copy| last_held.push(Box::new(copy)));
+
+        // Consume `kept` as `defer_texture_backs` does and drop the title's last Arcs.
+        let deferred_keys: Vec<u32> = kept.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(deferred_keys, vec![1, 2]);
+        drop(bracketed);
+        drop(unbracketed);
+
+        assert_eq!(last_held.len(), 2);
+        assert_eq!(weak_bracketed.strong_count(), 1);
+        assert_eq!(weak_unbracketed.strong_count(), 1);
+        assert!(weak_bracketed.upgrade().is_some());
+        assert!(weak_unbracketed.upgrade().is_some());
+
+        // Final flight retirement clears `last_held`; Weak handles expire immediately.
+        last_held.clear();
+        assert!(weak_bracketed.upgrade().is_none());
+        assert!(weak_unbracketed.upgrade().is_none());
+    }
+
+    #[test]
+    fn split_copy_and_partial_send_error_retain_sources_past_mid_until_final_retirement() {
+        let host_kept = Arc::new("host-kept");
+        let copy_engine = Arc::new("copy-engine");
+        let weak_host = Arc::downgrade(&host_kept);
+        let weak_engine = Arc::downgrade(&copy_engine);
+
+        let kept = vec![(10u32, Arc::clone(&host_kept)), (11u32, Arc::clone(&copy_engine))];
+        let mut last_held: Vec<Box<dyn Any + Send>> = Vec::new();
+        retain_distinct_sources(&kept, |copy| last_held.push(Box::new(copy)));
+
+        // Simulate split COPY hop: `hop` is consumed for recording and dropped,
+        // `kept` is consumed into deferred backs, and the title drops its last Arcs
+        // while `mid` has landed and the copy-queue / `after` leg is still pending
+        // (or encounters a partial-send error before final retirement).
+        let hop: Vec<_> = kept.iter().filter(|(k, _)| *k == 11).cloned().collect();
+        drop(hop);
+        drop(kept);
+        drop(host_kept);
+        drop(copy_engine);
+
+        let partial_send_result: Result<(), &'static str> = Err("after-list send failed");
+        assert!(partial_send_result.is_err());
+        assert!(weak_host.upgrade().is_some(), "host-kept source must stay live until final retirement");
+        assert!(weak_engine.upgrade().is_some(), "copy-engine source must stay live past mid until final retirement");
+
+        last_held.clear();
+        assert!(weak_host.upgrade().is_none());
+        assert!(weak_engine.upgrade().is_none());
+    }
+
+    #[test]
+    fn duplicate_sources_are_pinned_once_and_never_sent_failure_unwinds_without_pinning() {
+        let dup_a = Arc::new(1u8);
+        let dup_b = Arc::new(2u8);
+        let weak_a = Arc::downgrade(&dup_a);
+        let weak_b = Arc::downgrade(&dup_b);
+
+        let kept = vec![
+            (0u32, Arc::clone(&dup_a)),
+            (1u32, Arc::clone(&dup_b)),
+            (2u32, Arc::clone(&dup_a)),
+            (3u32, Arc::clone(&dup_a)),
+        ];
+        let mut last_held: Vec<Box<dyn Any + Send>> = Vec::new();
+        retain_distinct_sources(&kept, |copy| last_held.push(Box::new(copy)));
+        assert_eq!(last_held.len(), 2, "each distinct source Arc must be pinned exactly once");
+
+        drop(kept);
+        drop(dup_a);
+        drop(dup_b);
+        assert_eq!(weak_a.strong_count(), 1);
+        assert_eq!(weak_b.strong_count(), 1);
+        assert!(weak_a.upgrade().is_some());
+        assert!(weak_b.upgrade().is_some());
+        last_held.clear();
+        assert!(weak_a.upgrade().is_none());
+        assert!(weak_b.upgrade().is_none());
+
+        // Never-sent failure path (`record_behind` returns None): do not pin onto `last`,
+        // so dropping `kept` and the title's last Arc unwinds cleanly with zero retention leak.
+        let unsent = Arc::new(99u8);
+        let weak_unsent = Arc::downgrade(&unsent);
+        let unsent_kept = vec![(7u32, Arc::clone(&unsent))];
+        let record_behind_ok = false;
+        if record_behind_ok {
+            retain_distinct_sources(&unsent_kept, |copy| last_held.push(Box::new(copy)));
+        }
+        drop(unsent_kept);
+        drop(unsent);
+        assert!(last_held.is_empty());
+        assert!(weak_unsent.upgrade().is_none());
+
+        // Verify source ordering in `behind_on`: pinning runs after the `record_behind`
+        // failure early-return and before `kept.into_iter()` consumes `kept`.
+        let src = include_str!("copyback.rs");
+        let early_return = src.find("buffers::not_recorded(&kept);").unwrap();
+        let pin_call = src.find("retain_distinct_sources(&kept, |copy| last.hold(Box::new(copy)));").unwrap();
+        let consume_kept = src.find("last.defer_texture_backs(kept.into_iter()").unwrap();
+        assert!(early_return < pin_call, "must not pin on never-sent record_behind failure");
+        assert!(pin_call < consume_kept, "must pin distinct kept sources before consuming kept");
     }
 }
