@@ -720,6 +720,24 @@ enum Made {
 /// writes the bytes.
 type Cut = (ID3D12Resource, u64, *mut u8);
 
+/// Chooses card-mapped (`D3D12_HEAP_TYPE_GPU_UPLOAD`) vs standard `UPLOAD` memory
+/// for a write-only piece upload arena. On native discrete B580 (`!small_card`) within
+/// VRAM budget (`cardmem::may_place`), prefers `try_card` and falls back to `try_upload`.
+/// Off-gate or over-budget skips `try_card` (and off-gate skips `within_budget`) directly
+/// to `try_upload`.
+fn allocate_piece_upload<T>(
+    use_card: bool,
+    within_budget: impl FnOnce() -> bool,
+    try_card: impl FnOnce() -> Option<T>,
+    try_upload: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if use_card && within_budget() {
+        try_card().or_else(try_upload)
+    } else {
+        try_upload()
+    }
+}
+
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
@@ -730,8 +748,14 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (upload_len, _) = upload_sizes(crate::cardmem::small_card());
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, upload_len)?;
+            let small_card = crate::cardmem::small_card();
+            let (upload_len, _) = upload_sizes(small_card);
+            let (buffer, data) = allocate_piece_upload(
+                crate::host::is_native_discrete_xe2_hpg() && !small_card,
+                || crate::cardmem::may_place(upload_len),
+                || host.card_mapped_buffer(crate::hostmem::Pool::Upload, upload_len),
+                || host.upload_buffer(crate::hostmem::Pool::Upload, upload_len),
+            )?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
             Made::Upload(Upload { buffer, data, used: 0, len: upload_len })
         }
@@ -955,6 +979,38 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
+/// Outcome of the fill-and-enqueue tail of [`go_up`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinishGoUp {
+    Unreadable,
+    PieceGone,
+    Queued,
+}
+
+/// Runs the fill-and-enqueue tail of [`go_up`] after `wait_for_room(len)` and `upload(len)`.
+/// When `read_bytes` fails (unreadable title memory), counts [`UNREADABLE`], releases the
+/// in-flight byte reservation (waking [`DRAINED`]), and returns without queueing a `CopyUp`
+/// of uninitialized or stale upload bytes.
+fn finish_go_up(
+    len: usize,
+    read_bytes: impl FnOnce() -> bool,
+    enqueue: impl FnOnce(&mut State) -> bool,
+) -> FinishGoUp {
+    if !read_bytes() {
+        add(UNREADABLE, 1);
+        release_room(state(), len as u64);
+        return FinishGoUp::Unreadable;
+    }
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    if !enqueue(s) {
+        release_room(g, len as u64);
+        return FinishGoUp::PieceGone;
+    }
+    HAS_COPIES.store(true, Ordering::Release);
+    FinishGoUp::Queued
+}
+
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then.
@@ -970,28 +1026,33 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         release_room(state(), len as u64);
         return;
     };
-    // SAFETY: the upload memory cut for these `len` bytes.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
-        add(UNREADABLE, 1);
-    }
-    let mut g = state();
-    let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
-        release_room(g, len as u64);
-        return;
-    };
-    let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
-        class: crate::host::CopyClass::Pieces,
-        to,
-        from: buffer,
-        offset,
-        at: offset_in + at,
-        len: len as u64,
-    });
-    HAS_COPIES.store(true, Ordering::Release);
+    let _ = finish_go_up(
+        len,
+        || {
+            // SAFETY: the upload memory cut for these `len` bytes.
+            let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
+            crate::host::read_title(system as *const u8, into)
+        },
+        |s| {
+            let Some((to, offset_in)) = s
+                .pieces
+                .get(&address)
+                .filter(|p| p.id == id)
+                .and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
+            else {
+                return false;
+            };
+            s.copies.push(crate::host::CopyUp {
+                class: crate::host::CopyClass::Pieces,
+                to,
+                from: buffer,
+                offset,
+                at: offset_in + at,
+                len: len as u64,
+            });
+            true
+        },
+    );
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -2337,6 +2398,9 @@ mod system_query_tests {
 
     #[test]
     fn take_preserves_in_flight_bytes_and_release_room_wakes() {
+        let _live_lock = crate::descriptor::stage::LIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Simulate an in-flight `go_up` holding 4096 bytes while no copies are queued:
         // `take()` must keep those 4096 bytes counted, and `release_room()` must release them.
         {
@@ -2350,5 +2414,163 @@ mod system_query_tests {
         assert_eq!(state().as_ref().unwrap().bytes, 4096);
         release_room(state(), 4096);
         assert_eq!(state().as_ref().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn unreadable_read_title_drops_copy_releases_room_and_wakes_drained() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        struct Restore {
+            _live_lock: std::sync::MutexGuard<'static, ()>,
+            prev_state: Option<State>,
+            prev_has_copies: bool,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *state() = self.prev_state.take();
+                HAS_COPIES.store(self.prev_has_copies, Ordering::SeqCst);
+            }
+        }
+
+        let live_lock = crate::descriptor::stage::LIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_has_copies = HAS_COPIES.swap(false, Ordering::SeqCst);
+        let prev_state = state().replace(State::default());
+        let _restore = Restore {
+            _live_lock: live_lock,
+            prev_state,
+            prev_has_copies,
+        };
+
+        #[cfg(feature = "diagnostics")]
+        let before_unreadable = FRAME[UNREADABLE].load(Relaxed);
+
+        // Fill in-flight bytes to MOST so a waiter blocks on DRAINED until release_room wakes it.
+        {
+            let mut g = state();
+            g.as_mut().unwrap().bytes = MOST;
+        }
+        let waiting = Arc::new(AtomicBool::new(false));
+        let woke = Arc::new(AtomicBool::new(false));
+        let waiting_t = Arc::clone(&waiting);
+        let woke_t = Arc::clone(&woke);
+        let waiter = std::thread::spawn(move || {
+            let mut g = state();
+            waiting_t.store(true, Ordering::Release);
+            while g.as_ref().is_some_and(|s| s.bytes + 4096 > MOST) {
+                g = DRAINED.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            woke_t.store(true, Ordering::Release);
+        });
+        while !waiting.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Acquire and release STATE once to ensure the waiter has entered DRAINED.wait().
+        drop(state());
+
+        let outcome = finish_go_up(
+            4096,
+            || false,
+            |_| panic!("unreadable read_title must not queue a CopyUp"),
+        );
+        assert_eq!(outcome, FinishGoUp::Unreadable);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(FRAME[UNREADABLE].load(Relaxed), before_unreadable + 1);
+        assert!(!HAS_COPIES.load(Ordering::Acquire));
+        {
+            let g = state();
+            let s = g.as_ref().unwrap();
+            assert!(s.copies.is_empty());
+            assert_eq!(s.bytes, MOST - 4096);
+        }
+        waiter.join().expect("DRAINED waiter thread panicked");
+        assert!(woke.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn allocate_piece_upload_matrix() {
+        // use_card=true, within_budget=true, try_card=Some -> card path without calling try_upload.
+        let mut budget_calls = 0usize;
+        let mut card_calls = 0usize;
+        let mut upload_calls = 0usize;
+        let picked = allocate_piece_upload(
+            true,
+            || {
+                budget_calls += 1;
+                true
+            },
+            || {
+                card_calls += 1;
+                Some("card")
+            },
+            || {
+                upload_calls += 1;
+                Some("upload")
+            },
+        );
+        assert_eq!(picked, Some("card"));
+        assert_eq!((budget_calls, card_calls, upload_calls), (1, 1, 0));
+
+        // use_card=true, within_budget=true, try_card=None -> fallback to try_upload.
+        let (mut budget_calls, mut card_calls, mut upload_calls) = (0, 0, 0);
+        let picked = allocate_piece_upload(
+            true,
+            || {
+                budget_calls += 1;
+                true
+            },
+            || {
+                card_calls += 1;
+                None
+            },
+            || {
+                upload_calls += 1;
+                Some("upload")
+            },
+        );
+        assert_eq!(picked, Some("upload"));
+        assert_eq!((budget_calls, card_calls, upload_calls), (1, 1, 1));
+
+        // use_card=true, within_budget=false -> skips try_card and uses try_upload.
+        let (mut budget_calls, mut card_calls, mut upload_calls) = (0, 0, 0);
+        let picked = allocate_piece_upload(
+            true,
+            || {
+                budget_calls += 1;
+                false
+            },
+            || {
+                card_calls += 1;
+                Some("card")
+            },
+            || {
+                upload_calls += 1;
+                Some("upload")
+            },
+        );
+        assert_eq!(picked, Some("upload"));
+        assert_eq!((budget_calls, card_calls, upload_calls), (1, 0, 1));
+
+        // use_card=false -> skips within_budget and try_card and uses try_upload.
+        let (mut budget_calls, mut card_calls, mut upload_calls) = (0, 0, 0);
+        let picked = allocate_piece_upload(
+            false,
+            || {
+                budget_calls += 1;
+                true
+            },
+            || {
+                card_calls += 1;
+                Some("card")
+            },
+            || {
+                upload_calls += 1;
+                Some("upload")
+            },
+        );
+        assert_eq!(picked, Some("upload"));
+        assert_eq!((budget_calls, card_calls, upload_calls), (0, 0, 1));
     }
 }
