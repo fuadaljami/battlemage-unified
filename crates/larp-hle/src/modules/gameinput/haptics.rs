@@ -124,6 +124,7 @@ struct Ring {
 
 impl Ring {
     fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "haptics ring capacity must be > 0");
         Self {
             data: vec![[0.0; 2]; capacity].into_boxed_slice(),
             start: 0,
@@ -137,17 +138,58 @@ impl Ring {
 
     fn push(&mut self, left: &[f32], right: &[f32]) {
         let cap = self.data.len();
-        for (&l, &r) in left.iter().zip(right) {
-            if self.len == cap {
-                self.start = (self.start + 1) % cap;
-                self.len -= 1;
-                self.dropped += 1;
-            }
-            self.data[(self.start + self.len) % cap] = [l, r];
-            self.len += 1;
-            self.peak = self.peak.max(l.abs()).max(r.abs());
-        }
+        assert!(cap > 0, "haptics ring capacity must be > 0");
+        let m = left.len().min(right.len());
         self.frames += 1;
+        if m == 0 {
+            return;
+        }
+        // Accumulate peak over all incoming samples with exact `f32::max`
+        // semantics even when `m > cap` keeps only the tail `cap` samples.
+        let mut peak = self.peak;
+        for (&l, &r) in left[..m].iter().zip(&right[..m]) {
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        self.peak = peak;
+
+        let n = self.len;
+        let overflow = m.saturating_sub(cap - n);
+        self.dropped += overflow as u64;
+
+        let (src_start, write_pos) = if m >= cap {
+            self.start = 0;
+            self.len = cap;
+            (m - cap, 0)
+        } else {
+            let write_pos = (self.start + n) % cap;
+            if overflow > 0 {
+                self.start = (self.start + overflow) % cap;
+                self.len = cap;
+            } else {
+                self.len = n + m;
+            }
+            (0, write_pos)
+        };
+
+        let left = &left[src_start..m];
+        let right = &right[src_start..m];
+        let count = left.len();
+        let first = count.min(cap - write_pos);
+        for (dst, (&l, &r)) in self.data[write_pos..write_pos + first]
+            .iter_mut()
+            .zip(left[..first].iter().zip(&right[..first]))
+        {
+            *dst = [l, r];
+        }
+        let rem = count - first;
+        if rem > 0 {
+            for (dst, (&l, &r)) in self.data[..rem]
+                .iter_mut()
+                .zip(left[first..].iter().zip(&right[first..]))
+            {
+                *dst = [l, r];
+            }
+        }
     }
 
     /// Takes up to `out.len()` frames; returns how many.
@@ -914,6 +956,127 @@ mod tests {
         r.trim(1);
         assert_eq!(r.pop_into(&mut out), 1);
         assert_eq!(out[0], [3.0, 0.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "haptics ring capacity must be > 0")]
+    fn ring_rejects_zero_capacity() {
+        let _ = Ring::new(0);
+    }
+
+    #[test]
+    fn ring_push_matches_per_sample_model_across_wraps_and_overflows() {
+        fn model_push(ring: &mut Ring, left: &[f32], right: &[f32]) {
+            let cap = ring.data.len();
+            for (&l, &r) in left.iter().zip(right) {
+                if ring.len == cap {
+                    ring.start = (ring.start + 1) % cap;
+                    ring.len -= 1;
+                    ring.dropped += 1;
+                }
+                ring.data[(ring.start + ring.len) % cap] = [l, r];
+                ring.len += 1;
+                ring.peak = ring.peak.max(l.abs()).max(r.abs());
+            }
+            ring.frames += 1;
+        }
+
+        fn drain(ring: &mut Ring) -> Vec<[f32; 2]> {
+            let mut out = vec![[0.0; 2]; ring.data.len() + 2];
+            let n = ring.pop_into(&mut out);
+            out.truncate(n);
+            out
+        }
+
+        let assert_same = |mut actual: Ring, mut expected: Ring, ctx: &str| {
+            assert_eq!(actual.frames, expected.frames, "{ctx}: frames");
+            assert_eq!(actual.dropped, expected.dropped, "{ctx}: dropped");
+            assert_eq!(
+                actual.peak.to_bits(),
+                expected.peak.to_bits(),
+                "{ctx}: peak"
+            );
+            assert_eq!(actual.len, expected.len, "{ctx}: len");
+            let a = drain(&mut actual);
+            let e = drain(&mut expected);
+            assert_eq!(a.len(), e.len(), "{ctx}: drain len");
+            for (i, (x, y)) in a.iter().zip(&e).enumerate() {
+                assert_eq!(
+                    [x[0].to_bits(), x[1].to_bits()],
+                    [y[0].to_bits(), y[1].to_bits()],
+                    "{ctx}: sample {i}"
+                );
+            }
+        };
+
+        // Differential sweep over capacities (including C = 1), all initial (start, len),
+        // m = 0, unequal left/right lengths, exact wrap, and m > 2 * C with peak in dropped prefix.
+        for cap in [1usize, 2, 3, 5, 8] {
+            for start in 0..cap {
+                for init_len in 0..=cap {
+                    for m in [0usize, 1, cap.saturating_sub(1), cap, cap + 1, 2 * cap + 3] {
+                        for (left_extra, right_extra) in [(0, 0), (3, 0), (0, 2)] {
+                            let mut actual = Ring::new(cap);
+                            let mut expected = Ring::new(cap);
+                            actual.start = start;
+                            expected.start = start;
+                            actual.len = init_len;
+                            expected.len = init_len;
+                            for i in 0..cap {
+                                let v = [-(i as f32) - 0.25, (i as f32) + 0.5];
+                                actual.data[i] = v;
+                                expected.data[i] = v;
+                            }
+                            let left: Vec<f32> = (0..(m + left_extra))
+                                .map(|i| {
+                                    // Put the largest magnitude in the dropped prefix when m > cap.
+                                    if i == 0 && m > cap {
+                                        -99.5
+                                    } else {
+                                        (i as f32) * 1.25 - 3.0
+                                    }
+                                })
+                                .collect();
+                            let right: Vec<f32> = (0..(m + right_extra))
+                                .map(|i| {
+                                    if i == 1 && m > cap {
+                                        123.75
+                                    } else {
+                                        -((i as f32) * 0.75) + 2.0
+                                    }
+                                })
+                                .collect();
+                            actual.push(&left, &right);
+                            model_push(&mut expected, &left, &right);
+                            let ctx = format!(
+                                "cap={cap} start={start} init_len={init_len} m={m} le={left_extra} re={right_extra}"
+                            );
+                            assert_same(actual, expected, &ctx);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Repeated wraps including NaN peak semantics.
+        let mut actual = Ring::new(4);
+        let mut expected = Ring::new(4);
+        let seq: Vec<(Vec<f32>, Vec<f32>)> = vec![
+            (vec![], vec![]),
+            (vec![1.0, -2.0], vec![0.5, 3.0, 999.0]),
+            (vec![f32::NAN, 4.0, 5.0], vec![-1.0, f32::NAN, -2.0]),
+            (vec![10.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], vec![0.0; 9]),
+            (vec![], vec![50.0]),
+        ];
+        for (i, (l, r)) in seq.iter().enumerate() {
+            actual.push(l, r);
+            model_push(&mut expected, l, r);
+            assert_eq!(actual.frames, expected.frames, "seq {i}: frames");
+            assert_eq!(actual.dropped, expected.dropped, "seq {i}: dropped");
+            assert_eq!(actual.peak.to_bits(), expected.peak.to_bits(), "seq {i}: peak");
+            assert_eq!(actual.len, expected.len, "seq {i}: len");
+        }
+        assert_same(actual, expected, "repeated wraps");
     }
 
     #[test]
