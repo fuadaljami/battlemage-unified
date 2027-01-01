@@ -2488,10 +2488,13 @@ impl RollingPlayLog {
         }
     }
 
-    fn push_evicted_error(&mut self, line: String) {
-        let usable = self
-            .error_budget
-            .saturating_sub(PLAY_LOG_RETAINED_ERRORS_HEADER.len());
+    fn push_evicted_error_into(
+        evicted_errors: &mut VecDeque<String>,
+        evicted_error_bytes: &mut usize,
+        error_budget: usize,
+        line: String,
+    ) {
+        let usable = error_budget.saturating_sub(PLAY_LOG_RETAINED_ERRORS_HEADER.len());
         if usable == 0 {
             return;
         }
@@ -2500,31 +2503,60 @@ impl RollingPlayLog {
         } else {
             truncate_utf8_line(line.trim_end_matches('\n'), usable)
         };
-        while self.evicted_error_bytes + capped.len() > usable {
-            if let Some(old) = self.evicted_errors.pop_front() {
-                self.evicted_error_bytes = self.evicted_error_bytes.saturating_sub(old.len());
+        while *evicted_error_bytes + capped.len() > usable {
+            if let Some(old) = evicted_errors.pop_front() {
+                *evicted_error_bytes = evicted_error_bytes.saturating_sub(old.len());
             } else {
                 break;
             }
         }
-        if self.evicted_error_bytes + capped.len() <= usable {
-            self.evicted_error_bytes += capped.len();
-            self.evicted_errors.push_back(capped);
+        if *evicted_error_bytes + capped.len() <= usable {
+            *evicted_error_bytes += capped.len();
+            evicted_errors.push_back(capped);
+        }
+    }
+
+    fn try_reopen_log(&mut self) -> bool {
+        if self.file.is_some() {
+            return true;
+        }
+        let Some(path) = self.path.as_deref() else {
+            return false;
+        };
+        let Ok(mut file) = open_shared_log_existing_with_retry(path) else {
+            return false;
+        };
+        let Ok(end_pos) = file.seek(SeekFrom::End(0)) else {
+            return false;
+        };
+        self.file_bytes = usize::try_from(end_pos).unwrap_or(usize::MAX);
+        self.tail_file_offset = self.tail_file_offset.min(end_pos);
+        self.file = Some(file);
+        true
+    }
+
+    fn write_file_bytes(file: &mut fs::File, file_bytes: &mut usize, bytes: &[u8]) {
+        if file.write_all(bytes).is_ok() {
+            *file_bytes = file_bytes.saturating_add(bytes.len());
+        } else if let Ok(end_pos) = file.seek(SeekFrom::End(0)) {
+            *file_bytes = usize::try_from(end_pos).unwrap_or(usize::MAX);
         }
     }
 
     fn write_line(&mut self, line: &str) {
+        if self.file.is_none() {
+            self.try_reopen_log();
+        }
         let full_len = line.len().saturating_add(1);
         if !self.head_sealed {
             if self.head.len() + full_len <= self.head_budget {
+                let start = self.head.len();
                 self.head.extend_from_slice(line.as_bytes());
                 self.head.push(b'\n');
                 if let Some(file) = self.file.as_mut() {
-                    let _ = file.write_all(line.as_bytes());
-                    let _ = file.write_all(b"\n");
-                    self.file_bytes = self.file_bytes.saturating_add(full_len);
+                    Self::write_file_bytes(file, &mut self.file_bytes, &self.head[start..]);
                 }
-                self.tail_file_offset = self.head.len() as u64;
+                self.tail_file_offset = (self.head.len() as u64).min(self.file_bytes as u64);
                 return;
             } else if self.head.is_empty() && self.head_budget > 0 {
                 let first = truncate_utf8_line(line, self.head_budget);
@@ -2541,14 +2573,13 @@ impl RollingPlayLog {
                 if !first.is_empty()
                     && let Some(file) = self.file.as_mut()
                 {
-                    let _ = file.write_all(first.as_bytes());
-                    self.file_bytes = self.file_bytes.saturating_add(first.len());
+                    Self::write_file_bytes(file, &mut self.file_bytes, first.as_bytes());
                 }
-                self.tail_file_offset = self.head.len() as u64;
+                self.tail_file_offset = (self.head.len() as u64).min(self.file_bytes as u64);
                 return;
             } else {
                 self.head_sealed = true;
-                self.tail_file_offset = self.head.len() as u64;
+                self.tail_file_offset = (self.head.len() as u64).min(self.file_bytes as u64);
             }
         }
 
@@ -2568,8 +2599,7 @@ impl RollingPlayLog {
         // Fast-path sequential append: 1.0x writes, zero tail RAM.
         if self.file_bytes.saturating_add(entry.len()) <= self.max_bytes {
             if let Some(file) = self.file.as_mut() {
-                let _ = file.write_all(entry.as_bytes());
-                self.file_bytes = self.file_bytes.saturating_add(entry.len());
+                Self::write_file_bytes(file, &mut self.file_bytes, entry.as_bytes());
             }
             return;
         }
@@ -2578,11 +2608,39 @@ impl RollingPlayLog {
     }
 
     fn compact_with_entry(&mut self, new_entry: &[u8]) {
+        if self.file.is_none() {
+            self.try_reopen_log();
+        }
+
         let mut existing_tail = Vec::new();
+        let expect_tail = self.file_bytes > self.tail_file_offset as usize;
         if let Some(file) = self.file.as_mut() {
             let _ = file.flush();
-            if file.seek(SeekFrom::Start(self.tail_file_offset)).is_ok() {
-                let _ = file.read_to_end(&mut existing_tail);
+            let read_ok = file
+                .seek(SeekFrom::Start(self.tail_file_offset))
+                .and_then(|_| file.read_to_end(&mut existing_tail))
+                .is_ok();
+            if !read_ok {
+                if let Ok(end_pos) = file.seek(SeekFrom::End(0)) {
+                    self.file_bytes = usize::try_from(end_pos).unwrap_or(usize::MAX);
+                }
+                if expect_tail {
+                    return;
+                }
+                existing_tail.clear();
+            }
+        } else if expect_tail {
+            let Some(target_path) = self.path.as_deref() else {
+                return;
+            };
+            let read_ok = fs::File::open(target_path)
+                .and_then(|mut ro| {
+                    ro.seek(SeekFrom::Start(self.tail_file_offset))?;
+                    ro.read_to_end(&mut existing_tail)
+                })
+                .is_ok();
+            if !read_ok {
+                return;
             }
         }
 
@@ -2593,6 +2651,10 @@ impl RollingPlayLog {
         };
         let mut keep_start = 0usize;
         let mut remaining_bytes = existing_tail.len();
+        let mut cand_omitted_bytes = self.omitted_bytes;
+        let mut cand_omitted_lines = self.omitted_lines;
+        let mut cand_evicted_errors = self.evicted_errors.clone();
+        let mut cand_evicted_error_bytes = self.evicted_error_bytes;
         while keep_start < existing_tail.len()
             && (remaining_bytes > target
                 || remaining_bytes.saturating_add(new_entry.len()) > self.tail_capacity)
@@ -2605,12 +2667,17 @@ impl RollingPlayLog {
             let evicted = &slice[..line_len];
             keep_start += line_len;
             remaining_bytes = existing_tail.len() - keep_start;
-            self.omitted_bytes = self.omitted_bytes.saturating_add(line_len as u64);
-            self.omitted_lines = self.omitted_lines.saturating_add(1);
+            cand_omitted_bytes = cand_omitted_bytes.saturating_add(line_len as u64);
+            cand_omitted_lines = cand_omitted_lines.saturating_add(1);
             if let Ok(text) = std::str::from_utf8(evicted)
                 && is_error_or_crash_line(text)
             {
-                self.push_evicted_error(text.to_owned());
+                Self::push_evicted_error_into(
+                    &mut cand_evicted_errors,
+                    &mut cand_evicted_error_bytes,
+                    self.error_budget,
+                    text.to_owned(),
+                );
             }
         }
 
@@ -2618,7 +2685,7 @@ impl RollingPlayLog {
         let mut out = Vec::with_capacity(self.max_bytes.min(
             self.head.len()
                 + PLAY_LOG_MARKER_RESERVE
-                + self.evicted_error_bytes
+                + cand_evicted_error_bytes
                 + PLAY_LOG_RETAINED_ERRORS_HEADER.len()
                 + kept_tail.len()
                 + new_entry.len(),
@@ -2626,16 +2693,16 @@ impl RollingPlayLog {
         out.extend_from_slice(&self.head);
         let marker = format!(
             "\n...[play.log capped: omitted {} bytes ({} lines)]...\n",
-            self.omitted_bytes, self.omitted_lines
+            cand_omitted_bytes, cand_omitted_lines
         );
         if marker.len() <= PLAY_LOG_MARKER_RESERVE {
             out.extend_from_slice(marker.as_bytes());
         } else {
             out.extend_from_slice(b"\n...[play.log capped]...\n");
         }
-        if !self.evicted_errors.is_empty() {
+        if !cand_evicted_errors.is_empty() {
             out.extend_from_slice(PLAY_LOG_RETAINED_ERRORS_HEADER.as_bytes());
-            for err_line in &self.evicted_errors {
+            for err_line in &cand_evicted_errors {
                 out.extend_from_slice(err_line.as_bytes());
             }
         }
@@ -2644,7 +2711,7 @@ impl RollingPlayLog {
         out.extend_from_slice(new_entry);
         debug_assert!(out.len() <= self.max_bytes);
 
-        let mut persisted = false;
+        let mut replaced = false;
         if let Some(target_path) = self.path.clone() {
             let mut tmp_name = target_path.file_name().unwrap_or_default().to_os_string();
             tmp_name.push(".compact.tmp");
@@ -2664,41 +2731,61 @@ impl RollingPlayLog {
             if tmp_ok {
                 // Close active handle before atomic replace on Windows.
                 self.file = None;
-                let replaced = replace_file_atomic(&tmp_path, &target_path).is_ok();
+                replaced = replace_file_atomic(&tmp_path, &target_path).is_ok();
                 if replaced {
-                    if let Ok(mut reopened) = open_shared_log_existing(&target_path) {
-                        let _ = reopened.seek(SeekFrom::End(0));
+                    if let Ok(mut reopened) = open_shared_log_existing_with_retry(&target_path)
+                        && reopened.seek(SeekFrom::End(0)).is_ok()
+                    {
                         self.file = Some(reopened);
-                        persisted = true;
                     }
                 } else {
                     let _ = fs::remove_file(&tmp_path);
-                    if let Ok(reopened) = open_shared_log_existing(&target_path) {
-                        self.file = Some(reopened);
-                    }
                 }
             } else {
                 let _ = fs::remove_file(&tmp_path);
             }
         }
 
-        if !persisted
-            && let Some(file) = self.file.as_mut()
-            && file.seek(SeekFrom::Start(0)).is_ok()
-        {
-            let _ = file.write_all(&out);
-            let _ = file.set_len(out.len() as u64);
-            let _ = file.flush();
-            let _ = file.seek(SeekFrom::End(0));
+        let mut inplace_ok = false;
+        if !replaced {
+            if self.file.is_none()
+                && let Some(target_path) = self.path.as_deref()
+                && let Ok(reopened) = open_shared_log_existing_with_retry(target_path)
+            {
+                self.file = Some(reopened);
+            }
+            if let Some(file) = self.file.as_mut() {
+                let ok = file
+                    .seek(SeekFrom::Start(0))
+                    .and_then(|_| file.write_all(&out))
+                    .and_then(|_| file.set_len(out.len() as u64))
+                    .and_then(|_| file.flush())
+                    .and_then(|_| file.seek(SeekFrom::End(0)))
+                    .is_ok();
+                if ok {
+                    inplace_ok = true;
+                } else if let Ok(end_pos) = file.seek(SeekFrom::End(0)) {
+                    self.file_bytes = usize::try_from(end_pos).unwrap_or(usize::MAX);
+                }
+            }
         }
 
-        self.file_bytes = out.len();
-        self.tail_file_offset = new_tail_file_offset;
-        self.overflowed = true;
-        self.compactions = self.compactions.saturating_add(1);
+        if replaced || inplace_ok {
+            self.omitted_bytes = cand_omitted_bytes;
+            self.omitted_lines = cand_omitted_lines;
+            self.evicted_errors = cand_evicted_errors;
+            self.evicted_error_bytes = cand_evicted_error_bytes;
+            self.file_bytes = out.len();
+            self.tail_file_offset = new_tail_file_offset;
+            self.overflowed = true;
+            self.compactions = self.compactions.saturating_add(1);
+        }
     }
 
     fn finalize(&mut self) {
+        if self.file.is_none() {
+            self.try_reopen_log();
+        }
         if !self.overflowed && self.omitted_bytes > 0 {
             self.compact_with_entry(&[]);
         } else if let Some(file) = self.file.as_mut() {
@@ -2715,10 +2802,45 @@ impl Drop for RollingPlayLog {
 
 #[cfg(windows)]
 fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::mem::{offset_of, size_of};
     use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct FileRenameInfo {
+        flags: u32,
+        root_directory: isize,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(
+        offset_of!(FileRenameInfo, file_name) == 20 && size_of::<FileRenameInfo>() == 24
+    );
+    #[cfg(target_pointer_width = "32")]
+    const _: () = assert!(
+        offset_of!(FileRenameInfo, file_name) == 12 && size_of::<FileRenameInfo>() == 16
+    );
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn SetFileInformationByHandle(
+            h_file: isize,
+            file_information_class: i32,
+            lp_file_information: *const c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
         fn MoveFileExW(
             lp_existing_file_name: *const u16,
             lp_new_file_name: *const u16,
@@ -2726,9 +2848,106 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
         ) -> i32;
     }
 
+    struct HandleGuard(isize);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const FILE_RENAME_INFO_EX: i32 = 22;
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+
     let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let abs_dst = std::path::absolute(dst).unwrap_or_else(|_| dst.to_path_buf());
+    let dst_u16: Vec<u16> = abs_dst.as_os_str().encode_wide().collect();
+
+    let file_name_bytes = dst_u16
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path too long for FileRenameInfoEx",
+            )
+        })?;
+    let file_name_offset = offset_of!(FileRenameInfo, file_name);
+    let required_bytes = (dst_u16.len() + 1)
+        .checked_mul(2)
+        .and_then(|n| file_name_offset.checked_add(n))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path too long for FileRenameInfoEx",
+            )
+        })?;
+    let buf_bytes = required_bytes.max(size_of::<FileRenameInfo>());
+    let cb_buf = u32::try_from(buf_bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination path too long for FileRenameInfoEx",
+        )
+    })?;
+
+    // 8-byte aligned buffer so FileRenameInfo header is properly aligned on x64 and x86.
+    let mut buf = vec![0u64; buf_bytes.div_ceil(8)];
+    let base_ptr = buf.as_mut_ptr().cast::<u8>();
+    unsafe {
+        let info = base_ptr.cast::<FileRenameInfo>();
+        std::ptr::addr_of_mut!((*info).flags)
+            .write(FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS);
+        std::ptr::addr_of_mut!((*info).root_directory).write(0);
+        std::ptr::addr_of_mut!((*info).file_name_length).write(file_name_bytes);
+        let name_dst = base_ptr.add(file_name_offset).cast::<u16>();
+        std::ptr::copy_nonoverlapping(dst_u16.as_ptr(), name_dst, dst_u16.len());
+        name_dst.add(dst_u16.len()).write(0);
+    }
+
+    let rename_err = {
+        let raw_handle = unsafe {
+            CreateFileW(
+                src_w.as_ptr(),
+                DELETE,
+                FILE_SHARE_ALL,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
+        if raw_handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = HandleGuard(raw_handle);
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle.0,
+                FILE_RENAME_INFO_EX,
+                buf.as_ptr().cast::<c_void>(),
+                cb_buf,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        std::io::Error::last_os_error()
+    }; // HandleGuard closes `src` before MoveFileExW fallback.
+
+    if !matches!(rename_err.raw_os_error(), Some(1 | 50 | 87)) {
+        return Err(rename_err);
+    }
+
+    let dst_w: Vec<u16> = dst_u16.into_iter().chain(Some(0)).collect();
     let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
     if ok != 0 {
         Ok(())
@@ -2740,6 +2959,23 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(not(windows))]
 fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
+}
+
+fn open_shared_log_existing_with_retry(path: &Path) -> std::io::Result<fs::File> {
+    const RETRY_DELAYS_MS: [u64; 5] = [0, 10, 20, 40, 80];
+    let mut last_err = None;
+    for delay_ms in RETRY_DELAYS_MS {
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match open_shared_log_existing(path) {
+            Ok(file) => return Ok(file),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::other("failed to reopen play.log after bounded retries")
+    }))
 }
 
 fn open_shared_log_existing(path: &Path) -> std::io::Result<fs::File> {
@@ -3431,6 +3667,204 @@ mod tests {
             "finalize() must emit omission marker for truncated line: {trunc_text}"
         );
         assert!(!base.join("trunc.log.compact.tmp").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rolling_play_log_compacts_atomically_while_concurrent_reader_holds_handle() {
+        let base = std::env::temp_dir().join(format!(
+            "rolling-atomic-reader-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let log_path = base.join("play.log");
+        let budget = 4096usize;
+        let file = open_shared_log(&log_path).unwrap();
+        let mut log = RollingPlayLog::with_budget_at(Some(log_path.clone()), file, budget);
+
+        log.write_line("larp 0.9.0 build 20261208, commit head-sentinel");
+        log.write_line("adapter: Intel Arc B580 (8086:e20b)");
+        log.write_line("INFO pre-compaction-early-sentinel");
+        let filler = "INFO pre-compaction filler payload=0123456789abcdef0123456789abcdef";
+        while log.file_bytes + filler.len() + 1 <= budget {
+            log.write_line(filler);
+        }
+        assert_eq!(log.compactions, 0);
+        log.file.as_mut().unwrap().flush().unwrap();
+
+        let pre_snapshot = fs::read(&log_path).unwrap();
+        let pre_text = std::str::from_utf8(&pre_snapshot).unwrap();
+        assert!(pre_text.contains("larp 0.9.0 build 20261208, commit head-sentinel"));
+        assert!(pre_text.contains("INFO pre-compaction-early-sentinel"));
+        assert!(!pre_text.contains("...[play.log capped:"));
+
+        // Keep an open reader handle across compaction (same as report.rs / FPS parser).
+        let mut reader = fs::File::open(&log_path).unwrap();
+
+        // Next write exceeds budget immediately, triggering atomic POSIX replace.
+        log.write_line("INFO post-compaction-trigger-sentinel-0123456789abcdef0123456789abcdef");
+        for i in 0..80 {
+            log.write_line(&format!(
+                "INFO post-compaction-stream-{i:03} payload=fedcba9876543210fedcba9876543210"
+            ));
+        }
+        log.write_line("FATAL: post-compaction-final-sentinel");
+        log.finalize();
+        assert!(
+            log.compactions >= 1,
+            "expected at least one compaction while reader held handle"
+        );
+        drop(log);
+
+        // Old open handle must still read untorn pre-compaction bytes from offset 0
+        // (proving atomic replace occurred instead of in-place overwrite fallback).
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut old_bytes = Vec::new();
+        reader.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(
+            old_bytes, pre_snapshot,
+            "old open reader handle must see untorn pre-compaction inode bytes"
+        );
+        drop(reader);
+
+        // Fresh read of play.log must see compacted head + omission marker + new tail.
+        let compacted = fs::read_to_string(&log_path).unwrap();
+        assert!(compacted.len() <= budget);
+        assert!(compacted.contains("larp 0.9.0 build 20261208, commit head-sentinel"));
+        assert!(compacted.contains("...[play.log capped: omitted "));
+        assert!(compacted.contains("FATAL: post-compaction-final-sentinel"));
+        assert!(!base.join("play.log.compact.tmp").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rolling_play_log_lazy_reopens_after_transient_handle_loss() {
+        let base = std::env::temp_dir().join(format!(
+            "rolling-lazy-reopen-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let log_path = base.join("play.log");
+        let file = open_shared_log(&log_path).unwrap();
+        let mut log = RollingPlayLog::with_budget_at(Some(log_path.clone()), file, 4096);
+
+        log.write_line("larp 0.9.0 build head-1");
+        log.write_line("adapter: Intel Arc B580 (8086:e20b)");
+        log.file.as_mut().unwrap().flush().unwrap();
+
+        // Simulate transient handle loss.
+        log.file = None;
+
+        log.write_line("INFO reopened-line-1");
+        assert!(
+            log.file.is_some(),
+            "write_line must lazily reopen lost file handle"
+        );
+        log.write_line("INFO reopened-line-2");
+        log.finalize();
+        drop(log);
+
+        let text = fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains("larp 0.9.0 build head-1\n"));
+        assert!(text.contains("adapter: Intel Arc B580 (8086:e20b)\n"));
+        assert!(text.contains("INFO reopened-line-1\n"));
+        assert!(text.contains("INFO reopened-line-2\n"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rolling_play_log_failed_compaction_does_not_double_count_or_desync() {
+        let base = std::env::temp_dir().join(format!(
+            "rolling-failed-compact-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let log_path = base.join("play.log");
+        let budget = 4096usize;
+        let file = open_shared_log(&log_path).unwrap();
+        let mut log = RollingPlayLog::with_budget_at(Some(log_path.clone()), file, budget);
+
+        log.write_line("larp 0.9.0 build head-sentinel");
+        log.write_line("adapter: Intel Arc B580 (8086:e20b)");
+        // Seal head and populate tail with an error line that compaction would evict.
+        let line = "INFO tail-fill payload=0123456789abcdef0123456789abcdef0123456789abcdef";
+        for i in 0..20 {
+            log.write_line(&format!("{line} head-seal-{i:02}"));
+        }
+        assert!(log.head_sealed);
+        log.write_line("ERROR: candidate evicted error 0x887A0006");
+        while log.file_bytes + line.len() + 1 <= budget {
+            log.write_line(line);
+        }
+        assert_eq!(log.compactions, 0);
+        log.file.as_mut().unwrap().flush().unwrap();
+
+        let before_disk = fs::read(&log_path).unwrap();
+        let before_omitted_bytes = log.omitted_bytes;
+        let before_omitted_lines = log.omitted_lines;
+        let before_evicted_errors = log.evicted_errors.len();
+        let before_tail_file_offset = log.tail_file_offset;
+        let before_file_bytes = log.file_bytes;
+        let before_compactions = log.compactions;
+        let before_overflowed = log.overflowed;
+
+        // 1. Fail persistence after reading existing_tail and computing candidate evictions:
+        //    non-existent parent dir makes atomic tmp write fail, and read-only handle makes
+        //    in-place write fail.
+        let bogus_path = base.join("missing-dir").join("play.log");
+        log.path = Some(bogus_path.clone());
+        log.file = Some(fs::File::open(&log_path).unwrap());
+
+        for _ in 0..2 {
+            log.compact_with_entry(b"INFO failed-compaction-trigger-line\n");
+            assert_eq!(log.omitted_bytes, before_omitted_bytes);
+            assert_eq!(log.omitted_lines, before_omitted_lines);
+            assert_eq!(log.evicted_errors.len(), before_evicted_errors);
+            assert_eq!(log.tail_file_offset, before_tail_file_offset);
+            assert_eq!(log.file_bytes, before_file_bytes);
+            assert_eq!(log.compactions, before_compactions);
+            assert_eq!(log.overflowed, before_overflowed);
+        }
+
+        // 2. Fail tail read when handle is None and target_path is unreadable: must abort early
+        //    without mutating state or wiping play.log.
+        log.file = None;
+        log.compact_with_entry(b"INFO unreadable-tail-trigger\n");
+        assert_eq!(log.omitted_bytes, before_omitted_bytes);
+        assert_eq!(log.omitted_lines, before_omitted_lines);
+        assert_eq!(log.evicted_errors.len(), before_evicted_errors);
+        assert_eq!(log.tail_file_offset, before_tail_file_offset);
+        assert_eq!(log.file_bytes, before_file_bytes);
+        assert_eq!(log.compactions, before_compactions);
+        assert_eq!(log.overflowed, before_overflowed);
+        assert_eq!(fs::read(&log_path).unwrap(), before_disk);
+
+        // 3. Restore real path and verify lazy reopen + clean single compaction succeeds.
+        log.path = Some(log_path.clone());
+        log.write_line(
+            "INFO recovered-after-failed-compaction payload=0123456789abcdef0123456789abcdef",
+        );
+        assert_eq!(log.compactions, 1);
+        assert!(log.overflowed);
+        assert!(log.omitted_lines > before_omitted_lines);
+        assert!(log.omitted_bytes > before_omitted_bytes);
+        log.finalize();
+        drop(log);
+
+        let recovered = fs::read_to_string(&log_path).unwrap();
+        assert!(recovered.len() <= budget);
+        assert!(recovered.contains("larp 0.9.0 build head-sentinel"));
+        assert!(recovered.contains("ERROR: candidate evicted error 0x887A0006"));
+        assert!(recovered.contains("INFO recovered-after-failed-compaction"));
 
         let _ = fs::remove_dir_all(&base);
     }
