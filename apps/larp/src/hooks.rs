@@ -3,6 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -1946,6 +1947,138 @@ fn watched_ring_locked(ring: usize, lock: *const u8) {
     }
 }
 
+const NOISE_BLOCK_BYTES: usize = 0x800;
+const NOISE_WORDS_OFFSET: usize = 0x5F0;
+const NOISE_SHORT_PERIOD: u32 = 8;
+const NOISE_ROUNDS: u32 = 8;
+const NOISE_MAX_KNOWN_OBJECTS: usize = 8;
+
+/// Validate the 5-word frame-noise signature at `+0x5F0` of the `0x800`-byte
+/// frame constants block. Returns the engine's original `0..8` index when all
+/// five redundant words agree.
+fn noise_signature_index(words: [u32; 5]) -> Option<u32> {
+    let [n, x, y, mod3, div3] = words;
+    let valid = n < NOISE_SHORT_PERIOD
+        && x == ((n & 1) | ((n >> 1) & 2))
+        && y == ((n >> 1) & 1)
+        && mod3 == n % 3
+        && div3 == n / 3;
+    valid.then_some(n)
+}
+
+/// Accept only an explicit full-block dirty range (`[0, 0x800]`) or the
+/// documented whole-buffer sentinel (`[0, 0]`). Reversed, partial, short,
+/// oversized, and non-zero empty ranges are rejected.
+fn noise_dirty_range_valid([begin, end]: [u64; 2]) -> bool {
+    (begin == 0 && end == 0) || (begin == 0 && end == NOISE_BLOCK_BYTES as u64)
+}
+
+#[derive(Default)]
+struct NoiseHistory {
+    known: Vec<usize>,
+    last: Option<u32>,
+    round: u32,
+    logged: bool,
+}
+
+impl NoiseHistory {
+    fn advance(&mut self, object: usize, words: [u32; 5]) -> Option<u32> {
+        if object == 0 {
+            return None;
+        }
+        let n = noise_signature_index(words)?;
+        if !self.known.contains(&object) {
+            // Never learn a new buffer object from an all-zeros (`n == 0`) block.
+            if n == 0 || self.known.len() >= NOISE_MAX_KNOWN_OBJECTS {
+                return None;
+            }
+            self.known.push(object);
+        }
+        if self.last.is_some_and(|prev| n < prev) {
+            self.round = (self.round + 1) % NOISE_ROUNDS;
+        }
+        self.last = Some(n);
+        Some(n + NOISE_SHORT_PERIOD * self.round)
+    }
+}
+
+static NOISE_HISTORY: Mutex<NoiseHistory> = Mutex::new(NoiseHistory {
+    known: Vec::new(),
+    last: None,
+    round: 0,
+    logged: false,
+});
+
+/// Extend the engine's 8-frame noise index at `+0x5F0` to `0..=63` while the
+/// write lock's source buffer is still valid, strictly before `wcheap::unlocking`.
+///
+/// # Safety
+/// `lock_ptr` must point to a valid 64-byte `rage_tex_lock` whose buffer (if
+/// non-null and of length `l.size`) is still open for CPU write.
+unsafe fn extend_noise_history(
+    state: &Mutex<NoiseHistory>,
+    lock_ptr: *const u8,
+    l: &larp_hle::wcheap::Lock,
+) -> Option<u32> {
+    if l.mode == 1 || l.ptr == 0 || l.size < NOISE_BLOCK_BYTES {
+        return None;
+    }
+    let resource = l.resource?;
+    if (resource.mem_flags & 0x1F80) == 0x980 || resource.len != NOISE_BLOCK_BYTES {
+        return None;
+    }
+    // SAFETY: `lock_ptr` is a valid 64-byte `rage_tex_lock`: `+0x20` holds the
+    // `[begin, end]` dirty range and `+0x30` holds the resource object pointer.
+    let (object, dirty_range) = unsafe {
+        (
+            lock_ptr.add(0x30).cast::<usize>().read_unaligned(),
+            lock_ptr.add(0x20).cast::<[u64; 2]>().read_unaligned(),
+        )
+    };
+    if object == 0 || !noise_dirty_range_valid(dirty_range) {
+        return None;
+    }
+    // SAFETY: `l.ptr` is non-null and open for write with `l.size >= 0x800`
+    // and `resource.len == 0x800`, so `[0x5F0..0x604)` is strictly in bounds.
+    let words_ptr = (l.ptr + NOISE_WORDS_OFFSET) as *mut u32;
+    let words = unsafe { words_ptr.cast::<[u32; 5]>().read_unaligned() };
+    let next = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let next = guard.advance(object, words)?;
+        if next >= NOISE_SHORT_PERIOD && !std::mem::replace(&mut guard.logged, true) {
+            tracing::info!(
+                "noise history: extending frame noise sequence from {} to {}",
+                NOISE_SHORT_PERIOD,
+                NOISE_SHORT_PERIOD * NOISE_ROUNDS
+            );
+        }
+        next
+    };
+    // SAFETY: buffer is still open for write before `wcheap::unlocking` and `tex_unlock`.
+    unsafe { words_ptr.write_unaligned(next) };
+    Some(next)
+}
+
+/// Run the pre-unlock noise-history pass strictly before `wcheap::unlocking`.
+///
+/// # Safety
+/// `lock` must point to a valid 64-byte `rage_tex_lock` alive for this call.
+unsafe fn tex_unlock_before_original<F>(
+    lock: *mut u8,
+    state: &Mutex<NoiseHistory>,
+    mut notify_wcheap: F,
+) -> larp_hle::wcheap::Lock
+where
+    F: FnMut(larp_hle::wcheap::Lock),
+{
+    // SAFETY: the lock the title passed, alive for this call.
+    let l = unsafe { lock_at(lock) };
+    // SAFETY: source buffer is still valid and open before `wcheap::unlocking`.
+    unsafe { extend_noise_history(state, lock, &l) };
+    notify_wcheap(l);
+    l
+}
+
 /// In place of `tex_unlock(lock)`: the end of the write window is told,
 /// then the function runs with the lock's mode left for the Unmap it makes
 /// (the texture events take it there: `tex_lock` never passes the mode to
@@ -1955,8 +2088,7 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
     let original: extern "system" fn(*mut u8) -> u64 =
         unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
     // SAFETY: the lock the title passed, alive for this call.
-    let l = unsafe { lock_at(lock) };
-    larp_hle::wcheap::unlocking(l);
+    let l = unsafe { tex_unlock_before_original(lock, &NOISE_HISTORY, larp_hle::wcheap::unlocking) };
     larp_hle::texevents::unlocking(Some(l.mode));
     let result = original(lock);
     larp_hle::texevents::unlocking(None);
@@ -3923,6 +4055,198 @@ mod tests {
         // 5. Successful detour -> Ok(true).
         let res = finish_hud_reset_detour(0x4000, true, false, || Ok(()));
         assert_eq!(res, Ok(true));
+    }
+
+    fn noise_words(n: u32) -> [u32; 5] {
+        [n, (n & 1) | ((n >> 1) & 2), (n >> 1) & 1, n % 3, n / 3]
+    }
+
+    fn make_mock_resource(len: usize, mem_flags: u16) -> [u8; 0x40] {
+        let mut res = [0u8; 0x40];
+        let (count, stride): (u32, u16) = if len == 0 {
+            (0, 0)
+        } else if len % 16 == 0 {
+            ((len / 16) as u32, 16)
+        } else {
+            (len as u32, 1)
+        };
+        res[0x08..0x0C].copy_from_slice(&count.to_le_bytes());
+        res[0x0C..0x0E].copy_from_slice(&stride.to_le_bytes());
+        res[0x10..0x12].copy_from_slice(&mem_flags.to_le_bytes());
+        res
+    }
+
+    fn make_mock_lock(
+        ptr: usize,
+        size: u32,
+        dirty: [u64; 2],
+        resource: *const u8,
+        mode: u8,
+    ) -> [u8; 0x40] {
+        let mut lock = [0u8; 0x40];
+        lock[0x00..0x08].copy_from_slice(&(ptr as u64).to_le_bytes());
+        lock[0x18..0x1C].copy_from_slice(&size.to_le_bytes());
+        lock[0x20..0x28].copy_from_slice(&dirty[0].to_le_bytes());
+        lock[0x28..0x30].copy_from_slice(&dirty[1].to_le_bytes());
+        lock[0x30..0x38].copy_from_slice(&(resource as usize as u64).to_le_bytes());
+        lock[0x3C] = mode;
+        lock
+    }
+
+    fn write_words(buf: &mut [u8], words: [u32; 5]) {
+        for (i, w) in words.iter().enumerate() {
+            let off = super::NOISE_WORDS_OFFSET + i * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    fn read_word0(buf: &[u8]) -> u32 {
+        let off = super::NOISE_WORDS_OFFSET;
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn noise_history_rejects_null_short_reversed_partial_excluded_and_bad_signature() {
+        use std::sync::Mutex;
+        use super::{NoiseHistory, NOISE_BLOCK_BYTES, tex_unlock_before_original};
+
+        let state = Mutex::new(NoiseHistory::default());
+        let mut buf = vec![0xA5u8; NOISE_BLOCK_BYTES];
+        let res = make_mock_resource(NOISE_BLOCK_BYTES, 0x0004);
+
+        // Learn `res` on valid frame n = 1, then advance to n = 7 so any valid n = 0 wrap writes 8.
+        write_words(&mut buf, noise_words(1));
+        let mut lock = make_mock_lock(buf.as_mut_ptr() as usize, NOISE_BLOCK_BYTES as u32, [0, 0], res.as_ptr(), 2);
+        unsafe { tex_unlock_before_original(lock.as_mut_ptr(), &state, |_| {}) };
+        write_words(&mut buf, noise_words(7));
+        unsafe { tex_unlock_before_original(lock.as_mut_ptr(), &state, |_| {}) };
+
+        // 1. Null buffer pointer & null resource pointer.
+        let mut null_ptr_lock = make_mock_lock(0, NOISE_BLOCK_BYTES as u32, [0, 0], res.as_ptr(), 2);
+        unsafe { tex_unlock_before_original(null_ptr_lock.as_mut_ptr(), &state, |_| {}) };
+        let mut null_res_lock = make_mock_lock(buf.as_mut_ptr() as usize, NOISE_BLOCK_BYTES as u32, [0, 0], std::ptr::null(), 2);
+        write_words(&mut buf, noise_words(0));
+        unsafe { tex_unlock_before_original(null_res_lock.as_mut_ptr(), &state, |_| {}) };
+        assert_eq!(read_word0(&buf), 0, "null resource must not mutate buffer");
+
+        // 2. Short lock size & short resource len.
+        let mut short_lock = make_mock_lock(buf.as_mut_ptr() as usize, (NOISE_BLOCK_BYTES - 1) as u32, [0, 0], res.as_ptr(), 2);
+        unsafe { tex_unlock_before_original(short_lock.as_mut_ptr(), &state, |_| {}) };
+        assert_eq!(read_word0(&buf), 0, "short lock size must be ignored");
+
+        let short_res = make_mock_resource(NOISE_BLOCK_BYTES - 16, 0x0004);
+        let mut short_res_lock = make_mock_lock(buf.as_mut_ptr() as usize, NOISE_BLOCK_BYTES as u32, [0, 0], short_res.as_ptr(), 2);
+        unsafe { tex_unlock_before_original(short_res_lock.as_mut_ptr(), &state, |_| {}) };
+        assert_eq!(read_word0(&buf), 0, "non-0x800 resource must be ignored");
+
+        // 3. Reversed, partial, short, oversized, and non-zero empty dirty ranges.
+        for bad_dirty in [
+            [NOISE_BLOCK_BYTES as u64, 0],
+            [0x100, 0x50],
+            [0, (NOISE_BLOCK_BYTES - 1) as u64],
+            [0x100, NOISE_BLOCK_BYTES as u64],
+            [0x5F0, 0x604],
+            [0, (NOISE_BLOCK_BYTES + 1) as u64],
+            [0x100, 0x100],
+        ] {
+            write_words(&mut buf, noise_words(0));
+            let mut l = make_mock_lock(buf.as_mut_ptr() as usize, NOISE_BLOCK_BYTES as u32, bad_dirty, res.as_ptr(), 2);
+            unsafe { tex_unlock_before_original(l.as_mut_ptr(), &state, |_| {}) };
+            assert_eq!(read_word0(&buf), 0, "dirty range {bad_dirty:?} must be rejected");
+        }
+
+        // 4. Excluded mode == 1 (read lock) and excluded texture mem_flags ((mem_flags & 0x1F80) == 0x980).
+        let mut read_lock = make_mock_lock(buf.as_mut_ptr() as usize, NOISE_BLOCK_BYTES as u32, [0, NOISE_BLOCK_BYTES as u64], res.as_ptr(), 1);
+        unsafe { tex_unlock_before_original(read_lock.as_mut_ptr(), &state, |_| {}) };
+        assert_eq!(read_word0(&buf), 0, "mode == 1 must be excluded");
+
+        let tex_res = make_mock_resource(NOISE_BLOCK_BYTES, 0x0984);
+        let mut tex_lock = make_mock_lock(buf.as_mut_ptr() as usize, NOISE_BLOCK_BYTES as u32, [0, NOISE_BLOCK_BYTES as u64], tex_res.as_ptr(), 2);
+        unsafe { tex_unlock_before_original(tex_lock.as_mut_ptr(), &state, |_| {}) };
+        assert_eq!(read_word0(&buf), 0, "texture mem_flags (0x980) must be excluded");
+
+        // 5. Wrong signature (perturbed redundant words or n >= 8).
+        for bad_words in [
+            [0, 1, 0, 0, 0],
+            [0, 0, 1, 0, 0],
+            [0, 0, 0, 1, 0],
+            [0, 0, 0, 0, 1],
+            [8, 0, 0, 2, 2],
+        ] {
+            write_words(&mut buf, bad_words);
+            let before = buf.clone();
+            let mut l = make_mock_lock(buf.as_mut_ptr() as usize, NOISE_BLOCK_BYTES as u32, [0, NOISE_BLOCK_BYTES as u64], res.as_ptr(), 2);
+            unsafe { tex_unlock_before_original(l.as_mut_ptr(), &state, |_| {}) };
+            assert_eq!(buf, before, "wrong signature {bad_words:?} must not mutate buffer");
+        }
+
+        // 6. Unknown object with all-zeros block must NOT be learned.
+        let unknown_res = make_mock_resource(NOISE_BLOCK_BYTES, 0x0004);
+        let mut zero_buf = vec![0u8; NOISE_BLOCK_BYTES];
+        let mut zlock = make_mock_lock(zero_buf.as_mut_ptr() as usize, NOISE_BLOCK_BYTES as u32, [0, 0], unknown_res.as_ptr(), 2);
+        unsafe { tex_unlock_before_original(zlock.as_mut_ptr(), &state, |_| {}) };
+        assert_eq!(read_word0(&zero_buf), 0, "all-zero unknown block must not be learned");
+        assert!(!state.lock().unwrap().known.contains(&(unknown_res.as_ptr() as usize)));
+    }
+
+    #[test]
+    fn noise_history_sequence_delta_repeated_unlock_and_observer_order() {
+        use std::sync::Mutex;
+        use super::{NoiseHistory, NOISE_BLOCK_BYTES, NOISE_WORDS_OFFSET, tex_unlock_before_original};
+
+        let state = Mutex::new(NoiseHistory::default());
+        let res_a = make_mock_resource(NOISE_BLOCK_BYTES, 0x0004);
+        let res_b = make_mock_resource(NOISE_BLOCK_BYTES, 0x0004);
+        let mut buf = vec![0x5Au8; NOISE_BLOCK_BYTES];
+
+        // First frame (n = 0) on unknown object is skipped; then frames 1..=71 run through 0..=63 and wrap.
+        write_words(&mut buf, noise_words(0));
+        let mut l0 = make_mock_lock(buf.as_mut_ptr() as usize, NOISE_BLOCK_BYTES as u32, [0, NOISE_BLOCK_BYTES as u64], res_a.as_ptr(), 2);
+        unsafe { tex_unlock_before_original(l0.as_mut_ptr(), &state, |_| {}) };
+        assert_eq!(read_word0(&buf), 0);
+
+        let mut observed = Vec::new();
+        for frame in 1u32..72 {
+            let n = frame % 8;
+            let res_ptr = if frame % 2 == 0 { res_a.as_ptr() } else { res_b.as_ptr() };
+            let dirty = if frame % 2 == 0 { [0, 0] } else { [0, NOISE_BLOCK_BYTES as u64] };
+            write_words(&mut buf, noise_words(n));
+            let snapshot_before = buf.clone();
+            let mut lock = make_mock_lock(buf.as_mut_ptr() as usize, NOISE_BLOCK_BYTES as u32, dirty, res_ptr, 4);
+
+            // Observer runs as `wcheap::unlocking` and must see the ALREADY rewritten word at +0x5F0.
+            let mut seen_in_wcheap = None;
+            unsafe {
+                tex_unlock_before_original(lock.as_mut_ptr(), &state, |passed_lock| {
+                    let word = ((passed_lock.ptr + NOISE_WORDS_OFFSET) as *const u32).read_unaligned();
+                    seen_in_wcheap = Some(word);
+                });
+            }
+
+            let expected = frame % 64;
+            assert_eq!(seen_in_wcheap, Some(expected), "wcheap::unlocking must observe updated noise index on frame {frame}");
+            assert_eq!(read_word0(&buf), expected);
+
+            // Exact byte delta: ONLY bytes [0x5F0..0x5F4) may change.
+            assert_eq!(&buf[..NOISE_WORDS_OFFSET], &snapshot_before[..NOISE_WORDS_OFFSET]);
+            assert_eq!(&buf[NOISE_WORDS_OFFSET + 4..], &snapshot_before[NOISE_WORDS_OFFSET + 4..]);
+            observed.push(expected);
+
+            // Repeated unlock of the exact same frame (both rewritten by engine with same `n`,
+            // and re-unlocked without engine rewrite) must keep round and output stable.
+            if frame == 10 {
+                // Re-unlock without engine rewrite (word0 is already 10 >= 8).
+                unsafe { tex_unlock_before_original(lock.as_mut_ptr(), &state, |_| {}) };
+                assert_eq!(read_word0(&buf), expected);
+
+                // Engine rewrites same frame index `n` and unlocks again.
+                write_words(&mut buf, noise_words(n));
+                unsafe { tex_unlock_before_original(lock.as_mut_ptr(), &state, |_| {}) };
+                assert_eq!(read_word0(&buf), expected);
+            }
+        }
+        let expected_seq: Vec<u32> = (1u32..72).map(|f| f % 64).collect();
+        assert_eq!(observed, expected_seq);
     }
 }
 
