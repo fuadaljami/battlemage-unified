@@ -7,10 +7,11 @@
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
@@ -24,7 +25,7 @@ pub const PACKAGE_VERSION: &str = "v1.1.2";
 pub const PACKAGE_NAME: &str = "virage-v1.1.2-headless-win-x64";
 pub const ZIP_SIZE: u64 = 5_167_057;
 pub const ZIP_SHA256: &str = "ad61aef92d75afbdf7e4d49d50f48e9afc232d759b5cf028362a84e3d6b9a0d3";
-pub const MODULE_SHA256: &str = "2580427766ef25a444a28f999bb4827416abc5f7e747dc63c3ab61119255116";
+pub const MODULE_SHA256: &str = "2580427766ef25a444a428f999bb4827416abc5f7e747dc63c3ab61119255116";
 pub const VIRAGE_LABEL: &str = "Battlemage-Unified";
 
 pub const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
@@ -60,7 +61,13 @@ impl VirageMode {
         }
     }
 
-    pub fn runs(self) -> u32 {
+    /// Value passed to `VIRAGE_RUNS` (measured runs per pass).
+    pub fn runs_per_pass(self) -> u32 {
+        1
+    }
+
+    /// Number of pass results expected inside `series/`.
+    pub fn expected_passes(self) -> u32 {
         match self {
             Self::Quick => 1,
             Self::PortWatchReference => 7,
@@ -69,14 +76,14 @@ impl VirageMode {
 
     pub fn warmup_runs(self) -> &'static str {
         match self {
-            Self::Quick => "0",
+            Self::Quick => "1",
             Self::PortWatchReference => "1",
         }
     }
 
     pub fn preset(self, console_profile: &str) -> &'static str {
         match self {
-            Self::Quick => "quick",
+            Self::Quick => "custom",
             Self::PortWatchReference => {
                 if console_profile.eq_ignore_ascii_case("series-x") {
                     "portwatch-series-x"
@@ -183,6 +190,14 @@ pub struct VirageLaunchConfig {
     pub port_manifest_path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedViragePackage {
+    pub package_dir: PathBuf,
+    pub module_path: PathBuf,
+    pub module_sha256: String,
+    pub validator_app_path: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionMeta {
@@ -203,6 +218,10 @@ struct SessionMeta {
     cancelled: bool,
     #[serde(default)]
     wait_error: Option<String>,
+    #[serde(default)]
+    verifier_passed: Option<bool>,
+    #[serde(default)]
+    verifier_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -336,14 +355,15 @@ pub fn package_status(data_dir: &Path) -> ViragePackageStatus {
     verify_package_dir(&package_dir(data_dir), MODULE_SHA256)
 }
 
-/// Re-verifies all required package files and `mods\VIrage.asi` SHA-256 before launch.
-pub fn verify_installed_package(data_dir: &Path) -> Result<(PathBuf, String), String> {
+/// Re-verifies all required package files and `mods\VIrage.asi` SHA-256 before launch or post-verify.
+pub fn verify_installed_package(data_dir: &Path) -> Result<VerifiedViragePackage, String> {
     let status = package_status(data_dir);
     if !status.installed {
         return Err(status
             .error
             .unwrap_or_else(|| "VIrage v1.1.2 package is not installed.".to_owned()));
     }
+    let pkg_dir = PathBuf::from(&status.package_dir);
     let asi = status
         .module_path
         .map(PathBuf::from)
@@ -354,7 +374,20 @@ pub fn verify_installed_package(data_dir: &Path) -> Result<(PathBuf, String), St
     if !asi.is_absolute() {
         return Err("VIrage.asi path must be absolute.".to_owned());
     }
-    Ok((asi, sha))
+    let validator_app_path = pkg_dir.join("VIrage-App.exe");
+    ensure_no_reparse_chain(&validator_app_path)?;
+    if !is_plain_file(&validator_app_path) {
+        return Err(format!(
+            "Missing or invalid VIrage validator executable: {}",
+            validator_app_path.display()
+        ));
+    }
+    Ok(VerifiedViragePackage {
+        package_dir: pkg_dir,
+        module_path: asi,
+        module_sha256: sha,
+        validator_app_path,
+    })
 }
 
 fn join_relative_unix(base: &Path, rel: &str) -> PathBuf {
@@ -1208,8 +1241,8 @@ pub fn create_session(
         preset: mode.preset(&normalized_console).to_owned(),
         route: mode.route().to_owned(),
         console_profile: normalized_console.clone(),
-        expected_runs: mode.runs(),
-        warmup_runs: mode.warmup_runs().parse::<u32>().unwrap_or(0),
+        expected_runs: mode.expected_passes(),
+        warmup_runs: mode.warmup_runs().parse::<u32>().unwrap_or(1),
         package_version: PACKAGE_VERSION.to_owned(),
         module_sha256: module_sha256.clone(),
         started_epoch: now_secs,
@@ -1217,6 +1250,8 @@ pub fn create_session(
         exit_code: None,
         cancelled: false,
         wait_error: None,
+        verifier_passed: None,
+        verifier_error: None,
     };
     let meta_json = serde_json::to_vec_pretty(&meta)
         .map_err(|e| format!("Failed serializing session metadata: {e}"))?;
@@ -1233,29 +1268,242 @@ pub fn create_session(
     })
 }
 
+fn update_session_meta<F>(session_dir: &Path, mutate: F)
+where
+    F: FnOnce(&mut SessionMeta),
+{
+    let meta_path = session_dir.join("session-meta.json");
+    if let Ok(raw) = read_bounded_json(&meta_path)
+        && let Ok(mut meta) = serde_json::from_str::<SessionMeta>(&raw)
+    {
+        mutate(&mut meta);
+        if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+            let _ = atomic_write(&meta_path, &bytes);
+        }
+    }
+}
+
 pub fn record_session_exit(
     session_dir: &Path,
     exit_code: Option<i32>,
     cancelled: bool,
     wait_error: Option<&str>,
 ) -> VirageSessionSummary {
-    let meta_path = session_dir.join("session-meta.json");
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
 
-    if let Ok(raw) = read_bounded_json(&meta_path)
-        && let Ok(mut meta) = serde_json::from_str::<SessionMeta>(&raw)
-    {
+    update_session_meta(session_dir, |meta| {
         meta.ended_epoch = Some(now_secs);
         meta.exit_code = exit_code;
         meta.cancelled = cancelled;
         meta.wait_error = wait_error.map(str::to_owned);
-        if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
-            let _ = atomic_write(&meta_path, &bytes);
-        }
-    }
+        meta.verifier_passed = None;
+        meta.verifier_error = None;
+    });
     inspect_session(session_dir)
+}
+
+pub fn record_verifier_result(
+    session_dir: &Path,
+    passed: bool,
+    verifier_error: Option<&str>,
+) -> VirageSessionSummary {
+    update_session_meta(session_dir, |meta| {
+        meta.verifier_passed = Some(passed);
+        meta.verifier_error = verifier_error.map(str::to_owned);
+    });
+    inspect_session(session_dir)
+}
+
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_VERIFY_LOG_READ_BYTES: u64 = 256 * 1024;
+
+fn ensure_plain_verifier_log(log_path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(log_path)
+        && (!meta.is_file() || is_reparse_point(&meta))
+    {
+        return Err(format!(
+            "Refusing non-regular or symlinked verifier log: {}",
+            log_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn read_first_fail_line(log_path: &Path, start_offset: u64) -> Option<String> {
+    let mut f = fs::File::open(log_path).ok()?;
+    f.seek(SeekFrom::Start(start_offset)).ok()?;
+    let mut bytes = Vec::new();
+    f.take(MAX_VERIFY_LOG_READ_BYTES).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.contains("[FAIL]"))
+        .map(|line| line.chars().take(200).collect())
+}
+
+fn run_verify_invocation(
+    mut cmd: Command,
+    log_path: &Path,
+    pass_label: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    ensure_plain_verifier_log(log_path)?;
+    let mut log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|e| format!("Failed opening verifier log {}: {e}", log_path.display()))?;
+    let _ = writeln!(log_file, "=== verify {pass_label} ===");
+    let _ = log_file.flush();
+    let chunk_start = log_file.metadata().map(|m| m.len()).unwrap_or(0);
+
+    let stdout_file = log_file
+        .try_clone()
+        .map_err(|e| format!("Failed cloning verifier log handle for stdout: {e}"))?;
+    let stderr_file = log_file
+        .try_clone()
+        .map_err(|e| format!("Failed cloning verifier log handle for stderr: {e}"))?;
+    drop(log_file);
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed launching VIrage-App.exe verify for {pass_label}: {e}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "VIrage-App.exe verify timed out after {}s for {pass_label}.",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Failed polling VIrage-App.exe verify for {pass_label}: {e}"
+                ));
+            }
+        }
+    };
+
+    if status.success() {
+        return Ok(());
+    }
+    if let Some(fail_line) = read_first_fail_line(log_path, chunk_start) {
+        return Err(fail_line);
+    }
+    let code_str = status
+        .code()
+        .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+    Err(format!(
+        "VIrage-App.exe verify failed for {pass_label} (exit {code_str})."
+    ))
+}
+
+fn run_post_verify_with_timeout(
+    package: &VerifiedViragePackage,
+    session_dir: &Path,
+    pass_dirs: &[PathBuf],
+    timeout: Duration,
+) -> Result<(), String> {
+    if pass_dirs.is_empty() {
+        return Err("No VIrage pass directories found to verify.".to_owned());
+    }
+    ensure_no_reparse_chain(&package.package_dir)?;
+    ensure_no_reparse_chain(&package.validator_app_path)?;
+    if !is_plain_file(&package.validator_app_path) {
+        return Err(format!(
+            "VIrage-App.exe is missing or not a regular file: {}",
+            package.validator_app_path.display()
+        ));
+    }
+    ensure_no_reparse_chain(session_dir)?;
+    if !fs::symlink_metadata(session_dir).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
+        return Err(format!(
+            "VIrage session directory is invalid: {}",
+            session_dir.display()
+        ));
+    }
+
+    let log_path = session_dir.join("verifier.log");
+    for pass_dir in pass_dirs {
+        ensure_no_reparse_chain(pass_dir)?;
+        if !fs::symlink_metadata(pass_dir).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
+            return Err(format!(
+                "VIrage pass directory is invalid: {}",
+                pass_dir.display()
+            ));
+        }
+        let pass_label = pass_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("series")
+            .to_owned();
+        let mut cmd = Command::new(&package.validator_app_path);
+        cmd.args(["verify"])
+            .arg(pass_dir)
+            .args(["--official", MODULE_SHA256]);
+        run_verify_invocation(cmd, &log_path, &pass_label, timeout)?;
+    }
+    Ok(())
+}
+
+/// Runs bounded `VIrage-App.exe verify <pass_dir> --official <MODULE_SHA256>` with
+/// stdout/stderr redirected to `<session_dir>\verifier.log` and a 30s deadline per pass.
+pub fn run_post_verify(
+    package: &VerifiedViragePackage,
+    session_dir: &Path,
+    pass_dirs: &[PathBuf],
+) -> Result<(), String> {
+    run_post_verify_with_timeout(package, session_dir, pass_dirs, VERIFY_TIMEOUT)
+}
+
+/// Records process exit and, when cleanly completed with all expected passes, runs
+/// `VIrage-App.exe verify` and persists `verifier_passed` / `verifier_error`.
+pub fn finalize_session_exit(
+    data_dir: &Path,
+    session_dir: &Path,
+    exit_code: Option<i32>,
+    cancelled: bool,
+    wait_error: Option<&str>,
+) -> VirageSessionSummary {
+    let _ = record_session_exit(session_dir, exit_code, cancelled, wait_error);
+    let pre = inspect_session_detailed(session_dir);
+    let should_verify = !cancelled
+        && wait_error.is_none()
+        && exit_code == Some(0)
+        && pre.summary.bench_state_loaded
+        && pre.summary.observed_passes >= pre.summary.expected_runs
+        && pre.explicit_valid != Some(false);
+    if !should_verify {
+        return pre.summary;
+    }
+
+    match verify_installed_package(data_dir)
+        .and_then(|pkg| run_post_verify(&pkg, session_dir, &pre.pass_dirs))
+    {
+        Ok(()) => record_verifier_result(session_dir, true, None),
+        Err(e) => record_verifier_result(session_dir, false, Some(&e)),
+    }
 }
 
 fn read_bounded_json(path: &Path) -> Result<String, String> {
@@ -1269,71 +1517,164 @@ fn read_bounded_json(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
-fn inspect_series_dir(series_dir: &Path) -> (Vec<String>, u32, Option<bool>) {
-    let Ok(rd) = fs::read_dir(series_dir) else {
-        return (Vec::new(), 0, None);
-    };
-    let mut pass_files = Vec::new();
-    let mut summary_runs: Option<u32> = None;
-    let mut explicit_valid: Option<bool> = None;
+struct SeriesInspection {
+    pass_files: Vec<String>,
+    pass_dirs: Vec<PathBuf>,
+    observed_passes: u32,
+    explicit_valid: Option<bool>,
+    series_error: Option<String>,
+}
 
+fn is_run_nn_json(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("run_") else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix(".json") else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn fold_run_json_validity(
+    path: &Path,
+    label: &str,
+    explicit_valid: &mut Option<bool>,
+    series_error: &mut Option<String>,
+) {
+    let text = match read_bounded_json(path) {
+        Ok(t) => t,
+        Err(e) => {
+            *explicit_valid = Some(false);
+            if series_error.is_none() {
+                *series_error = Some(format!("Failed reading {label}: {e}"));
+            }
+            return;
+        }
+    };
+    let val: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            *explicit_valid = Some(false);
+            if series_error.is_none() {
+                *series_error = Some(format!("Invalid JSON in {label}: {e}"));
+            }
+            return;
+        }
+    };
+    let Some(obj) = val.as_object() else {
+        *explicit_valid = Some(false);
+        if series_error.is_none() {
+            *series_error = Some(format!("Expected JSON object in {label}."));
+        }
+        return;
+    };
+    for key in ["valid", "verifier_passed", "verified"] {
+        if let Some(v) = obj.get(key).and_then(|v| v.as_bool()) {
+            *explicit_valid = match (*explicit_valid, v) {
+                (Some(false), _) | (_, false) => Some(false),
+                _ => Some(true),
+            };
+            if !v && series_error.is_none() {
+                *series_error = Some(format!("Run output {label} reported {key}=false."));
+            }
+        }
+    }
+}
+
+fn inspect_series_dir(series_dir: &Path, mode: VirageMode) -> SeriesInspection {
+    let mut out = SeriesInspection {
+        pass_files: Vec::new(),
+        pass_dirs: Vec::new(),
+        observed_passes: 0,
+        explicit_valid: None,
+        series_error: None,
+    };
+    if !fs::symlink_metadata(series_dir).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
+        return out;
+    }
+    let Ok(rd) = fs::read_dir(series_dir) else {
+        return out;
+    };
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
 
-    for path in entries {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || is_reparse_point(&meta) || meta.len() == 0 {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".json") {
-            if let Ok(text) = read_bounded_json(&path)
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-            {
-                if let Some(obj) = val.as_object() {
-                    if let Some(v) = obj
-                        .get("verifier_passed")
-                        .or_else(|| obj.get("verified"))
-                        .or_else(|| obj.get("valid"))
-                        .and_then(|v| v.as_bool())
-                    {
-                        explicit_valid = match (explicit_valid, v) {
-                            (Some(false), _) | (_, false) => Some(false),
-                            _ => Some(true),
-                        };
-                    }
-                    if let Some(n) = obj
-                        .get("completed_runs")
-                        .or_else(|| obj.get("runs_completed"))
-                        .and_then(|v| v.as_u64())
-                    {
-                        summary_runs = Some(n.min(u32::MAX as u64) as u32);
-                        continue;
-                    }
-                    if let Some(arr) = obj.get("runs").and_then(|v| v.as_array()) {
-                        summary_runs = Some(arr.len().min(u32::MAX as usize) as u32);
-                        continue;
+    match mode {
+        VirageMode::Quick => {
+            for path in entries {
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() || is_reparse_point(&meta) || meta.len() == 0 {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name.eq_ignore_ascii_case("run_01.json") {
+                    fold_run_json_validity(
+                        &path,
+                        name,
+                        &mut out.explicit_valid,
+                        &mut out.series_error,
+                    );
+                    out.pass_files.push(name.to_owned());
+                    out.pass_dirs.push(series_dir.to_path_buf());
+                } else if is_run_nn_json(name) {
+                    out.explicit_valid = Some(false);
+                    if out.series_error.is_none() {
+                        out.series_error = Some(format!(
+                            "Unexpected extra run file in Quick series directory: {name}"
+                        ));
                     }
                 }
             }
-            pass_files.push(name.to_owned());
-        } else if lower.ends_with(".csv") || lower.ends_with(".toml") {
-            pass_files.push(name.to_owned());
+        }
+        VirageMode::PortWatchReference => {
+            for path in entries {
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_dir() || is_reparse_point(&meta) {
+                    continue;
+                }
+                let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !dir_name.to_ascii_lowercase().starts_with("pass_") {
+                    continue;
+                }
+                let run_path = path.join("run_01.json");
+                let Ok(run_meta) = fs::symlink_metadata(&run_path) else {
+                    continue;
+                };
+                if !run_meta.is_file() || is_reparse_point(&run_meta) || run_meta.len() == 0 {
+                    continue;
+                }
+                let label = format!("{dir_name}/run_01.json");
+                fold_run_json_validity(
+                    &run_path,
+                    &label,
+                    &mut out.explicit_valid,
+                    &mut out.series_error,
+                );
+                out.pass_files.push(label);
+                out.pass_dirs.push(path);
+            }
         }
     }
 
-    let observed = summary_runs.unwrap_or(pass_files.len().min(u32::MAX as usize) as u32);
-    (pass_files, observed, explicit_valid)
+    out.observed_passes = out.pass_files.len().min(u32::MAX as usize) as u32;
+    out
 }
 
-/// Inspects `session\bench-state.json` and `session\series\` honestly.
-/// Exit code `0` alone NEVER marks a session completed or validated.
-pub fn inspect_session(session_dir: &Path) -> VirageSessionSummary {
+struct DetailedSessionInspection {
+    summary: VirageSessionSummary,
+    pass_dirs: Vec<PathBuf>,
+    explicit_valid: Option<bool>,
+}
+
+fn inspect_session_detailed(session_dir: &Path) -> DetailedSessionInspection {
     let id = session_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -1347,10 +1688,12 @@ pub fn inspect_session(session_dir: &Path) -> VirageSessionSummary {
     let console_profile = meta
         .as_ref()
         .map_or_else(|| "series-s".to_owned(), |m| m.console_profile.clone());
-    let expected_runs = meta.as_ref().map_or_else(|| mode.runs(), |m| m.expected_runs);
+    let expected_runs = meta
+        .as_ref()
+        .map_or_else(|| mode.expected_passes(), |m| m.expected_runs);
     let warmup_runs = meta
         .as_ref()
-        .map_or_else(|| mode.warmup_runs().parse().unwrap_or(0), |m| m.warmup_runs);
+        .map_or_else(|| mode.warmup_runs().parse().unwrap_or(1), |m| m.warmup_runs);
     let preset = meta
         .as_ref()
         .map_or_else(|| mode.preset(&console_profile).to_owned(), |m| m.preset.clone());
@@ -1362,6 +1705,8 @@ pub fn inspect_session(session_dir: &Path) -> VirageSessionSummary {
     let exit_code = meta.as_ref().and_then(|m| m.exit_code);
     let cancelled = meta.as_ref().is_some_and(|m| m.cancelled);
     let wait_error = meta.as_ref().and_then(|m| m.wait_error.clone());
+    let verifier_passed = meta.as_ref().and_then(|m| m.verifier_passed);
+    let verifier_error = meta.as_ref().and_then(|m| m.verifier_error.clone());
     let has_port_manifest = is_plain_file(&session_dir.join("port.json"));
 
     let bench_state_path = session_dir.join("bench-state.json");
@@ -1388,53 +1733,90 @@ pub fn inspect_session(session_dir: &Path) -> VirageSessionSummary {
         }
     }
 
-    let (pass_files, observed_passes, explicit_valid) = inspect_series_dir(&session_dir.join("series"));
+    let series = inspect_series_dir(&session_dir.join("series"), mode);
+    let observed_passes = series.observed_passes;
+    let explicit_valid = series.explicit_valid;
 
-    let mut error = wait_error.clone().or(bench_state_err);
+    let exit_failed = ended_epoch.is_some() && exit_code != Some(0);
     let completed = !cancelled
         && wait_error.is_none()
+        && exit_code == Some(0)
         && bench_state_loaded
-        && observed_passes >= expected_runs;
-    let validated = completed && explicit_valid == Some(true);
+        && observed_passes >= expected_runs
+        && explicit_valid != Some(false)
+        && verifier_passed != Some(false);
+    let validated = completed && verifier_passed == Some(true) && explicit_valid != Some(false);
 
     let status = if cancelled {
         VirageRunStatus::Cancelled
-    } else if wait_error.is_some() || (!bench_state_loaded && ended_epoch.is_some()) {
+    } else if wait_error.is_some()
+        || exit_failed
+        || verifier_passed == Some(false)
+        || explicit_valid == Some(false)
+        || (!bench_state_loaded && ended_epoch.is_some())
+    {
         VirageRunStatus::Error
     } else if completed {
         VirageRunStatus::Completed
     } else if ended_epoch.is_none() {
         VirageRunStatus::Running
     } else {
-        if error.is_none() {
-            error = Some(format!(
-                "Session exited (code {exit_code:?}) with {observed_passes}/{expected_runs} recorded pass(es)."
-            ));
-        }
         VirageRunStatus::Incomplete
     };
 
-    VirageSessionSummary {
-        id,
-        session_dir: session_dir.to_string_lossy().into_owned(),
-        status,
-        mode,
-        preset,
-        route,
-        console_profile,
-        expected_runs,
-        warmup_runs,
-        observed_passes,
-        pass_files,
-        completed,
-        validated,
-        bench_state_loaded,
-        exit_code,
-        started_epoch,
-        ended_epoch,
-        has_port_manifest,
-        error,
+    let mut error = wait_error
+        .clone()
+        .or_else(|| verifier_error.clone())
+        .or(bench_state_err);
+    if status == VirageRunStatus::Error && error.is_none() {
+        if exit_failed {
+            error = Some(format!(
+                "larp.exe exited with non-zero code {exit_code:?} ({observed_passes}/{expected_runs} pass(es))."
+            ));
+        } else if verifier_passed == Some(false) {
+            error = Some("VIrage-App.exe verify failed.".to_owned());
+        } else if explicit_valid == Some(false) {
+            error = series.series_error.or_else(|| {
+                Some("Run output reported valid=false or invalid series data.".to_owned())
+            });
+        }
+    } else if status == VirageRunStatus::Incomplete && error.is_none() {
+        error = Some(format!(
+            "Session exited (code {exit_code:?}) with {observed_passes}/{expected_runs} recorded pass(es)."
+        ));
     }
+
+    DetailedSessionInspection {
+        summary: VirageSessionSummary {
+            id,
+            session_dir: session_dir.to_string_lossy().into_owned(),
+            status,
+            mode,
+            preset,
+            route,
+            console_profile,
+            expected_runs,
+            warmup_runs,
+            observed_passes,
+            pass_files: series.pass_files,
+            completed,
+            validated,
+            bench_state_loaded,
+            exit_code,
+            started_epoch,
+            ended_epoch,
+            has_port_manifest,
+            error,
+        },
+        pass_dirs: series.pass_dirs,
+        explicit_valid,
+    }
+}
+
+/// Inspects `session\bench-state.json`, `session\series\`, and persisted verifier state honestly.
+/// Exit code `0` alone NEVER marks a session completed or validated.
+pub fn inspect_session(session_dir: &Path) -> VirageSessionSummary {
+    inspect_session_detailed(session_dir).summary
 }
 
 pub fn list_sessions(data_dir: &Path) -> Vec<VirageSessionSummary> {
@@ -1698,8 +2080,90 @@ mod tests {
     }
 
     #[test]
+    fn pinned_sha256_constants_are_64_char_lowercase_hex() {
+        for (name, val) in [("ZIP_SHA256", ZIP_SHA256), ("MODULE_SHA256", MODULE_SHA256)] {
+            assert_eq!(val.len(), 64, "{name} must be 64 hex chars, got {}", val.len());
+            assert!(
+                val.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "{name} must be lowercase ASCII hex: {val}"
+            );
+        }
+        assert_eq!(
+            MODULE_SHA256,
+            "2580427766ef25a444a428f999bb4827416abc5f7e747dc63c3ab61119255116"
+        );
+    }
+
+    #[test]
+    fn quick_mode_env_and_series_run_01_discovery() {
+        let root = make_temp_dir("quick-series");
+        assert_eq!(VirageMode::Quick.route(), "routes/city_60s.flight");
+        assert_eq!(VirageMode::Quick.preset("series-s"), "custom");
+        assert_eq!(VirageMode::Quick.preset("series-x"), "custom");
+        assert_eq!(VirageMode::Quick.runs_per_pass(), 1);
+        assert_eq!(VirageMode::Quick.warmup_runs(), "1");
+        assert_eq!(VirageMode::Quick.expected_passes(), 1);
+
+        let cfg = create_session(
+            &root,
+            VirageMode::Quick,
+            "series-s",
+            root.join("mods/VIrage.asi"),
+            MODULE_SHA256.to_owned(),
+        )
+        .unwrap();
+        let bs = serde_json::json!({
+            "schema": 1,
+            "engine": "classic",
+            "version": "0.9.0",
+            "module_sha256": MODULE_SHA256,
+            "loaded": true,
+            "error": null
+        });
+        fs::write(cfg.session_dir.join("bench-state.json"), bs.to_string()).unwrap();
+
+        // Noise files (verifier.log, .toml, .csv, error files) are ignored.
+        fs::write(cfg.series_dir.join("verifier.log"), "noise").unwrap();
+        fs::write(cfg.series_dir.join("notes.toml"), "noise = true").unwrap();
+        fs::write(cfg.series_dir.join("legacy.csv"), "frame_ms\n16.6\n").unwrap();
+        fs::write(cfg.series_dir.join("error.txt"), "noise").unwrap();
+        let s0 = record_session_exit(&cfg.session_dir, Some(0), false, None);
+        assert_eq!(s0.observed_passes, 0);
+        assert!(!s0.completed);
+        assert_eq!(s0.status, VirageRunStatus::Incomplete);
+
+        // Single run_01.json completes Quick, but stays unvalidated until verifier_passed == true.
+        fs::write(cfg.series_dir.join("run_01.json"), r#"{"valid": true}"#).unwrap();
+        let det = inspect_session_detailed(&cfg.session_dir);
+        assert_eq!(det.summary.observed_passes, 1);
+        assert_eq!(det.summary.expected_runs, 1);
+        assert_eq!(det.summary.warmup_runs, 1);
+        assert_eq!(det.summary.preset, "custom");
+        assert_eq!(det.pass_dirs, vec![cfg.series_dir.clone()]);
+        assert!(det.summary.completed);
+        assert!(!det.summary.validated);
+        assert_eq!(det.summary.status, VirageRunStatus::Completed);
+
+        // Extra run_02.json in Quick mode is rejected.
+        fs::write(cfg.series_dir.join("run_02.json"), r#"{"valid": true}"#).unwrap();
+        let extra = inspect_session(&cfg.session_dir);
+        assert!(!extra.completed);
+        assert!(!extra.validated);
+        assert_eq!(extra.status, VirageRunStatus::Error);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn inspect_session_never_treats_exit_zero_alone_as_completed() {
         let root = make_temp_dir("session-inspect");
+        assert_eq!(VirageMode::PortWatchReference.route(), "tracks/virage-reference.toml");
+        assert_eq!(VirageMode::PortWatchReference.preset("series-s"), "portwatch-series-s");
+        assert_eq!(VirageMode::PortWatchReference.preset("series-x"), "portwatch-series-x");
+        assert_eq!(VirageMode::PortWatchReference.runs_per_pass(), 1);
+        assert_eq!(VirageMode::PortWatchReference.warmup_runs(), "1");
+        assert_eq!(VirageMode::PortWatchReference.expected_passes(), 7);
+
         let cfg = create_session(
             &root,
             VirageMode::PortWatchReference,
@@ -1716,7 +2180,7 @@ mod tests {
         assert!(!s1.validated);
         assert_eq!(s1.status, VirageRunStatus::Error);
 
-        // Loaded bench-state.json with only 2/7 passes is Incomplete.
+        // Loaded bench-state.json + ignored top-level noise + empty pass subdir + only 2/7 passes.
         let bs = serde_json::json!({
             "schema": 1,
             "engine": "classic",
@@ -1726,25 +2190,164 @@ mod tests {
             "error": null
         });
         fs::write(cfg.session_dir.join("bench-state.json"), bs.to_string()).unwrap();
-        fs::write(cfg.series_dir.join("pass-1.csv"), "frame_ms\n16.6\n").unwrap();
-        fs::write(cfg.series_dir.join("pass-2.csv"), "frame_ms\n16.7\n").unwrap();
-        let s2 = inspect_session(&cfg.session_dir);
-        assert!(!s2.completed);
-        assert!(!s2.validated);
-        assert_eq!(s2.observed_passes, 2);
-        assert_eq!(s2.status, VirageRunStatus::Incomplete);
-
-        // Completed 7/7 passes + verified summary JSON -> completed & validated.
+        fs::write(cfg.series_dir.join("verifier.log"), "noise").unwrap();
         fs::write(
             cfg.series_dir.join("summary.json"),
             r#"{"completed_runs": 7, "verifier_passed": true}"#,
         )
         .unwrap();
-        let s3 = inspect_session(&cfg.session_dir);
-        assert!(s3.completed);
-        assert!(s3.validated);
-        assert_eq!(s3.observed_passes, 7);
-        assert_eq!(s3.status, VirageRunStatus::Completed);
+        fs::write(cfg.series_dir.join("pass-1.csv"), "frame_ms\n16.6\n").unwrap();
+        fs::create_dir_all(cfg.series_dir.join("pass_00_empty")).unwrap();
+
+        let pass_names = [
+            "pass_01_city",
+            "pass_02_coast",
+            "pass_03_bridge",
+            "pass_04_night",
+            "pass_05_harbor",
+            "pass_06_highway",
+            "pass_07_downtown",
+        ];
+        for name in &pass_names[..2] {
+            let p = cfg.series_dir.join(name);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("run_01.json"), r#"{"valid": true}"#).unwrap();
+        }
+        let s2 = inspect_session(&cfg.session_dir);
+        assert!(!s2.completed);
+        assert!(!s2.validated);
+        assert_eq!(s2.observed_passes, 2);
+        assert_eq!(s2.expected_runs, 7);
+        assert_eq!(s2.status, VirageRunStatus::Incomplete);
+
+        // 7/7 pass_*/run_01.json with valid=true -> completed, but NOT validated until verifier passes.
+        for name in &pass_names[2..] {
+            let p = cfg.series_dir.join(name);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("run_01.json"), r#"{"valid": true}"#).unwrap();
+        }
+        let det3 = inspect_session_detailed(&cfg.session_dir);
+        assert!(det3.summary.completed);
+        assert!(!det3.summary.validated);
+        assert_eq!(det3.summary.observed_passes, 7);
+        assert_eq!(det3.pass_dirs.len(), 7);
+        assert_eq!(
+            det3.pass_dirs[0].file_name().and_then(|s| s.to_str()),
+            Some("pass_01_city")
+        );
+        assert_eq!(
+            det3.pass_dirs[6].file_name().and_then(|s| s.to_str()),
+            Some("pass_07_downtown")
+        );
+        assert_eq!(det3.summary.status, VirageRunStatus::Completed);
+
+        // Persisted verifier_passed=true survives session reload via list_sessions/inspect_session.
+        let s_ok = record_verifier_result(&cfg.session_dir, true, None);
+        assert!(s_ok.completed);
+        assert!(s_ok.validated);
+        assert_eq!(s_ok.status, VirageRunStatus::Completed);
+        let reloaded = list_sessions(&root);
+        assert_eq!(reloaded.len(), 1);
+        assert!(reloaded[0].completed);
+        assert!(reloaded[0].validated);
+        assert_eq!(reloaded[0].status, VirageRunStatus::Completed);
+
+        // verifier_passed=false blocks completed/validated and surfaces Error.
+        let s_vfail = record_verifier_result(&cfg.session_dir, false, Some("[FAIL] drift too high"));
+        assert!(!s_vfail.completed);
+        assert!(!s_vfail.validated);
+        assert_eq!(s_vfail.status, VirageRunStatus::Error);
+        assert_eq!(s_vfail.error.as_deref(), Some("[FAIL] drift too high"));
+
+        // Non-zero exit code blocks completed/validated even if verifier_passed=true and 7/7 passes valid.
+        let _ = record_session_exit(&cfg.session_dir, Some(1), false, None);
+        let s_nz = record_verifier_result(&cfg.session_dir, true, None);
+        assert!(!s_nz.completed);
+        assert!(!s_nz.validated);
+        assert_eq!(s_nz.status, VirageRunStatus::Error);
+
+        // Explicit valid=false or verifier_passed=false in any run_01.json prevents completed/validated.
+        let _ = record_session_exit(&cfg.session_dir, Some(0), false, None);
+        let _ = record_verifier_result(&cfg.session_dir, true, None);
+        fs::write(
+            cfg.series_dir.join("pass_04_night").join("run_01.json"),
+            r#"{"valid": false}"#,
+        )
+        .unwrap();
+        let s_bad_valid = inspect_session(&cfg.session_dir);
+        assert!(!s_bad_valid.completed);
+        assert!(!s_bad_valid.validated);
+        assert_eq!(s_bad_valid.status, VirageRunStatus::Error);
+
+        fs::write(
+            cfg.series_dir.join("pass_04_night").join("run_01.json"),
+            r#"{"valid": true, "verifier_passed": false}"#,
+        )
+        .unwrap();
+        let s_bad_vp = inspect_session(&cfg.session_dir);
+        assert!(!s_bad_vp.completed);
+        assert!(!s_bad_vp.validated);
+        assert_eq!(s_bad_vp.status, VirageRunStatus::Error);
+
+        // finalize_session_exit skips verifier on non-zero exit (verifier_passed stays None).
+        let s_fin_nz = finalize_session_exit(&root, &cfg.session_dir, Some(2), false, None);
+        assert_eq!(s_fin_nz.status, VirageRunStatus::Error);
+        assert!(!s_fin_nz.completed);
+        assert!(!s_fin_nz.validated);
+        let meta_after: SessionMeta = serde_json::from_str(
+            &fs::read_to_string(cfg.session_dir.join("session-meta.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_after.verifier_passed, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verifier_invocation_captures_fail_line_handles_large_output_and_enforces_timeout() {
+        let root = make_temp_dir("verify-proc");
+        let log_path = root.join("verifier.log");
+
+        // 1. Non-zero exit with >200-char [FAIL] line is capped cleanly to 200 chars.
+        let long_fail = format!("[FAIL] {}", "x".repeat(260));
+        let mut fail_cmd = Command::new("cmd.exe");
+        fail_cmd.args(["/c", &format!("echo {long_fail} & exit /b 3")]);
+        let err = run_verify_invocation(fail_cmd, &log_path, "pass_01", Duration::from_secs(10))
+            .unwrap_err();
+        assert!(err.starts_with("[FAIL] "), "got: {err}");
+        assert_eq!(err.chars().count(), 200);
+        assert!(fs::read_to_string(&log_path).unwrap().contains("[FAIL]"));
+
+        // 2. Output far exceeding the 64 KiB pipe buffer completes cleanly without deadlocking.
+        let mut big_cmd = Command::new("cmd.exe");
+        big_cmd.args([
+            "/c",
+            "for /l %i in (1,1,4000) do @echo 0123456789012345678901234567890123456789",
+        ]);
+        run_verify_invocation(big_cmd, &log_path, "pass_big", Duration::from_secs(15))
+            .expect("large output must not deadlock");
+        assert!(fs::metadata(&log_path).unwrap().len() > 128 * 1024);
+
+        // 3. Hanging process is killed promptly at deadline.
+        let mut hang_cmd = Command::new("powershell.exe");
+        hang_cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 15"]);
+        let t0 = Instant::now();
+        let timeout_err =
+            run_verify_invocation(hang_cmd, &log_path, "pass_hang", Duration::from_millis(500))
+                .unwrap_err();
+        assert!(timeout_err.contains("timed out"), "got: {timeout_err}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+
+        // 4. run_post_verify rejects empty pass_dirs and missing validator executable.
+        let fake_pkg = VerifiedViragePackage {
+            package_dir: root.clone(),
+            module_path: root.join("mods/VIrage.asi"),
+            module_sha256: MODULE_SHA256.to_owned(),
+            validator_app_path: root.join("missing-VIrage-App.exe"),
+        };
+        assert!(run_post_verify(&fake_pkg, &root, &[]).is_err());
+        assert!(run_post_verify(&fake_pkg, &root, &[root.clone()]).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

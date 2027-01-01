@@ -665,6 +665,14 @@ impl Drop for LaunchLease {
     }
 }
 
+struct VirageDownloadGuard(Arc<AtomicBool>);
+
+impl Drop for VirageDownloadGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct RunningSession {
     pid: u32,
     mode: LaunchMode,
@@ -787,11 +795,9 @@ impl GameRunner {
         false
     }
 
-    pub fn download_virage_package(
-        &self,
-        app: AppHandle,
-        launcher_data_dir: PathBuf,
-    ) -> Result<virage::ViragePackageStatus, String> {
+    fn try_begin_virage_download(&self) -> Result<VirageDownloadGuard, String> {
+        // Hold the launch lease briefly so download-vs-launch cannot race on `package\v1.1.2\`.
+        let _lease = self.acquire_launch_lease()?;
         if self.is_virage_running() {
             return Err("Cannot download or replace VIrage package while a VIrage run is active.".to_owned());
         }
@@ -802,13 +808,15 @@ impl GameRunner {
         {
             return Err("VIrage package download is already in progress.".to_owned());
         }
-        struct DownloadGuard(Arc<AtomicBool>);
-        impl Drop for DownloadGuard {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _guard = DownloadGuard(self.virage_downloading.clone());
+        Ok(VirageDownloadGuard(self.virage_downloading.clone()))
+    }
+
+    pub fn download_virage_package(
+        &self,
+        app: AppHandle,
+        launcher_data_dir: PathBuf,
+    ) -> Result<virage::ViragePackageStatus, String> {
+        let _guard = self.try_begin_virage_download()?;
         self.virage_download_cancel.store(false, Ordering::Release);
 
         let started = Instant::now();
@@ -916,51 +924,16 @@ impl GameRunner {
         if self.virage_downloading.load(Ordering::Acquire) {
             return Err("Wait for the VIrage package download to finish before launching.".to_owned());
         }
-        // Re-verify required files and mods\VIrage.asi SHA-256 before EVERY launch.
-        let (module_path, module_sha256) = virage::verify_installed_package(&launcher_data_dir)?;
-        let (resolved, launch_prefs) = {
-            let st = state_lock.lock().unwrap();
-            (resolve_paths(&st.paths), st.launch.clone())
-        };
-        let console_profile = match launch_prefs.console_override.as_deref() {
-            Some(c) if c.eq_ignore_ascii_case("series-x") || c.eq_ignore_ascii_case("series-s") => {
-                virage::normalize_console_profile(Some(c))
-            }
-            _ => {
-                let menu_console = {
-                    let _io = settings_io_lock.lock().unwrap();
-                    load_all_settings(
-                        resolved.settings_ini.as_deref().map(Path::new),
-                        resolved.menu_style_ini.as_deref().map(Path::new),
-                        resolved.controls_ini.as_deref().map(Path::new),
-                    )
-                    .ok()
-                    .and_then(|s| s.menu.get("console").cloned())
-                };
-                virage::normalize_console_profile(menu_console.as_deref())
-            }
-        };
-        let virage_cfg = virage::create_session(
-            &launcher_data_dir,
-            mode,
-            &console_profile,
-            module_path,
-            module_sha256,
-        )?;
-        self.virage_cancel_requested.store(false, Ordering::Relaxed);
-        if let Err(e) = self.start_game_inner(
+        self.start_game_inner(
             app,
             LaunchMode::Virage,
             None,
             false,
-            Some(virage_cfg.clone()),
+            Some(mode),
             launcher_data_dir,
             state_lock,
             settings_io_lock,
-        ) {
-            let _ = virage::record_session_exit(&virage_cfg.session_dir, None, false, Some(&e));
-            return Err(e);
-        }
+        )?;
         Ok(self.virage_status())
     }
 
@@ -971,12 +944,15 @@ impl GameRunner {
         mode: LaunchMode,
         bench_cfg: Option<(PathBuf, bench::BenchRouteInfo)>,
         bench_shots: bool,
-        virage_cfg: Option<VirageLaunchConfig>,
+        virage_mode: Option<VirageMode>,
         launcher_data_dir: PathBuf,
         state_lock: Arc<Mutex<LauncherState>>,
         settings_io_lock: Arc<Mutex<()>>,
     ) -> Result<GameStatusPayload, String> {
         let _lease = self.acquire_launch_lease()?;
+        if mode == LaunchMode::Virage && self.virage_downloading.load(Ordering::Acquire) {
+            return Err("Wait for the VIrage package download to finish before launching.".to_owned());
+        }
         if is_any_larp_running(self.is_tracked_running() || self.is_warm_running()) {
             return Err("Cannot start game while larp.exe or shader pre-compilation is running.".to_owned());
         }
@@ -1007,6 +983,16 @@ impl GameRunner {
             return Err(format!("Game executable not found at {}", game_exe.display()));
         }
 
+        // Re-verify required files and mods\VIrage.asi SHA-256 under the launch lease before
+        // taking snapshots or creating a session folder.
+        let verified_virage_pkg = if mode == LaunchMode::Virage {
+            let _ = virage_mode
+                .ok_or_else(|| "VIrage mode requires a benchmark mode selection.".to_owned())?;
+            Some(virage::verify_installed_package(&launcher_data_dir)?)
+        } else {
+            None
+        };
+
         // 1. Run `before_launch` Save History snapshot (outside settings_io_lock so UI reads stay responsive).
         if let (Some(saves_str), Some(tid)) =
             (resolved.saves_dir.as_deref(), resolved.title_id.as_deref())
@@ -1033,7 +1019,38 @@ impl GameRunner {
         let hw = crate::doctor::detect_hardware();
         let validated_custom =
             crate::debug_vars::filter_valid_debug_vars(&launch_prefs.custom_env, Some(&hw));
-        let (env_overrides, env_removals, effective_larp_env) = build_launch_env_plan(
+        let virage_cfg = if let (Some(v_mode), Some(pkg)) = (virage_mode, verified_virage_pkg) {
+            let console_profile = match launch_prefs.console_override.as_deref() {
+                Some(c)
+                    if c.eq_ignore_ascii_case("series-x") || c.eq_ignore_ascii_case("series-s") =>
+                {
+                    virage::normalize_console_profile(Some(c))
+                }
+                _ => {
+                    let menu_console = {
+                        let _io = settings_io_lock.lock().unwrap();
+                        load_all_settings(
+                            resolved.settings_ini.as_deref().map(Path::new),
+                            resolved.menu_style_ini.as_deref().map(Path::new),
+                            resolved.controls_ini.as_deref().map(Path::new),
+                        )
+                        .ok()
+                        .and_then(|s| s.menu.get("console").cloned())
+                    };
+                    virage::normalize_console_profile(menu_console.as_deref())
+                }
+            };
+            Some(virage::create_session(
+                &launcher_data_dir,
+                v_mode,
+                &console_profile,
+                pkg.module_path,
+                pkg.module_sha256,
+            )?)
+        } else {
+            None
+        };
+        let (env_overrides, env_removals, effective_larp_env) = match build_launch_env_plan(
             &resolved,
             &larp_exe,
             &launch_prefs,
@@ -1043,7 +1060,15 @@ impl GameRunner {
             bench_cfg.as_ref().map(|(p, _)| p.as_path()),
             bench_shots,
             virage_cfg.as_ref(),
-        )?;
+        ) {
+            Ok(plan) => plan,
+            Err(e) => {
+                if let Some(ref cfg) = virage_cfg {
+                    let _ = fs::remove_dir_all(&cfg.session_dir);
+                }
+                return Err(e);
+            }
+        };
 
         // 4. Open play.log with FILE_SHARE_READ & serialize spawn + active handoff with settings_io_lock.
         let logs_dir = resolved
@@ -1051,19 +1076,36 @@ impl GameRunner {
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| launcher_data_dir.join("logs"));
-        fs::create_dir_all(&logs_dir)
-            .map_err(|e| format!("Failed creating logs dir {}: {e}", logs_dir.display()))?;
+        if let Err(e) = fs::create_dir_all(&logs_dir)
+            .map_err(|e| format!("Failed creating logs dir {}: {e}", logs_dir.display()))
+        {
+            if let Some(ref cfg) = virage_cfg {
+                let _ = fs::remove_dir_all(&cfg.session_dir);
+            }
+            return Err(e);
+        }
         let play_log_path = logs_dir.join("play.log");
 
         let _io = settings_io_lock.lock().unwrap();
         if is_any_larp_running(self.is_tracked_running() || self.is_warm_running()) {
+            if let Some(ref cfg) = virage_cfg {
+                let _ = fs::remove_dir_all(&cfg.session_dir);
+            }
             return Err("Cannot start game while larp.exe or shader pre-compilation is running.".to_owned());
         }
         if let Err(e) = crate::incidents::finish(&launcher_data_dir, &logs_dir, &resolved, None) {
             eprintln!("Previous incident recovery failed: {e}");
             let _ = fs::remove_dir_all(logs_dir.join("incidents/active"));
         }
-        let log_file = open_shared_log(&play_log_path)?;
+        let log_file = match open_shared_log(&play_log_path) {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(ref cfg) = virage_cfg {
+                    let _ = fs::remove_dir_all(&cfg.session_dir);
+                }
+                return Err(e);
+            }
+        };
         let shared_log = Arc::new(Mutex::new(RollingPlayLog::new_at(
             play_log_path.clone(),
             log_file,
@@ -1075,7 +1117,7 @@ impl GameRunner {
         #[cfg(windows)]
         let (mut child, job_warn) = {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            spawn_piped_with_handle_list(
+            match spawn_piped_with_handle_list(
                 &larp_exe,
                 &args,
                 resolved.larp_root.as_deref().map(Path::new),
@@ -1084,10 +1126,19 @@ impl GameRunner {
                 CREATE_NO_WINDOW,
                 job.as_ref(),
             )
-            .map_err(|e| format!("Failed to spawn {}: {e}", larp_exe.display()))?
+            .map_err(|e| format!("Failed to spawn {}: {e}", larp_exe.display()))
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    if let Some(ref cfg) = virage_cfg {
+                        let _ = virage::record_session_exit(&cfg.session_dir, None, false, Some(&e));
+                    }
+                    return Err(e);
+                }
+            }
         };
         #[cfg(not(windows))]
-        let (mut child, job_warn) = spawn_piped_with_handle_list(
+        let (mut child, job_warn) = match spawn_piped_with_handle_list(
             &larp_exe,
             &args,
             resolved.larp_root.as_deref().map(Path::new),
@@ -1095,7 +1146,16 @@ impl GameRunner {
             &env_removals,
             0,
         )
-        .map_err(|e| format!("Failed to spawn {}: {e}", larp_exe.display()))?;
+        .map_err(|e| format!("Failed to spawn {}: {e}", larp_exe.display()))
+        {
+            Ok(res) => res,
+            Err(e) => {
+                if let Some(ref cfg) = virage_cfg {
+                    let _ = virage::record_session_exit(&cfg.session_dir, None, false, Some(&e));
+                }
+                return Err(e);
+            }
+        };
 
         let pid = child.id();
         if let Some(warn) = job_warn {
@@ -1163,8 +1223,10 @@ impl GameRunner {
         if mode == LaunchMode::Virage
             && let Some(ref cfg) = virage_cfg
         {
+            self.virage_cancel_requested.store(false, Ordering::Relaxed);
             *self.active_virage_session.lock().unwrap() = Some(cfg.session_dir.clone());
             let preset = cfg.mode.preset(&cfg.console_profile).to_owned();
+            let passes = cfg.mode.expected_passes();
             let init_payload = VirageProgressPayload {
                 running: true,
                 status: VirageRunStatus::Running,
@@ -1178,8 +1240,8 @@ impl GameRunner {
                 message: format!(
                     "Running VIrage {} ({} pass{})…",
                     preset,
-                    cfg.mode.runs(),
-                    if cfg.mode.runs() == 1 { "" } else { "es" }
+                    passes,
+                    if passes == 1 { "" } else { "es" }
                 ),
             };
             *self.virage_progress.lock().unwrap() = init_payload.clone();
@@ -1828,7 +1890,7 @@ fn build_launch_env_plan(
             plan.insert("VIRAGE_ROUTE".to_owned(), OsString::from(cfg.mode.route()));
             plan.insert(
                 "VIRAGE_RUNS".to_owned(),
-                OsString::from(cfg.mode.runs().to_string()),
+                OsString::from(cfg.mode.runs_per_pass().to_string()),
             );
             plan.insert(
                 "VIRAGE_WARMUP_RUNS".to_owned(),
@@ -3527,7 +3589,13 @@ fn wait_for_session_end(
         let session_dir = runner.active_virage_session.lock().unwrap().take();
         let elapsed_ms = started_instant.elapsed().as_millis() as u64;
         let final_virage = if let Some(dir) = session_dir {
-            let summary = virage::record_session_exit(&dir, exit_code, cancelled, wait_err.as_deref());
+            let summary = virage::finalize_session_exit(
+                &launcher_data_dir,
+                &dir,
+                exit_code,
+                cancelled,
+                wait_err.as_deref(),
+            );
             let message = match summary.status {
                 VirageRunStatus::Completed if summary.validated => {
                     format!(
@@ -5305,8 +5373,8 @@ mod tests {
         assert_eq!(q_eff.get("VIRAGE_EXIT").map(String::as_str), Some("1"));
         assert_eq!(q_eff.get("VIRAGE_ROUTE").map(String::as_str), Some("routes/city_60s.flight"));
         assert_eq!(q_eff.get("VIRAGE_RUNS").map(String::as_str), Some("1"));
-        assert_eq!(q_eff.get("VIRAGE_WARMUP_RUNS").map(String::as_str), Some("0"));
-        assert_eq!(q_eff.get("VIRAGE_PRESET").map(String::as_str), Some("quick"));
+        assert_eq!(q_eff.get("VIRAGE_WARMUP_RUNS").map(String::as_str), Some("1"));
+        assert_eq!(q_eff.get("VIRAGE_PRESET").map(String::as_str), Some("custom"));
         assert_eq!(q_eff.get("VIRAGE_LABEL").map(String::as_str), Some("Battlemage-Unified"));
         let q_child = build_scrubbed_child_env_map_from(parent_env.clone(), &q_ov, &q_rem);
         for stripped in [
@@ -5321,7 +5389,7 @@ mod tests {
             assert!(!q_child.contains_key(stripped), "Virage Quick child leaked {stripped}");
         }
 
-        // LaunchMode::Virage PortWatchReference emits 7-pass vars and matches active console profile.
+        // LaunchMode::Virage PortWatchReference emits 1 measured run per pass (7-pass track) and matches console profile.
         let ref_cfg = VirageLaunchConfig {
             mode: VirageMode::PortWatchReference,
             console_profile: "series-x".to_owned(),
@@ -5340,7 +5408,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r_eff.get("VIRAGE_ROUTE").map(String::as_str), Some("tracks/virage-reference.toml"));
-        assert_eq!(r_eff.get("VIRAGE_RUNS").map(String::as_str), Some("7"));
+        assert_eq!(r_eff.get("VIRAGE_RUNS").map(String::as_str), Some("1"));
         assert_eq!(r_eff.get("VIRAGE_WARMUP_RUNS").map(String::as_str), Some("1"));
         assert_eq!(r_eff.get("VIRAGE_PRESET").map(String::as_str), Some("portwatch-series-x"));
 
@@ -5364,6 +5432,42 @@ mod tests {
         assert!(!stripped.contains_key("LARP_BENCH_MODULE"));
         assert!(!stripped.contains_key("VIRAGE_AUTO"));
         assert!(!stripped.contains_key("BENCHMARK_RUN_DIR"));
+    }
+
+    #[test]
+    fn virage_download_and_launch_mutex_blocks_concurrent_access() {
+        let runner = GameRunner::default();
+
+        // While a download guard is active, launch lease is released (other ops aren't stuck),
+        // virage_downloading stays true, and a second download is rejected.
+        let dl_guard = runner.try_begin_virage_download().expect("download lease acquired");
+        assert!(runner.virage_downloading.load(Ordering::Acquire));
+        assert!(runner.try_begin_virage_download().is_err());
+        {
+            let _launch = runner
+                .acquire_launch_lease()
+                .expect("launch lease must not remain held during network download");
+        }
+        drop(dl_guard);
+        assert!(!runner.virage_downloading.load(Ordering::Acquire));
+
+        // While a launch lease is held, starting a download is rejected.
+        let launch_guard = runner.acquire_launch_lease().unwrap();
+        assert!(runner.try_begin_virage_download().is_err());
+        drop(launch_guard);
+
+        // While a Virage session is active, starting a download is rejected.
+        *runner.active.lock().unwrap() = Some(RunningSession {
+            pid: 42,
+            mode: LaunchMode::Virage,
+            started_epoch: 1,
+            #[cfg(windows)]
+            job: None,
+            watcher_stop: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(runner.try_begin_virage_download().is_err());
+        *runner.active.lock().unwrap() = None;
+        assert!(runner.try_begin_virage_download().is_ok());
     }
 
     #[cfg(windows)]
