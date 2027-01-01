@@ -57,6 +57,8 @@ const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED)`: cancelled I/O.
+const OPERATION_ABORTED: HRESULT = 0x8007_03E3_u32 as i32;
 
 type Out = *mut *mut c_void;
 
@@ -293,6 +295,279 @@ static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<15> as *const (),
 ]);
 
+// Direct unbuffered reads under RAM pressure (3C-05).
+
+/// Enter unbuffered direct reads strictly below 2048 MiB free physical RAM.
+const DIRECT_ENTER_FREE_BYTES: u64 = 2048 << 20;
+/// Exit unbuffered direct reads strictly above 3072 MiB free physical RAM.
+const DIRECT_EXIT_FREE_BYTES: u64 = 3072 << 20;
+/// Scratch alignment and maximum supported sector size for unbuffered I/O.
+const DIRECT_ALIGN: usize = 4096;
+/// Maximum aligned scratch buffer capacity per in-flight direct read (1 MiB).
+const DIRECT_SCRATCH_CAP: usize = 1 << 20;
+/// Cumulative non-EOF direct-read errors before permanently disabling direct reads on a handle.
+const DIRECT_MAX_ERRORS: u32 = 8;
+/// Maximum idle 1 MiB scratch buffers retained while direct mode stays active.
+const DIRECT_SCRATCH_POOL_MAX: usize = 8;
+/// Minimum interval between `GlobalMemoryStatusEx` polls for direct-read hysteresis.
+const DIRECT_POLL_INTERVAL_MS: u64 = 250;
+
+/// Shared hysteresis state for unbuffered direct reads:
+/// - `< 2048 MiB` free RAM -> enter direct reads (`true`)
+/// - `> 3072 MiB` free RAM -> exit to cached reads (`false`)
+/// - exact equality (`2048 MiB` or `3072 MiB`) or between -> retain prior state
+/// - unknown/failed telemetry (`None`) -> cached reads (`false`)
+struct DirectHysteresis {
+    active: AtomicBool,
+}
+
+impl DirectHysteresis {
+    const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+        }
+    }
+
+    fn update(&self, free_bytes: Option<u64>) -> bool {
+        let Some(free) = free_bytes else {
+            self.active.store(false, Ordering::Relaxed);
+            return false;
+        };
+        let was = self.active.load(Ordering::Relaxed);
+        let next = if free < DIRECT_ENTER_FREE_BYTES {
+            true
+        } else if free > DIRECT_EXIT_FREE_BYTES {
+            false
+        } else {
+            was
+        };
+        if next != was {
+            self.active.store(next, Ordering::Relaxed);
+        }
+        next
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+}
+
+static DIRECT_READ_MODE: DirectHysteresis = DirectHysteresis::new();
+static DIRECT_SCRATCH_POOL: DirectScratchPool = DirectScratchPool::new();
+
+#[cfg(windows)]
+fn available_ram_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullAvailPhys)
+}
+
+#[cfg(not(windows))]
+fn available_ram_bytes() -> Option<u64> {
+    None
+}
+
+fn should_use_direct_reads() -> bool {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LAST_POLL_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) >= DIRECT_POLL_INTERVAL_MS
+        && LAST_POLL_MS
+            .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        let active = DIRECT_READ_MODE.update(available_ram_bytes());
+        if !active {
+            DIRECT_SCRATCH_POOL.release_idle_if_quiescent();
+        }
+        return active;
+    }
+    DIRECT_READ_MODE.is_active()
+}
+
+/// Validates volume logical and device physical sector sizes for unbuffered I/O.
+/// Rejects zero, non-power-of-two, or `> 4096`-byte sectors so unsupported
+/// devices cleanly stay on cached reads.
+fn validated_direct_sector(logical_sector: u32, physical_sector: u32) -> Option<usize> {
+    if logical_sector == 0 || !logical_sector.is_power_of_two() {
+        return None;
+    }
+    let phys = if physical_sector == 0 {
+        logical_sector
+    } else if !physical_sector.is_power_of_two() {
+        return None;
+    } else {
+        physical_sector
+    };
+    let sector = logical_sector.max(phys) as usize;
+    if sector > DIRECT_ALIGN
+        || !DIRECT_ALIGN.is_multiple_of(sector)
+        || !DIRECT_SCRATCH_CAP.is_multiple_of(DIRECT_ALIGN)
+    {
+        return None;
+    }
+    Some(DIRECT_ALIGN)
+}
+
+#[cfg(windows)]
+fn query_direct_alignment(file: &std::fs::File) -> Option<usize> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STORAGE_INFO, FileStorageInfo, GetFileInformationByHandleEx,
+    };
+    let mut info: FILE_STORAGE_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a valid open handle and `info` has size `size_of::<FILE_STORAGE_INFO>()`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStorageInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_STORAGE_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let physical = info
+        .PhysicalBytesPerSectorForAtomicity
+        .max(info.PhysicalBytesPerSectorForPerformance);
+    validated_direct_sector(info.LogicalBytesPerSector, physical)
+}
+
+#[cfg(not(windows))]
+fn query_direct_alignment(_file: &std::fs::File) -> Option<usize> {
+    None
+}
+
+/// 4096-byte aligned heap buffer (`<= 1 MiB`) for `FILE_FLAG_NO_BUFFERING` reads.
+struct AlignedScratch {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: `AlignedScratch` has unique ownership of its heap allocation.
+unsafe impl Send for AlignedScratch {}
+
+impl AlignedScratch {
+    fn new(len: usize) -> Result<Self, HRESULT> {
+        if len == 0 || len > DIRECT_SCRATCH_CAP || !len.is_multiple_of(DIRECT_ALIGN) {
+            return Err(E_INVALIDARG);
+        }
+        let layout = std::alloc::Layout::from_size_align(len, DIRECT_ALIGN).map_err(|_| E_OUTOFMEMORY)?;
+        // SAFETY: `len > 0` and `DIRECT_ALIGN` is a non-zero power of two.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            return Err(E_OUTOFMEMORY);
+        };
+        Ok(Self { ptr, len })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` is valid for `len` bytes and uniquely owned by `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for AlignedScratch {
+    fn drop(&mut self) {
+        if let Ok(layout) = std::alloc::Layout::from_size_align(self.len, DIRECT_ALIGN) {
+            // SAFETY: matches the exact layout used in `AlignedScratch::new`.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
+        }
+    }
+}
+
+/// Pool of 4096-byte aligned scratch buffers (`<= 1 MiB`) that only frees idle
+/// buffers once all outstanding direct I/O leases have completed.
+struct DirectScratchPool {
+    idle: Mutex<Vec<AlignedScratch>>,
+    in_flight: AtomicUsize,
+}
+
+impl DirectScratchPool {
+    const fn new() -> Self {
+        Self {
+            idle: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    fn acquire(&self, len: usize) -> Result<ScratchLease<'_>, HRESULT> {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        let reused = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            idle.iter()
+                .position(|b| b.len == len)
+                .map(|i| idle.swap_remove(i))
+        };
+        let buf = match reused {
+            Some(buf) => buf,
+            None => match AlignedScratch::new(len) {
+                Ok(buf) => buf,
+                Err(hr) => {
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    return Err(hr);
+                }
+            },
+        };
+        Ok(ScratchLease {
+            pool: self,
+            buf: Some(buf),
+            keep_on_drop: true,
+        })
+    }
+
+    /// Frees idle scratch buffers ONLY when no direct I/O is outstanding.
+    /// Returns `true` if quiescent (idle pool drained), `false` if I/O is still in flight.
+    fn release_idle_if_quiescent(&self) -> bool {
+        if self.in_flight.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if self.in_flight.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        idle.clear();
+        idle.shrink_to_fit();
+        true
+    }
+}
+
+struct ScratchLease<'a> {
+    pool: &'a DirectScratchPool,
+    buf: Option<AlignedScratch>,
+    keep_on_drop: bool,
+}
+
+impl ScratchLease<'_> {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buf.as_mut().expect("active scratch lease").as_mut_slice()
+    }
+}
+
+impl Drop for ScratchLease<'_> {
+    fn drop(&mut self) {
+        let buf = self.buf.take();
+        if let Some(buf) = buf
+            && self.keep_on_drop
+            && DIRECT_READ_MODE.is_active()
+        {
+            let mut idle = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < DIRECT_SCRATCH_POOL_MAX {
+                idle.push(buf);
+            }
+        }
+        let remaining = self.pool.in_flight.fetch_sub(1, Ordering::AcqRel) - 1;
+        if remaining == 0 && !DIRECT_READ_MODE.is_active() {
+            self.pool.release_idle_if_quiescent();
+        }
+    }
+}
+
 // Files.
 
 struct File {
@@ -311,6 +586,15 @@ struct File {
     /// the host can't tell), or the host refused to reopen it. Reads that
     /// find `readers` empty go through `file`, one at a time as before.
     no_readers: AtomicBool,
+    /// Separate `FILE_FLAG_NO_BUFFERING` handles — NEVER mixed with cached `readers`.
+    direct_readers: Mutex<Vec<std::fs::File>>,
+    /// Validated volume/device sector alignment (`Some(4096)`), or `None` if unsupported.
+    direct_align: Option<usize>,
+    /// Cumulative non-EOF direct-read errors on this handle; permanently disables
+    /// direct reads on this handle at [`DIRECT_MAX_ERRORS`] (8).
+    direct_errors: AtomicU32,
+    /// Permanently disables direct reads on this handle once set.
+    direct_disabled: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -327,12 +611,76 @@ impl File {
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         let len = initial_file_len(&file, id.as_ref());
+        let direct_align = query_direct_alignment(&file);
         File {
             file,
             len: AtomicU64::new(len),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
+            direct_readers: Mutex::new(Vec::new()),
+            direct_align,
+            direct_errors: AtomicU32::new(0),
+            direct_disabled: AtomicBool::new(direct_align.is_none()),
             id,
+        }
+    }
+
+    fn note_direct_error(&self) -> u32 {
+        let count = self.direct_errors.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if count >= DIRECT_MAX_ERRORS {
+            self.direct_disabled.store(true, Ordering::Release);
+            // Drop any pooled unbuffered handles now that this handle is permanently cached.
+            self.direct_readers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        count
+    }
+
+    #[cfg(windows)]
+    fn direct_reader(&self) -> Option<std::fs::File> {
+        if self.direct_align.is_none() || self.direct_disabled.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(reader) = self.direct_readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile,
+        };
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `file` is an open handle; the new unbuffered handle is ours alone.
+        let handle = unsafe {
+            ReOpenFile(
+                self.file.as_raw_handle(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                FILE_FLAG_NO_BUFFERING,
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if !self.direct_disabled.swap(true, Ordering::Release) {
+                tracing::debug!(
+                    error = %std::io::Error::last_os_error(),
+                    "dstorage: reopening an unbuffered file handle failed; staying cached"
+                );
+            }
+            return None;
+        }
+        // SAFETY: a handle we just opened and nobody else owns.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+
+    #[cfg(not(windows))]
+    fn direct_reader(&self) -> Option<std::fs::File> {
+        None
+    }
+
+    fn return_direct_reader(&self, reader: std::fs::File) {
+        if !self.direct_disabled.load(Ordering::Acquire) {
+            self.direct_readers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(reader);
         }
     }
 
@@ -1977,27 +2325,204 @@ where
     Ok(())
 }
 
-fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+#[derive(Debug)]
+enum DirectReadError {
+    /// Clean EOF reached before filling `out` (NOT counted as a direct-read error).
+    Eof,
+    /// Arithmetic overflow computing aligned offset/length.
+    Overflow,
+    /// Cancelled before completion.
+    Cancelled,
+    /// Non-EOF I/O error (triggers exact-range cached fallback and increments error counter).
+    Io(std::io::Error),
+}
+
+fn checked_round_up(len: usize, align: usize) -> Option<usize> {
+    debug_assert!(align > 0 && align.is_power_of_two());
+    let mask = align - 1;
+    len.checked_add(mask).map(|v| v & !mask)
+}
+
+/// Reads `[base_offset, base_offset + out.len())` via aligned direct I/O using
+/// `scratch` (`scratch.len()` must be a non-zero multiple of `align`):
+/// - Rounds offset down to `align` and checked-rounds length up including lead.
+/// - Guards all `u64` / `usize` arithmetic against overflow.
+/// - Splits at `scratch.len()`, copies ONLY completed requested bytes, and
+///   preserves short last-sector and EOF semantics (EOF is not an I/O error).
+fn read_direct_range<F, C>(
+    base_offset: u64,
+    out: &mut [u8],
+    align: usize,
+    scratch: &mut [u8],
+    mut read_aligned: F,
+    mut is_cancelled: C,
+) -> Result<(), DirectReadError>
+where
+    F: FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    C: FnMut() -> bool,
+{
+    if out.is_empty() {
         return Ok(());
     }
-    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
-    // it until the request finishes.
-    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if align == 0 || !align.is_power_of_two() || scratch.is_empty() || !scratch.len().is_multiple_of(align) {
+        return Err(DirectReadError::Overflow);
+    }
+    // Reject any range whose end overflows u64 before issuing I/O.
+    base_offset
+        .checked_add(out.len() as u64)
+        .ok_or(DirectReadError::Overflow)?;
+
+    let align_u64 = align as u64;
+    let mut done = 0usize;
+    while done < out.len() {
+        if is_cancelled() {
+            return Err(DirectReadError::Cancelled);
+        }
+        let cur_offset = base_offset
+            .checked_add(done as u64)
+            .ok_or(DirectReadError::Overflow)?;
+        let aligned_offset = cur_offset & !(align_u64 - 1);
+        let lead = (cur_offset - aligned_offset) as usize;
+        let max_payload = scratch.len().checked_sub(lead).ok_or(DirectReadError::Overflow)?;
+        if max_payload == 0 {
+            return Err(DirectReadError::Overflow);
+        }
+        let want = (out.len() - done).min(max_payload);
+        let need = lead.checked_add(want).ok_or(DirectReadError::Overflow)?;
+        let aligned_len = checked_round_up(need, align).ok_or(DirectReadError::Overflow)?;
+        if aligned_len > scratch.len() {
+            return Err(DirectReadError::Overflow);
+        }
+        aligned_offset
+            .checked_add(aligned_len as u64)
+            .ok_or(DirectReadError::Overflow)?;
+
+        let got = read_aligned(&mut scratch[..aligned_len], aligned_offset).map_err(DirectReadError::Io)?;
+        if got <= lead {
+            return Err(DirectReadError::Eof);
+        }
+        let avail = got - lead;
+        let take = avail.min(want);
+        out[done..done + take].copy_from_slice(&scratch[lead..lead + take]);
+        done += take;
+    }
+    Ok(())
+}
+
+/// Executes a read trying direct unbuffered I/O when `try_direct` is `true`
+/// and the handle has not been disabled, falling back to exact-range cached
+/// read on any non-EOF I/O error and permanently disabling direct reads on the
+/// 8th cumulative non-EOF error.
+fn read_with_direct_fallback<FD, FC, C>(
+    base_offset: u64,
+    out: &mut [u8],
+    align: usize,
+    scratch: &mut [u8],
+    try_direct: bool,
+    direct_errors: &AtomicU32,
+    direct_disabled: &AtomicBool,
+    mut read_direct: FD,
+    mut read_cached: FC,
+    is_cancelled: C,
+) -> Result<(), HRESULT>
+where
+    FD: FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    FC: FnMut(&mut [u8], u64) -> Result<(), HRESULT>,
+    C: FnMut() -> bool,
+{
+    if try_direct && !direct_disabled.load(Ordering::Acquire) {
+        match read_direct_range(base_offset, out, align, scratch, &mut read_direct, is_cancelled) {
+            Ok(()) => return Ok(()),
+            Err(DirectReadError::Eof) | Err(DirectReadError::Overflow) => return Err(END_OF_FILE),
+            Err(DirectReadError::Cancelled) => return Err(OPERATION_ABORTED),
+            Err(DirectReadError::Io(_)) => {
+                let count = direct_errors.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                if count >= DIRECT_MAX_ERRORS {
+                    direct_disabled.store(true, Ordering::Release);
+                }
+                // Retry the exact requested range via the cached handle.
+                return read_cached(out, base_offset);
+            }
+        }
+    }
+    read_cached(out, base_offset)
+}
+
+fn read_cached_from_state(state: &File, offset: u64, out: &mut [u8]) -> Result<(), HRESULT> {
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
     let read = read_all_with_retry(
-        request.offset,
+        offset,
         out,
-        |buf, offset| file.seek_read(buf, offset),
+        |buf, at| file.seek_read(buf, at),
         std::thread::sleep,
     );
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
     read
+}
+
+fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    if request.options & MEMORY_SOURCE != 0 {
+        // SAFETY: the title's source holds `out.len()` bytes until completion.
+        out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        return Ok(());
+    }
+    if out.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    #[cfg(windows)]
+    if should_use_direct_reads()
+        && let Some(align) = state.direct_align
+        && let Some(direct_file) = state.direct_reader()
+    {
+        if let Ok(mut lease) = DIRECT_SCRATCH_POOL.acquire(DIRECT_SCRATCH_CAP) {
+            let result = read_direct_range(
+                request.offset,
+                out,
+                align,
+                lease.as_mut_slice(),
+                |buf, at| direct_file.seek_read(buf, at),
+                || false,
+            );
+            drop(lease);
+            match result {
+                Ok(()) => {
+                    state.return_direct_reader(direct_file);
+                    return Ok(());
+                }
+                Err(DirectReadError::Eof) | Err(DirectReadError::Overflow) => {
+                    state.return_direct_reader(direct_file);
+                    return Err(END_OF_FILE);
+                }
+                Err(DirectReadError::Cancelled) => {
+                    state.return_direct_reader(direct_file);
+                    return Err(OPERATION_ABORTED);
+                }
+                Err(DirectReadError::Io(error)) => {
+                    let count = state.note_direct_error();
+                    if count < DIRECT_MAX_ERRORS {
+                        state.return_direct_reader(direct_file);
+                    } else if count == DIRECT_MAX_ERRORS {
+                        tracing::debug!(
+                            %error,
+                            errors = count,
+                            "dstorage: direct unbuffered reads reached error limit; permanently falling back to cached"
+                        );
+                    }
+                    // Retry the exact requested range via the cached handle.
+                    return read_cached_from_state(state, request.offset, out);
+                }
+            }
+        } else {
+            state.return_direct_reader(direct_file);
+        }
+    }
+    read_cached_from_state(state, request.offset, out)
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -2129,6 +2654,10 @@ mod queue_tests {
             len: AtomicU64::new(bytes.len() as u64),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            direct_readers: Mutex::new(Vec::new()),
+            direct_align: None,
+            direct_errors: AtomicU32::new(0),
+            direct_disabled: AtomicBool::new(true),
             id: None,
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
@@ -2210,6 +2739,10 @@ mod queue_tests {
             len: AtomicU64::new(bytes.len() as u64),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            direct_readers: Mutex::new(Vec::new()),
+            direct_align: None,
+            direct_errors: AtomicU32::new(0),
+            direct_disabled: AtomicBool::new(true),
             id: None,
         };
         assert!(state.reader().is_none());
@@ -3909,6 +4442,292 @@ mod queue_tests {
         );
         assert_eq!(refreshes, 2);
 
+        drop(state);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn direct_hysteresis_retains_on_exact_boundaries_and_unknown_uses_cached() {
+        const MIB: u64 = 1 << 20;
+        let h = DirectHysteresis::new();
+        assert!(!h.is_active());
+
+        // Exact 2048 MiB retains prior state (false -> false).
+        assert!(!h.update(Some(2048 * MIB)));
+        // Strictly below 2048 MiB enters direct mode.
+        assert!(h.update(Some(2048 * MIB - 1)));
+        // Oscillating inside [2048, 3072] including exact equality retains true.
+        assert!(h.update(Some(2048 * MIB)));
+        assert!(h.update(Some(2500 * MIB)));
+        assert!(h.update(Some(3072 * MIB)));
+        // Strictly above 3072 MiB exits back to cached.
+        assert!(!h.update(Some(3072 * MIB + 1)));
+        // Oscillating back down to exact 3072 and 2048 retains false.
+        assert!(!h.update(Some(3072 * MIB)));
+        assert!(!h.update(Some(2048 * MIB)));
+        // Re-enter, then unknown telemetry (`None`) MUST drop back to cached reads.
+        assert!(h.update(Some(1024 * MIB)));
+        assert!(!h.update(None));
+        assert!(!h.is_active());
+    }
+
+    #[test]
+    fn direct_sector_validation_rejects_unsupported_and_accepts_512_and_4096() {
+        assert_eq!(validated_direct_sector(512, 512), Some(DIRECT_ALIGN));
+        assert_eq!(validated_direct_sector(512, 4096), Some(DIRECT_ALIGN));
+        assert_eq!(validated_direct_sector(4096, 4096), Some(DIRECT_ALIGN));
+        assert_eq!(validated_direct_sector(512, 0), Some(DIRECT_ALIGN));
+        // Reject zero, non-power-of-two, and sectors exceeding 4096-byte scratch alignment.
+        assert_eq!(validated_direct_sector(0, 4096), None);
+        assert_eq!(validated_direct_sector(1536, 4096), None);
+        assert_eq!(validated_direct_sector(512, 3000), None);
+        assert_eq!(validated_direct_sector(8192, 8192), None);
+        assert_eq!(validated_direct_sector(512, 8192), None);
+    }
+
+    #[test]
+    fn direct_read_handles_offsets_0_4095_4096_short_last_sector_eof_overflow_and_cancel() {
+        // File length 10_000 bytes (non-multiple of 4096: last sector is short, 1808 bytes).
+        let backing: Vec<u8> = (0..10_000usize).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        let mut scratch = AlignedScratch::new(8192).expect("8 KiB 4K-aligned scratch");
+        assert_eq!(scratch.as_mut_slice().as_ptr() as usize % DIRECT_ALIGN, 0);
+
+        let sim_read = |buf: &mut [u8], off: u64| -> std::io::Result<usize> {
+            assert_eq!(off % DIRECT_ALIGN as u64, 0, "offset must be 4096-aligned");
+            assert_eq!(buf.len() % DIRECT_ALIGN, 0, "length must be 4096-aligned");
+            assert_eq!(buf.as_ptr() as usize % DIRECT_ALIGN, 0, "buffer must be 4096-aligned");
+            let start = off as usize;
+            if start >= backing.len() {
+                return Ok(0);
+            }
+            let n = (backing.len() - start).min(buf.len());
+            buf[..n].copy_from_slice(&backing[start..start + n]);
+            Ok(n)
+        };
+
+        // Test offsets 0, 4095 (lead=4095 crossing sector & scratch boundaries), 4096, and short last sector.
+        for &(offset, len) in &[
+            (0u64, 1usize),
+            (0, 4096),
+            (0, 10_000),
+            (4095, 1),
+            (4095, 2),
+            (4095, 5905), // reaches exact short last-sector end (10_000) across multiple scratch chunks
+            (4096, 4096),
+            (4096, 5904),
+            (8192, 1808), // exact short last sector
+        ] {
+            let mut out = vec![0xEEu8; len];
+            read_direct_range(offset, &mut out, DIRECT_ALIGN, scratch.as_mut_slice(), sim_read, || false)
+                .expect("direct read must succeed");
+            assert_eq!(&out[..], &backing[offset as usize..offset as usize + len]);
+        }
+
+        // Reading past EOF returns Eof cleanly (not an I/O error).
+        let mut past_eof = vec![0u8; 64];
+        assert!(matches!(
+            read_direct_range(9980, &mut past_eof, DIRECT_ALIGN, scratch.as_mut_slice(), sim_read, || false),
+            Err(DirectReadError::Eof)
+        ));
+        assert_eq!(&past_eof[..20], &backing[9980..10_000]);
+
+        // Arithmetic overflow rejection (both end overflow and aligned-end overflow near u64::MAX).
+        let mut small = [0u8; 16];
+        assert!(matches!(
+            read_direct_range(u64::MAX - 4, &mut small, DIRECT_ALIGN, scratch.as_mut_slice(), sim_read, || false),
+            Err(DirectReadError::Overflow)
+        ));
+        let mut tiny = [0u8; 4];
+        assert!(matches!(
+            read_direct_range(u64::MAX - 10, &mut tiny, DIRECT_ALIGN, scratch.as_mut_slice(), sim_read, || false),
+            Err(DirectReadError::Overflow)
+        ));
+
+        // Cancellation between chunks stops cleanly before reading the second chunk.
+        let calls = AtomicUsize::new(0);
+        let mut out = vec![0u8; 9000];
+        let res = read_direct_range(
+            0,
+            &mut out,
+            DIRECT_ALIGN,
+            scratch.as_mut_slice(),
+            |buf, off| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                sim_read(buf, off)
+            },
+            || calls.load(Ordering::Relaxed) >= 1,
+        );
+        assert!(matches!(res, Err(DirectReadError::Cancelled)));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn direct_errors_recover_via_cached_and_disable_on_eighth_non_eof_error() {
+        let backing: Vec<u8> = (0..8192usize).map(|i| (i & 0xFF) as u8).collect();
+        let mut scratch = AlignedScratch::new(4096).expect("4K scratch");
+        let errors = AtomicU32::new(0);
+        let disabled = AtomicBool::new(false);
+        let mut direct_calls = 0usize;
+        let mut cached_calls = 0usize;
+
+        // EOF MUST NOT increment error count or disable direct reads.
+        let mut eof_out = [0u8; 32];
+        let r = read_with_direct_fallback(
+            8192,
+            &mut eof_out,
+            DIRECT_ALIGN,
+            scratch.as_mut_slice(),
+            true,
+            &errors,
+            &disabled,
+            |_, _| {
+                direct_calls += 1;
+                Ok(0)
+            },
+            |_, _| {
+                cached_calls += 1;
+                Ok(())
+            },
+            || false,
+        );
+        assert_eq!(r, Err(END_OF_FILE));
+        assert_eq!(errors.load(Ordering::Relaxed), 0);
+        assert!(!disabled.load(Ordering::Relaxed));
+        assert_eq!(cached_calls, 0);
+
+        // 7 cumulative non-EOF errors: each recovers via cached fallback, handle stays enabled.
+        for i in 1..=7u32 {
+            let mut out = vec![0u8; 100];
+            let res = read_with_direct_fallback(
+                4095,
+                &mut out,
+                DIRECT_ALIGN,
+                scratch.as_mut_slice(),
+                true,
+                &errors,
+                &disabled,
+                |_, _| {
+                    direct_calls += 1;
+                    Err(std::io::Error::from_raw_os_error(5))
+                },
+                |dst, off| {
+                    cached_calls += 1;
+                    dst.copy_from_slice(&backing[off as usize..off as usize + dst.len()]);
+                    Ok(())
+                },
+                || false,
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(out, backing[4095..4195]);
+            assert_eq!(errors.load(Ordering::Relaxed), i);
+            assert!(!disabled.load(Ordering::Relaxed), "handle must stay enabled after {i} (<8) errors");
+        }
+
+        // 8th cumulative non-EOF error: recovers via cached fallback and permanently disables direct reads.
+        let mut out = vec![0u8; 100];
+        let res = read_with_direct_fallback(
+            123,
+            &mut out,
+            DIRECT_ALIGN,
+            scratch.as_mut_slice(),
+            true,
+            &errors,
+            &disabled,
+            |_, _| {
+                direct_calls += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            |dst, off| {
+                cached_calls += 1;
+                dst.copy_from_slice(&backing[off as usize..off as usize + dst.len()]);
+                Ok(())
+            },
+            || false,
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(out, backing[123..223]);
+        assert_eq!(errors.load(Ordering::Relaxed), 8);
+        assert!(disabled.load(Ordering::Relaxed), "8th non-EOF error must permanently disable direct reads");
+
+        // 9th call goes straight to cached with ZERO direct attempts.
+        let prev_direct = direct_calls;
+        let mut out9 = vec![0u8; 64];
+        let res9 = read_with_direct_fallback(
+            0,
+            &mut out9,
+            DIRECT_ALIGN,
+            scratch.as_mut_slice(),
+            true,
+            &errors,
+            &disabled,
+            |_, _| {
+                direct_calls += 1;
+                Ok(4096)
+            },
+            |dst, off| {
+                cached_calls += 1;
+                dst.copy_from_slice(&backing[off as usize..off as usize + dst.len()]);
+                Ok(())
+            },
+            || false,
+        );
+        assert_eq!(res9, Ok(()));
+        assert_eq!(direct_calls, prev_direct, "permanently disabled handle must never retry direct I/O");
+    }
+
+    #[test]
+    fn direct_scratch_pool_frees_idle_only_after_outstanding_io_completes() {
+        let pool = DirectScratchPool::new();
+        let mut lease = pool.acquire(DIRECT_ALIGN).expect("acquire scratch");
+        assert_eq!(lease.as_mut_slice().as_ptr() as usize % DIRECT_ALIGN, 0);
+        // While I/O lease is in flight, release_idle_if_quiescent must report busy (false).
+        assert!(!pool.release_idle_if_quiescent());
+        lease.keep_on_drop = false;
+        drop(lease);
+        // After outstanding I/O completes, pool is quiescent and drains cleanly.
+        assert!(pool.release_idle_if_quiescent());
+        assert!(pool.idle.lock().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_unbuffered_byte_stream_parity_with_cached_and_worker_tiers_preserved() {
+        // Verify worker tiers (`dstorage_workers_for` / `memory_cap`) are completely unchanged.
+        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(31), 16), 8);
+        assert_eq!(dstorage_workers_for(None, 16), 8);
+
+        let path = std::env::temp_dir().join(format!("larp-dstorage-direct-parity-{}.bin", std::process::id()));
+        // 13_005 bytes: crosses multiple 4096 sectors + short final sector.
+        let payload: Vec<u8> = (0..13_005usize).map(|i| ((i * 131 + 7) & 0xFF) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let raw = std::fs::File::open(&path).unwrap();
+        let state = File::new(raw, Some(false), None);
+        if let Some(align) = state.direct_align
+            && let Some(direct_file) = state.direct_reader()
+        {
+            let mut scratch = AlignedScratch::new(8192).expect("8K aligned scratch");
+            for &(off, len) in &[(0u64, 5000usize), (4095, 4097), (4096, 8909), (12_288, 717)] {
+                let mut direct_out = vec![0u8; len];
+                let mut cached_out = vec![0u8; len];
+                read_direct_range(
+                    off,
+                    &mut direct_out,
+                    align,
+                    scratch.as_mut_slice(),
+                    |buf, at| direct_file.seek_read(buf, at),
+                    || false,
+                )
+                .expect("direct unbuffered read");
+                read_cached_from_state(&state, off, &mut cached_out).expect("cached read");
+                assert_eq!(direct_out, cached_out, "direct and cached streams must match at offset {off} len {len}");
+                assert_eq!(direct_out.as_slice(), &payload[off as usize..off as usize + len]);
+            }
+            state.return_direct_reader(direct_file);
+        }
         drop(state);
         std::fs::remove_file(&path).unwrap();
     }
