@@ -18,6 +18,9 @@ export const ESCAPE_PRIORITY = {
 export interface EscapeKeyEventLike {
   key: string;
   defaultPrevented: boolean;
+  repeat?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
   preventDefault(): void;
   stopPropagation?(): void;
   stopImmediatePropagation?(): void;
@@ -26,6 +29,7 @@ export interface EscapeKeyEventLike {
 export interface EscapeLayerOptions {
   priority?: number;
   enabled?: () => boolean;
+  blocked?: () => boolean;
 }
 
 interface EscapeLayerRecord {
@@ -34,6 +38,7 @@ interface EscapeLayerRecord {
   order: number;
   onDismiss: () => void;
   enabled?: () => boolean;
+  blocked?: () => boolean;
 }
 
 export interface EscapeEventTarget {
@@ -71,7 +76,12 @@ export function createEscapeCoordinator(target?: EscapeEventTarget | null): Esca
   };
 
   const handleKeyDown = (event: EscapeKeyEventLike): boolean => {
-    if (event.key !== "Escape" || event.defaultPrevented) {
+    if (
+      event.key !== "Escape" ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.keyCode === 229
+    ) {
       return false;
     }
     const top = pickTop();
@@ -81,6 +91,12 @@ export function createEscapeCoordinator(target?: EscapeEventTarget | null): Esca
     event.preventDefault();
     event.stopPropagation?.();
     event.stopImmediatePropagation?.();
+    if (event.repeat) {
+      return false;
+    }
+    if (top.blocked?.()) {
+      return true;
+    }
     top.onDismiss();
     return true;
   };
@@ -111,6 +127,7 @@ export function createEscapeCoordinator(target?: EscapeEventTarget | null): Esca
         order: nextOrder++,
         onDismiss,
         enabled: options?.enabled,
+        blocked: options?.blocked,
       };
       layers.push(record);
       attachIfNeeded();
@@ -128,7 +145,7 @@ export function createEscapeCoordinator(target?: EscapeEventTarget | null): Esca
     handleKeyDown,
     dismissTop(): boolean {
       const top = pickTop();
-      if (!top) return false;
+      if (!top || top.blocked?.()) return false;
       top.onDismiss();
       return true;
     },

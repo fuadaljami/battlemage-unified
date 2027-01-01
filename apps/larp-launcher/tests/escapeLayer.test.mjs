@@ -8,12 +8,15 @@ import { createEscapeCoordinator, ESCAPE_PRIORITY } from "../src/lib/escapeLayer
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const launcherRoot = path.resolve(__dirname, "..");
 
-function makeEvent(key = "Escape", defaultPrevented = false) {
+function makeEvent(key = "Escape", defaultPrevented = false, extra = {}) {
   let prevented = defaultPrevented;
   let stopped = false;
   let immediateStopped = false;
   return {
     key,
+    repeat: Boolean(extra.repeat),
+    isComposing: Boolean(extra.isComposing),
+    keyCode: extra.keyCode,
     get defaultPrevented() {
       return prevented;
     },
@@ -266,4 +269,110 @@ test("All launcher modal/popover/drawer/wizard components wire through useEscape
     const src = fs.readFileSync(path.join(launcherRoot, rel), "utf8");
     assert.match(src, /useEscapeLayer\(/, `${rel} must register its Escape layer via useEscapeLayer`);
   }
+});
+
+test("Held Escape repeat prevents cascading dismissal while still preventing default", () => {
+  const coord = createEscapeCoordinator();
+  const dismissed = [];
+
+  const uLower = coord.register(
+    "lower-drawer",
+    () => {
+      dismissed.push("lower");
+      uLower();
+    },
+    { priority: ESCAPE_PRIORITY.POPOVER },
+  );
+  const uTop = coord.register(
+    "top-modal",
+    () => {
+      dismissed.push("top");
+      uTop();
+    },
+    { priority: ESCAPE_PRIORITY.MODAL },
+  );
+
+  // Initial press closes top layer.
+  const first = makeEvent("Escape");
+  assert.equal(coord.handleKeyDown(first), true);
+  assert.equal(first.defaultPrevented, true);
+  assert.deepEqual(dismissed, ["top"]);
+
+  // Auto-repeated Escape while key is held must be suppressed without popping lower layer.
+  const rep = makeEvent("Escape", false, { repeat: true });
+  assert.equal(coord.handleKeyDown(rep), false);
+  assert.equal(rep.defaultPrevented, true);
+  assert.equal(rep.propagationStopped, true);
+  assert.equal(rep.immediatePropagationStopped, true);
+  assert.deepEqual(dismissed, ["top"]);
+  assert.equal(coord.topId(), "lower-drawer");
+});
+
+test("IME composition Escape (isComposing or keyCode 229) is ignored without preventDefault", () => {
+  const coord = createEscapeCoordinator();
+  let dismissed = 0;
+
+  coord.register(
+    "modal",
+    () => {
+      dismissed += 1;
+    },
+    { priority: ESCAPE_PRIORITY.MODAL },
+  );
+
+  const composing = makeEvent("Escape", false, { isComposing: true });
+  assert.equal(coord.handleKeyDown(composing), false);
+  assert.equal(composing.defaultPrevented, false);
+  assert.equal(dismissed, 0);
+
+  const imeKey = makeEvent("Escape", false, { keyCode: 229 });
+  assert.equal(coord.handleKeyDown(imeKey), false);
+  assert.equal(imeKey.defaultPrevented, false);
+  assert.equal(dismissed, 0);
+});
+
+test("Blocked top layer consumes Escape without dismissing itself or falling through to lower layers", () => {
+  const coord = createEscapeCoordinator();
+  const dismissed = [];
+  let topBlocked = true;
+
+  const uLower = coord.register(
+    "lower-drawer",
+    () => {
+      dismissed.push("lower");
+      uLower();
+    },
+    { priority: ESCAPE_PRIORITY.POPOVER },
+  );
+  const uTop = coord.register(
+    "setup-wizard",
+    () => {
+      dismissed.push("wizard");
+      uTop();
+    },
+    {
+      priority: ESCAPE_PRIORITY.MODAL,
+      blocked: () => topBlocked,
+    },
+  );
+
+  // While blocked, Escape is consumed (preventDefault + true) without closing top OR lower.
+  const blockedEv = makeEvent("Escape");
+  assert.equal(coord.handleKeyDown(blockedEv), true);
+  assert.equal(blockedEv.defaultPrevented, true);
+  assert.equal(blockedEv.propagationStopped, true);
+  assert.equal(blockedEv.immediatePropagationStopped, true);
+  assert.deepEqual(dismissed, []);
+  assert.equal(coord.dismissTop(), false);
+  assert.deepEqual(dismissed, []);
+
+  // Once unblocked, Escape closes top first, then lower on the next press.
+  topBlocked = false;
+  const unblockEv = makeEvent("Escape");
+  assert.equal(coord.handleKeyDown(unblockEv), true);
+  assert.deepEqual(dismissed, ["wizard"]);
+
+  const nextEv = makeEvent("Escape");
+  assert.equal(coord.handleKeyDown(nextEv), true);
+  assert.deepEqual(dismissed, ["wizard", "lower"]);
 });

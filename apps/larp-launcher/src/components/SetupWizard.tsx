@@ -43,7 +43,8 @@ export function SetupWizard() {
     ctx.wizardOpen,
     () => ctx.setWizardOpen(false),
     ESCAPE_PRIORITY.MODAL,
-    () => !nativeDialogOpenRef.current && !busy,
+    undefined,
+    () => nativeDialogOpenRef.current || busy,
   );
 
   if (!ctx.wizardOpen) return null;

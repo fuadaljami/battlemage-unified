@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -897,7 +897,10 @@ impl GameRunner {
             let _ = fs::remove_dir_all(logs_dir.join("incidents/active"));
         }
         let log_file = open_shared_log(&play_log_path)?;
-        let shared_log = Arc::new(Mutex::new(RollingPlayLog::new(log_file)));
+        let shared_log = Arc::new(Mutex::new(RollingPlayLog::new_at(
+            play_log_path.clone(),
+            log_file,
+        )));
 
         #[cfg(windows)]
         let job = JobHandle::create_kill_on_close().ok();
@@ -2383,8 +2386,6 @@ fn scrub_larp_env(cmd: &mut Command) {
 const DEFAULT_PLAY_LOG_MAX_BYTES: usize = 16 * 1024 * 1024;
 const PLAY_LOG_MARKER_RESERVE: usize = 128;
 const PLAY_LOG_RETAINED_ERRORS_HEADER: &str = "\n...[retained error lines]...\n";
-const PLAY_LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
-const PLAY_LOG_FLUSH_CHURN_BYTES: usize = 256 * 1024;
 
 fn truncate_utf8_line(line: &str, max_bytes: usize) -> String {
     if max_bytes == 0 {
@@ -2424,59 +2425,66 @@ fn is_error_or_crash_line(line: &str) -> bool {
 }
 
 /// Rolling single-writer `play.log` cap with hard byte ceiling, preserved head,
-/// reserved complete error/crash tail, explicit omission marker, and UTF-8 boundary safety.
-/// Never touches `crashes.log`.
+/// reserved complete error/crash tail, explicit omission marker, hysteresis compaction,
+/// and UTF-8 boundary safety. Never touches `crashes.log`.
 struct RollingPlayLog {
-    file: fs::File,
+    file: Option<fs::File>,
+    path: Option<PathBuf>,
     max_bytes: usize,
     head_budget: usize,
     error_budget: usize,
-    tail_budget: usize,
-    direct_bytes: usize,
+    tail_capacity: usize,
+    compact_tail_target: usize,
+    max_single_line: usize,
+    file_bytes: usize,
+    tail_file_offset: u64,
     head: Vec<u8>,
     head_sealed: bool,
     evicted_errors: VecDeque<String>,
     evicted_error_bytes: usize,
-    tail: VecDeque<String>,
-    tail_bytes: usize,
     omitted_bytes: u64,
     omitted_lines: u64,
     overflowed: bool,
-    dirty_since_flush: bool,
-    churn_since_flush: usize,
-    last_flush: Instant,
+    compactions: u64,
 }
 
 impl RollingPlayLog {
-    fn new(file: fs::File) -> Self {
-        Self::with_budget(file, DEFAULT_PLAY_LOG_MAX_BYTES)
+    fn new_at(path: PathBuf, file: fs::File) -> Self {
+        Self::with_budget_at(Some(path), file, DEFAULT_PLAY_LOG_MAX_BYTES)
     }
 
+    #[cfg(test)]
     fn with_budget(file: fs::File, max_bytes: usize) -> Self {
+        Self::with_budget_at(None, file, max_bytes)
+    }
+
+    fn with_budget_at(path: Option<PathBuf>, file: fs::File, max_bytes: usize) -> Self {
         let max_bytes = max_bytes.max(512);
         let payload = max_bytes.saturating_sub(PLAY_LOG_MARKER_RESERVE);
         let head_budget = (payload / 4).min(128 * 1024);
         let error_budget = (payload / 4).min(512 * 1024);
-        let tail_budget = payload.saturating_sub(head_budget + error_budget);
+        let tail_capacity = payload.saturating_sub(head_budget + error_budget);
+        let compact_tail_target = tail_capacity / 2;
+        let max_single_line = (tail_capacity / 4).max(128).min(tail_capacity);
         Self {
-            file,
+            file: Some(file),
+            path,
             max_bytes,
             head_budget,
             error_budget,
-            tail_budget,
-            direct_bytes: 0,
+            tail_capacity,
+            compact_tail_target,
+            max_single_line,
+            file_bytes: 0,
+            tail_file_offset: 0,
             head: Vec::new(),
             head_sealed: false,
             evicted_errors: VecDeque::new(),
             evicted_error_bytes: 0,
-            tail: VecDeque::new(),
-            tail_bytes: 0,
             omitted_bytes: 0,
             omitted_lines: 0,
             overflowed: false,
-            dirty_since_flush: false,
-            churn_since_flush: 0,
-            last_flush: Instant::now(),
+            compactions: 0,
         }
     }
 
@@ -2505,74 +2513,116 @@ impl RollingPlayLog {
         }
     }
 
-    fn push_tail_line(&mut self, raw_line: &str) {
-        let entry = truncate_utf8_line(raw_line, self.tail_budget);
-        if entry.is_empty() {
-            return;
-        }
-        while self.tail_bytes + entry.len() > self.tail_budget {
-            if let Some(evicted) = self.tail.pop_front() {
-                self.tail_bytes = self.tail_bytes.saturating_sub(evicted.len());
-                self.omitted_bytes = self.omitted_bytes.saturating_add(evicted.len() as u64);
-                self.omitted_lines = self.omitted_lines.saturating_add(1);
-                if is_error_or_crash_line(&evicted) {
-                    self.push_evicted_error(evicted);
-                }
-            } else {
-                break;
-            }
-        }
-        self.tail_bytes += entry.len();
-        self.tail.push_back(entry);
-    }
-
     fn write_line(&mut self, line: &str) {
         let full_len = line.len().saturating_add(1);
         if !self.head_sealed {
             if self.head.len() + full_len <= self.head_budget {
                 self.head.extend_from_slice(line.as_bytes());
                 self.head.push(b'\n');
+                if let Some(file) = self.file.as_mut() {
+                    let _ = file.write_all(line.as_bytes());
+                    let _ = file.write_all(b"\n");
+                    self.file_bytes = self.file_bytes.saturating_add(full_len);
+                }
+                self.tail_file_offset = self.head.len() as u64;
+                return;
             } else if self.head.is_empty() && self.head_budget > 0 {
                 let first = truncate_utf8_line(line, self.head_budget);
+                if full_len > first.len() {
+                    self.omitted_bytes = self
+                        .omitted_bytes
+                        .saturating_add((full_len - first.len()) as u64);
+                    if first.is_empty() {
+                        self.omitted_lines = self.omitted_lines.saturating_add(1);
+                    }
+                }
                 self.head.extend_from_slice(first.as_bytes());
                 self.head_sealed = true;
+                if !first.is_empty()
+                    && let Some(file) = self.file.as_mut()
+                {
+                    let _ = file.write_all(first.as_bytes());
+                    self.file_bytes = self.file_bytes.saturating_add(first.len());
+                }
+                self.tail_file_offset = self.head.len() as u64;
+                return;
             } else {
                 self.head_sealed = true;
-                self.push_tail_line(line);
+                self.tail_file_offset = self.head.len() as u64;
             }
-        } else {
-            self.push_tail_line(line);
         }
 
-        if !self.overflowed {
-            if self.direct_bytes + full_len <= self.max_bytes {
-                let _ = self.file.write_all(line.as_bytes());
-                let _ = self.file.write_all(b"\n");
-                self.direct_bytes += full_len;
-                return;
+        let entry = truncate_utf8_line(line, self.max_single_line);
+        if full_len > entry.len() {
+            self.omitted_bytes = self
+                .omitted_bytes
+                .saturating_add((full_len - entry.len()) as u64);
+            if entry.is_empty() {
+                self.omitted_lines = self.omitted_lines.saturating_add(1);
             }
-            self.overflowed = true;
-            self.dirty_since_flush = true;
-            self.flush_rolling();
+        }
+        if entry.is_empty() {
             return;
         }
 
-        self.dirty_since_flush = true;
-        self.churn_since_flush = self.churn_since_flush.saturating_add(full_len);
-        if self.churn_since_flush >= PLAY_LOG_FLUSH_CHURN_BYTES
-            || self.last_flush.elapsed() >= PLAY_LOG_FLUSH_INTERVAL
-        {
-            self.flush_rolling();
+        // Fast-path sequential append: 1.0x writes, zero tail RAM.
+        if self.file_bytes.saturating_add(entry.len()) <= self.max_bytes {
+            if let Some(file) = self.file.as_mut() {
+                let _ = file.write_all(entry.as_bytes());
+                self.file_bytes = self.file_bytes.saturating_add(entry.len());
+            }
+            return;
         }
+
+        self.compact_with_entry(entry.as_bytes());
     }
 
-    fn flush_rolling(&mut self) {
-        if !self.overflowed {
-            let _ = self.file.flush();
-            self.dirty_since_flush = false;
-            return;
+    fn compact_with_entry(&mut self, new_entry: &[u8]) {
+        let mut existing_tail = Vec::new();
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.flush();
+            if file.seek(SeekFrom::Start(self.tail_file_offset)).is_ok() {
+                let _ = file.read_to_end(&mut existing_tail);
+            }
         }
-        let mut out = Vec::with_capacity(self.max_bytes.min(self.head.len() + self.tail_bytes + self.evicted_error_bytes + PLAY_LOG_MARKER_RESERVE));
+
+        let target = if new_entry.is_empty() {
+            self.tail_capacity
+        } else {
+            self.compact_tail_target
+        };
+        let mut keep_start = 0usize;
+        let mut remaining_bytes = existing_tail.len();
+        while keep_start < existing_tail.len()
+            && (remaining_bytes > target
+                || remaining_bytes.saturating_add(new_entry.len()) > self.tail_capacity)
+        {
+            let slice = &existing_tail[keep_start..];
+            let line_len = match slice.iter().position(|&b| b == b'\n') {
+                Some(pos) => pos + 1,
+                None => slice.len(),
+            };
+            let evicted = &slice[..line_len];
+            keep_start += line_len;
+            remaining_bytes = existing_tail.len() - keep_start;
+            self.omitted_bytes = self.omitted_bytes.saturating_add(line_len as u64);
+            self.omitted_lines = self.omitted_lines.saturating_add(1);
+            if let Ok(text) = std::str::from_utf8(evicted)
+                && is_error_or_crash_line(text)
+            {
+                self.push_evicted_error(text.to_owned());
+            }
+        }
+
+        let kept_tail = &existing_tail[keep_start..];
+        let mut out = Vec::with_capacity(self.max_bytes.min(
+            self.head.len()
+                + PLAY_LOG_MARKER_RESERVE
+                + self.evicted_error_bytes
+                + PLAY_LOG_RETAINED_ERRORS_HEADER.len()
+                + kept_tail.len()
+                + new_entry.len(),
+        ));
         out.extend_from_slice(&self.head);
         let marker = format!(
             "\n...[play.log capped: omitted {} bytes ({} lines)]...\n",
@@ -2589,29 +2639,70 @@ impl RollingPlayLog {
                 out.extend_from_slice(err_line.as_bytes());
             }
         }
-        for tail_line in &self.tail {
-            out.extend_from_slice(tail_line.as_bytes());
-        }
+        let new_tail_file_offset = out.len() as u64;
+        out.extend_from_slice(kept_tail);
+        out.extend_from_slice(new_entry);
         debug_assert!(out.len() <= self.max_bytes);
-        if self.file.seek(SeekFrom::Start(0)).is_ok() {
-            let _ = self.file.write_all(&out);
-            let _ = self.file.set_len(out.len() as u64);
-            let _ = self.file.flush();
+
+        let mut persisted = false;
+        if let Some(target_path) = self.path.clone() {
+            let mut tmp_name = target_path.file_name().unwrap_or_default().to_os_string();
+            tmp_name.push(".compact.tmp");
+            let tmp_path = target_path.with_file_name(tmp_name);
+
+            let tmp_ok = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .and_then(|mut tf| {
+                    tf.write_all(&out)?;
+                    tf.flush()
+                })
+                .is_ok();
+
+            if tmp_ok {
+                // Close active handle before atomic replace on Windows.
+                self.file = None;
+                let replaced = replace_file_atomic(&tmp_path, &target_path).is_ok();
+                if replaced {
+                    if let Ok(mut reopened) = open_shared_log_existing(&target_path) {
+                        let _ = reopened.seek(SeekFrom::End(0));
+                        self.file = Some(reopened);
+                        persisted = true;
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp_path);
+                    if let Ok(reopened) = open_shared_log_existing(&target_path) {
+                        self.file = Some(reopened);
+                    }
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
         }
-        self.dirty_since_flush = false;
-        self.churn_since_flush = 0;
-        self.last_flush = Instant::now();
+
+        if !persisted
+            && let Some(file) = self.file.as_mut()
+            && file.seek(SeekFrom::Start(0)).is_ok()
+        {
+            let _ = file.write_all(&out);
+            let _ = file.set_len(out.len() as u64);
+            let _ = file.flush();
+            let _ = file.seek(SeekFrom::End(0));
+        }
+
+        self.file_bytes = out.len();
+        self.tail_file_offset = new_tail_file_offset;
+        self.overflowed = true;
+        self.compactions = self.compactions.saturating_add(1);
     }
 
     fn finalize(&mut self) {
-        if self.overflowed {
-            if self.dirty_since_flush {
-                self.flush_rolling();
-            } else {
-                let _ = self.file.flush();
-            }
-        } else {
-            let _ = self.file.flush();
+        if !self.overflowed && self.omitted_bytes > 0 {
+            self.compact_with_entry(&[]);
+        } else if let Some(file) = self.file.as_mut() {
+            let _ = file.flush();
         }
     }
 }
@@ -2622,14 +2713,57 @@ impl Drop for RollingPlayLog {
     }
 }
 
-fn open_shared_log(path: &Path) -> Result<fs::File, String> {
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+fn open_shared_log_existing(path: &Path) -> std::io::Result<fs::File> {
     let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    opts.create(true).read(true).write(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 0x0000_0001;
-        opts.share_mode(FILE_SHARE_READ);
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    opts.open(path)
+}
+
+fn open_shared_log(path: &Path) -> Result<fs::File, String> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
     }
     opts.open(path)
         .map_err(|e| format!("Failed opening {}: {e}", path.display()))
@@ -3211,6 +3345,92 @@ mod tests {
 
         // crashes.log must be completely unaffected.
         assert_eq!(fs::read_to_string(&crashes_path).unwrap(), original_crashes);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rolling_play_log_hysteresis_compacts_atomically_and_accounts_truncation() {
+        let base = std::env::temp_dir().join(format!("rolling-hysteresis-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Stream >= 8x budget through atomic path-backed RollingPlayLog.
+        let play_path = base.join("play.log");
+        let budget = 8192usize;
+        let total_streamed: usize;
+        let compactions: u64;
+        {
+            let file = open_shared_log(&play_path).unwrap();
+            let mut log = RollingPlayLog::with_budget_at(Some(play_path.clone()), file, budget);
+            let mut streamed = 0usize;
+            let mut emit = |line: &str| {
+                streamed += line.len() + 1;
+                log.write_line(line);
+            };
+            emit("larp 0.9.0 build 20261208, commit deadbeef");
+            emit("adapter: Intel Arc B580 (8086:e20b)");
+            for i in 0..1200 {
+                if i == 150 {
+                    emit("ERROR: mid-run evicted fault 0x887A0006");
+                }
+                emit(&format!(
+                    "INFO frame={i:04} steady telemetry payload=0123456789abcdef0123456789"
+                ));
+            }
+            emit("INFO larp_gpu::host: 74.5 fps, 13.4 ms/frame");
+            emit("FATAL: final crash sentinel line");
+            log.finalize();
+            total_streamed = streamed;
+            compactions = log.compactions;
+        }
+        assert!(
+            total_streamed >= budget * 8,
+            "expected >= 8x budget streamed, got {total_streamed}"
+        );
+        let raw = fs::read(&play_path).unwrap();
+        assert!(
+            raw.len() <= budget,
+            "compacted play.log {} exceeded budget {budget}",
+            raw.len()
+        );
+        // Hysteresis keeps compactions proportional to total / (tail_capacity / 2) ~ O(total / (budget / 2)).
+        let max_expected_compactions = ((total_streamed / (budget / 4)) + 4) as u64;
+        assert!(
+            compactions > 0 && compactions <= max_expected_compactions,
+            "unexpected compaction count {compactions} (max expected {max_expected_compactions}) for {total_streamed} bytes"
+        );
+        let text = std::str::from_utf8(&raw).unwrap();
+        assert!(text.contains("larp 0.9.0 build 20261208, commit deadbeef"));
+        assert!(text.contains("...[play.log capped: omitted "));
+        assert!(text.contains("ERROR: mid-run evicted fault 0x887A0006"));
+        assert!(text.contains("FATAL: final crash sentinel line"));
+        assert_eq!(parse_last_fps_from_log(&play_path), Some(74.5));
+        assert!(
+            !base.join("play.log.compact.tmp").exists(),
+            "leftover .compact.tmp file found"
+        );
+
+        // 2. Single oversized line truncation updates omitted_bytes and emits marker on finalize().
+        let trunc_path = base.join("trunc.log");
+        {
+            let file = open_shared_log(&trunc_path).unwrap();
+            let mut log = RollingPlayLog::with_budget_at(Some(trunc_path.clone()), file, 4096);
+            let oversized = "Z".repeat(2500);
+            log.write_line(&oversized);
+            assert!(
+                log.omitted_bytes > 0,
+                "oversized head line must account omitted_bytes"
+            );
+            log.finalize();
+        }
+        let trunc_text = fs::read_to_string(&trunc_path).unwrap();
+        assert!(trunc_text.len() <= 4096);
+        assert!(
+            trunc_text.contains("...[play.log capped: omitted "),
+            "finalize() must emit omission marker for truncated line: {trunc_text}"
+        );
+        assert!(!base.join("trunc.log.compact.tmp").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

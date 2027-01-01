@@ -33,6 +33,8 @@ export function IncidentDialog() {
       dialog.current?.close();
     },
     ESCAPE_PRIORITY.DIALOG,
+    undefined,
+    () => busy,
   );
 
   useEffect(() => {
@@ -130,7 +132,6 @@ export function IncidentDialog() {
       aria-labelledby="incident-heading"
       onCancel={(e) => {
         e.preventDefault();
-        dialog.current?.close();
       }}
       onClose={() => {
         genRef.current += 1;
