@@ -172,6 +172,25 @@ impl Lease {
             lock(&self.pooled).recording = false;
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn mock_recording(raw_unknown: *mut core::ffi::c_void) -> Self {
+        use windows::core::Interface;
+        // SAFETY: test passes an owned COM pointer supporting IUnknown::Release;
+        // `taken = true` ensures `Drop` never invokes `ID3D12CommandAllocator::Reset`.
+        let allocator = unsafe { ID3D12CommandAllocator::from_raw(raw_unknown) };
+        let pooled = Arc::new(Pooled {
+            allocator,
+            kind: DIRECT,
+            state: Mutex::new(State {
+                frame: 0,
+                leases: 1,
+                recording: true,
+                taken: true,
+            }),
+        });
+        Self { pooled, recording: AtomicBool::new(true) }
+    }
 }
 
 impl Drop for Lease {

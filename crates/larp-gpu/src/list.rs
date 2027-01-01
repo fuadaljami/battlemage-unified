@@ -13,7 +13,7 @@
 use std::mem::offset_of;
 
 use crate::object::{
-    self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
+    self, ALLOCATOR, E_FAIL, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
@@ -203,7 +203,7 @@ pub(crate) fn pool_stats() -> PoolStats {
 // Async submissions transfer ownership to Detached, borrowed submissions
 // wait before returning. Only cancelled or already retired lists reach here.
 fn return_cancelled(mut host: crate::host::HostList) {
-    if !host.released() {
+    if !host.released() || !host.is_closed() {
         crate::xess::discard_sanitize_slots(host.id());
         if let Err(error) = host.close_cancelled() {
             tracing::warn!(%error, "cannot recycle a failed command list");
@@ -1955,6 +1955,9 @@ extern "system" fn close(this: This) -> HRESULT {
         // SAFETY: the title passes one of our lists, not recording concurrently.
         let list = unsafe { &*this.cast::<List>() };
         if let Some(host) = list.host.as_ref() {
+            if !host.claim_close() {
+                return E_FAIL;
+            }
             let work = list.work.load(std::sync::atomic::Ordering::Relaxed);
             // A title list with cut parts (`!earlier.is_empty()`) must never be folded away.
             host.set_work(if list.earlier.is_empty() { work } else { work | W_OTHER });
@@ -1962,7 +1965,7 @@ extern "system" fn close(this: This) -> HRESULT {
                 record_closed_list(list.cut_units, false);
             }
             crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-            host.close();
+            host.close_claimed();
         }
     }
     S_OK
@@ -1970,6 +1973,15 @@ extern "system" fn close(this: This) -> HRESULT {
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
+    }
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists, not recording concurrently.
+        let list = unsafe { &*this.cast::<List>() };
+        if let Some(host) = list.host.as_ref() {
+            if !host.can_reopen() {
+                return E_FAIL;
+            }
+        }
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
@@ -7159,5 +7171,239 @@ mod list_cut_tests {
         );
         assert_eq!(close(indirect_mesh_this), S_OK);
         assert!(!indirect_mesh.host.as_ref().unwrap().foldable());
+    }
+
+    #[test]
+    fn host_list_close_once_state_machine_enforces_single_native_close_across_all_paths() {
+        use crate::host::CloseState;
+        use crate::host::pix_test_support::{mock_host_list, mock_host_list_with_close_hr};
+
+        let make_guest_list = |host: crate::host::HostList| -> Box<List> {
+            Box::new(List {
+                object: Object::new(&NEWER_LIST_FUNCTIONS),
+                kind: 0,
+                put: [0; 5],
+                reserved: [0; 64],
+                graphics_root_headers: [0; 128],
+                compute_root_headers: [0; 128],
+                pipeline_shadow: [0; 8],
+                newer: [0; 256],
+                uploads: Default::default(),
+                host: Some(host),
+                state: Default::default(),
+                earlier: Vec::new(),
+                gate: Vec::new(),
+                taken: std::sync::atomic::AtomicBool::new(false),
+                worked: std::sync::atomic::AtomicBool::new(false),
+                syncs: std::sync::atomic::AtomicU32::new(0),
+                open_events: std::sync::Mutex::new(OpenEvents::default()),
+                cut_units: 0,
+                work: std::sync::atomic::AtomicU8::new(0),
+            })
+        };
+
+        // 1. Normal Close -> Cancel: native Close runs exactly once, lease
+        // recording flips false ONLY after Close, and cancel does not re-close.
+        {
+            let (host, log) = mock_host_list();
+            host.attach_mock_recording_lease();
+            assert_eq!(host.close_state(), CloseState::Open);
+            assert_eq!(host.lease_recording(), Some(true));
+            host.pix_begin_event("pass");
+            let mut list = make_guest_list(host);
+            let this: This = std::ptr::from_mut(list.as_mut()).cast();
+
+            assert_eq!(close(this), S_OK);
+            let host_ref = list.host.as_ref().unwrap();
+            assert_eq!(host_ref.close_state(), CloseState::Closed);
+            assert_eq!(host_ref.lease_recording(), Some(false));
+            assert_eq!(log.close_count(), 1);
+
+            // Cancelling the already-closed host list must not call native Close again.
+            let mut taken = list.host.take().unwrap();
+            assert!(taken.close_cancelled().is_ok());
+            assert_eq!(taken.close_state(), CloseState::Closed);
+            assert_eq!(log.close_count(), 1);
+            log.assert_no_failures();
+        }
+
+        // 2. Duplicate Close without Reset: returns E_FAIL without repeating
+        // native Close, PIX EndEvent, or deferred close work.
+        {
+            let (host, log) = mock_host_list();
+            host.attach_mock_recording_lease();
+            host.pix_begin_event("dup-scope");
+            let src = [1u8, 2, 3, 4];
+            let mut dst = [0u8; 4];
+            host.push_test_at_close_fill(dst.as_mut_ptr(), src.as_ptr(), src.len());
+            let mut list = make_guest_list(host);
+            let this: This = std::ptr::from_mut(list.as_mut()).cast();
+
+            assert_eq!(close(this), S_OK);
+            assert_eq!(dst, [1, 2, 3, 4]);
+            assert_eq!(log.close_count(), 1);
+            let ops_after_first = log.ops.lock().unwrap().len();
+
+            // Re-arm a test fill and overwrite `dst` to prove duplicate Close
+            // claims Open -> Closing BEFORE running deferred work or native Close.
+            dst = [9, 9, 9, 9];
+            list.host
+                .as_ref()
+                .unwrap()
+                .push_test_at_close_fill(dst.as_mut_ptr(), src.as_ptr(), src.len());
+            assert_eq!(close(this), E_FAIL);
+            assert_eq!(dst, [9, 9, 9, 9]);
+            assert_eq!(log.close_count(), 1);
+            assert_eq!(log.ops.lock().unwrap().len(), ops_after_first);
+            assert_eq!(list.host.as_ref().unwrap().close_state(), CloseState::Closed);
+            assert_eq!(list.host.as_ref().unwrap().lease_recording(), Some(false));
+            log.assert_no_failures();
+        }
+
+        // 3. Re-entrant / already-Closing guard: once Open -> Closing is claimed,
+        // another Close returns E_FAIL immediately before any side effects.
+        {
+            let (host, log) = mock_host_list();
+            assert!(host.claim_close());
+            assert_eq!(host.close_state(), CloseState::Closing);
+            let mut list = make_guest_list(host);
+            let this: This = std::ptr::from_mut(list.as_mut()).cast();
+            assert_eq!(close(this), E_FAIL);
+            assert_eq!(log.close_count(), 0);
+            // Complete the original claimed close -> terminal Closed, count == 1.
+            list.host.as_ref().unwrap().close_claimed();
+            assert_eq!(list.host.as_ref().unwrap().close_state(), CloseState::Closed);
+            assert_eq!(log.close_count(), 1);
+            log.assert_no_failures();
+        }
+
+        // 4. Cut parts stay independent: cutting closes part0 once while part1
+        // stays Open; guest Close closes part1 once; duplicate Close returns
+        // E_FAIL; cancelling all parts never re-closes either part.
+        {
+            let (part0, log0) = mock_host_list();
+            let mut scratch_word: u64 = 0;
+            let scratch_addr = (&raw mut scratch_word) as u64;
+            part0.defer_write(scratch_addr as *mut u8, Written::Value(1), 4);
+            let mut list = make_guest_list(part0);
+            let this: This = std::ptr::from_mut(list.as_mut()).cast();
+
+            let (part1, log1) = mock_host_list();
+            let zero_wait = ValueWait {
+                address: 0,
+                comparison: 0,
+                reference: 0,
+                mask: None,
+            };
+            cut_with(this, zero_wait, false, || Some(part1));
+            assert_eq!(list.earlier.len(), 1);
+            assert_eq!(list.earlier[0].host.close_state(), CloseState::Closed);
+            assert_eq!(log0.close_count(), 1);
+            assert_eq!(list.host.as_ref().unwrap().close_state(), CloseState::Open);
+            assert_eq!(log1.close_count(), 0);
+
+            assert_eq!(close(this), S_OK);
+            assert_eq!(log0.close_count(), 1);
+            assert_eq!(log1.close_count(), 1);
+            assert_eq!(close(this), E_FAIL);
+            assert_eq!(log0.close_count(), 1);
+            assert_eq!(log1.close_count(), 1);
+
+            for mut part in list.earlier.drain(..) {
+                assert!(part.host.close_cancelled().is_ok());
+            }
+            assert!(list.host.take().unwrap().close_cancelled().is_ok());
+            assert_eq!(log0.close_count(), 1);
+            assert_eq!(log1.close_count(), 1);
+            log0.assert_no_failures();
+            log1.assert_no_failures();
+        }
+
+        // 5. Failed native Close: enters terminal Failed once, leaves lease
+        // recording intact, rejects duplicate Close with E_FAIL, rejects cancel
+        // recycle with Err(E_FAIL), and rejects Reset reopen without re-closing.
+        {
+            let (mut host, log) =
+                mock_host_list_with_close_hr(windows::Win32::Foundation::E_OUTOFMEMORY);
+            host.attach_mock_recording_lease();
+            let src = [5u8, 6, 7, 8];
+            let mut dst = [0u8; 4];
+            host.push_test_at_close_fill(dst.as_mut_ptr(), src.as_ptr(), src.len());
+
+            let err = host.try_close_fallible().unwrap_err();
+            assert_eq!(err.code(), windows::Win32::Foundation::E_OUTOFMEMORY);
+            assert_eq!(host.close_state(), CloseState::Failed);
+            assert_eq!(host.lease_recording(), Some(true));
+            assert_eq!(dst, [5, 6, 7, 8]);
+            assert_eq!(log.close_count(), 1);
+
+            // Duplicate Close and close_cancelled must both fail with E_FAIL
+            // and never invoke native Close or deferred work again.
+            dst = [0xAA; 4];
+            host.push_test_at_close_fill(dst.as_mut_ptr(), src.as_ptr(), src.len());
+            assert_eq!(
+                host.try_close_fallible().unwrap_err().code(),
+                windows::Win32::Foundation::E_FAIL
+            );
+            assert_eq!(
+                host.close_cancelled().unwrap_err().code(),
+                windows::Win32::Foundation::E_FAIL
+            );
+            assert!(!host.can_reopen());
+            assert_eq!(
+                host.reopen_list_with(|| Ok(())).unwrap_err().code(),
+                windows::Win32::Foundation::E_FAIL
+            );
+            assert_eq!(host.close_state(), CloseState::Failed);
+            assert_eq!(dst, [0xAA; 4]);
+            assert_eq!(log.close_count(), 1);
+            log.assert_no_failures();
+        }
+
+        // 6. Reset -> reopen: illegal while Open, failed Reset stays Closed,
+        // and only a successful legal Reset from Closed reopens for the next Close.
+        {
+            let (host, log) = mock_host_list();
+            let mut list = make_guest_list(host);
+            let this: This = std::ptr::from_mut(list.as_mut()).cast();
+            let dummy_alloc: This = std::ptr::dangling();
+
+            // Illegal Reset while Open returns E_FAIL without closing.
+            assert_eq!(reset(this, dummy_alloc, std::ptr::null()), E_FAIL);
+            assert_eq!(list.host.as_ref().unwrap().close_state(), CloseState::Open);
+            assert_eq!(log.close_count(), 0);
+
+            // First legal Close -> Closed (count == 1).
+            assert_eq!(close(this), S_OK);
+            assert_eq!(list.host.as_ref().unwrap().close_state(), CloseState::Closed);
+            assert_eq!(log.close_count(), 1);
+
+            // Failed Reset from Closed MUST NOT reopen the list.
+            assert_eq!(
+                list.host
+                    .as_ref()
+                    .unwrap()
+                    .reopen_list_with(|| Err(windows::core::Error::from(
+                        windows::Win32::Foundation::E_OUTOFMEMORY
+                    )))
+                    .unwrap_err()
+                    .code(),
+                windows::Win32::Foundation::E_OUTOFMEMORY
+            );
+            assert_eq!(list.host.as_ref().unwrap().close_state(), CloseState::Closed);
+            assert_eq!(close(this), E_FAIL);
+            assert_eq!(log.close_count(), 1);
+
+            // Successful legal Reset from Closed reopens -> Open, allowing one
+            // fresh Close (count == 2) and rejecting the duplicate after it.
+            assert!(list.host.as_ref().unwrap().reopen_list_with(|| Ok(())).is_ok());
+            assert_eq!(list.host.as_ref().unwrap().close_state(), CloseState::Open);
+            assert_eq!(close(this), S_OK);
+            assert_eq!(list.host.as_ref().unwrap().close_state(), CloseState::Closed);
+            assert_eq!(log.close_count(), 2);
+            assert_eq!(close(this), E_FAIL);
+            assert_eq!(log.close_count(), 2);
+            log.assert_no_failures();
+        }
     }
 }

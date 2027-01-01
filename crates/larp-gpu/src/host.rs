@@ -6245,6 +6245,88 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Explicit lifecycle state for a host command list's `Close` / `Reset` path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum CloseState {
+    /// Open and recording (`make_list(true)` or after a successful legal `Reset`).
+    Open = 0,
+    /// `Open -> Closing` claimed by one caller; close side effects and native `Close` in flight.
+    Closing = 1,
+    /// Terminal closed state entered once after native `Close` succeeded (or created closed).
+    Closed = 2,
+    /// Terminal failed state entered once after native `Close` failed.
+    Failed = 3,
+}
+
+struct AtomicCloseState(std::sync::atomic::AtomicU8);
+
+impl AtomicCloseState {
+    const fn new(initial: CloseState) -> Self {
+        Self(std::sync::atomic::AtomicU8::new(initial as u8))
+    }
+
+    fn load(&self) -> CloseState {
+        match self.0.load(Ordering::Acquire) {
+            0 => CloseState::Open,
+            1 => CloseState::Closing,
+            2 => CloseState::Closed,
+            _ => CloseState::Failed,
+        }
+    }
+
+    /// Atomically claims `Open -> Closing` before any close side effects run.
+    fn claim_closing(&self) -> Result<(), CloseState> {
+        match self.0.compare_exchange(
+            CloseState::Open as u8,
+            CloseState::Closing as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(prev) => Err(match prev {
+                0 => CloseState::Open,
+                1 => CloseState::Closing,
+                2 => CloseState::Closed,
+                _ => CloseState::Failed,
+            }),
+        }
+    }
+
+    /// Enters terminal `Closed` or `Failed` from `Closing` exactly once.
+    fn finish_closing(&self, succeeded: bool) {
+        let next = if succeeded {
+            CloseState::Closed as u8
+        } else {
+            CloseState::Failed as u8
+        };
+        let prev = self.0.compare_exchange(
+            CloseState::Closing as u8,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        debug_assert!(
+            prev.is_ok(),
+            "finish_closing called outside Closing state: {prev:?}"
+        );
+    }
+
+    /// Reopens the list strictly from `Closed` after a successful legal `Reset`.
+    fn mark_open(&self) {
+        let prev = self.0.compare_exchange(
+            CloseState::Closed as u8,
+            CloseState::Open as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        debug_assert!(
+            prev.is_ok(),
+            "mark_open called outside Closed state: {prev:?}"
+        );
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -6252,6 +6334,9 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     cmd7: ID3D12GraphicsCommandList7,
+    /// Explicit close-once state machine (`Open -> Closing -> Closed | Failed`),
+    /// reopened only after a successful legal `Reset` from `Closed`.
+    close_state: AtomicCloseState,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -13374,6 +13459,11 @@ impl Host {
             Ok(HostList {
                 cmd: list,
                 cmd7: list7,
+                close_state: AtomicCloseState::new(if open {
+                    CloseState::Open
+                } else {
+                    CloseState::Closed
+                }),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -19582,7 +19672,36 @@ impl HostList {
         times
     }
 
-    pub(crate) fn close(&self) {
+    /// Current lifecycle state of the list's close-once state machine.
+    pub(crate) fn close_state(&self) -> CloseState {
+        self.close_state.load()
+    }
+
+    /// Whether the list is in terminal [`CloseState::Closed`] and eligible for a
+    /// legal `Reset` reopen.
+    pub(crate) fn can_reopen(&self) -> bool {
+        self.close_state.load() == CloseState::Closed
+    }
+
+    /// Whether the list is already in terminal [`CloseState::Closed`].
+    pub(crate) fn is_closed(&self) -> bool {
+        self.close_state.load() == CloseState::Closed
+    }
+
+    /// Atomically claims `Open -> Closing` BEFORE any close side effects run.
+    /// Returns `true` only for the single winning close caller; invalid
+    /// duplicate closes while `Closing`, `Closed`, or `Failed` return `false`.
+    pub(crate) fn claim_close(&self) -> bool {
+        self.close_state.claim_closing().is_ok()
+    }
+
+    /// Executes close side effects and native `ID3D12GraphicsCommandList::Close`
+    /// after the caller has already claimed `Open -> Closing` via
+    /// [`HostList::claim_close`]. Enters terminal `Closed` (and marks the
+    /// allocator lease closed) on `Ok(())`, or terminal `Failed` on `Err`.
+    pub(crate) fn close_claimed_result(
+        &self,
+    ) -> Result<(), (windows::core::Error, CloseSteps, u32)> {
         let mut steps = CloseSteps::default();
         self.leave_mesh();
         steps.push("leave_mesh");
@@ -19618,7 +19737,23 @@ impl HostList {
             steps.push("stamps");
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.cmd.Close() } {
+        match unsafe { self.cmd.Close() } {
+            Ok(()) => {
+                self.close_state.finish_closing(true);
+                self.closed_side(LEASE_LIST);
+                Ok(())
+            }
+            Err(e) => {
+                self.close_state.finish_closing(false);
+                Err((e, steps, open))
+            }
+        }
+    }
+
+    /// Completes a claimed close (`Open -> Closing`), failing the run if native
+    /// `ID3D12GraphicsCommandList::Close` returns an error.
+    pub(crate) fn close_claimed(&self) {
+        if let Err((e, steps, open)) = self.close_claimed_result() {
             let ctx = steps.format_summary(
                 self.id.load(Ordering::Relaxed),
                 self.title,
@@ -19635,7 +19770,28 @@ impl HostList {
             );
             fail(format_args!("{msg}"));
         }
-        self.closed_side(LEASE_LIST);
+    }
+
+    /// Fallible close-once helper used by tests to exercise native `Close()`
+    /// errors without aborting the process via [`fail`].
+    #[cfg(test)]
+    pub(crate) fn try_close_fallible(&self) -> windows::core::Result<()> {
+        if !self.claim_close() {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
+        self.close_claimed_result().map_err(|(e, _, _)| e)
+    }
+
+    pub(crate) fn close(&self) {
+        if !self.claim_close() {
+            tracing::warn!(
+                id = self.id.load(Ordering::Relaxed),
+                state = ?self.close_state(),
+                "HostList::close called on non-open command list; skipping duplicate close"
+            );
+            return;
+        }
+        self.close_claimed();
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -19691,13 +19847,30 @@ impl HostList {
     /// Exclusive owner of a cancelled recording. No asynchronous submission
     /// can borrow this list (those own Detached). Skip all title close work.
     pub(crate) fn close_cancelled(&mut self) -> windows::core::Result<()> {
-        let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some(lease) = leases[LEASE_LIST].as_ref().filter(|l| l.recording()) {
-            // SAFETY: this lease is recording and the title surrendered the list.
-            unsafe { self.cmd.Close()? };
-            lease.closed();
+        match self.close_state.claim_closing() {
+            Ok(()) => {
+                // SAFETY: exclusive owner of an open list that the title surrendered.
+                match unsafe { self.cmd.Close() } {
+                    Ok(()) => {
+                        self.close_state.finish_closing(true);
+                        let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
+                        if let Some(lease) = leases[LEASE_LIST].as_ref().filter(|l| l.recording()) {
+                            lease.closed();
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.close_state.finish_closing(false);
+                        Err(e)
+                    }
+                }
+            }
+            Err(CloseState::Closed) => Ok(()),
+            Err(CloseState::Closing | CloseState::Failed) => {
+                Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+            }
+            Err(CloseState::Open) => unreachable!(),
         }
-        Ok(())
     }
 
     /// Once the list's last submission finished, with the list closed: what
@@ -19726,20 +19899,61 @@ impl HostList {
             && self.behind_after_lease.lock().unwrap_or_else(|e| e.into_inner()).is_none()
     }
 
+    /// Reopens `LEASE_LIST` strictly from [`CloseState::Closed`] and ONLY after
+    /// `do_reset` succeeds.
+    pub(crate) fn reopen_list_with(
+        &self,
+        do_reset: impl FnOnce() -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        if !self.can_reopen() {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
+        do_reset()?;
+        self.close_state.mark_open();
+        self.dirty.store(true, Ordering::Relaxed);
+        self.work.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
     /// place in [`HostList::leases`]) on one of this thread's allocators;
     /// the side's last recording gives its allocator back first. Only once
     /// the side's last submission has finished.
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+        if side == LEASE_LIST {
+            return self.reopen_list_with(|| {
+                let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+                leases[LEASE_LIST] = None;
+                let lease =
+                    crate::submitzones::host(|| crate::allocators::open(self.alloc_kind, list))?;
+                leases[LEASE_LIST] = Some(lease);
+                Ok(())
+            });
+        }
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
         let lease = crate::submitzones::host(|| crate::allocators::open(self.alloc_kind, list))?;
         leases[side] = Some(lease);
-        if side == LEASE_LIST {
-            self.dirty.store(true, Ordering::Relaxed);
-            self.work.store(0, Ordering::Relaxed);
-        }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_at_close_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        self.deferred().at_close.push_test_fill(dst, src, len);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_mock_recording_lease(&self) {
+        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        leases[LEASE_LIST] = Some(crate::allocators::Lease::mock_recording(
+            self.cmd.clone().into_raw(),
+        ));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lease_recording(&self) -> Option<bool> {
+        let leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        leases[LEASE_LIST].as_ref().map(crate::allocators::Lease::recording)
     }
 
     /// The side `side` was closed ([`HostList::open_side`]).
@@ -30085,6 +30299,7 @@ pub(crate) mod pix_test_support {
     struct MockD3D12List {
         vtbl: *const [*const (); VTBL_SLOTS],
         refs: AtomicU32,
+        close_hr: std::sync::atomic::AtomicI32,
         ops: Arc<Mutex<Vec<MockListPixOp>>>,
         failures: Arc<Mutex<Vec<String>>>,
     }
@@ -30097,6 +30312,15 @@ pub(crate) mod pix_test_support {
     static UNEXPECTED_MOCK_CALLS: AtomicU32 = AtomicU32::new(0);
 
     impl MockListLog {
+        pub(crate) fn close_count(&self) -> usize {
+            self.ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|op| matches!(op, MockListPixOp::Close))
+                .count()
+        }
+
         pub(crate) fn assert_no_failures(&self) {
             let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
             assert!(
@@ -30149,7 +30373,7 @@ pub(crate) mod pix_test_support {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(MockListPixOp::Close);
-        windows::core::HRESULT(0)
+        windows::core::HRESULT(obj.close_hr.load(Ordering::Relaxed))
     }
 
     unsafe extern "system" fn mock_om_set_render_targets(
@@ -30322,11 +30546,19 @@ pub(crate) mod pix_test_support {
     /// Builds a standalone [`HostList`] backed by an in-memory COM vtable so
     /// list PIX marker/depth/close unit tests never create a hardware D3D12 device.
     pub(crate) fn mock_host_list() -> (HostList, MockListLog) {
+        mock_host_list_with_close_hr(windows::core::HRESULT(0))
+    }
+
+    /// Like [`mock_host_list`], with configurable native `Close()` HRESULT.
+    pub(crate) fn mock_host_list_with_close_hr(
+        close_hr: windows::core::HRESULT,
+    ) -> (HostList, MockListLog) {
         let ops = Arc::new(Mutex::new(Vec::new()));
         let failures = Arc::new(Mutex::new(Vec::new()));
         let raw = Box::into_raw(Box::new(MockD3D12List {
             vtbl: &raw const MOCK_VTBL.0,
             refs: AtomicU32::new(2),
+            close_hr: std::sync::atomic::AtomicI32::new(close_hr.0),
             ops: Arc::clone(&ops),
             failures: Arc::clone(&failures),
         }));
@@ -30335,6 +30567,7 @@ pub(crate) mod pix_test_support {
         let host_list = HostList {
             cmd: list,
             cmd7: list7,
+            close_state: AtomicCloseState::new(CloseState::Open),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
@@ -31466,6 +31699,7 @@ mod list7_tests {
         let host_list = HostList {
             cmd,
             cmd7,
+            close_state: AtomicCloseState::new(CloseState::Closed),
             deferred: Mutex::default(),
             held_lately: Default::default(),
             scratch: Mutex::default(),
