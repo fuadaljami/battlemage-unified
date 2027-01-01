@@ -273,7 +273,7 @@ impl Unpacker {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let root: ID3D12RootSignature = crate::root::make_host(device, bytes)?;
             let pipeline: ID3D12PipelineState =
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),

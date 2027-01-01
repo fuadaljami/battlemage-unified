@@ -136,6 +136,37 @@ pub extern "system" fn serialize_versioned(
     unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
 }
 
+/// Acquires the process-wide `CreateRootSignature` serialization lock when `enabled` is true.
+pub(crate) fn one_at_a_time_for(enabled: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    enabled.then(|| ONE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Held while a host root signature is made on native discrete Intel Arc Battlemage
+/// (Xe2-HPG, `8086:e20b`, `UMA == FALSE`); `None` elsewhere.
+///
+/// Intel's Windows driver (`32.0.101.9261`) grows its internal border-sampler pool inside
+/// `CreateRootSignature` without synchronizing concurrent first calls across threads, crashing in
+/// `igd12um64xe2.dll` during cold startup (23/5,965 starts without a lock -> 0/6,275 with).
+/// Queried dynamically on each call (never latched in a `OnceLock`) so pre-init vendor `0`
+/// cannot stick and Wine / Alchemist / UMA / NVIDIA / AMD keep full parallel creation.
+pub(crate) fn one_at_a_time() -> Option<std::sync::MutexGuard<'static, ()>> {
+    one_at_a_time_for(crate::host::is_native_discrete_xe2_hpg())
+}
+
+/// `CreateRootSignature` on the host, serialized via [`one_at_a_time`] on B580.
+///
+/// # Safety
+/// `bytes` is a whole serialized root signature, or a shader with one inside.
+pub(crate) unsafe fn make_host(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    bytes: &[u8],
+) -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12RootSignature> {
+    let _one = one_at_a_time();
+    // SAFETY: upheld by caller.
+    unsafe { device.CreateRootSignature(0, bytes) }
+}
+
 type Deserialize =
     unsafe extern "system" fn(*const u8, usize, *const Iid, *mut *mut c_void) -> HRESULT;
 
@@ -206,3 +237,79 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    fn gate_for(vendor: u32, device_id: u32, uma: Option<bool>, wine: bool) -> bool {
+        let is_intel_native = crate::host::intel_for(vendor, wine).0;
+        crate::host::native_discrete_xe2_hpg_for(is_intel_native, vendor, device_id, uma)
+    }
+
+    #[test]
+    fn root_serialization_gate_only_enables_native_discrete_b580() {
+        // Native discrete Battlemage (8086:e20b, UMA == FALSE, not Wine): serialized.
+        assert!(gate_for(crate::host::INTEL, 0xe20b, Some(false), false));
+        assert!(one_at_a_time_for(true).is_some());
+
+        // Pre-init vendor 0 / unknown UMA must NOT serialize or latch.
+        assert!(!gate_for(0, 0, None, false));
+        assert!(!gate_for(crate::host::INTEL, 0xe20b, None, false));
+
+        // Wine Intel, Alchemist (0x56a0), Intel UMA, NVIDIA, AMD: all unserialized.
+        assert!(!gate_for(crate::host::INTEL, 0xe20b, Some(false), true));
+        assert!(!gate_for(crate::host::INTEL, 0x56a0, Some(false), false));
+        assert!(!gate_for(crate::host::INTEL, 0xe20b, Some(true), false));
+        assert!(!gate_for(crate::host::INTEL, 0x7d55, Some(true), false));
+        assert!(!gate_for(crate::host::INTEL, 0x64a0, Some(true), false));
+        assert!(!gate_for(crate::host::INTEL, 0xb080, Some(true), false));
+        assert!(!gate_for(0x10de, 0x2d19, Some(false), false));
+        assert!(!gate_for(crate::host::AMD, 0x747e, Some(false), false));
+        assert!(one_at_a_time_for(false).is_none());
+    }
+
+    #[test]
+    fn one_at_a_time_for_serializes_when_enabled_and_allows_parallel_when_disabled() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(4));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let start = Arc::clone(&start);
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..25 {
+                    let _guard = one_at_a_time_for(true).expect("enabled gate must lock");
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(now, Ordering::SeqCst);
+                    std::thread::yield_now();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for t in threads {
+            t.join().expect("worker thread panicked");
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1, "serialized gate must enforce mutual exclusion");
+
+        // Disabled path must allow concurrent entry without blocking.
+        let parallel = Arc::new(Barrier::new(2));
+        let mut parallel_threads = Vec::new();
+        for _ in 0..2 {
+            let parallel = Arc::clone(&parallel);
+            parallel_threads.push(std::thread::spawn(move || {
+                let guard = one_at_a_time_for(false);
+                assert!(guard.is_none());
+                parallel.wait();
+            }));
+        }
+        for t in parallel_threads {
+            t.join().expect("parallel thread panicked");
+        }
+    }
+}

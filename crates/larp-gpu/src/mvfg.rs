@@ -286,7 +286,7 @@ impl Shared {
             let blob = blob.ok_or("its root signature (no blob)")?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: ID3D12RootSignature =
-                device.CreateRootSignature(0, bytes).map_err(|e| format!("its root signature ({e})"))?;
+                crate::root::make_host(device, bytes).map_err(|e| format!("its root signature ({e})"))?;
             let views: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,

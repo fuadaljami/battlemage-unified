@@ -2633,7 +2633,52 @@ fn root_signature(
 /// signature is the same. Made once, never changed after, and only read:
 /// D3D12 root signatures are free-threaded immutable objects (as `make`'s
 /// `Pending` relies on), and the binding marks the interface `Send + Sync`.
+#[derive(Clone)]
 struct SharedRoot(ID3D12RootSignature);
+
+/// Lock-light cached root signature lookup with optional miss serialization.
+///
+/// Strict lock order: `serialize()` (`ONE`) -> `roots` (`ROOTS`) only.
+/// Fast hits take `roots.read()` without calling `serialize()`. On a miss, `roots.read()`
+/// is dropped before acquiring `_one`; if serialized, `roots.read()` is double-checked,
+/// `make()` runs outside `roots`, and `roots.write()` drops before `_one` drops.
+/// Failed `make()` calls are never cached.
+fn cached_root_in<T: Clone, E>(
+    roots: &RwLock<HashMap<usize, HashMap<Vec<u8>, T>>>,
+    raw: usize,
+    bytes: &[u8],
+    serialize: impl FnOnce() -> Option<std::sync::MutexGuard<'static, ()>>,
+    make: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some(root) = roots
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&raw)
+        .and_then(|roots| roots.get(bytes))
+    {
+        return Ok(root.clone());
+    }
+    // Made outside the map's lock: the driver may take a while.
+    let _one = serialize();
+    // Another worker may have made it while this one waited its turn.
+    if _one.is_some()
+        && let Some(root) = roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&raw)
+            .and_then(|roots| roots.get(bytes))
+    {
+        return Ok(root.clone());
+    }
+    let made = make()?;
+    let kept = {
+        let mut map = roots.write().unwrap_or_else(|e| e.into_inner());
+        // Another thread may have made the same one meanwhile: every caller
+        // takes the one kept first.
+        map.entry(raw).or_default().entry(bytes.to_vec()).or_insert(made).clone()
+    };
+    Ok(kept)
+}
 
 /// The root signature `device` makes of the serialized `bytes`, made once
 /// per device and bytes: many title pipelines translate to the same few
@@ -2654,22 +2699,160 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
     type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
     static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
     let raw = device.as_raw() as usize;
-    if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes)) {
-        return Ok(root.0.clone());
-    }
-    // Made outside the lock: the driver may take a while.
-    // SAFETY: `bytes` is a whole serialized root signature.
-    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
-    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
-    // Another thread may have made the same one meanwhile: every caller
-    // takes the one kept first.
-    let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
-    Ok(kept.0.clone())
+    // SAFETY: `bytes` is a whole serialized root signature. Call `CreateRootSignature`
+    // directly inside `make` (never `crate::root::make_host`), because `cached_root_in`
+    // already holds `crate::root::one_at_a_time()` on the serialized miss path.
+    cached_root_in(&ROOTS, raw, bytes, crate::root::one_at_a_time, || {
+        unsafe { device.CreateRootSignature(0, bytes) }.map(SharedRoot)
+    })
+    .map(|shared| shared.0)
 }
 
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn cached_root_fast_hit_skips_serializer_and_errors_are_not_cached() {
+        let roots: RwLock<HashMap<usize, HashMap<Vec<u8>, u32>>> = RwLock::new(HashMap::new());
+
+        // Failed creation must return Err and never populate the cache.
+        let err: Result<u32, &'static str> = cached_root_in(
+            &roots,
+            1,
+            b"bad",
+            || crate::root::one_at_a_time_for(true),
+            || Err("driver failed"),
+        );
+        assert_eq!(err, Err("driver failed"));
+        assert!(roots.read().unwrap().is_empty());
+
+        // Subsequent creation on the same key retries and caches.
+        let ok: Result<u32, &'static str> = cached_root_in(
+            &roots,
+            1,
+            b"bad",
+            || crate::root::one_at_a_time_for(true),
+            || Ok(42),
+        );
+        assert_eq!(ok, Ok(42));
+
+        // Fast hit must take ROOTS.read() only and never call serialize() or make().
+        let hit: Result<u32, &'static str> = cached_root_in(
+            &roots,
+            1,
+            b"bad",
+            || panic!("fast hit must not acquire serializer"),
+            || panic!("fast hit must not invoke make"),
+        );
+        assert_eq!(hit, Ok(42));
+    }
+
+    #[test]
+    fn cached_root_serialized_miss_double_checks_and_parallel_path_stays_concurrent() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let roots: Arc<RwLock<HashMap<usize, HashMap<Vec<u8>, u32>>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let reached_serialize = Arc::new(AtomicBool::new(false));
+        let make_calls = Arc::new(AtomicUsize::new(0));
+
+        // Hold ONE while another thread misses the first ROOTS.read() and queues on ONE.
+        let hold = crate::root::one_at_a_time_for(true).expect("serialized lock");
+        let roots_b = Arc::clone(&roots);
+        let reached_b = Arc::clone(&reached_serialize);
+        let calls_b = Arc::clone(&make_calls);
+        let waiter = std::thread::spawn(move || {
+            cached_root_in(
+                &roots_b,
+                7,
+                b"shared",
+                || {
+                    reached_b.store(true, Ordering::Release);
+                    crate::root::one_at_a_time_for(true)
+                },
+                || -> Result<u32, ()> {
+                    calls_b.fetch_add(1, Ordering::SeqCst);
+                    Ok(2)
+                },
+            )
+        });
+
+        while !reached_serialize.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Publish under strict ONE -> ROOTS order, dropping ROOTS before ONE.
+        {
+            let mut map = roots.write().unwrap();
+            map.entry(7).or_default().insert(b"shared".to_vec(), 1);
+        }
+        drop(hold);
+
+        assert_eq!(waiter.join().expect("waiter panicked"), Ok(1));
+        assert_eq!(
+            make_calls.load(Ordering::SeqCst),
+            0,
+            "double-check under ONE must observe published entry without calling make"
+        );
+
+        // Distinct misses with serialized=true must never overlap inside make().
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(4));
+        let mut workers = Vec::new();
+        for idx in 0u32..4 {
+            let roots_w = Arc::clone(&roots);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let start = Arc::clone(&start);
+            workers.push(std::thread::spawn(move || {
+                start.wait();
+                let key = format!("distinct-{idx}");
+                cached_root_in(
+                    &roots_w,
+                    7,
+                    key.as_bytes(),
+                    || crate::root::one_at_a_time_for(true),
+                    || -> Result<u32, ()> {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(100 + idx)
+                    },
+                )
+            }));
+        }
+        for (idx, w) in workers.into_iter().enumerate() {
+            assert_eq!(w.join().expect("worker panicked"), Ok(100 + idx as u32));
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+        // Unserialized path must allow two distinct misses to run make() concurrently.
+        let both_in_make = Arc::new(Barrier::new(2));
+        let mut parallel = Vec::new();
+        for idx in 0u32..2 {
+            let roots_p = Arc::clone(&roots);
+            let both_in_make = Arc::clone(&both_in_make);
+            parallel.push(std::thread::spawn(move || {
+                let key = format!("parallel-{idx}");
+                cached_root_in(
+                    &roots_p,
+                    9,
+                    key.as_bytes(),
+                    || crate::root::one_at_a_time_for(false),
+                    || -> Result<u32, ()> {
+                        both_in_make.wait();
+                        Ok(200 + idx)
+                    },
+                )
+            }));
+        }
+        for (idx, p) in parallel.into_iter().enumerate() {
+            assert_eq!(p.join().expect("parallel worker panicked"), Ok(200 + idx as u32));
+        }
+    }
 
     #[test]
     fn borrowed_code_names_blobs_as_copied_code_did() {

@@ -197,7 +197,7 @@ pub(crate) fn is_intel_known_uma() -> bool {
     is_intel() && is_intel_known_uma_device(host_vendor(), host_device_id())
 }
 
-fn native_discrete_xe2_hpg_for(
+pub(crate) fn native_discrete_xe2_hpg_for(
     is_intel_native: bool,
     vendor: u32,
     device_id: u32,
@@ -304,7 +304,7 @@ pub(crate) fn is_intel_vendor() -> bool {
 }
 
 /// [`is_intel`] and [`is_intel_vendor`] of an adapter's vendor id, under Wine or not.
-fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
+pub(crate) fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
     (intel_host_features_enabled(vendor, !wine), vendor == INTEL)
 }
 
@@ -9088,7 +9088,7 @@ pub(crate) fn root_signature_from_params(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device.CreateRootSignature(0, bytes)
+        crate::root::make_host(device, bytes)
     }
 }
 

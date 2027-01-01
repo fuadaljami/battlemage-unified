@@ -903,7 +903,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
                 let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
                 let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
                 // SAFETY: the root signature is inside the pixel shader.
-                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
+                let root: ID3D12RootSignature = unsafe { crate::root::make_host(&host.device, &ps[..])? };
                 Ok(Pass { root, vs, ps, made: Mutex::default() })
             };
             made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()

@@ -294,7 +294,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Rest> {
         )?;
         let vs = code.ok_or_else(windows::core::Error::empty)?;
         let bytes = std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let root: ID3D12RootSignature = crate::root::make_host(device, bytes)?;
         let desc = pipeline_desc(&root, &vs);
         let pso = device.CreateGraphicsPipelineState(&desc)?;
         Ok(Rest { root, pso })
