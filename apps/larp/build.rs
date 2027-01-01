@@ -71,10 +71,13 @@ fn source_commit() {
 mod shader_sources;
 #[path = "build_support/dxc_path.rs"]
 mod dxc_path;
+#[path = "build_support/hit_lint.rs"]
+mod hit_lint;
 use shader_sources::source_files;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support/hit_lint.rs");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
@@ -465,6 +468,7 @@ fn replacements() {
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
     fog_two_wave_contract(&expected_dxil);
+    ray_query_hit_lint(&compiler, &out, &expected_dxil, jobs.is_empty());
     prune_stale_dxil(&out, &expected_dxil);
 }
 
@@ -558,6 +562,148 @@ fn fog_two_wave_contract(expected: &HashSet<PathBuf>) {
         "fog_two_wave_contract failed:\n{}",
         errors.join("\n")
     );
+}
+
+fn ray_query_hit_lint(
+    dxc: &Path,
+    out_root: &Path,
+    expected: &HashSet<PathBuf>,
+    no_compile_jobs: bool,
+) {
+    if expected.is_empty() {
+        return;
+    }
+    if no_compile_jobs && !dxc.is_file() {
+        println!(
+            "cargo:warning=hit_lint skipped: dxc ({}) is not a file on this host; {} replacement DXILs were not audited",
+            dxc.display(),
+            expected.len()
+        );
+        return;
+    }
+
+    let mut paths: Vec<PathBuf> = expected.iter().cloned().collect();
+    paths.sort();
+
+    let workers = parallel_jobs().min(paths.len());
+    let next = AtomicUsize::new(0);
+    let hard_failures: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+    let base_flagged: Mutex<Vec<(usize, String, usize)>> = Mutex::new(Vec::new());
+    let intel_count = AtomicUsize::new(0);
+    let base_count = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = paths.get(index) else {
+                        break;
+                    };
+                    let variant = hit_lint::classify_variant(out_root, path);
+                    match variant {
+                        hit_lint::VariantClass::Intel => {
+                            intel_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        hit_lint::VariantClass::Base => {
+                            base_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let rel = path
+                        .strip_prefix(out_root)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string();
+                    let output = match Command::new(dxc).arg("-dumpbin").arg(path).output() {
+                        Ok(o) => o,
+                        Err(e) => {
+                            hard_failures.lock().unwrap().push((
+                                index,
+                                format!("{rel}: failed to run {} -dumpbin: {e}", dxc.display()),
+                            ));
+                            continue;
+                        }
+                    };
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        hard_failures.lock().unwrap().push((
+                            index,
+                            format!(
+                                "{rel}: dxc -dumpbin exited with {}: {}",
+                                output.status,
+                                stderr.trim()
+                            ),
+                        ));
+                        continue;
+                    }
+                    let text = match String::from_utf8(output.stdout) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            hard_failures.lock().unwrap().push((
+                                index,
+                                format!("{rel}: dxc -dumpbin stdout is not valid UTF-8: {e}"),
+                            ));
+                            continue;
+                        }
+                    };
+                    match hit_lint::lint_disassembly(&text) {
+                        Ok(open_reads) if open_reads.is_empty() => {}
+                        Ok(open_reads) => match variant {
+                            hit_lint::VariantClass::Intel => {
+                                let details: Vec<String> =
+                                    open_reads.iter().take(5).map(|r| format!("    {r}")).collect();
+                                let extra = if open_reads.len() > 5 {
+                                    format!("\n    ... and {} more", open_reads.len() - 5)
+                                } else {
+                                    String::new()
+                                };
+                                hard_failures.lock().unwrap().push((
+                                    index,
+                                    format!(
+                                        "{rel}: {} open committed-hit read(s) in Intel variant:\n{}{extra}",
+                                        open_reads.len(),
+                                        details.join("\n")
+                                    ),
+                                ));
+                            }
+                            hit_lint::VariantClass::Base => {
+                                base_flagged.lock().unwrap().push((index, rel, open_reads.len()));
+                            }
+                        },
+                        Err(e) => {
+                            hard_failures.lock().unwrap().push((
+                                index,
+                                format!("{rel}: hit_lint parse/CFG error: {e}"),
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut hard_failures = hard_failures.into_inner().unwrap();
+    hard_failures.sort_by_key(|(index, _)| *index);
+    if !hard_failures.is_empty() {
+        let msgs: Vec<String> = hard_failures.into_iter().map(|(_, m)| m).collect();
+        panic!(
+            "ray_query_hit_lint failed ({} file(s)):\n{}",
+            msgs.len(),
+            msgs.join("\n")
+        );
+    }
+
+    let mut base_flagged = base_flagged.into_inner().unwrap();
+    base_flagged.sort_by_key(|(index, _ , _)| *index);
+    let intel_files = intel_count.load(Ordering::Relaxed);
+    let base_files = base_count.load(Ordering::Relaxed);
+    if !base_flagged.is_empty() {
+        let total_open: usize = base_flagged.iter().map(|(_, _, n)| *n).sum();
+        println!(
+            "cargo:warning=hit_lint: Intel clean ({intel_files} files, 0 open reads); Base report-only: {total_open} open reads across {} of {base_files} files",
+            base_flagged.len()
+        );
+    }
 }
 
 fn prune_stale_dxil(dir: &Path, expected: &HashSet<PathBuf>) {
