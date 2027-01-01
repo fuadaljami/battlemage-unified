@@ -537,6 +537,7 @@ unsafe impl Sync for Host {}
 impl Drop for Host {
     fn drop(&mut self) {
         SHUTTING_DOWN.store(true, Ordering::Release);
+        crate::pipeline::wake_igc_waiters();
         let removed = probe_device_removed_host(self);
         // Stop and join the background compaction worker strictly before
         // device/allocator teardown on healthy exit; on confirmed removal
@@ -574,12 +575,18 @@ impl Drop for Host {
 static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SHUTDOWN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether process shutdown has begun (`Host::drop` or `shutdown_presenter`).
+pub(crate) fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
 /// Records confirmed device loss on the existing run-ending latch without
 /// initializing `HOST`. Raises `ending` (sealing compaction and waking waits),
-/// arms the removal deadline, and notifies XeFG.
+/// arms the removal deadline, wakes pipeline permit waiters, and notifies XeFG.
 fn latch_device_removed() {
     ending::raise();
     ending::arm_removal();
+    crate::pipeline::wake_igc_waiters();
     crate::xefg::note_device_lost();
 }
 
@@ -728,6 +735,8 @@ fn teardown_presenter_with<P>(
 /// `xefg::destroy()` if `self.presenter` stays locked past `timeout` (e.g.
 /// render thread wedged in `Present` / `xellSleep` / GPU hang).
 pub(crate) fn shutdown_presenter(timeout: std::time::Duration) -> crate::ShutdownOutcome {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+    crate::pipeline::wake_igc_waiters();
     let host = initialized(&HOST);
     shutdown_presenter_with(
         &SHUTTING_DOWN,

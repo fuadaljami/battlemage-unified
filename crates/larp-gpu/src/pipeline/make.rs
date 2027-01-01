@@ -837,6 +837,10 @@ impl Pending {
                 }
                 None
             }
+            Some(HostCreateOutcome::Cancelled) => {
+                tracing::debug!(pipeline = %self.key, "pipeline: creation cancelled");
+                None
+            }
             Some(HostCreateOutcome::PassedOver) | None => None,
         };
         // A worker or the progress thread can pause retention while the driver builds.

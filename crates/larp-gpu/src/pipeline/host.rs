@@ -751,8 +751,8 @@ impl Stage {
 
 /// Executes a single scoped fallback retry ONLY when a primary compute PSO call
 /// returns `CreateOutcome::OtherError` and a preserved original `GC_7` fallback
-/// exists. Never retries on `Ok`, `PassedOver`, `OutOfMemory`, or `DeviceRemoved`,
-/// and never recurses.
+/// exists. Never retries on `Ok`, `PassedOver`, `Cancelled`, `OutOfMemory`,
+/// or `DeviceRemoved`, and never recurses.
 fn gc7_retry_compute_pso<T, F>(
     has_fallback: bool,
     primary: CreateOutcome<T>,
@@ -1031,12 +1031,13 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
 }
 
-/// Typed outcome of building a [`HostPipeline`], preserving `DeviceRemoved`,
-/// `OutOfMemory`, and transient evicted-DXIL reload failures instead of
-/// collapsing them to generic refusal.
+/// Typed outcome of building a [`HostPipeline`], preserving `Cancelled`,
+/// `DeviceRemoved`, `OutOfMemory`, and transient evicted-DXIL reload failures
+/// instead of collapsing them to generic refusal.
 pub(crate) enum HostCreateOutcome {
     Made(HostPipeline),
     PassedOver,
+    Cancelled,
     TransientReload(String),
     DeviceRemoved(windows::core::Error),
     OutOfMemory(windows::core::Error),
@@ -1051,6 +1052,9 @@ enum Fallback<T> {
     /// Its blob is on disk: not made now (`super::blobs::unless_on_disk`),
     /// and not refused.
     PassedOver,
+    /// Creation was cancelled (offline warm cancel, shutdown, or device loss):
+    /// never fall back or count refusal.
+    Cancelled,
     /// The host device was lost/removed: never fall back.
     DeviceRemoved(windows::core::Error),
     /// The host hit OOM after its bounded reclaim/retry: never fall back.
@@ -1061,8 +1065,9 @@ enum Fallback<T> {
 
 /// A graphics pipeline by `make(with_gs)`: with the rectangle geometry stage
 /// if `gs`, once more without it (after `retrying`) ONLY when the host refused
-/// it with a non-OOM, non-device-loss error. `PassedOver`, `DeviceRemoved`,
-/// and `OutOfMemory` short-circuit immediately without fallback retries.
+/// it with a non-OOM, non-device-loss, non-cancelled error. `PassedOver`,
+/// `Cancelled`, `DeviceRemoved`, and `OutOfMemory` short-circuit immediately
+/// without fallback retries.
 fn with_rect_fallback_outcome<T>(
     gs: bool,
     mut make: impl FnMut(bool) -> CreateOutcome<T>,
@@ -1072,6 +1077,7 @@ fn with_rect_fallback_outcome<T>(
     let (second, with_gs) = match first {
         CreateOutcome::Ok(pso) => return Fallback::Made(pso, gs),
         CreateOutcome::PassedOver => return Fallback::PassedOver,
+        CreateOutcome::Cancelled => return Fallback::Cancelled,
         CreateOutcome::DeviceRemoved(e) => return Fallback::DeviceRemoved(e),
         CreateOutcome::OutOfMemory(e) => return Fallback::OutOfMemory(e),
         CreateOutcome::OtherError(_) if gs => {
@@ -1083,6 +1089,7 @@ fn with_rect_fallback_outcome<T>(
     match second {
         CreateOutcome::Ok(pso) => Fallback::Made(pso, with_gs),
         CreateOutcome::PassedOver => Fallback::PassedOver,
+        CreateOutcome::Cancelled => Fallback::Cancelled,
         CreateOutcome::DeviceRemoved(e) => Fallback::DeviceRemoved(e),
         CreateOutcome::OutOfMemory(e) => Fallback::OutOfMemory(e),
         CreateOutcome::OtherError(e) => Fallback::Refused(e),
@@ -1180,6 +1187,7 @@ fn with_tri_gs_standin_fallback_outcome<T, S>(
     match make_standin(&standin) {
         CreateOutcome::Ok(pso) => Fallback::Made(pso, false),
         CreateOutcome::PassedOver => Fallback::PassedOver,
+        CreateOutcome::Cancelled => Fallback::Cancelled,
         CreateOutcome::DeviceRemoved(e2) => Fallback::DeviceRemoved(e2),
         CreateOutcome::OutOfMemory(e2) => Fallback::OutOfMemory(e2),
         CreateOutcome::OtherError(e2) => Fallback::Refused(e2),
@@ -1253,6 +1261,9 @@ impl HostPipeline {
     /// emergency OOM reclaim + retry per creation request.
     pub(crate) fn create(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> HostCreateOutcome {
         TRANSIENT_DRIVER_REFUSAL.set(false);
+        if super::blobs::create_cancelled() {
+            return HostCreateOutcome::Cancelled;
+        }
         let _desc = super::make::stage(super::make::Stage::Desc);
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -1486,6 +1497,9 @@ impl HostPipeline {
             denied_stages(&visible)
         };
         let root_time = super::make::stage(super::make::Stage::Root);
+        if super::blobs::create_cancelled() {
+            return HostCreateOutcome::Cancelled;
+        }
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
@@ -1507,7 +1521,7 @@ impl HostPipeline {
                         tracing::warn!(error = %err, ?shaders, "host root signature: refused");
                         HostCreateOutcome::OtherError
                     }
-                    CreateOutcome::Ok(_) | CreateOutcome::PassedOver => unreachable!(),
+                    CreateOutcome::Ok(_) | CreateOutcome::PassedOver | CreateOutcome::Cancelled => unreachable!(),
                 };
             }
         };
@@ -1555,6 +1569,11 @@ impl HostPipeline {
                 .flatten();
             let mut active_root = root;
             let mut active_stages = bound;
+            let made = if matches!(made, CreateOutcome::OtherError(_)) && super::blobs::create_cancelled() {
+                CreateOutcome::Cancelled
+            } else {
+                made
+            };
             let (final_made, retried_gc7) = gc7_retry_compute_pso(gc7_fallback.is_some(), made, || {
                 let fallback_t = gc7_fallback.expect("has_fallback verified");
                 let Some(fallback_dxil) = fallback_t.code.resident() else {
@@ -1609,6 +1628,7 @@ impl HostPipeline {
                     pso
                 }
                 CreateOutcome::PassedOver => return HostCreateOutcome::PassedOver,
+                CreateOutcome::Cancelled => return HostCreateOutcome::Cancelled,
                 CreateOutcome::DeviceRemoved(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: device removed");
                     host.log_messages();
@@ -1787,6 +1807,7 @@ impl HostPipeline {
                 CreateOutcome::Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 CreateOutcome::PassedOver => return HostCreateOutcome::PassedOver,
+                CreateOutcome::Cancelled => return HostCreateOutcome::Cancelled,
                 CreateOutcome::DeviceRemoved(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: device removed");
                     host.log_messages();
@@ -1955,10 +1976,17 @@ impl HostPipeline {
                 make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
             },
             || {
-                tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
-                host.log_messages();
+                if !super::blobs::create_cancelled() {
+                    tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
+                    host.log_messages();
+                }
             },
         );
+        let made = if matches!(made, Fallback::Refused(_)) && super::blobs::create_cancelled() {
+            Fallback::Cancelled
+        } else {
+            made
+        };
         let made = with_tri_gs_standin_fallback_outcome(
             made,
             rect_gs.is_none() && tri_gs.is_some(),
@@ -2003,6 +2031,7 @@ impl HostPipeline {
             }
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             Fallback::PassedOver => return HostCreateOutcome::PassedOver,
+            Fallback::Cancelled => return HostCreateOutcome::Cancelled,
             Fallback::DeviceRemoved(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: device removed");
                 host.log_messages();
@@ -3500,7 +3529,17 @@ mod host_blend_tests {
         assert!(!retried);
         assert_eq!(calls, 0);
 
-        // 7. No fallback available -> NEVER retries on OtherError.
+        // 7. Cancelled -> NEVER retries.
+        let mut calls = 0u32;
+        let (out, retried) = gc7_retry_compute_pso(true, CreateOutcome::Cancelled, || {
+            calls += 1;
+            CreateOutcome::Ok(2u32)
+        });
+        assert!(matches!(out, CreateOutcome::Cancelled));
+        assert!(!retried);
+        assert_eq!(calls, 0);
+
+        // 8. No fallback available -> NEVER retries on OtherError.
         let mut calls = 0u32;
         let (out, retried) = gc7_retry_compute_pso(false, CreateOutcome::OtherError(err()), || {
             calls += 1;

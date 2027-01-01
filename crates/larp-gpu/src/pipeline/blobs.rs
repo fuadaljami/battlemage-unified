@@ -1150,21 +1150,77 @@ fn offline_workers_only_back_off_under_pressure() {
     assert_eq!(igc_policy(0, true).0, 0);
 }
 
+/// Whether pipeline creation should stop because offline warm was cancelled,
+/// process shutdown began, or fatal device removal was latched.
+pub(crate) fn create_cancelled() -> bool {
+    super::warm::offline_cancelled()
+        || crate::host::ending_latched()
+        || crate::host::is_shutting_down()
+}
+
 /// RAII permit acquired around `Create*PipelineState` on Intel GPUs.
 ///
 /// Forward-progress invariant: background compiles only wait on memory pressure
 /// while `active > 0`, so an in-flight `Drop` always decrements and wakes waiters.
-/// Offline warm waiters also observe worker cancellation and wake via [`wake_igc_waiters`].
+/// Waiters also observe offline warm cancellation, process shutdown, and fatal
+/// device removal, and wake via [`wake_igc_waiters`].
 pub(super) struct IgcPermit(bool);
 
-struct IgcWaiterGuard(bool);
-
-impl Drop for IgcWaiterGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            IGC_WAITERS.fetch_sub(1, Release);
+fn acquire_gate(
+    gate: &(Mutex<usize>, Condvar),
+    waiters: &AtomicUsize,
+    seq: &AtomicU64,
+    limit: usize,
+    foreground: bool,
+    memory_short: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool,
+) -> bool {
+    if cancelled() {
+        return false;
+    }
+    if limit == 0 {
+        return true;
+    }
+    let _wait_slot = super::warm::enter_permit_wait();
+    struct WaiterGuard<'a>(&'a AtomicUsize, bool);
+    impl Drop for WaiterGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.fetch_sub(1, Release);
+            }
         }
     }
+    let (lock, cvar) = gate;
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut waiting = WaiterGuard(waiters, false);
+    while *active >= limit || (!foreground && *active > 0 && memory_short()) {
+        if cancelled() {
+            return false;
+        }
+        if !waiting.1 {
+            waiting.0.fetch_add(1, Release);
+            waiting.1 = true;
+        }
+        active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(waiting);
+    if cancelled() {
+        return false;
+    }
+    *active += 1;
+    seq.fetch_add(1, Release);
+    drop(active);
+    drop(_wait_slot);
+    true
+}
+
+fn release_gate(gate: &(Mutex<usize>, Condvar), seq: &AtomicU64) {
+    let (lock, cvar) = gate;
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *active = active.saturating_sub(1);
+    seq.fetch_add(1, Release);
+    drop(active);
+    cvar.notify_all();
 }
 
 impl IgcPermit {
@@ -1176,7 +1232,7 @@ impl IgcPermit {
             limit,
             !offline && in_play_now(),
             || crate::host::available_physical_ram().is_some_and(|avail| avail < minimum),
-            || offline && super::warm::offline_cancelled(),
+            create_cancelled,
         )
     }
 
@@ -1186,32 +1242,18 @@ impl IgcPermit {
         memory_short: impl Fn() -> bool,
         cancelled: impl Fn() -> bool,
     ) -> Option<Self> {
-        if limit == 0 {
-            return Some(Self(false));
-        }
-        let _wait_slot = super::warm::enter_permit_wait();
-        let (lock, cvar) = &IGC_GATE;
-        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut waiting = IgcWaiterGuard(false);
-        while *active >= limit || (!foreground && *active > 0 && memory_short()) {
-            if cancelled() {
-                return None;
-            }
-            if !waiting.0 {
-                IGC_WAITERS.fetch_add(1, Release);
-                waiting.0 = true;
-            }
-            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(waiting);
-        if cancelled() {
+        if !acquire_gate(
+            &IGC_GATE,
+            &IGC_WAITERS,
+            &IGC_GATE_SEQ,
+            limit,
+            foreground,
+            memory_short,
+            cancelled,
+        ) {
             return None;
         }
-        *active += 1;
-        IGC_GATE_SEQ.fetch_add(1, Release);
-        drop(active);
-        drop(_wait_slot);
-        Some(Self(true))
+        Some(Self(limit != 0))
     }
 
     #[cfg(test)]
@@ -1229,12 +1271,7 @@ impl Drop for IgcPermit {
         if !self.0 {
             return;
         }
-        let (lock, cvar) = &IGC_GATE;
-        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *active = active.saturating_sub(1);
-        IGC_GATE_SEQ.fetch_add(1, Release);
-        drop(active);
-        cvar.notify_all();
+        release_gate(&IGC_GATE, &IGC_GATE_SEQ);
     }
 }
 
@@ -1257,11 +1294,12 @@ pub(crate) fn is_oom_code(code: HRESULT) -> bool {
     code == E_OUTOFMEMORY || code == ERROR_COMMITMENT_LIMIT_HR
 }
 
-/// Typed pipeline creation outcome separating device loss and OOM from generic refusal.
+/// Typed pipeline creation outcome separating cancellation, device loss, and OOM from generic refusal.
 #[derive(Debug)]
 pub(crate) enum CreateOutcome<T> {
     Ok(T),
     PassedOver,
+    Cancelled,
     DeviceRemoved(windows::core::Error),
     OutOfMemory(windows::core::Error),
     OtherError(windows::core::Error),
@@ -1358,9 +1396,9 @@ fn emergency_reclaim() {
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
-/// carrying typed creation outcomes (`Ok` / `PassedOver` / `DeviceRemoved` /
-/// `OutOfMemory` / `OtherError`) and sharing at most one bounded OOM reclaim +
-/// retry across the entire creation request (`reclaimed`).
+/// carrying typed creation outcomes (`Ok` / `PassedOver` / `Cancelled` /
+/// `DeviceRemoved` / `OutOfMemory` / `OtherError`) and sharing at most one
+/// bounded OOM reclaim + retry across the entire creation request (`reclaimed`).
 pub(crate) fn pipeline_outcome(
     name: &str,
     kind: &str,
@@ -1368,17 +1406,14 @@ pub(crate) fn pipeline_outcome(
     reclaimed: &mut bool,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> CreateOutcome<ID3D12PipelineState> {
-    pipeline_in_outcome(
+    pipeline_in_outcome_with(
         if enabled_for(kind == "compute") { store() } else { None },
         name,
         kind,
         reclaimed,
-        |cached| {
-            let Some(_igc) = IgcPermit::acquire() else {
-                return Err(windows::Win32::Foundation::E_ABORT.into());
-            };
-            super::warm::driver_call(|| create(cached))
-        },
+        create_cancelled,
+        IgcPermit::acquire,
+        |cached| super::warm::driver_call(|| create(cached)),
         cached_blob,
         // SAFETY: plain query on a live D3D12 device.
         || unsafe { device.GetDeviceRemovedReason() },
@@ -1407,13 +1442,16 @@ fn pipeline_in<T>(
         || {},
     ) {
         CreateOutcome::Ok(pso) => Ok(pso),
-        CreateOutcome::PassedOver => Err(windows::Win32::Foundation::E_ABORT.into()),
+        CreateOutcome::PassedOver | CreateOutcome::Cancelled => {
+            Err(windows::Win32::Foundation::E_ABORT.into())
+        }
         CreateOutcome::DeviceRemoved(e)
         | CreateOutcome::OutOfMemory(e)
         | CreateOutcome::OtherError(e) => Err(e),
     }
 }
 
+#[cfg(test)]
 fn pipeline_in_outcome<T>(
     store: Option<&Store>,
     name: &str,
@@ -1422,8 +1460,38 @@ fn pipeline_in_outcome<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
     removed_reason: impl Fn() -> windows::core::Result<()>,
+    reclaim: impl FnMut(),
+) -> CreateOutcome<T> {
+    pipeline_in_outcome_with(
+        store,
+        name,
+        kind,
+        reclaimed,
+        || false,
+        || Some(()),
+        create,
+        cached_blob,
+        removed_reason,
+        reclaim,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pipeline_in_outcome_with<T, P>(
+    store: Option<&Store>,
+    name: &str,
+    kind: &str,
+    reclaimed: &mut bool,
+    cancelled: impl Fn() -> bool,
+    acquire_permit: impl Fn() -> Option<P>,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+    cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
+    removed_reason: impl Fn() -> windows::core::Result<()>,
     mut reclaim: impl FnMut(),
 ) -> CreateOutcome<T> {
+    if cancelled() {
+        return CreateOutcome::Cancelled;
+    }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     let scope = WARMING.get().0;
     let skip_on_disk = match scope {
@@ -1437,8 +1505,7 @@ fn pipeline_in_outcome<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let record_loaded = |created: Instant, blob_len: usize| {
-        let driver = created.elapsed();
+    let record_loaded = |driver: Duration, blob_len: usize| {
         COUNTS.with_blob[kind].add(driver);
         note_in_play(true, driver);
         COUNTS.blob_bytes[kind].fetch_add(blob_len as u64, Relaxed);
@@ -1469,55 +1536,82 @@ fn pipeline_in_outcome<T>(
         }
         (format!("its blob refused: {e}"), true)
     };
+    let run_driver = |stage_kind: Stage, call_kind: &'static str, cached: Option<&[u8]>| -> Result<(T, Duration), CreateOutcome<T>> {
+        if cancelled() {
+            return Err(CreateOutcome::Cancelled);
+        }
+        let Some(_permit) = acquire_permit() else {
+            return Err(CreateOutcome::Cancelled);
+        };
+        if cancelled() {
+            return Err(CreateOutcome::Cancelled);
+        }
+        let _stage = stage(stage_kind);
+        let _call = call(call_kind, name);
+        let created = Instant::now();
+        match create(cached) {
+            Ok(pso) => Ok((pso, created.elapsed())),
+            Err(e) => {
+                let classified = classify_create_error::<T>(e, &removed_reason);
+                Err(match classified {
+                    CreateOutcome::DeviceRemoved(err) => CreateOutcome::DeviceRemoved(err),
+                    _ if cancelled() => CreateOutcome::Cancelled,
+                    other => other,
+                })
+            }
+        }
+    };
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(source) => {
             let blob = source.payload();
-            let created = Instant::now();
-            let made = {
-                let _cached = stage(Stage::Cached);
-                let _call = call("load", name);
-                create(Some(blob))
-            };
-            match made {
-                Ok(pso) => {
-                    record_loaded(created, blob.len());
+            match run_driver(Stage::Cached, "load", Some(blob)) {
+                Ok((pso, driver)) => {
+                    record_loaded(driver, blob.len());
                     return CreateOutcome::Ok(pso);
                 }
-                Err(e) => match classify_create_error::<T>(e, &removed_reason) {
-                    CreateOutcome::DeviceRemoved(err) => {
-                        // Device lost: blob is not at fault; preserve it and never retry.
-                        return CreateOutcome::DeviceRemoved(err);
+                Err(CreateOutcome::Cancelled) => return CreateOutcome::Cancelled,
+                Err(CreateOutcome::DeviceRemoved(err)) => {
+                    // Device lost: blob is not at fault; preserve it and never retry.
+                    return CreateOutcome::DeviceRemoved(err);
+                }
+                Err(CreateOutcome::OutOfMemory(err)) => {
+                    if cancelled() {
+                        return CreateOutcome::Cancelled;
                     }
-                    CreateOutcome::OutOfMemory(err) => {
-                        // Healthy-device OOM: preserve valid cached disk blob (do not count
-                        // refused or overwrite) and allow at most ONE shared reclaim+retry.
-                        if *reclaimed {
-                            return CreateOutcome::OutOfMemory(err);
+                    // Healthy-device OOM: preserve valid cached disk blob (do not count
+                    // refused or overwrite) and allow at most ONE shared reclaim+retry.
+                    if *reclaimed {
+                        return CreateOutcome::OutOfMemory(err);
+                    }
+                    *reclaimed = true;
+                    reclaim();
+                    if cancelled() {
+                        return CreateOutcome::Cancelled;
+                    }
+                    match run_driver(Stage::Cached, "load", Some(blob)) {
+                        Ok((pso, driver)) => {
+                            record_loaded(driver, blob.len());
+                            return CreateOutcome::Ok(pso);
                         }
-                        *reclaimed = true;
-                        reclaim();
-                        let retried = Instant::now();
-                        let second = {
-                            let _cached = stage(Stage::Cached);
-                            let _call = call("load", name);
-                            create(Some(blob))
-                        };
-                        match second {
-                            Ok(pso) => {
-                                record_loaded(retried, blob.len());
-                                return CreateOutcome::Ok(pso);
+                        Err(CreateOutcome::Cancelled) => return CreateOutcome::Cancelled,
+                        Err(CreateOutcome::DeviceRemoved(err2)) => return CreateOutcome::DeviceRemoved(err2),
+                        Err(CreateOutcome::OutOfMemory(err2)) => return CreateOutcome::OutOfMemory(err2),
+                        Err(CreateOutcome::OtherError(err2)) => {
+                            if cancelled() {
+                                return CreateOutcome::Cancelled;
                             }
-                            Err(e2) => match classify_create_error::<T>(e2, &removed_reason) {
-                                CreateOutcome::DeviceRemoved(err2) => return CreateOutcome::DeviceRemoved(err2),
-                                CreateOutcome::OutOfMemory(err2) => return CreateOutcome::OutOfMemory(err2),
-                                CreateOutcome::OtherError(err2) => record_refused(&err2),
-                                CreateOutcome::Ok(_) | CreateOutcome::PassedOver => unreachable!(),
-                            },
+                            record_refused(&err2)
                         }
+                        Err(CreateOutcome::Ok(_) | CreateOutcome::PassedOver) => unreachable!(),
                     }
-                    CreateOutcome::OtherError(err) => record_refused(&err),
-                    CreateOutcome::Ok(_) | CreateOutcome::PassedOver => unreachable!(),
-                },
+                }
+                Err(CreateOutcome::OtherError(err)) => {
+                    if cancelled() {
+                        return CreateOutcome::Cancelled;
+                    }
+                    record_refused(&err)
+                }
+                Err(CreateOutcome::Ok(_) | CreateOutcome::PassedOver) => unreachable!(),
             }
         }
         Found::Absent => {
@@ -1531,40 +1625,30 @@ fn pipeline_in_outcome<T>(
             ("its blob damaged".to_owned(), true)
         }
     };
-    let mut created = Instant::now();
-    let pso = {
-        let first = {
-            let _uncached = stage(Stage::Uncached);
-            let _call = call("make", name);
-            create(None)
-        };
-        match first {
-            Ok(pso) => pso,
-            Err(e) => match classify_create_error::<T>(e, &removed_reason) {
-                CreateOutcome::DeviceRemoved(err) => return CreateOutcome::DeviceRemoved(err),
-                CreateOutcome::OutOfMemory(err) => {
-                    if *reclaimed {
-                        return CreateOutcome::OutOfMemory(err);
-                    }
-                    *reclaimed = true;
-                    reclaim();
-                    created = Instant::now();
-                    let second = {
-                        let _uncached = stage(Stage::Uncached);
-                        let _call = call("make", name);
-                        create(None)
-                    };
-                    match second {
-                        Ok(pso) => pso,
-                        Err(e2) => return classify_create_error(e2, &removed_reason),
-                    }
-                }
-                CreateOutcome::OtherError(err) => return CreateOutcome::OtherError(err),
-                CreateOutcome::Ok(_) | CreateOutcome::PassedOver => unreachable!(),
-            },
+    let (pso, driver) = match run_driver(Stage::Uncached, "make", None) {
+        Ok(made) => made,
+        Err(CreateOutcome::Cancelled) => return CreateOutcome::Cancelled,
+        Err(CreateOutcome::DeviceRemoved(err)) => return CreateOutcome::DeviceRemoved(err),
+        Err(CreateOutcome::OutOfMemory(err)) => {
+            if cancelled() {
+                return CreateOutcome::Cancelled;
+            }
+            if *reclaimed {
+                return CreateOutcome::OutOfMemory(err);
+            }
+            *reclaimed = true;
+            reclaim();
+            if cancelled() {
+                return CreateOutcome::Cancelled;
+            }
+            match run_driver(Stage::Uncached, "make", None) {
+                Ok(made) => made,
+                Err(other) => return other,
+            }
         }
+        Err(CreateOutcome::OtherError(err)) => return CreateOutcome::OtherError(err),
+        Err(CreateOutcome::Ok(_) | CreateOutcome::PassedOver) => unreachable!(),
     };
-    let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);
@@ -1576,6 +1660,9 @@ fn pipeline_in_outcome<T>(
         )
     });
     let Some(store) = store else { return CreateOutcome::Ok(pso) };
+    if cancelled() {
+        return CreateOutcome::Ok(pso);
+    }
     let _persist = stage(Stage::Persist);
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");

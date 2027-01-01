@@ -1170,3 +1170,258 @@ fn an_interrupted_request_cannot_leak_to_the_next_job() {
     );
     release_queue_budget(&gate, &queued, 8);
 }
+
+#[test]
+fn igc_permit_forward_progress_16gib_unknown_pressure_and_eight_contenders() {
+    assert_eq!(intel_igc_limit_for(Some(16)), 3);
+    assert_eq!(intel_igc_limit_for(None), 6);
+    assert_eq!(igc_policy(3, false), (3, 2560 << 20));
+    assert_eq!(igc_policy(3, true), (usize::MAX, 1536 << 20));
+    assert_eq!(igc_policy(0, true).0, 0);
+
+    // Zero active under memory pressure still makes forward progress immediately.
+    let gate = (Mutex::new(0usize), Condvar::new());
+    let waiters = AtomicUsize::new(0);
+    let seq = AtomicU64::new(0);
+    assert!(acquire_gate(&gate, &waiters, &seq, 3, false, || true, || false));
+    assert_eq!(*gate.0.lock().unwrap(), 1);
+    release_gate(&gate, &seq);
+    assert_eq!(*gate.0.lock().unwrap(), 0);
+    assert_eq!(waiters.load(Acquire), 0);
+
+    // Eight contenders on 16 GiB (limit 3) and unknown RAM (limit 6) all complete without deadlock or leak.
+    for limit in [3usize, 6usize] {
+        let gate = (Mutex::new(0usize), Condvar::new());
+        let waiters = AtomicUsize::new(0);
+        let seq = AtomicU64::new(0);
+        let in_flight = AtomicUsize::new(0);
+        let max_in_flight = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(8);
+
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    start.wait();
+                    assert!(acquire_gate(&gate, &waiters, &seq, limit, false, || false, || false));
+                    let cur = in_flight.fetch_add(1, Relaxed) + 1;
+                    max_in_flight.fetch_max(cur, Relaxed);
+                    std::thread::sleep(Duration::from_millis(2));
+                    in_flight.fetch_sub(1, Relaxed);
+                    release_gate(&gate, &seq);
+                    completed.fetch_add(1, Relaxed);
+                });
+            }
+        });
+        assert_eq!(completed.load(Acquire), 8);
+        assert!(max_in_flight.load(Acquire) <= limit);
+        assert_eq!(*gate.0.lock().unwrap(), 0);
+        assert_eq!(waiters.load(Acquire), 0);
+    }
+}
+
+#[test]
+fn igc_permit_cancel_before_limit_zero_and_wakes_waiter() {
+    // Ungated limit == 0 fast path must check cancellation BEFORE returning Some.
+    assert!(IgcPermit::acquire_with(0, true, || false, || true).is_none());
+    let fast = IgcPermit::acquire_with(0, true, || false, || false);
+    assert!(fast.is_some());
+    drop(fast);
+
+    // Blocked waiter on an isolated gate must not increment active or seq when cancelled.
+    let gate = (Mutex::new(1usize), Condvar::new());
+    let waiters = AtomicUsize::new(0);
+    let seq = AtomicU64::new(0);
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            acquire_gate(
+                &gate,
+                &waiters,
+                &seq,
+                usize::MAX,
+                false,
+                || true,
+                || cancel.load(Acquire),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while waiters.load(Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(waiters.load(Acquire), 1);
+        cancel.store(true, Release);
+        {
+            let _active = gate.0.lock().unwrap();
+            gate.1.notify_all();
+        }
+        assert!(!waiter.join().unwrap());
+    });
+    assert_eq!(*gate.0.lock().unwrap(), 1);
+    assert_eq!(waiters.load(Acquire), 0);
+    assert_eq!(seq.load(Acquire), 0);
+
+    // Real global IGC_GATE: wake_igc_waiters() wakes a blocked waiter and returns None with no permit leak.
+    let live_cancel = AtomicBool::new(false);
+    let held = IgcPermit::acquire_with(usize::MAX, false, || false, || false)
+        .expect("uncancelled permit acquisition must succeed");
+    let before = igc_waiters();
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            IgcPermit::acquire_with(
+                usize::MAX,
+                false,
+                || true,
+                || live_cancel.load(Acquire),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while igc_waiters() <= before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(igc_waiters() > before, "waiter must block on IGC_GATE");
+        live_cancel.store(true, Release);
+        wake_igc_waiters();
+        assert!(waiter.join().unwrap().is_none());
+    });
+    drop(held);
+}
+
+#[test]
+fn cancelled_pipeline_skips_driver_refusal_reclaim_and_preserves_blob() {
+    use std::cell::Cell;
+
+    const UNIQUE_HR: HRESULT = HRESULT(0x8004_1919u32 as i32);
+    let refused_for = |hr: HRESULT| -> u64 {
+        REFUSED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&hr.0)
+            .copied()
+            .unwrap_or(0)
+    };
+
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, true);
+    let blob_path = entry(&store);
+    let original_bytes = fs::read(&blob_path).unwrap();
+
+    // 1. Cancelled on entry (including limit == 0 fast path): zero driver calls, zero reclaims, untouched blob.
+    let refused_abort_before = refused_for(E_ABORT);
+    let refused_unique_before = refused_for(UNIQUE_HR);
+    let calls = Cell::new(0usize);
+    let reclaims = Cell::new(0usize);
+    let mut reclaimed = false;
+    let out: CreateOutcome<Arc<[u8]>> = pipeline_in_outcome_with(
+        Some(&store),
+        PSO,
+        "graphics",
+        &mut reclaimed,
+        || true,
+        || IgcPermit::acquire_with(0, true, || false, || true),
+        |_| {
+            calls.set(calls.get() + 1);
+            Ok(Arc::<[u8]>::from(BLOB_B))
+        },
+        |pso: &Arc<[u8]>| Ok(pso.clone()),
+        || Ok(()),
+        || reclaims.set(reclaims.get() + 1),
+    );
+    assert!(matches!(out, CreateOutcome::Cancelled));
+    assert_eq!((calls.get(), reclaims.get()), (0, 0));
+    assert!(!reclaimed);
+    assert_eq!(refused_for(E_ABORT), refused_abort_before);
+    assert_eq!(refused_for(UNIQUE_HR), refused_unique_before);
+    assert_eq!(fs::read(&blob_path).unwrap(), original_bytes);
+
+    // 2. Cancelled while acquiring permit (simulating wake_igc_waiters return None): zero driver calls.
+    let calls = Cell::new(0usize);
+    let reclaims = Cell::new(0usize);
+    let cancel = Cell::new(false);
+    let mut reclaimed = false;
+    let out: CreateOutcome<Arc<[u8]>> = pipeline_in_outcome_with(
+        Some(&store),
+        PSO,
+        "graphics",
+        &mut reclaimed,
+        || cancel.get(),
+        || {
+            cancel.set(true);
+            None::<()>
+        },
+        |_| {
+            calls.set(calls.get() + 1);
+            Ok(Arc::<[u8]>::from(BLOB_B))
+        },
+        |pso: &Arc<[u8]>| Ok(pso.clone()),
+        || Ok(()),
+        || reclaims.set(reclaims.get() + 1),
+    );
+    assert!(matches!(out, CreateOutcome::Cancelled));
+    assert_eq!((calls.get(), reclaims.get()), (0, 0));
+    assert_eq!(refused_for(E_ABORT), refused_abort_before);
+    assert_eq!(fs::read(&blob_path).unwrap(), original_bytes);
+
+    // 3. Cancelled between cached-blob failure and cold retry (E_ABORT, generic error, and OOM):
+    // zero cold retry, zero reclaim, unchanged refusal counters, preserved disk blob.
+    for hr in [E_ABORT, UNIQUE_HR, E_OUTOFMEMORY] {
+        let calls = Cell::new(0usize);
+        let reclaims = Cell::new(0usize);
+        let cancel = Cell::new(false);
+        let mut reclaimed = false;
+        let out: CreateOutcome<Arc<[u8]>> = pipeline_in_outcome_with(
+            Some(&store),
+            PSO,
+            "graphics",
+            &mut reclaimed,
+            || cancel.get(),
+            || (!cancel.get()).then_some(()),
+            |cached| {
+                calls.set(calls.get() + 1);
+                assert_eq!(cached, Some(BLOB_A), "cold retry must never run after cancel ({hr:?})");
+                cancel.set(true);
+                Err(hr.into())
+            },
+            |pso: &Arc<[u8]>| Ok(pso.clone()),
+            || Ok(()),
+            || reclaims.set(reclaims.get() + 1),
+        );
+        assert!(matches!(out, CreateOutcome::Cancelled), "expected Cancelled for {hr:?}, got {out:?}");
+        assert_eq!((calls.get(), reclaims.get()), (1, 0), "hr={hr:?}");
+        assert!(!reclaimed);
+        assert_eq!(refused_for(E_ABORT), refused_abort_before);
+        assert_eq!(refused_for(UNIQUE_HR), refused_unique_before);
+        assert_eq!(fs::read(&blob_path).unwrap(), original_bytes);
+    }
+
+    // 4. Cancelled during OOM reclaim: retry must never run and disk blob remains untouched.
+    let calls = Cell::new(0usize);
+    let reclaims = Cell::new(0usize);
+    let cancel = Cell::new(false);
+    let mut reclaimed = false;
+    let out: CreateOutcome<Arc<[u8]>> = pipeline_in_outcome_with(
+        Some(&store),
+        PSO,
+        "graphics",
+        &mut reclaimed,
+        || cancel.get(),
+        || (!cancel.get()).then_some(()),
+        |cached| {
+            calls.set(calls.get() + 1);
+            assert_eq!(cached, Some(BLOB_A));
+            Err(E_OUTOFMEMORY.into())
+        },
+        |pso: &Arc<[u8]>| Ok(pso.clone()),
+        || Ok(()),
+        || {
+            reclaims.set(reclaims.get() + 1);
+            cancel.set(true);
+        },
+    );
+    assert!(matches!(out, CreateOutcome::Cancelled));
+    assert_eq!((calls.get(), reclaims.get()), (1, 1));
+    assert_eq!(refused_for(E_ABORT), refused_abort_before);
+    assert_eq!(refused_for(UNIQUE_HR), refused_unique_before);
+    assert_eq!(fs::read(&blob_path).unwrap(), original_bytes);
+}

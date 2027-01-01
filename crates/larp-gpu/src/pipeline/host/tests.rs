@@ -190,6 +190,54 @@ fn device_removed_and_oom_skip_geometry_fallbacks() {
         |_| panic!("DeviceRemoved must not log tri-GS retry"),
     );
     assert!(matches!(tri_lost, Fallback::DeviceRemoved(_)));
+
+    let calls = Cell::new(0usize);
+    let retries = Cell::new(0usize);
+    let cancelled = with_rect_fallback_outcome::<u32>(
+        true,
+        |_| {
+            calls.set(calls.get() + 1);
+            CreateOutcome::Cancelled
+        },
+        || retries.set(retries.get() + 1),
+    );
+    assert!(matches!(cancelled, Fallback::Cancelled));
+    assert_eq!((calls.get(), retries.get()), (1, 0));
+
+    let tri_cancelled = with_tri_gs_standin_fallback_outcome::<u32, ()>(
+        cancelled,
+        true,
+        || panic!("Cancelled must not translate standin PS"),
+        |_| panic!("Cancelled must not retry standin PS"),
+        |_| panic!("Cancelled must not log tri-GS retry"),
+    );
+    assert!(matches!(tri_cancelled, Fallback::Cancelled));
+
+    let calls = Cell::new(0usize);
+    let retries = Cell::new(0usize);
+    let second_cancelled = with_rect_fallback_outcome::<u32>(
+        true,
+        |with_gs| {
+            calls.set(calls.get() + 1);
+            if with_gs {
+                CreateOutcome::OtherError(windows::Win32::Foundation::E_INVALIDARG.into())
+            } else {
+                CreateOutcome::Cancelled
+            }
+        },
+        || retries.set(retries.get() + 1),
+    );
+    assert!(matches!(second_cancelled, Fallback::Cancelled));
+    assert_eq!((calls.get(), retries.get()), (2, 1));
+
+    let tri_second_cancelled = with_tri_gs_standin_fallback_outcome::<u32, ()>(
+        Fallback::Refused(windows::Win32::Foundation::E_INVALIDARG.into()),
+        true,
+        || Some(()),
+        |_| CreateOutcome::Cancelled,
+        |_| {},
+    );
+    assert!(matches!(tri_second_cancelled, Fallback::Cancelled));
 }
 
 #[test]
