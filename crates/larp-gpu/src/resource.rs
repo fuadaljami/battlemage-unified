@@ -1423,8 +1423,9 @@ pub(crate) fn note_shader_view(this: This) {
     if this.is_null() {
         return;
     }
-    if let Some((host, _)) = hosted_fast(this) {
+    if let Some((host, _)) = hosted_fast_raw(this) {
         host.has_shader_view.store(true, std::sync::atomic::Ordering::Release);
+        let _ = host.touch();
     }
 }
 
@@ -1929,7 +1930,7 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// Lock-free lookup of a texture's already-created host copy (and twin),
 /// avoiding the `made` mutex and `Arc` clones on per-use lookups.
 #[inline]
-fn hosted_fast<'a>(this: This) -> Option<(&'a HostTexture, Option<&'a Twin>)> {
+fn hosted_fast_raw<'a>(this: This) -> Option<(&'a HostTexture, Option<&'a Twin>)> {
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
@@ -1943,7 +1944,6 @@ fn hosted_fast<'a>(this: This) -> Option<(&'a HostTexture, Option<&'a Twin>)> {
     // and both `Arc` allocations remain live inside `made` until `Drop`
     // clears `made_texture` first.
     let host = unsafe { &*texture };
-    host.touch();
     Some((host, (!twin.is_null()).then(|| unsafe { &*twin })))
 }
 
@@ -2040,12 +2040,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
     }
-    if let Some((host, _)) = made.as_ref()
+    let result = made.clone();
+    drop(made);
+    if let Some((host, _)) = result.as_ref()
         && make
+        && !host.touch()
     {
-        host.touch();
+        return None;
     }
-    made.clone()
+    result
 }
 
 /// A statement of the title's said the memory of texture `resource` written
@@ -2303,6 +2306,27 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
     unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
 }
 
+/// Restores a cold-evicted texture's accounting only when `make_resident`
+/// returns [`crate::residency::ApplyStatus::Applied`]. Caller must hold
+/// `COLD_DEMOTE_OP`.
+fn restore_cold_evicted(
+    cold_evicted: &std::sync::atomic::AtomicBool,
+    evicted_bytes: &std::sync::atomic::AtomicU64,
+    bytes: u64,
+    make_resident: impl FnOnce() -> crate::residency::ApplyStatus,
+) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if !cold_evicted.load(Acquire) {
+        return true;
+    }
+    if make_resident() != crate::residency::ApplyStatus::Applied {
+        return false;
+    }
+    cold_evicted.store(false, Release);
+    let _ = evicted_bytes.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(bytes)));
+    true
+}
+
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
@@ -2355,28 +2379,46 @@ impl HostTexture {
         }
     }
 
+    /// Ensures a cold-evicted texture is resident before GPU submission.
+    /// Returns `true` when resident (not evicted, or `MakeResident` returned
+    /// `ApplyStatus::Applied`), or `false` when still evicted so callers keep
+    /// nonresident objects out of submissions and can retry.
     #[inline]
-    fn touch(&self) {
+    fn touch(&self) -> bool {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         if self.cold_pageable.is_none() {
-            return;
+            return true;
         }
         let frame = crate::frame::current();
         if self.last_used.load(Relaxed) != frame {
             self.last_used.store(frame, Release);
         }
         if !self.cold_evicted.load(Acquire) {
-            return;
+            return true;
         }
         let _op = COLD_DEMOTE_OP.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.cold_evicted.load(Acquire) {
-            return;
+        let restored = restore_cold_evicted(
+            &self.cold_evicted,
+            &COLD_EVICTED_BYTES,
+            self.bytes,
+            || {
+                let (Some(host), Some(pageable)) =
+                    (crate::host::host_if_initialized(), self.cold_pageable.as_ref())
+                else {
+                    return crate::residency::ApplyStatus::Failed;
+                };
+                crate::residency::make_resident_pageable(&host.device, pageable)
+            },
+        );
+        if !restored {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    "cold texture touch: MakeResident did not apply; keeping texture marked evicted for retry"
+                );
+            });
         }
-        if let (Some(host), Some(pageable)) = (crate::host::host_if_initialized(), self.cold_pageable.as_ref()) {
-            let _ = crate::residency::make_resident_pageable(&host.device, pageable);
-        }
-        self.cold_evicted.store(false, Release);
-        let _ = COLD_EVICTED_BYTES.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(self.bytes)));
+        restored
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -2725,8 +2767,8 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    if let Some((host, _)) = hosted_fast(this) {
-        return Some(&host.texture);
+    if let Some((host, _)) = hosted_fast_raw(this) {
+        return host.touch().then_some(&host.texture);
     }
     let (host, _) = hosted(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
@@ -5485,6 +5527,39 @@ mod resource_desc1_tests {
         assert!(!can_evict_cold(false, true, false, true, 100, 400));
         assert!(!can_evict_cold(false, false, false, false, 100, 400));
         assert!(!can_evict_cold(false, false, false, true, 100, 100 + COLD_EVICT_FRAMES - 1));
+    }
+
+    #[test]
+    fn restore_cold_evicted_requires_applied_and_subtracts_bytes_once() {
+        use crate::residency::ApplyStatus;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use super::restore_cold_evicted;
+
+        let evicted = AtomicBool::new(true);
+        let evicted_bytes = AtomicU64::new(12 << 20);
+        let tex_bytes = 4 << 20;
+
+        // Failed MakeResident (or uninitialized host mapped to Failed) keeps flag & bytes intact.
+        assert!(!restore_cold_evicted(&evicted, &evicted_bytes, tex_bytes, || ApplyStatus::Failed));
+        assert!(evicted.load(Ordering::Acquire));
+        assert_eq!(evicted_bytes.load(Ordering::Relaxed), 12 << 20);
+
+        // Unsupported MakeResident also keeps flag & bytes intact for retry.
+        assert!(!restore_cold_evicted(&evicted, &evicted_bytes, tex_bytes, || ApplyStatus::Unsupported));
+        assert!(evicted.load(Ordering::Acquire));
+        assert_eq!(evicted_bytes.load(Ordering::Relaxed), 12 << 20);
+
+        // Retry returning Applied clears cold_evicted and subtracts only this texture's bytes.
+        assert!(restore_cold_evicted(&evicted, &evicted_bytes, tex_bytes, || ApplyStatus::Applied));
+        assert!(!evicted.load(Ordering::Acquire));
+        assert_eq!(evicted_bytes.load(Ordering::Relaxed), 8 << 20);
+
+        // Subsequent touch on already-resident texture is a no-op and never double-subtracts.
+        assert!(restore_cold_evicted(&evicted, &evicted_bytes, tex_bytes, || {
+            panic!("MakeResident must not run when cold_evicted is already false")
+        }));
+        assert!(!evicted.load(Ordering::Acquire));
+        assert_eq!(evicted_bytes.load(Ordering::Relaxed), 8 << 20);
     }
 }
 
