@@ -129,12 +129,18 @@ pub fn is_valid_custom_env_key(key: &str) -> bool {
 }
 
 /// Validates a single custom `LARP_*` environment variable entry against the typed allowlist.
+///
+/// Hardware-less wrapper (`hw = None`): enabling `LARP_ASYNC_COMPUTE_QUEUE` values fail closed.
+/// Callers with detected hardware should invoke [`crate::debug_vars::validate_debug_var_entry`]
+/// with `Some(&hw)`.
 #[allow(dead_code)]
 pub fn validate_custom_env_entry(key: &str, value: &str) -> Result<(String, String), String> {
     crate::debug_vars::validate_debug_var_entry(key, value, None)
 }
 
 /// Validates a map of custom `LARP_*` env vars, returning the canonicalized map or the first error.
+///
+/// Hardware-less wrapper (`hw = None`): enabling `LARP_ASYNC_COMPUTE_QUEUE` values fail closed.
 #[allow(dead_code)]
 pub fn validate_custom_env_map(
     raw: &BTreeMap<String, String>,
@@ -144,6 +150,8 @@ pub fn validate_custom_env_map(
 
 /// Parses newline-delimited `KEY=VALUE` lines (ignoring blank lines and `#`/`;` comments)
 /// and validates every entry against the typed allowlist and hard denylist.
+///
+/// Hardware-less wrapper (`hw = None`): enabling `LARP_ASYNC_COMPUTE_QUEUE` values fail closed.
 #[allow(dead_code)]
 pub fn parse_custom_env_lines(input: &str) -> Result<BTreeMap<String, String>, String> {
     crate::debug_vars::parse_debug_var_lines(input, None)
@@ -151,6 +159,10 @@ pub fn parse_custom_env_lines(input: &str) -> Result<BTreeMap<String, String>, S
 
 /// Returns only valid/allowed entries from a persisted `custom_env` map (defense-in-depth at launch
 /// time if `state.json` was hand-edited on disk).
+///
+/// Hardware-less wrapper (`hw = None`): enabling `LARP_ASYNC_COMPUTE_QUEUE` values fail closed.
+/// Callers with detected hardware should invoke [`crate::debug_vars::filter_valid_debug_vars`]
+/// with `Some(&hw)`.
 pub fn filter_valid_custom_env(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     crate::debug_vars::filter_valid_debug_vars(raw, None)
 }
@@ -416,29 +428,47 @@ fn is_retryable_replace_error(err: &std::io::Error) -> bool {
     }
 }
 
-/// Computes the next exponential backoff delay if adding it stays within the `6350 ms` ceiling.
-fn next_backoff_delay_ms(total_slept_ms: u64, next_delay_ms: u64) -> Option<u64> {
-    if total_slept_ms.saturating_add(next_delay_ms) <= REPLACE_MAX_TOTAL_BACKOFF_MS {
-        Some(next_delay_ms)
-    } else {
-        None
+/// Single shared bounded exponential backoff budget:
+/// `50 + 100 + 200 + 400 + 800 + 1600 + 3200 = 6350 ms` ceiling.
+struct BackoffBudget {
+    total_slept_ms: u64,
+    next_delay_ms: u64,
+}
+
+impl BackoffBudget {
+    fn new() -> Self {
+        Self {
+            total_slept_ms: 0,
+            next_delay_ms: REPLACE_INITIAL_BACKOFF_MS,
+        }
+    }
+
+    fn next_delay(&mut self) -> Option<u64> {
+        let delay = self.next_delay_ms;
+        if self.total_slept_ms.saturating_add(delay) <= REPLACE_MAX_TOTAL_BACKOFF_MS {
+            self.total_slept_ms = self.total_slept_ms.saturating_add(delay);
+            self.next_delay_ms = self.next_delay_ms.saturating_mul(2);
+            Some(delay)
+        } else {
+            None
+        }
     }
 }
 
-fn retry_replace_with<F, S>(mut replace: F, mut sleep: S) -> std::io::Result<()>
+fn retry_replace_with_budget<F, S>(
+    budget: &mut BackoffBudget,
+    mut replace: F,
+    mut sleep: S,
+) -> std::io::Result<()>
 where
     F: FnMut() -> std::io::Result<()>,
     S: FnMut(std::time::Duration),
 {
-    let mut total_slept_ms: u64 = 0;
-    let mut next_delay_ms: u64 = REPLACE_INITIAL_BACKOFF_MS;
     loop {
         match replace() {
             Ok(()) => return Ok(()),
             Err(e) if is_retryable_replace_error(&e) => {
-                if let Some(delay_ms) = next_backoff_delay_ms(total_slept_ms, next_delay_ms) {
-                    total_slept_ms = total_slept_ms.saturating_add(delay_ms);
-                    next_delay_ms = next_delay_ms.saturating_mul(2);
+                if let Some(delay_ms) = budget.next_delay() {
                     sleep(std::time::Duration::from_millis(delay_ms));
                 } else {
                     return Err(e);
@@ -447,6 +477,15 @@ where
             Err(e) => return Err(e),
         }
     }
+}
+
+fn retry_replace_with<F, S>(replace: F, sleep: S) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
+    let mut budget = BackoffBudget::new();
+    retry_replace_with_budget(&mut budget, replace, sleep)
 }
 
 fn stage_temp_file(parent: &Path, target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -489,84 +528,42 @@ fn verify_staged_file(staged: &Path, expected_bytes: &[u8]) -> Result<(), String
     Ok(())
 }
 
-fn backup_file_path(parent: &Path, target: &Path) -> PathBuf {
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    parent.join(format!(".{file_name}.{pid}.{seq}.prev"))
-}
-
-/// Injectable two-phase staged replacement with verification, recoverable previous version,
-/// bounded exponential retry (`<= 6350 ms` on Win32 5/32/33), and automatic rollback on
-/// mid-swap failure.
-fn swap_staged_with_rollback_ops<V, R, C, S>(
+/// Injectable single-step atomic staged replacement with byte verification and
+/// bounded exponential retry (`<= 6350 ms` on Win32 5/32/33). `target` is never
+/// moved aside, so it never disappears on failure and no `.prev` backup is created.
+fn replace_staged_direct_ops<V, R, S>(
     target: &Path,
     staged: &Path,
-    backup: &Path,
-    target_exists: bool,
     mut verify: V,
-    mut rename_op: R,
-    mut cleanup_backup: C,
-    mut sleep: S,
+    mut replace_op: R,
+    sleep: S,
 ) -> Result<(), String>
 where
     V: FnMut(&Path) -> Result<(), String>,
     R: FnMut(&Path, &Path) -> std::io::Result<()>,
-    C: FnMut(&Path),
     S: FnMut(std::time::Duration),
 {
-    verify(staged)?;
-
-    if !target_exists {
-        return retry_replace_with(|| rename_op(staged, target), &mut sleep).map_err(|e| {
-            format!(
-                "Failed replacing {} from {}: {e}",
-                target.display(),
-                staged.display()
-            )
-        });
+    if let Err(e) = verify(staged) {
+        let _ = fs::remove_file(staged);
+        return Err(e);
     }
 
-    // Phase 1: Move existing target to a recoverable same-directory backup.
-    if let Err(e) = retry_replace_with(|| rename_op(target, backup), &mut sleep) {
-        return Err(format!(
-            "Failed preserving previous version of {} at {}: {e}",
+    let res = retry_replace_with(|| replace_op(staged, target), sleep).map_err(|e| {
+        format!(
+            "Failed replacing {} from {}: {e}",
             target.display(),
-            backup.display()
-        ));
+            staged.display()
+        )
+    });
+    if res.is_err() {
+        let _ = fs::remove_file(staged);
     }
-
-    // Phase 2: Move verified staged replacement into target.
-    match retry_replace_with(|| rename_op(staged, target), &mut sleep) {
-        Ok(()) => {
-            cleanup_backup(backup);
-            Ok(())
-        }
-        Err(swap_err) => {
-            // Mid-swap failure: roll back backup -> target. Never delete backup if rollback fails!
-            match retry_replace_with(|| rename_op(backup, target), &mut sleep) {
-                Ok(()) => Err(format!(
-                    "Failed swapping {} from {} ({swap_err}); rolled back to previous version.",
-                    target.display(),
-                    staged.display()
-                )),
-                Err(rb_err) => Err(format!(
-                    "Failed swapping {} from {} ({swap_err}) and rollback failed ({rb_err}); recoverable previous version preserved at {}.",
-                    target.display(),
-                    staged.display(),
-                    backup.display()
-                )),
-            }
-        }
-    }
+    res
 }
 
 /// Atomically writes `bytes` to `target` using a same-directory temporary file,
-/// `sync_all`, staged verification, recoverable previous backup with rollback on
-/// mid-swap failure, and bounded exponential retry backoff (`<= 6350 ms` on Win32 5/32/33).
+/// `sync_all`, staged verification, and a single-step atomic replace with bounded
+/// exponential retry backoff (`<= 6350 ms` on Win32 5/32/33).
 pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
@@ -575,44 +572,37 @@ pub fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
 
     let tmp_path = stage_temp_file(parent, target, bytes)?;
-    let backup_path = backup_file_path(parent, target);
-    let target_exists = target.exists();
-
-    let res = swap_staged_with_rollback_ops(
+    replace_staged_direct_ops(
         target,
         &tmp_path,
-        &backup_path,
-        target_exists,
         |p| verify_staged_file(p, bytes),
         replace_file,
-        |b| {
-            let _ = fs::remove_file(b);
-        },
         std::thread::sleep,
-    );
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    res
+    )
 }
 
-/// Non-destructive read-merge-write with bounded exponential retry backoff
-/// (`50 + 100 + 200 + 400 + 800 + 1600 + 3200 = 6350 ms` ceiling on Win32 5/32/33),
-/// staged verification, and rollback on mid-swap failure. On each transient retry, `build`
-/// re-reads and merges the latest on-disk contents before staging so concurrent saves
-/// never clobber untouched keys.
-pub fn atomic_write_merged(
+/// Injectable single-step read-merge-write sharing ONE [`BackoffBudget`]
+/// (`50 + 100 + 200 + 400 + 800 + 1600 + 3200 = 6350 ms` ceiling on Win32 5/32/33).
+/// On each transient retry, `build` re-reads and merges the latest on-disk contents
+/// before staging so concurrent saves never clobber untouched keys.
+fn atomic_write_merged_ops<B, R, S>(
     target: &Path,
-    mut build: impl FnMut() -> Result<Vec<u8>, String>,
-) -> Result<(), String> {
+    mut build: B,
+    mut replace_op: R,
+    mut sleep: S,
+) -> Result<(), String>
+where
+    B: FnMut() -> Result<Vec<u8>, String>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
     let parent = target
         .parent()
         .ok_or_else(|| format!("Target path has no parent: {}", target.display()))?;
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
 
-    let mut total_slept_ms: u64 = 0;
-    let mut next_delay_ms: u64 = REPLACE_INITIAL_BACKOFF_MS;
+    let mut budget = BackoffBudget::new();
     loop {
         let bytes = build()?;
         let tmp_path = stage_temp_file(parent, target, &bytes)?;
@@ -621,89 +611,39 @@ pub fn atomic_write_merged(
             return Err(e);
         }
 
-        let target_exists = target.exists();
-        if !target_exists {
-            match replace_file(&tmp_path, target) {
-                Ok(()) => return Ok(()),
-                Err(e) if is_retryable_replace_error(&e) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    if let Some(delay_ms) = next_backoff_delay_ms(total_slept_ms, next_delay_ms) {
-                        total_slept_ms = total_slept_ms.saturating_add(delay_ms);
-                        next_delay_ms = next_delay_ms.saturating_mul(2);
-                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                        continue;
-                    }
-                    return Err(format!(
-                        "Failed replacing {} from {}: {e}",
-                        target.display(),
-                        tmp_path.display()
-                    ));
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(format!(
-                        "Failed replacing {} from {}: {e}",
-                        target.display(),
-                        tmp_path.display()
-                    ));
-                }
-            }
-        }
-
-        let backup_path = backup_file_path(parent, target);
-        match replace_file(target, &backup_path) {
-            Ok(()) => {}
+        match replace_op(&tmp_path, target) {
+            Ok(()) => return Ok(()),
             Err(e) if is_retryable_replace_error(&e) => {
                 let _ = fs::remove_file(&tmp_path);
-                if let Some(delay_ms) = next_backoff_delay_ms(total_slept_ms, next_delay_ms) {
-                    total_slept_ms = total_slept_ms.saturating_add(delay_ms);
-                    next_delay_ms = next_delay_ms.saturating_mul(2);
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if let Some(delay_ms) = budget.next_delay() {
+                    sleep(std::time::Duration::from_millis(delay_ms));
                     continue;
                 }
                 return Err(format!(
-                    "Failed preserving previous version of {} at {}: {e}",
+                    "Failed replacing {} from {}: {e}",
                     target.display(),
-                    backup_path.display()
+                    tmp_path.display()
                 ));
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!(
-                    "Failed preserving previous version of {} at {}: {e}",
+                    "Failed replacing {} from {}: {e}",
                     target.display(),
-                    backup_path.display()
+                    tmp_path.display()
                 ));
             }
         }
-
-        match retry_replace_with(|| replace_file(&tmp_path, target), std::thread::sleep) {
-            Ok(()) => {
-                let _ = fs::remove_file(&backup_path);
-                return Ok(());
-            }
-            Err(swap_err) => {
-                let _ = fs::remove_file(&tmp_path);
-                match retry_replace_with(|| replace_file(&backup_path, target), std::thread::sleep) {
-                    Ok(()) => {
-                        return Err(format!(
-                            "Failed swapping {} from {} ({swap_err}); rolled back to previous version.",
-                            target.display(),
-                            tmp_path.display()
-                        ));
-                    }
-                    Err(rb_err) => {
-                        return Err(format!(
-                            "Failed swapping {} from {} ({swap_err}) and rollback failed ({rb_err}); recoverable previous version preserved at {}.",
-                            target.display(),
-                            tmp_path.display(),
-                            backup_path.display()
-                        ));
-                    }
-                }
-            }
-        }
     }
+}
+
+/// Non-destructive read-merge-write with single-step atomic replace and a shared
+/// bounded exponential retry backoff (`<= 6350 ms` ceiling on Win32 5/32/33).
+pub fn atomic_write_merged(
+    target: &Path,
+    build: impl FnMut() -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    atomic_write_merged_ops(target, build, replace_file, std::thread::sleep)
 }
 
 #[cfg(windows)]
@@ -1074,6 +1014,16 @@ mod tests {
         tampered.insert("LARP_GAME_DIR".into(), r"C:\evil".into());
         tampered.insert("LARP_LIST_CUT".into(), "512".into());
         tampered.insert("TEQUILA_CONTROLS".into(), "mnk".into());
+        // Hardware-less wrappers pass hw = None and fail closed on enabling LARP_ASYNC_COMPUTE_QUEUE.
+        for v in ["1", "on", "true", "yes", "auto"] {
+            assert!(
+                validate_custom_env_entry("LARP_ASYNC_COMPUTE_QUEUE", v).is_err(),
+                "hw=None wrapper must reject LARP_ASYNC_COMPUTE_QUEUE={v}"
+            );
+        }
+        assert!(validate_custom_env_entry("LARP_ASYNC_COMPUTE_QUEUE", "0").is_ok());
+        assert!(validate_custom_env_entry("LARP_ASYNC_COMPUTE_QUEUE", "off").is_ok());
+        tampered.insert("LARP_ASYNC_COMPUTE_QUEUE".into(), "1".into());
         let filtered = filter_valid_custom_env(&tampered);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered.get("LARP_DUALSENSE").map(String::as_str), Some("0"));
@@ -1156,66 +1106,139 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_mid_swap_rolls_back_and_preserves_recoverable_previous_version() {
-        let dir = temp_dir("rollback");
+    fn direct_single_step_replace_preserves_target_cleans_staged_and_caps_backoff() {
+        let dir = temp_dir("direct-replace");
         let target = dir.join("state.json");
-        let staged = dir.join(".state.json.staged");
-        let backup = dir.join(".state.json.prev");
+        let prev = br#"{"version":"previous"}"#;
+        let next = br#"{"version":"next"}"#;
+        let has_prev_orphan = |d: &Path| {
+            fs::read_dir(d)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().ends_with(".prev"))
+        };
 
-        fs::write(&target, b"{\"version\":\"previous\"}").unwrap();
-        fs::write(&staged, b"{\"version\":\"next\"}").unwrap();
+        fs::write(&target, prev).unwrap();
 
-        // Case 1: Mid-swap failure (phase 1 target->backup succeeds, phase 2 staged->target fails
-        // permanently) automatically rolls back backup->target and restores exact previous bytes.
-        let mut sleep_ms = Vec::new();
-        let err = swap_staged_with_rollback_ops(
+        // Case 1: Byte verification failure cleans up staged, never calls replace, leaves target untouched.
+        let staged_verify = dir.join(".state.json.verify.tmp");
+        fs::write(&staged_verify, b"corrupt").unwrap();
+        let mut replace_calls = 0usize;
+        let mut verify_sleeps = Vec::new();
+        let err = replace_staged_direct_ops(
             &target,
-            &staged,
-            &backup,
-            true,
-            |p| verify_staged_file(p, b"{\"version\":\"next\"}"),
-            |from, to| {
-                if from == staged && to == target {
-                    // Simulated permanent mid-swap failure.
-                    return Err(std::io::Error::from_raw_os_error(3));
-                }
-                fs::rename(from, to)
+            &staged_verify,
+            |p| verify_staged_file(p, next),
+            |_, _| {
+                replace_calls += 1;
+                Ok(())
             },
-            |b| {
-                let _ = fs::remove_file(b);
-            },
-            |d| sleep_ms.push(d.as_millis() as u64),
+            |d| verify_sleeps.push(d.as_millis() as u64),
         )
         .unwrap_err();
-        assert!(err.contains("rolled back"), "unexpected error: {err}");
-        assert_eq!(sleep_ms, Vec::<u64>::new());
-        assert_eq!(fs::read(&target).unwrap(), b"{\"version\":\"previous\"}");
-        assert!(!backup.exists(), "backup moved back into target on rollback");
+        assert!(err.contains("byte verification"), "unexpected error: {err}");
+        assert_eq!(replace_calls, 0);
+        assert!(verify_sleeps.is_empty());
+        assert!(!staged_verify.exists(), "staged must be cleaned up on verify failure");
+        assert_eq!(fs::read(&target).unwrap(), prev);
+        assert!(!has_prev_orphan(&dir));
 
-        // Case 2: If both swap AND rollback fail, recoverable previous backup is preserved on disk.
-        let mut rb_err_sleeps = Vec::new();
-        let err2 = swap_staged_with_rollback_ops(
+        // Case 2: Permanent error aborts on attempt 1 with 0 sleeps, cleans up staged, leaves target untouched.
+        let staged_perm = dir.join(".state.json.perm.tmp");
+        fs::write(&staged_perm, next).unwrap();
+        let mut perm_attempts = 0usize;
+        let mut perm_sleeps = Vec::new();
+        let err2 = replace_staged_direct_ops(
             &target,
-            &staged,
-            &backup,
-            true,
-            |p| verify_staged_file(p, b"{\"version\":\"next\"}"),
-            |from, to| {
-                if from == target && to == backup {
-                    return fs::rename(from, to);
-                }
-                // Both staged->target AND backup->target fail permanently.
+            &staged_perm,
+            |p| verify_staged_file(p, next),
+            |_, _| {
+                perm_attempts += 1;
                 Err(std::io::Error::from_raw_os_error(3))
             },
-            |b| {
-                let _ = fs::remove_file(b);
-            },
-            |d| rb_err_sleeps.push(d.as_millis() as u64),
+            |d| perm_sleeps.push(d.as_millis() as u64),
         )
         .unwrap_err();
-        assert!(err2.contains("recoverable previous version preserved"));
-        assert!(backup.is_file(), "backup must remain intact when rollback fails");
-        assert_eq!(fs::read(&backup).unwrap(), b"{\"version\":\"previous\"}");
+        assert!(err2.contains("Failed replacing"), "unexpected error: {err2}");
+        assert_eq!(perm_attempts, 1);
+        assert!(perm_sleeps.is_empty());
+        assert!(!staged_perm.exists(), "staged must be cleaned up on permanent error");
+        assert_eq!(fs::read(&target).unwrap(), prev);
+        assert!(!has_prev_orphan(&dir));
+
+        // Case 3: Exhausted transient retries stay <= 6350 ms, clean up staged, leave target untouched, zero .prev.
+        let staged_retry = dir.join(".state.json.retry.tmp");
+        fs::write(&staged_retry, next).unwrap();
+        let mut retry_attempts = 0usize;
+        let mut retry_sleeps = Vec::new();
+        let err3 = replace_staged_direct_ops(
+            &target,
+            &staged_retry,
+            |p| verify_staged_file(p, next),
+            |_, _| {
+                retry_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+            |d| retry_sleeps.push(d.as_millis() as u64),
+        )
+        .unwrap_err();
+        assert!(err3.contains("Failed replacing"), "unexpected error: {err3}");
+        assert_eq!(retry_attempts, 8);
+        assert_eq!(retry_sleeps, vec![50, 100, 200, 400, 800, 1600, 3200]);
+        assert_eq!(retry_sleeps.iter().sum::<u64>(), REPLACE_MAX_TOTAL_BACKOFF_MS);
+        assert!(!staged_retry.exists(), "staged must be cleaned up on exhausted retries");
+        assert_eq!(fs::read(&target).unwrap(), prev);
+        assert!(!has_prev_orphan(&dir));
+
+        // Case 4: Success replaces target directly with zero .prev orphans.
+        let staged_ok = dir.join(".state.json.ok.tmp");
+        fs::write(&staged_ok, next).unwrap();
+        replace_staged_direct_ops(
+            &target,
+            &staged_ok,
+            |p| verify_staged_file(p, next),
+            replace_file,
+            |_| panic!("must not sleep on success"),
+        )
+        .expect("direct single-step replace must succeed");
+        assert_eq!(fs::read(&target).unwrap(), next);
+        assert!(!staged_ok.exists());
+        assert!(!has_prev_orphan(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_merged_shares_single_6350ms_backoff_budget_with_zero_orphans() {
+        let dir = temp_dir("merged-budget");
+        let target = dir.join("settings.ini");
+        fs::write(&target, b"a=1\nb=1\n").unwrap();
+
+        let mut builds = 0usize;
+        let mut sleeps = Vec::new();
+        let err = atomic_write_merged_ops(
+            &target,
+            || {
+                builds += 1;
+                Ok(format!("a=9\nb={builds}\n").into_bytes())
+            },
+            |_, _| Err(std::io::Error::from_raw_os_error(32)),
+            |d| sleeps.push(d.as_millis() as u64),
+        )
+        .unwrap_err();
+        assert!(err.contains("Failed replacing"), "unexpected error: {err}");
+        assert_eq!(builds, 8);
+        assert_eq!(sleeps, vec![50, 100, 200, 400, 800, 1600, 3200]);
+        assert_eq!(sleeps.iter().sum::<u64>(), REPLACE_MAX_TOTAL_BACKOFF_MS);
+        assert_eq!(fs::read(&target).unwrap(), b"a=1\nb=1\n");
+
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp") || n.ends_with(".prev"))
+            .collect();
+        assert!(leftovers.is_empty(), "expected zero .tmp/.prev leftovers, got {leftovers:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

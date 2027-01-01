@@ -122,8 +122,15 @@ export function effectiveAsyncCompute(
     return { requested: true, effective: false, vetoed: true, reason };
   }
   const logicalCores = hw?.logicalCores ?? 0;
-  const defaultWorkers =
-    logicalCores > 0 ? Math.min(8, Math.max(5, Math.floor(logicalCores / 2))) : 5;
+  if (logicalCores <= 0) {
+    return {
+      requested: true,
+      effective: false,
+      vetoed: true,
+      reason: "Unknown CPU topology (logicalCores=0): async compute fails closed OFF.",
+    };
+  }
+  const defaultWorkers = Math.min(8, Math.max(5, Math.floor(logicalCores / 2)));
   const parsedWorkers =
     rawWorkers != null && /^\d+$/.test(rawWorkers.trim())
       ? Math.min(8, Math.max(5, Number(rawWorkers.trim())))
@@ -204,6 +211,7 @@ type DebugVarSpec =
   | { kind: "asciiToken"; aliasGroup?: string };
 
 const BOOL_VALUES = new Set(["0", "1", "off", "on", "false", "true", "no", "yes"]);
+const STRICT_DECIMAL_FLOAT_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 export const ALLOWED_DEBUG_VAR_SPECS: Readonly<Record<string, DebugVarSpec>> = {
   // GPU / Pipeline / Pacing
@@ -529,7 +537,7 @@ export function parseAndValidateCustomEnvText(
         break;
       }
       case "float": {
-        const parsed = Number(val);
+        const parsed = STRICT_DECIMAL_FLOAT_RE.test(val) ? Number(val) : Number.NaN;
         if (!Number.isFinite(parsed) || parsed < spec.min || parsed > spec.max) {
           return {
             env: {},
@@ -602,7 +610,7 @@ export function parseAndValidateCustomEnvText(
         if (["0", "off", "false", "no"].includes(lowerVal)) {
           normalizedVal = lowerVal;
         } else if (isEnablingAsyncComputeValue(lowerVal)) {
-          if (hw !== undefined && gpuVetoesAsyncCompute(hw)) {
+          if (hw == null || gpuVetoesAsyncCompute(hw)) {
             return {
               env: {},
               error: `LARP_ASYNC_COMPUTE_QUEUE=${val} is blocked on Intel/UMA/unknown GPUs (hardware compute queue is vetoed).`,

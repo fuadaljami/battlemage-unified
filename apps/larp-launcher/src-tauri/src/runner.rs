@@ -1583,16 +1583,29 @@ fn build_launch_env_plan(
 
     // Layer (6): Immutable policy vetoes LAST (no earlier layer may defeat these).
     if !cpu_prof.async_compute {
-        let should_strip = plan
+        let explicit_disable = plan
             .get(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY)
             .is_some_and(|v| {
-                crate::cpu_profile::is_enabling_async_compute_value(&v.to_string_lossy())
+                matches!(
+                    v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
             });
-        if should_strip {
-            plan.remove(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY);
-        }
-        if should_strip || cpu_prof.async_compute_vetoed || crate::cpu_profile::gpu_vetoes_async_compute(hw) {
-            removals.push(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY);
+        if !explicit_disable {
+            let should_strip = plan
+                .get(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY)
+                .is_some_and(|v| {
+                    crate::cpu_profile::is_enabling_async_compute_value(&v.to_string_lossy())
+                });
+            if should_strip {
+                plan.remove(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY);
+            }
+            if should_strip
+                || cpu_prof.async_compute_vetoed
+                || crate::cpu_profile::gpu_vetoes_async_compute(hw)
+            {
+                removals.push(crate::cpu_profile::ASYNC_COMPUTE_ENV_KEY);
+            }
         }
     }
     if let Some(rt_val) = plan.get("LARP_RT") {
@@ -1671,18 +1684,29 @@ pub fn redact_launcher_log_line(line: &str) -> String {
     let mut out = crate::doctor::sanitize_privacy(line);
     // Redact inline `Authorization: Bearer <secret>` / `Bearer <token>` / `Basic <token>` headers.
     for marker in ["Bearer ", "bearer ", "BEARER ", "Basic ", "basic ", "BASIC "] {
-        while let Some(pos) = out.find(marker) {
-            let start = pos + marker.len();
-            if out[start..].starts_with("<REDACTED>") {
-                break;
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(marker) {
+            let start = search_from + rel + marker.len();
+            let mut token_start = start;
+            while let Some(ws) = out[token_start..].chars().next() {
+                if ws == ' ' || ws == '\t' {
+                    token_start += ws.len_utf8();
+                } else {
+                    break;
+                }
             }
-            let end = out[start..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ','))
-                .map_or(out.len(), |rel| start + rel);
-            if end > start {
-                out.replace_range(start..end, "<REDACTED>");
+            if out[token_start..].starts_with("<REDACTED>") {
+                search_from = token_start + "<REDACTED>".len();
+                continue;
+            }
+            let end = out[token_start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ',' | ')'))
+                .map_or(out.len(), |r| token_start + r);
+            if end > token_start {
+                out.replace_range(token_start..end, "<REDACTED>");
+                search_from = token_start + "<REDACTED>".len();
             } else {
-                break;
+                search_from = token_start;
             }
         }
     }
@@ -3775,6 +3799,105 @@ mod tests {
         assert!(!clean2.contains("secret_token_value_999"), "bearer leaked: {clean2}");
         assert!(!clean2.contains("sk-live1234567890abcd"), "sk token leaked: {clean2}");
         assert!(clean2.contains("HTTP 401 failed with Bearer <REDACTED>"));
+
+        // Multi-token, double-space, already-redacted prefix, paren delimiter, and trailing empty marker.
+        let multi = "h1=(Bearer tok1) h2=Bearer <REDACTED> h3=Bearer  secret2 h4=Basic userpass1 Basic userpass2 Bearer ";
+        let clean3 = redact_launcher_log_line(multi);
+        for leaked in ["tok1", "secret2", "userpass1", "userpass2"] {
+            assert!(!clean3.contains(leaked), "multi-token secret {leaked} leaked: {clean3}");
+        }
+        assert_eq!(
+            clean3,
+            "h1=(Bearer <REDACTED>) h2=Bearer <REDACTED> h3=Bearer  <REDACTED> h4=Basic <REDACTED> Basic <REDACTED> Bearer "
+        );
+    }
+
+    #[test]
+    fn explicit_async_compute_disable_keeps_parity_across_effective_and_child_env() {
+        use crate::doctor::{GpuVendor, HardwareInfo};
+        use crate::state::LaunchPrefs;
+
+        let make_card = |gpu_name: &str, vendor: GpuVendor, vendor_id: u32, device_id: u32, is_uma: bool| HardwareInfo {
+            gpu_name: Some(gpu_name.to_owned()),
+            vendor,
+            vendor_id,
+            device_id,
+            vram_mb: 12_288,
+            is_uma,
+            local_budget_mb: 12_288,
+            driver_version: "32.0.101.9261".to_owned(),
+            rebar_status: "Enabled".to_owned(),
+            logical_cores: 16,
+            total_ram_mb: 32_768,
+            commit_limit_mb: 49_152,
+            os_version: "Windows 11".to_owned(),
+        };
+        let cards = [
+            ("B580", make_card("Intel Arc B580", GpuVendor::Intel, 0x8086, 0xe20b, false)),
+            ("UMA", make_card("Intel UMA B390", GpuVendor::Intel, 0x8086, 0xb080, true)),
+            ("Unknown", make_card("Unknown GPU", GpuVendor::Unknown, 0, 0, false)),
+        ];
+        let resolved = ResolvedPaths {
+            cache_dir: Some(r"D:\larp\cache".into()),
+            data_dir: Some(r"D:\larp\data".into()),
+            game_dir: Some(r"G:\Games\Title\Game".into()),
+            ..Default::default()
+        };
+        let exe = Path::new(r"D:\larp\bin\larp.exe");
+        let parent_with_enable = vec![
+            (OsString::from("PATH"), OsString::from(r"C:\Windows\System32")),
+            (OsString::from("LARP_ASYNC_COMPUTE_QUEUE"), OsString::from("1")),
+        ];
+
+        for (label, card) in cards {
+            // Explicit LARP_ASYNC_COMPUTE_QUEUE=0 stays =0 in both effective_larp_env and child env (not in removals).
+            let custom_off = BTreeMap::from([("LARP_ASYNC_COMPUTE_QUEUE".to_owned(), "0".to_owned())]);
+            let prefs_off = LaunchPrefs {
+                custom_env: custom_off.clone(),
+                ..LaunchPrefs::default()
+            };
+            let (ov, rem, eff) = build_launch_env_plan(
+                &resolved,
+                exe,
+                &prefs_off,
+                &custom_off,
+                &card,
+                LaunchMode::Normal,
+                None,
+                false,
+            )
+            .unwrap();
+            assert!(!rem.contains(&"LARP_ASYNC_COMPUTE_QUEUE"), "{label}: explicit =0 must not be in removals");
+            assert_eq!(eff.get("LARP_ASYNC_COMPUTE_QUEUE").map(String::as_str), Some("0"), "{label}");
+            let child = build_scrubbed_child_env_map_from(parent_with_enable.clone(), &ov, &rem);
+            assert_eq!(
+                child.get("LARP_ASYNC_COMPUTE_QUEUE").map(|(_, v)| v.to_string_lossy().into_owned()),
+                Some("0".to_owned()),
+                "{label}: child env must preserve explicit =0"
+            );
+
+            // Ambient/custom =1 is stripped from both effective_larp_env and child env.
+            let custom_on = BTreeMap::from([("LARP_ASYNC_COMPUTE_QUEUE".to_owned(), "1".to_owned())]);
+            let prefs_on = LaunchPrefs {
+                custom_env: custom_on.clone(),
+                ..LaunchPrefs::default()
+            };
+            let (ov_on, rem_on, eff_on) = build_launch_env_plan(
+                &resolved,
+                exe,
+                &prefs_on,
+                &custom_on,
+                &card,
+                LaunchMode::Normal,
+                None,
+                false,
+            )
+            .unwrap();
+            assert!(rem_on.contains(&"LARP_ASYNC_COMPUTE_QUEUE"), "{label}: vetoed =1 must be in removals");
+            assert!(!eff_on.contains_key("LARP_ASYNC_COMPUTE_QUEUE"), "{label}");
+            let child_on = build_scrubbed_child_env_map_from(parent_with_enable.clone(), &ov_on, &rem_on);
+            assert!(!child_on.contains_key("LARP_ASYNC_COMPUTE_QUEUE"), "{label}: child env must strip =1");
+        }
     }
 
     #[cfg(windows)]

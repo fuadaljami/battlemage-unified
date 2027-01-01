@@ -106,12 +106,39 @@ test("3C-69 rejects TEQUILA_*, non-ASCII, NUL, malformed lines, unlisted keys, a
     ["LARP_ASYNC_COMPUTE_QUEUE=yes", b580],
     ["LARP_ASYNC_COMPUTE_QUEUE=auto", b580],
     ["LARP_ASYNC_COMPUTE_QUEUE=1", unknownGpu],
+    ["LARP_ASYNC_COMPUTE_QUEUE=1", undefined],
+    ["LARP_ASYNC_COMPUTE_QUEUE=on", undefined],
+    ["LARP_ASYNC_COMPUTE_QUEUE=true", undefined],
+    ["LARP_ASYNC_COMPUTE_QUEUE=yes", undefined],
+    ["LARP_ASYNC_COMPUTE_QUEUE=auto", undefined],
+    ["LARP_ASYNC_COMPUTE_QUEUE=1", null],
+    ["LARP_ASYNC_COMPUTE_QUEUE=auto", null],
     ["LARP_LOG=info; calc.exe", b580],
   ];
 
   for (const [line, hw] of cases) {
     const res = parseAndValidateCustomEnvText(line, hw);
     assert.ok(res.error, `expected '${line}' to be rejected`);
+  }
+
+  // Disabling LARP_ASYNC_COMPUTE_QUEUE remains valid when hw is undefined/null.
+  for (const hw of [undefined, null]) {
+    for (const val of ["0", "off"]) {
+      const ok = parseAndValidateCustomEnvText(`LARP_ASYNC_COMPUTE_QUEUE=${val}`, hw);
+      assert.equal(ok.error, null, `expected hw=${hw} to allow ${val}`);
+      assert.equal(ok.env.LARP_ASYNC_COMPUTE_QUEUE, val);
+    }
+  }
+
+  // Strict decimal float parser parity with Rust f64::from_str.
+  for (const badFloat of ["0x1", "0X1", "0b1", "0o1", ".", "1e"]) {
+    const res = parseAndValidateCustomEnvText(`LARP_MIP_BIAS=${badFloat}`, b580);
+    assert.ok(res.error, `expected float '${badFloat}' to be rejected`);
+  }
+  for (const okFloat of ["1", "1.5", ".5", "1.", "1e-1"]) {
+    const res = parseAndValidateCustomEnvText(`LARP_MIP_BIAS=${okFloat}`, b580);
+    assert.equal(res.error, null, `expected float '${okFloat}' to be accepted`);
+    assert.equal(res.env.LARP_MIP_BIAS, okFloat);
   }
 
   // Managed path vars (including LARP_PIPELINE_CACHE_DIR) rejected
@@ -165,6 +192,15 @@ test("3C-69 single-quote escaping, post-Intel async compute state, cancellation,
   );
   assert.equal(nv5.effective, true);
   assert.equal(nv5.vetoed, false);
+
+  // Unknown CPU (logicalCores === 0) fails closed even on discrete NVIDIA
+  const rtx5060Cpu0 = makeHw(0x10de, 0x2d05, false, 0);
+  const nvCpu0 = effectiveAsyncCompute(
+    { customEnv: { LARP_ASYNC_COMPUTE_QUEUE: "1", LARP_SUBRENDER_WORKERS: "5" } },
+    rtx5060Cpu0,
+  );
+  assert.equal(nvCpu0.effective, false);
+  assert.equal(nvCpu0.vetoed, true);
 
   const initial = {
     skipToIis: true,

@@ -331,9 +331,7 @@ fn validate_typed_value(
                 return Ok(lower);
             }
             if matches!(lower.as_str(), "1" | "on" | "true" | "yes" | "auto") {
-                if let Some(info) = hw
-                    && cpu_profile::gpu_vetoes_async_compute(info)
-                {
+                if hw.map_or(true, cpu_profile::gpu_vetoes_async_compute) {
                     return Err(format!(
                         "LARP_ASYNC_COMPUTE_QUEUE={trimmed_val} is blocked on Intel/UMA/unknown GPUs (hardware compute queue is vetoed)."
                     ));
@@ -676,6 +674,8 @@ mod tests {
             ("LARP_NO_LIVE_QUADS", "depth_only", Some(&b580), "LARP_NO_LIVE_QUADS", "depth_only"),
             ("LARP_NO_LIVE_QUADS", "DEADBEEF", Some(&b580), "LARP_NO_LIVE_QUADS", "deadbeef"),
             ("LARP_ASYNC_COMPUTE_QUEUE", "0", Some(&b580), "LARP_ASYNC_COMPUTE_QUEUE", "0"),
+            ("LARP_ASYNC_COMPUTE_QUEUE", "0", None, "LARP_ASYNC_COMPUTE_QUEUE", "0"),
+            ("LARP_ASYNC_COMPUTE_QUEUE", "off", None, "LARP_ASYNC_COMPUTE_QUEUE", "off"),
             ("LARP_ASYNC_COMPUTE_QUEUE", "1", Some(&rtx5060), "LARP_ASYNC_COMPUTE_QUEUE", "1"),
             ("LARP_SUBRENDER_WORKERS", "8", Some(&b580), "LARP_SUBRENDER_WORKERS", "8"),
             ("LARP_MIP_BIAS", "-0.5", Some(&b580), "LARP_MIP_BIAS", "-0.5"),
@@ -731,7 +731,7 @@ mod tests {
             ("LARP_NO_LIVE_QUADS", "ALL", Some(&b580)),
             ("LARP_NO_LIVE_QUADS", "1", Some(&b580)),
             ("LARP_NO_LIVE_QUADS", "on", Some(&b580)),
-            // Intel / unknown GPU enabling LARP_ASYNC_COMPUTE_QUEUE blocked
+            // Intel / unknown GPU / hw=None enabling LARP_ASYNC_COMPUTE_QUEUE blocked
             ("LARP_ASYNC_COMPUTE_QUEUE", "1", Some(&b580)),
             ("LARP_ASYNC_COMPUTE_QUEUE", "on", Some(&b580)),
             ("LARP_ASYNC_COMPUTE_QUEUE", "true", Some(&b580)),
@@ -739,6 +739,11 @@ mod tests {
             ("LARP_ASYNC_COMPUTE_QUEUE", "auto", Some(&b580)),
             ("LARP_ASYNC_COMPUTE_QUEUE", "1", Some(&unknown_gpu)),
             ("LARP_ASYNC_COMPUTE_QUEUE", "auto", Some(&unknown_gpu)),
+            ("LARP_ASYNC_COMPUTE_QUEUE", "1", None),
+            ("LARP_ASYNC_COMPUTE_QUEUE", "on", None),
+            ("LARP_ASYNC_COMPUTE_QUEUE", "true", None),
+            ("LARP_ASYNC_COMPUTE_QUEUE", "yes", None),
+            ("LARP_ASYNC_COMPUTE_QUEUE", "auto", None),
             // Shell metacharacters in token values
             ("LARP_LOG", "info; calc.exe", Some(&b580)),
             ("LARP_LOG", "info | whoami", Some(&b580)),

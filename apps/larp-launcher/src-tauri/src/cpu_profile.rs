@@ -238,6 +238,17 @@ pub fn resolve_cpu_profile(
         async_compute = false;
     }
 
+    if cpu.logical_cores == 0 {
+        if async_compute || (requested_async_compute && !async_compute_vetoed) {
+            async_compute_vetoed = true;
+            veto_reason = Some(
+                "Unknown CPU topology (logical_cores=0): async_compute fails closed to OFF."
+                    .to_owned(),
+            );
+        }
+        async_compute = false;
+    }
+
     // Step 3: Cross-vendor invariant: NEVER allow `> 5` workers with `async_compute: true`
     // on ANY GPU (including discrete NVIDIA and AMD).
     if async_compute && subrender_workers > STOCK_SUBRENDER_WORKERS {
@@ -248,10 +259,11 @@ pub fn resolve_cpu_profile(
         ));
     }
 
-    // If async_compute remains enabled (only possible on discrete NVIDIA/AMD with workers <= 5),
-    // explicitly pin `LARP_SUBRENDER_WORKERS=5` whenever the runtime default would exceed 5 so
-    // `larp.exe` cannot auto-scale above 5 workers while async_compute is active.
-    if async_compute && runtime_default_workers > STOCK_SUBRENDER_WORKERS {
+    // Whenever async_compute remains enabled (only possible on discrete NVIDIA/AMD with
+    // known CPU topology and workers <= 5), unconditionally pin `LARP_SUBRENDER_WORKERS=5`
+    // so `larp.exe` cannot auto-scale above 5 workers (including hybrid P/E CPUs where
+    // `p_cores == 5` and `logical_cores >= 12`).
+    if async_compute {
         emit_subrender_workers = Some(STOCK_SUBRENDER_WORKERS);
     }
 
@@ -587,6 +599,92 @@ mod tests {
         );
         assert!(!res2.async_compute);
         assert!(res2.async_compute_vetoed);
+
+        // Even with discrete NVIDIA/AMD GPUs, unknown CPU (logical_cores == 0) fails closed.
+        for (label, card) in [
+            ("NVIDIA RTX 5060", hw(0x10de, 0x2d05, 8_192, false, 0)),
+            ("AMD RX 7600", hw(0x1002, 0x7480, 8_192, false, 0)),
+        ] {
+            for preset in [CpuProfilePreset::Auto, CpuProfilePreset::Custom] {
+                let res_cpu0 = resolve_cpu_profile(
+                    &CpuProfileRequest {
+                        preset,
+                        custom_workers: Some(5),
+                        requested_async_compute: Some(true),
+                    },
+                    &unknown_cpu,
+                    &card,
+                );
+                assert!(
+                    !res_cpu0.async_compute,
+                    "{label} ({preset:?}) with logical_cores=0 must fail closed"
+                );
+                assert!(res_cpu0.async_compute_vetoed);
+                assert!(
+                    res_cpu0.veto_reason.as_deref().is_some_and(|r| r.contains("logical_cores=0")),
+                    "{label} ({preset:?}) missing logical_cores=0 veto reason: {:?}",
+                    res_cpu0.veto_reason
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn async_compute_always_pins_subrender_workers_to_5_on_hybrid_and_small_cpus() {
+        let rtx5060 = hw(0x10de, 0x2d05, 8_192, false, 16);
+
+        // Hybrid P/E CPU with p_cores=5 and logical_cores=16: default_subrender_workers is 5,
+        // yet runtime without pin would auto-scale from 16T; must emit Some(5).
+        let hybrid_5p = CpuTopology {
+            brand: Some("13th Gen Intel(R) Core(TM) i5-13400".to_owned()),
+            logical_cores: 16,
+            performance_cores: Some(5),
+            efficiency_cores: Some(4),
+        };
+        assert_eq!(default_subrender_workers(&hybrid_5p), STOCK_SUBRENDER_WORKERS);
+        let hybrid_res = resolve_cpu_profile(
+            &CpuProfileRequest {
+                preset: CpuProfilePreset::Auto,
+                custom_workers: None,
+                requested_async_compute: Some(true),
+            },
+            &hybrid_5p,
+            &rtx5060,
+        );
+        assert!(hybrid_res.async_compute);
+        assert!(!hybrid_res.async_compute_vetoed);
+        assert_eq!(hybrid_res.emit_subrender_workers, Some(STOCK_SUBRENDER_WORKERS));
+        assert!(
+            hybrid_res
+                .env_overrides()
+                .contains(&(SUBRENDER_WORKERS_ENV_KEY, "5".to_owned()))
+        );
+
+        // Standard <= 10T CPU with RTX 5060 and async_compute=true also unconditionally emits Some(5).
+        let cpu8 = CpuTopology {
+            brand: Some("AMD Ryzen 5 3600".to_owned()),
+            logical_cores: 8,
+            performance_cores: None,
+            efficiency_cores: None,
+        };
+        let rtx5060_8t = hw(0x10de, 0x2d05, 8_192, false, 8);
+        let std_res = resolve_cpu_profile(
+            &CpuProfileRequest {
+                preset: CpuProfilePreset::Auto,
+                custom_workers: None,
+                requested_async_compute: Some(true),
+            },
+            &cpu8,
+            &rtx5060_8t,
+        );
+        assert!(std_res.async_compute);
+        assert!(!std_res.async_compute_vetoed);
+        assert_eq!(std_res.emit_subrender_workers, Some(STOCK_SUBRENDER_WORKERS));
+        assert!(
+            std_res
+                .env_overrides()
+                .contains(&(SUBRENDER_WORKERS_ENV_KEY, "5".to_owned()))
+        );
     }
 
     #[test]
