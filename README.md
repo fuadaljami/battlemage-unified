@@ -73,6 +73,7 @@ Keep the extracted release directory intact—especially `bin\shader-replace\` a
 BattlemageUnified\
 ├── larp-launcher.exe          # Standalone desktop launcher
 ├── LICENSE                    # GPL-3.0-or-later license text
+├── NOTICES.md                 # Third-party notices, DLL boundaries, and donor attributions
 ├── OFL.txt                    # SIL Open Font License 1.1 for embedded UI fonts
 └── bin\
     ├── larp.exe               # Compatibility layer runtime
@@ -150,6 +151,9 @@ cargo test --workspace
 
 ### Project License
 Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE).
+
+### Third-Party Notices & Attributions
+See [NOTICES.md](NOTICES.md) for vendored/ported third-party source notices, embedded font licenses, shipped crate and frontend dependency inventories, runtime/external DLL boundaries, and landed upstream donor attributions.
 
 ### Embedded Fonts License
 In-game HUD/menu typography (**Open Sans** and **JetBrains Mono**) and launcher UI fonts are licensed under the **SIL Open Font License 1.1 (`OFL-1.1`)**. See `OFL.txt` in release packages or [`crates/larp-gpu/assets/fonts/OFL.txt`](crates/larp-gpu/assets/fonts/OFL.txt).
