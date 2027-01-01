@@ -537,19 +537,23 @@ unsafe impl Sync for Host {}
 impl Drop for Host {
     fn drop(&mut self) {
         SHUTTING_DOWN.store(true, Ordering::Release);
+        let removed = probe_device_removed_host(self);
         // Stop and join the background compaction worker strictly before
-        // device/allocator teardown so no relocation can touch a dying device.
-        crate::mips::stop_compaction_worker();
+        // device/allocator teardown on healthy exit; on confirmed removal
+        // `latch_device_removed()` has already sealed the worker.
+        if !removed {
+            crate::mips::stop_compaction_worker();
+        }
         // Tear down presenter, XeFG, and standalone XeLL strictly before `self.device` drops
-        // (unless the run-ending latch is already raised or shutdown already completed).
-        if !ending::latched() && !SHUTDOWN_DONE.swap(true, Ordering::AcqRel) {
+        // (unless the run-ending latch is already raised, device is removed, or shutdown already completed).
+        if !removed && !SHUTDOWN_DONE.swap(true, Ordering::AcqRel) {
             if let Some(mut presenter) = try_lock_bounded(
                 &self.presenter,
                 std::time::Duration::from_millis(500),
                 std::time::Duration::from_millis(5),
-                ending::latched,
+                || probe_device_removed_host(self),
             ) {
-                self.teardown_presenter_locked(
+                let _ = self.teardown_presenter_locked(
                     &mut presenter,
                     std::time::Duration::from_millis(500),
                 );
@@ -561,18 +565,57 @@ impl Drop for Host {
         }
         // Release this host's pooled device-local bind buffers off-lock before
         // `self.device` drops, leaving any other live `Host` untouched.
-        self.bind_spares.drain();
+        if !ending::latched() {
+            self.bind_spares.drain();
+        }
     }
 }
 
 static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SHUTDOWN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Records confirmed device loss on the existing run-ending latch without
+/// initializing `HOST`. Raises `ending` (sealing compaction and waking waits),
+/// arms the removal deadline, and notifies XeFG.
+fn latch_device_removed() {
+    ending::raise();
+    ending::arm_removal();
+    crate::xefg::note_device_lost();
+}
+
+/// Probes device removal on an already-initialized `Host`, reusing the existing
+/// `ending` removal latch. Never initializes `HOST`.
+fn probe_device_removed_host(host: &Host) -> bool {
+    if ending::latched() {
+        return true;
+    }
+    // SAFETY: plain query on an already-initialized device.
+    if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+        tracing::warn!(
+            %reason,
+            "device removal detected before/during shutdown; latching removal and bypassing blocking GPU teardown"
+        );
+        latch_device_removed();
+        return true;
+    }
+    false
+}
+
+/// Returns `true` if the existing removal latch is raised or the
+/// already-initialized device reports `GetDeviceRemovedReason() != S_OK`.
+/// Never initializes `HOST`.
+pub(crate) fn device_removed_if_initialized() -> bool {
+    if ending::latched() {
+        return true;
+    }
+    initialized(&HOST).is_some_and(probe_device_removed_host)
+}
+
 fn try_lock_bounded<T>(
     mutex: &Mutex<T>,
     timeout: std::time::Duration,
     poll_interval: std::time::Duration,
-    abort: impl Fn() -> bool,
+    mut abort: impl FnMut() -> bool,
 ) -> Option<std::sync::MutexGuard<'_, T>> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -603,32 +646,109 @@ fn begin_shutdown_once(
     !ending
 }
 
-/// Bounded, idempotent presenter + XeFG + XeLL teardown for process exit.
-/// Never initializes D3D12, skips all GPU/XeFG/XeLL FFI when `ending::latched()`,
-/// and returns without calling `xefg::destroy()` if `self.presenter` stays locked
-/// past `timeout` (e.g. render thread wedged in `Present` / `xellSleep` / GPU hang).
-pub(crate) fn shutdown_presenter(timeout: std::time::Duration) {
-    if !begin_shutdown_once(&SHUTTING_DOWN, &SHUTDOWN_DONE, ending::latched()) {
-        return;
+/// Shared presenter-shutdown orchestrator:
+/// 1. Checks `is_removed` (which probes `GetDeviceRemovedReason` ONLY on an
+///    already-initialized device) BEFORE attempting `presenter`'s lock.
+/// 2. Acquires `presenter` within `timeout`, aborting immediately if device
+///    loss occurs mid-wait.
+/// 3. Runs `quiesce_and_teardown` only on a live device with the lock held.
+fn shutdown_presenter_with<P, R, Q, S>(
+    shutting_down: &std::sync::atomic::AtomicBool,
+    shutdown_done: &std::sync::atomic::AtomicBool,
+    mut is_removed: R,
+    presenter: Option<&Mutex<P>>,
+    timeout: std::time::Duration,
+    mut quiesce_and_teardown: Q,
+    mut on_lock_timeout: S,
+) -> crate::ShutdownOutcome
+where
+    R: FnMut() -> bool,
+    Q: FnMut(&mut P, std::time::Duration) -> crate::ShutdownOutcome,
+    S: FnMut(),
+{
+    let removed = is_removed();
+    if !begin_shutdown_once(shutting_down, shutdown_done, removed) {
+        return if removed || is_removed() {
+            crate::ShutdownOutcome::DeviceLost
+        } else {
+            crate::ShutdownOutcome::Healthy
+        };
     }
-    let Some(host) = HOST.get().and_then(Option::as_ref) else {
-        return;
+    let Some(presenter) = presenter else {
+        return crate::ShutdownOutcome::Healthy;
     };
-    let Some(mut presenter) = try_lock_bounded(
-        &host.presenter,
+    let Some(mut guard) = try_lock_bounded(
+        presenter,
         timeout,
         std::time::Duration::from_millis(5),
-        ending::latched,
+        &mut is_removed,
     ) else {
-        if !ending::latched() {
+        if is_removed() {
+            return crate::ShutdownOutcome::DeviceLost;
+        }
+        on_lock_timeout();
+        return crate::ShutdownOutcome::TimedOut;
+    };
+    if is_removed() {
+        return crate::ShutdownOutcome::DeviceLost;
+    }
+    quiesce_and_teardown(&mut guard, timeout)
+}
+
+/// Shared locked presenter-teardown helper: bypasses SDK teardown whenever
+/// device removal is detected or GPU quiescence fails/times out.
+fn teardown_presenter_with<P>(
+    presenter: &mut P,
+    mut is_removed: impl FnMut() -> bool,
+    mut quiesce: impl FnMut(&mut P) -> crate::ShutdownOutcome,
+    mut run_sdk_teardown: impl FnMut(&mut P),
+) -> crate::ShutdownOutcome {
+    if is_removed() {
+        return crate::ShutdownOutcome::DeviceLost;
+    }
+    match quiesce(presenter) {
+        crate::ShutdownOutcome::Healthy => {}
+        other => return other,
+    }
+    if is_removed() {
+        return crate::ShutdownOutcome::DeviceLost;
+    }
+    run_sdk_teardown(presenter);
+    if is_removed() {
+        crate::ShutdownOutcome::DeviceLost
+    } else {
+        crate::ShutdownOutcome::Healthy
+    }
+}
+
+/// Bounded, idempotent presenter + XeFG + XeLL teardown for process exit.
+/// Never initializes D3D12, queries `GetDeviceRemovedReason` ONLY on the
+/// already-initialized device before presenter locks, skips all GPU/XeFG/XeLL
+/// FFI on confirmed device loss, and returns `TimedOut` without calling
+/// `xefg::destroy()` if `self.presenter` stays locked past `timeout` (e.g.
+/// render thread wedged in `Present` / `xellSleep` / GPU hang).
+pub(crate) fn shutdown_presenter(timeout: std::time::Duration) -> crate::ShutdownOutcome {
+    let host = initialized(&HOST);
+    shutdown_presenter_with(
+        &SHUTTING_DOWN,
+        &SHUTDOWN_DONE,
+        || match host {
+            Some(h) => probe_device_removed_host(h),
+            None => ending::latched(),
+        },
+        host.map(|h| &h.presenter),
+        timeout,
+        |presenter, limit| match host {
+            Some(h) => h.teardown_presenter_locked(presenter, limit),
+            None => crate::ShutdownOutcome::Healthy,
+        },
+        || {
             tracing::warn!(
                 timeout_ms = timeout.as_millis() as u64,
                 "shutdown_presenter: presenter lock stayed held past timeout; skipping XeFG/XeLL destroy to avoid exit deadlock"
             );
-        }
-        return;
-    };
-    host.teardown_presenter_locked(&mut presenter, timeout);
+        },
+    )
 }
 
 /// Host objects the title let go of while a submission may still use them
@@ -3012,6 +3132,12 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 pub(crate) fn retire<T: Send + 'static>(object: T) {
     #[cfg(test)]
     run_retire_entry_hook();
+    if ending::latched() {
+        // No normal retirement on confirmed device removal / run end.
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(u64::MAX, Retired(Box::new(object)));
+        RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
     if let Some(_gate) = try_enter_idle_retire_gate() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -3063,6 +3189,15 @@ const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     #[cfg(test)]
     run_retire_entry_hook();
+    if ending::latched() {
+        // No normal retirement on confirmed device removal / run end.
+        RETIRED_RELEASE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(u64::MAX, (bytes, Box::new(object)));
+        RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
     if let Some(_gate) = try_enter_idle_retire_gate() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -3157,6 +3292,9 @@ fn return_bury_scratch<T>(cell: &'static std::thread::LocalKey<std::cell::Cell<V
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    if ending::latched() {
+        return;
+    }
     let mut done = BURY_RETIRED_SCRATCH.try_with(|c| c.take()).unwrap_or_default();
     done.clear();
     {
@@ -3224,6 +3362,9 @@ fn bury(finished: u64) {
 /// Drains already-completed retired objects (`<= finished()`) without touching
 /// anything still in flight (`#2246`) or `keep_command_memory`.
 pub(crate) fn drain_retired() {
+    if ending::latched() {
+        return;
+    }
     let done = finished();
     if done > 0 {
         bury(done);
@@ -3233,6 +3374,14 @@ pub(crate) fn drain_retired() {
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
+    if ending::latched() {
+        RETIRED_RELEASE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(u64::MAX, (bytes, Box::new(object)));
+        RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
     if crate::perf_flags::opt_release_held()
         && bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
@@ -16609,7 +16758,7 @@ impl Host {
         // counts on these objects being gone when it wakes (a settle is for
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
-        if last > 0 {
+        if last > 0 && !ending::latched() {
             bury(last);
         }
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -16879,11 +17028,23 @@ impl Host {
         timeout: std::time::Duration,
         allow_settle: bool,
     ) -> bool {
+        self.quiesce_present_queue_outcome(p, timeout, allow_settle) == crate::ShutdownOutcome::Healthy
+    }
+
+    fn quiesce_present_queue_outcome(
+        &self,
+        p: Option<&mut Presenter>,
+        timeout: std::time::Duration,
+        allow_settle: bool,
+    ) -> crate::ShutdownOutcome {
+        if probe_device_removed_host(self) {
+            return crate::ShutdownOutcome::DeviceLost;
+        }
         if allow_settle && !SHUTTING_DOWN.load(Ordering::Acquire) {
             settle_now(WHY_SYNC);
         }
-        if ending::latched() {
-            return false;
+        if probe_device_removed_host(self) {
+            return crate::ShutdownOutcome::DeviceLost;
         }
         let deadline = std::time::Instant::now() + timeout;
         let graphics = crate::queues::GRAPHICS;
@@ -16892,38 +17053,51 @@ impl Host {
                 &self.submitted,
                 timeout,
                 std::time::Duration::from_millis(5),
-                ending::latched,
+                || probe_device_removed_host(self),
             ) else {
-                if !ending::latched() {
-                    tracing::warn!(
-                        timeout_ms = timeout.as_millis() as u64,
-                        "quiesce_present_queue: submission lock stayed held past timeout; skipping PRESENT_USES drain"
-                    );
+                if ending::latched() || probe_device_removed_host(self) {
+                    return crate::ShutdownOutcome::DeviceLost;
                 }
-                return false;
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    "quiesce_present_queue: submission lock stayed held past timeout; skipping PRESENT_USES drain"
+                );
+                return crate::ShutdownOutcome::TimedOut;
             };
             self.signal(&mut submitted, graphics)
         };
         let value = match signal_res {
             Ok(v) => v,
             Err(e) => {
-                if crate::xefg::is_device_loss_hr(e.code()) {
-                    crate::xefg::note_device_lost();
+                let device_lost =
+                    crate::xefg::is_device_loss_hr(e.code()) || probe_device_removed_host(self);
+                if device_lost {
+                    latch_device_removed();
                 }
                 tracing::warn!(
                     error = %e,
                     "quiesce_present_queue: graphics queue signal failed; skipping PRESENT_USES drain"
                 );
-                return false;
+                return if device_lost {
+                    crate::ShutdownOutcome::DeviceLost
+                } else {
+                    crate::ShutdownOutcome::TimedOut
+                };
             }
         };
         let fence = &self.fences[graphics];
         let waited = match fence_progress(fence, "quiesce present queue fence") {
             FenceProgress::DeviceRemoved => {
-                crate::xefg::note_device_lost();
-                false
+                latch_device_removed();
+                crate::ShutdownOutcome::DeviceLost
             }
-            FenceProgress::Completed(done) if done >= value => true,
+            FenceProgress::Completed(done) if done >= value => {
+                if probe_device_removed_host(self) {
+                    crate::ShutdownOutcome::DeviceLost
+                } else {
+                    crate::ShutdownOutcome::Healthy
+                }
+            }
             FenceProgress::Completed(_) => {
                 // Process-lifetime auto-reset event (serialized under `self.presenter`)
                 // so a timed-out `SetEventOnCompletion` can never target a closed handle.
@@ -16941,18 +17115,24 @@ impl Host {
                     // SAFETY: live fence and process-lifetime event handle.
                     unsafe { fence.SetEventOnCompletion(value, ev).is_ok() }
                 });
-                let mut ok = false;
+                let mut outcome = crate::ShutdownOutcome::TimedOut;
                 loop {
-                    if ending::latched() {
+                    if probe_device_removed_host(self) {
+                        outcome = crate::ShutdownOutcome::DeviceLost;
                         break;
                     }
                     match fence_progress(fence, "quiesce present queue fence") {
                         FenceProgress::DeviceRemoved => {
-                            crate::xefg::note_device_lost();
+                            latch_device_removed();
+                            outcome = crate::ShutdownOutcome::DeviceLost;
                             break;
                         }
                         FenceProgress::Completed(done) if done >= value => {
-                            ok = true;
+                            outcome = if probe_device_removed_host(self) {
+                                crate::ShutdownOutcome::DeviceLost
+                            } else {
+                                crate::ShutdownOutcome::Healthy
+                            };
                             break;
                         }
                         FenceProgress::Completed(_) => {}
@@ -16968,18 +17148,27 @@ impl Host {
                     if let (true, Some(ev)) = (armed, event) {
                         let slice_ms = rem.as_millis().clamp(1, u128::from(ending::SLICE_MS)) as u32;
                         match ending::wait_interruptible(ev, slice_ms) {
-                            ending::Woke::Shutdown | ending::Woke::Failed(_) => break,
+                            ending::Woke::Shutdown => {
+                                outcome = crate::ShutdownOutcome::DeviceLost;
+                                break;
+                            }
+                            ending::Woke::Failed(_) => {
+                                if probe_device_removed_host(self) {
+                                    outcome = crate::ShutdownOutcome::DeviceLost;
+                                }
+                                break;
+                            }
                             ending::Woke::Signaled | ending::Woke::Timeout => {}
                         }
                     } else {
                         std::thread::sleep(rem.min(std::time::Duration::from_micros(200)));
                     }
                 }
-                ok
+                outcome
             }
         };
-        if !waited {
-            return false;
+        if waited != crate::ShutdownOutcome::Healthy {
+            return waited;
         }
         let drained = {
             let mut uses = PRESENT_USES.lock().unwrap_or_else(|e| e.into_inner());
@@ -16990,42 +17179,43 @@ impl Host {
         }
         // Drop `_held` and `scratch` off-lock strictly after GPU quiescence succeeded.
         drop(drained);
-        true
+        crate::ShutdownOutcome::Healthy
     }
 
     fn teardown_presenter_locked(
         &self,
         presenter: &mut Option<Presenter>,
         timeout: std::time::Duration,
-    ) {
-        if ending::latched() {
-            return;
-        }
-        if !self.quiesce_present_queue(presenter.as_mut(), timeout, false) {
-            if !ending::latched() {
-                tracing::warn!(
-                    "teardown_presenter_locked: present queue did not quiesce; skipping XeFG/XeLL teardown"
-                );
-            }
-            return;
-        }
-        if ending::latched() {
-            return;
-        }
-        crate::dlssfg::before_resize_bounded(timeout);
-        crate::slfg::resizing();
-        crate::xefg::before_resize();
-        crate::xefg::standalone_on_resize();
-        if let Some(p) = presenter.as_mut()
-            && let Some(proxy) = p.fsr_proxy.as_mut()
-        {
-            proxy.disable(p.swap_chain.as_raw());
-        }
-        SHOWN_IN.store(0, Ordering::Release);
-        PRESENT_OCCLUDED.store(false, Ordering::Relaxed);
-        *presenter = None;
-        crate::xefg::destroy();
-        crate::xefg::destroy_standalone();
+    ) -> crate::ShutdownOutcome {
+        teardown_presenter_with(
+            presenter,
+            || probe_device_removed_host(self),
+            |p| {
+                let outcome = self.quiesce_present_queue_outcome(p.as_mut(), timeout, false);
+                if outcome == crate::ShutdownOutcome::TimedOut && !ending::latched() {
+                    tracing::warn!(
+                        "teardown_presenter_locked: present queue did not quiesce; skipping XeFG/XeLL teardown"
+                    );
+                }
+                outcome
+            },
+            |presenter| {
+                crate::dlssfg::before_resize_bounded(timeout);
+                crate::slfg::resizing();
+                crate::xefg::before_resize();
+                crate::xefg::standalone_on_resize();
+                if let Some(p) = presenter.as_mut()
+                    && let Some(proxy) = p.fsr_proxy.as_mut()
+                {
+                    proxy.disable(p.swap_chain.as_raw());
+                }
+                SHOWN_IN.store(0, Ordering::Release);
+                PRESENT_OCCLUDED.store(false, Ordering::Relaxed);
+                *presenter = None;
+                crate::xefg::destroy();
+                crate::xefg::destroy_standalone();
+            },
+        )
     }
 
     /// Signals host queue `queue`'s fence behind what was sent to it: the
@@ -18923,7 +19113,6 @@ impl Host {
             }
         }
         crate::cardzones::layers_unread();
-        FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -18958,6 +19147,9 @@ impl Host {
                 self.removal_data(runs),
                 last_notes(runs)
             ));
+        }
+        if !ending::latched() {
+            FINISHED.store(this_submission, Ordering::SeqCst);
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
@@ -33651,5 +33843,210 @@ mod w9a_3a_tests {
         assert_eq!(acquired.as_deref().copied(), Some(7));
         drop(acquired);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_presenter_probes_only_initialized_device_and_bypasses_on_device_hung_and_fence_max() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use windows::Win32::Foundation::S_OK;
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_HUNG;
+
+        // 1. Uninitialized device: GetDeviceRemovedReason must NEVER be queried;
+        // returns Healthy so normal exit still saves pipeline caches.
+        let shutting_down = AtomicBool::new(false);
+        let shutdown_done = AtomicBool::new(false);
+        let reason_queries = AtomicUsize::new(0);
+        let outcome = super::shutdown_presenter_with::<u32, _, _, _>(
+            &shutting_down,
+            &shutdown_done,
+            || {
+                // Only called when host is initialized; uninitialized skips device query.
+                false
+            },
+            None,
+            Duration::from_millis(50),
+            |_, _| {
+                reason_queries.fetch_add(1, Ordering::SeqCst);
+                crate::ShutdownOutcome::Healthy
+            },
+            || panic!("uninitialized host must not hit lock timeout"),
+        );
+        assert_eq!(outcome, crate::ShutdownOutcome::Healthy);
+        assert_eq!(reason_queries.load(Ordering::SeqCst), 0);
+        // Also verify `initialized` never initializes an empty OnceLock cell.
+        let uninit_host: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        assert!(super::initialized(&uninit_host).is_none());
+        let probed = super::initialized(&uninit_host).is_some_and(|_| {
+            reason_queries.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        assert!(!probed);
+        assert!(uninit_host.get().is_none());
+        assert_eq!(reason_queries.load(Ordering::SeqCst), 0);
+
+        // 2. DXGI_ERROR_DEVICE_HUNG (0x887A0006) on already-initialized device:
+        // queried BEFORE presenter lock, latches removal, and bypasses wedged lock,
+        // GPU wait, retirement, and SDK teardown immediately.
+        let shutting_down = AtomicBool::new(false);
+        let shutdown_done = AtomicBool::new(false);
+        let removal_latch = AtomicBool::new(false);
+        let reason_calls = AtomicUsize::new(0);
+        let retire_calls = AtomicUsize::new(0);
+        let sdk_calls = AtomicUsize::new(0);
+        let lock_timeouts = AtomicUsize::new(0);
+        let presenter = Mutex::new(1u32);
+        let _wedged = presenter.lock().unwrap();
+        let outcome = super::shutdown_presenter_with(
+            &shutting_down,
+            &shutdown_done,
+            || {
+                if removal_latch.load(Ordering::SeqCst) {
+                    return true;
+                }
+                reason_calls.fetch_add(1, Ordering::SeqCst);
+                let hr = DXGI_ERROR_DEVICE_HUNG;
+                assert_eq!(hr.0 as u32, 0x887A_0006);
+                if hr != S_OK {
+                    removal_latch.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            },
+            Some(&presenter),
+            Duration::from_secs(5),
+            |p, _| {
+                super::teardown_presenter_with(
+                    p,
+                    || removal_latch.load(Ordering::SeqCst),
+                    |_| {
+                        retire_calls.fetch_add(1, Ordering::SeqCst);
+                        crate::ShutdownOutcome::Healthy
+                    },
+                    |_| {
+                        sdk_calls.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+            },
+            || {
+                lock_timeouts.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(outcome, crate::ShutdownOutcome::DeviceLost);
+        assert!(removal_latch.load(Ordering::SeqCst));
+        assert_eq!(reason_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(retire_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sdk_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(lock_timeouts.load(Ordering::SeqCst), 0);
+        drop(_wedged);
+
+        // 3. Fence returns UINT64_MAX: latches removal, skips normal retirement
+        // and SDK teardown, and reports DeviceLost.
+        let shutting_down = AtomicBool::new(false);
+        let shutdown_done = AtomicBool::new(false);
+        let removal_latch = AtomicBool::new(false);
+        let retire_calls = AtomicUsize::new(0);
+        let sdk_calls = AtomicUsize::new(0);
+        let presenter = Mutex::new(2u32);
+        let outcome = super::shutdown_presenter_with(
+            &shutting_down,
+            &shutdown_done,
+            || removal_latch.load(Ordering::SeqCst),
+            Some(&presenter),
+            Duration::from_millis(50),
+            |p, _| {
+                super::teardown_presenter_with(
+                    p,
+                    || removal_latch.load(Ordering::SeqCst),
+                    |_| match super::classify_fence_value(u64::MAX) {
+                        super::FenceProgress::DeviceRemoved => {
+                            removal_latch.store(true, Ordering::SeqCst);
+                            crate::ShutdownOutcome::DeviceLost
+                        }
+                        super::FenceProgress::Completed(_) => {
+                            retire_calls.fetch_add(1, Ordering::SeqCst);
+                            crate::ShutdownOutcome::Healthy
+                        }
+                    },
+                    |_| {
+                        sdk_calls.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+            },
+            || panic!("unlocked presenter must not time out"),
+        );
+        assert_eq!(outcome, crate::ShutdownOutcome::DeviceLost);
+        assert!(removal_latch.load(Ordering::SeqCst));
+        assert_eq!(retire_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sdk_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Wedged presenter lock on healthy device: returns TimedOut, skips
+        // retirement and SDK teardown without setting removal latch.
+        let shutting_down = AtomicBool::new(false);
+        let shutdown_done = AtomicBool::new(false);
+        let removal_latch = AtomicBool::new(false);
+        let sdk_calls = AtomicUsize::new(0);
+        let lock_timeouts = AtomicUsize::new(0);
+        let presenter = Mutex::new(3u32);
+        let _wedged = presenter.lock().unwrap();
+        let outcome = super::shutdown_presenter_with(
+            &shutting_down,
+            &shutdown_done,
+            || removal_latch.load(Ordering::SeqCst),
+            Some(&presenter),
+            Duration::from_millis(20),
+            |_, _| {
+                sdk_calls.fetch_add(1, Ordering::SeqCst);
+                crate::ShutdownOutcome::Healthy
+            },
+            || {
+                lock_timeouts.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(outcome, crate::ShutdownOutcome::TimedOut);
+        assert!(!removal_latch.load(Ordering::SeqCst));
+        assert_eq!(lock_timeouts.load(Ordering::SeqCst), 1);
+        assert_eq!(sdk_calls.load(Ordering::SeqCst), 0);
+        drop(_wedged);
+
+        // 5. Healthy initialized device: runs quiesce + retirement + SDK teardown
+        // and returns Healthy (preserving normal-exit cache save).
+        let shutting_down = AtomicBool::new(false);
+        let shutdown_done = AtomicBool::new(false);
+        let removal_latch = AtomicBool::new(false);
+        let retire_calls = AtomicUsize::new(0);
+        let sdk_calls = AtomicUsize::new(0);
+        let presenter = Mutex::new(4u32);
+        let outcome = super::shutdown_presenter_with(
+            &shutting_down,
+            &shutdown_done,
+            || removal_latch.load(Ordering::SeqCst),
+            Some(&presenter),
+            Duration::from_millis(50),
+            |p, _| {
+                super::teardown_presenter_with(
+                    p,
+                    || removal_latch.load(Ordering::SeqCst),
+                    |_| match super::classify_fence_value(42) {
+                        super::FenceProgress::DeviceRemoved => crate::ShutdownOutcome::DeviceLost,
+                        super::FenceProgress::Completed(v) if v >= 42 => {
+                            retire_calls.fetch_add(1, Ordering::SeqCst);
+                            crate::ShutdownOutcome::Healthy
+                        }
+                        super::FenceProgress::Completed(_) => crate::ShutdownOutcome::TimedOut,
+                    },
+                    |_| {
+                        sdk_calls.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+            },
+            || panic!("healthy presenter must not time out"),
+        );
+        assert_eq!(outcome, crate::ShutdownOutcome::Healthy);
+        assert!(!removal_latch.load(Ordering::SeqCst));
+        assert_eq!(retire_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sdk_calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -248,10 +248,36 @@ pub use watch::{
 
 pub mod hud_layout;
 
+/// Outcome of [`shutdown`], telling callers whether GPU teardown finished
+/// cleanly or was bypassed due to confirmed device loss or timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// Device remained healthy and bounded teardown completed (or no GPU host
+    /// was initialized). Callers may save pipeline caches.
+    Healthy,
+    /// Confirmed device loss (`ending::latched()`, `GetDeviceRemovedReason` !=
+    /// `S_OK`, or fence `u64::MAX`). Callers must bypass blocking cache saves.
+    DeviceLost,
+    /// A bounded lock, GPU wait, or worker join timed out during shutdown.
+    /// Callers must bypass potentially blocking cache saves.
+    TimedOut,
+}
+
 /// Tears down the presenter/XeFG/XeLL cleanly (bounded, idempotent) and stops
 /// background GPU worker threads (such as sparse-heap mip compaction) before
 /// process/allocator teardown.
-pub fn shutdown() {
-    host::shutdown_presenter(std::time::Duration::from_millis(500));
-    crate::mips::stop_compaction_worker_bounded(std::time::Duration::from_millis(500));
+pub fn shutdown() -> ShutdownOutcome {
+    let outcome = host::shutdown_presenter(std::time::Duration::from_millis(500));
+    if outcome != ShutdownOutcome::Healthy {
+        crate::mips::seal_compaction_worker();
+        return outcome;
+    }
+    if !crate::mips::stop_compaction_worker_bounded(std::time::Duration::from_millis(500)) {
+        return ShutdownOutcome::TimedOut;
+    }
+    if host::device_removed_if_initialized() {
+        ShutdownOutcome::DeviceLost
+    } else {
+        ShutdownOutcome::Healthy
+    }
 }

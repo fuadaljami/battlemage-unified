@@ -119,6 +119,11 @@ mod suspend_tests {
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
 
+/// Absolute upper bound for the entire title shutdown sequence, armed BEFORE
+/// suspend routines, the shutdown callback (`then`), GPU teardown, or cache
+/// saving can block.
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(3);
+
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
 pub extern "system" fn RegisterAppStateChangeNotification(
@@ -450,6 +455,55 @@ fn claim_and_run_once(slot: &Mutex<Option<Box<dyn FnOnce() + Send>>>, how: &str)
     true
 }
 
+/// Runs the shutdown orchestration with injectable sleeps, termination hook,
+/// suspend routines, and finalization path. Arms ONE independent absolute
+/// [`SHUTDOWN_DEADLINE`] failsafe BEFORE suspend routines or the potentially
+/// blocking `then` callback can run, while keeping [`SUSPEND_DEADLINE`] inside
+/// it and preserving exactly-once execution of `then` (`relaunch`).
+fn start_end_title_with(
+    failsafe_sleep: impl FnOnce(Duration) + Send + 'static,
+    suspend_sleep: impl FnOnce(Duration) + Send + 'static,
+    terminate_failsafe: impl FnOnce() + Send + 'static,
+    suspend_routines: impl FnOnce() + Send + 'static,
+    then: Box<dyn FnOnce() + Send>,
+    end_fn: impl Fn(bool) + Send + Sync + 'static,
+) {
+    // One independent failsafe armed BEFORE suspend routines, the `then`
+    // callback, GPU teardown, or pipeline-cache saving so nothing in shutdown
+    // can stall past `SHUTDOWN_DEADLINE`.
+    std::thread::spawn(move || {
+        failsafe_sleep(SHUTDOWN_DEADLINE);
+        terminate_failsafe();
+    });
+    // Whoever comes first (the routines or the suspend deadline) claims `then`,
+    // runs it while holding the lock so `relaunch` completes before exit,
+    // releases the lock, and proceeds to `end_fn`. The losing thread returns
+    // immediately without double-calling `end_fn` or `save_pipeline_cache()`.
+    let then = std::sync::Arc::new(Mutex::new(Some(then)));
+    let end_fn = std::sync::Arc::new(end_fn);
+    let finish = {
+        let then = then.clone();
+        let end_fn = end_fn.clone();
+        move |how: &str, timed_out: bool| {
+            if !claim_and_run_once(&then, how) {
+                return;
+            }
+            end_fn(timed_out);
+        }
+    };
+    let late = finish.clone();
+    // Not on the calling thread: titles hand the suspend to their window
+    // thread and wait for it inside the routine.
+    std::thread::spawn(move || {
+        suspend_routines();
+        finish("suspended", false);
+    });
+    std::thread::spawn(move || {
+        suspend_sleep(SUSPEND_DEADLINE);
+        late("did not finish suspending in time", true);
+    });
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
@@ -457,37 +511,21 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         return;
     }
     tracing::info!("title: constraining then suspending ({why})");
-    // Whoever comes first (the routines or the deadline) claims `then`, runs
-    // it while holding the lock so `relaunch` completes before exit, releases
-    // the lock, and proceeds to `end()`. The losing thread returns immediately
-    // without double-calling `end()` or `save_pipeline_cache()`.
-    let then = std::sync::Arc::new(Mutex::new(Some(then)));
-    let finish = move |how: &str, timed_out: bool| {
-        if !claim_and_run_once(&then, how) {
-            return;
-        }
-        // Failsafe: bypass all locks, GPU teardown, and pipeline-cache saving
-        // so `TerminateProcess` is guaranteed even if `end()` stalls.
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(3));
+    start_end_title_with(
+        std::thread::sleep,
+        std::thread::sleep,
+        || {
             // SAFETY: last-resort process termination if clean exit stalls.
             unsafe { TerminateProcess(GetCurrentProcess(), 0) };
-        });
-        end(timed_out);
-    };
-    let late = finish.clone();
-    // Not on the calling thread: titles hand the suspend to their window
-    // thread and wait for it inside the routine.
-    std::thread::spawn(move || {
-        larp_tracy::thread_name("larp: title suspend routines");
-        super::placement::title_thread();
-        constrain_then_suspend(&CONSTRAINED, &ROUTINES);
-        finish("suspended", false);
-    });
-    std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
-        late("did not finish suspending in time", true);
-    });
+        },
+        || {
+            larp_tracy::thread_name("larp: title suspend routines");
+            super::placement::title_thread();
+            constrain_then_suspend(&CONSTRAINED, &ROUTINES);
+        },
+        then,
+        end,
+    );
 }
 
 /// Set in the environment of a relaunched `larp`: an inherited handle
@@ -546,19 +584,41 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Finalizes process shutdown after `then` has run:
+/// - On suspend timeout (`timed_out`), bypasses GPU teardown and pipeline cache
+///   saving so a wedged title/render thread never stalls termination.
+/// - On clean suspend, runs bounded GPU teardown (`gpu_shutdown`); saves
+///   pipeline caches ONLY when teardown reports [`larp_gpu::ShutdownOutcome::Healthy`],
+///   bypassing potentially blocking cache saves on confirmed device loss or timeout.
+fn run_end_sequence(
+    timed_out: bool,
+    gpu_shutdown: impl FnOnce() -> larp_gpu::ShutdownOutcome,
+    save_cache: impl FnOnce(),
+    terminate: impl FnOnce(),
+) {
+    let should_save = if timed_out {
+        false
+    } else {
+        gpu_shutdown() == larp_gpu::ShutdownOutcome::Healthy
+    };
+    if should_save {
+        save_cache();
+    }
+    terminate();
+}
+
 fn end(timed_out: bool) {
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
-    // On clean suspend, run bounded GPU presenter/XeFG/XeLL teardown before saving
-    // pipeline caches and terminating. On watchdog timeout, skip GPU shutdown so a
-    // wedged title/render thread never stalls `TerminateProcess`.
-    if !timed_out {
-        larp_gpu::shutdown();
-    }
-    // Compiled host pipelines kept for the next run.
-    larp_gpu::pipeline::save_pipeline_cache();
-    // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    run_end_sequence(
+        timed_out,
+        larp_gpu::shutdown,
+        larp_gpu::pipeline::save_pipeline_cache,
+        || {
+            // SAFETY: ends this process, as the console ends a suspended title.
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        },
+    );
 }
 
 pub(crate) fn module() -> HleModule {
@@ -733,5 +793,410 @@ mod wndproc_tests {
         // Lock must already be dropped and subsequent callers must lose immediately.
         assert!(!claim_and_run_once(&slot, "timed out"));
         assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    struct FakeClockInner {
+        now: Duration,
+        waiters: Vec<Duration>,
+        cancelled: bool,
+    }
+
+    #[derive(Clone)]
+    struct FakeClock {
+        inner: std::sync::Arc<(Mutex<FakeClockInner>, std::sync::Condvar)>,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self {
+                inner: std::sync::Arc::new((
+                    Mutex::new(FakeClockInner {
+                        now: Duration::ZERO,
+                        waiters: Vec::new(),
+                        cancelled: false,
+                    }),
+                    std::sync::Condvar::new(),
+                )),
+            }
+        }
+
+        fn sleep(&self, dur: Duration) -> bool {
+            let (lock, cv) = &*self.inner;
+            let mut state = lock.lock().unwrap();
+            let target = state.now + dur;
+            state.waiters.push(target);
+            cv.notify_all();
+            while !state.cancelled && state.now < target {
+                state = cv.wait(state).unwrap();
+            }
+            !state.cancelled
+        }
+
+        fn wait_registered(&self, count: usize) {
+            let (lock, cv) = &*self.inner;
+            let mut state = lock.lock().unwrap();
+            while state.waiters.len() < count {
+                state = cv.wait(state).unwrap();
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            let (lock, cv) = &*self.inner;
+            let mut state = lock.lock().unwrap();
+            state.now += delta;
+            cv.notify_all();
+        }
+
+        fn now(&self) -> Duration {
+            self.inner.0.lock().unwrap().now
+        }
+
+        fn cancel(&self) {
+            let (lock, cv) = &*self.inner;
+            let mut state = lock.lock().unwrap();
+            state.cancelled = true;
+            cv.notify_all();
+        }
+    }
+
+    #[test]
+    fn shutdown_failsafe_terminates_hung_callback_within_3s_absolute_deadline() {
+        let clock = FakeClock::new();
+        let (cb_entered_tx, cb_entered_rx) = std::sync::mpsc::channel();
+        let (unblock_cb_tx, unblock_cb_rx) = std::sync::mpsc::channel::<()>();
+        let (term_tx, term_rx) = std::sync::mpsc::channel();
+        let gpu_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let save_calls = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let c_fail = clock.clone();
+        let c_susp = clock.clone();
+        let c_term = clock.clone();
+        let term_tx_fail = term_tx.clone();
+        let gpu_c = gpu_calls.clone();
+        let save_c = save_calls.clone();
+
+        start_end_title_with(
+            move |d| {
+                assert_eq!(d, SHUTDOWN_DEADLINE);
+                if c_fail.sleep(d) {
+                    let _ = term_tx_fail.send(("failsafe", c_fail.now()));
+                }
+            },
+            move |d| {
+                assert_eq!(d, SUSPEND_DEADLINE);
+                let _ = c_susp.sleep(d);
+            },
+            move || {
+                // Terminate fired via failsafe sleep above.
+                let _ = c_term.now();
+            },
+            || {},
+            Box::new(move || {
+                let _ = cb_entered_tx.send(());
+                let _ = unblock_cb_rx.recv();
+            }),
+            move |timed_out| {
+                let gpu_c = gpu_c.clone();
+                let save_c = save_c.clone();
+                let term_tx = term_tx.clone();
+                run_end_sequence(
+                    timed_out,
+                    move || {
+                        gpu_c.fetch_add(1, Ordering::SeqCst);
+                        larp_gpu::ShutdownOutcome::Healthy
+                    },
+                    move || {
+                        save_c.fetch_add(1, Ordering::SeqCst);
+                    },
+                    move || {
+                        let _ = term_tx.send(("normal", Duration::ZERO));
+                    },
+                );
+            },
+        );
+
+        // Both the 3s failsafe and 1s suspend deadline register while `then` is hung.
+        clock.wait_registered(2);
+        cb_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Advance to 2.999s: not terminated yet.
+        clock.advance(Duration::from_millis(2999));
+        assert!(term_rx.recv_timeout(Duration::from_millis(25)).is_err());
+
+        // Advance 1ms to 3.000s: failsafe fires within absolute 3s deadline.
+        clock.advance(Duration::from_millis(1));
+        let (who, at) = term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(who, "failsafe");
+        assert_eq!(at, SHUTDOWN_DEADLINE);
+        assert_eq!(gpu_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(save_calls.load(Ordering::SeqCst), 0);
+
+        clock.cancel();
+        let _ = unblock_cb_tx.send(());
+    }
+
+    #[test]
+    fn shutdown_suspend_timeout_runs_relaunch_once_and_bypasses_gpu_and_cache_save() {
+        let clock = FakeClock::new();
+        let (unblock_susp_tx, unblock_susp_rx) = std::sync::mpsc::channel::<()>();
+        let (term_tx, term_rx) = std::sync::mpsc::channel();
+        let relaunch_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let gpu_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let save_calls = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let c_fail = clock.clone();
+        let c_susp = clock.clone();
+        let c_end = clock.clone();
+        let relaunch_c = relaunch_calls.clone();
+        let gpu_c = gpu_calls.clone();
+        let save_c = save_calls.clone();
+
+        start_end_title_with(
+            move |d| {
+                let _ = c_fail.sleep(d);
+            },
+            move |d| {
+                assert_eq!(d, SUSPEND_DEADLINE);
+                let _ = c_susp.sleep(d);
+            },
+            || {},
+            move || {
+                let _ = unblock_susp_rx.recv();
+            },
+            Box::new(move || {
+                relaunch_c.fetch_add(1, Ordering::SeqCst);
+            }),
+            move |timed_out| {
+                assert!(timed_out);
+                let gpu_c = gpu_c.clone();
+                let save_c = save_c.clone();
+                let term_tx = term_tx.clone();
+                let now = c_end.now();
+                run_end_sequence(
+                    timed_out,
+                    move || {
+                        gpu_c.fetch_add(1, Ordering::SeqCst);
+                        larp_gpu::ShutdownOutcome::Healthy
+                    },
+                    move || {
+                        save_c.fetch_add(1, Ordering::SeqCst);
+                    },
+                    move || {
+                        let _ = term_tx.send(now);
+                    },
+                );
+            },
+        );
+
+        clock.wait_registered(2);
+        clock.advance(SUSPEND_DEADLINE);
+        let at = term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(at, SUSPEND_DEADLINE);
+        assert_eq!(relaunch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(save_calls.load(Ordering::SeqCst), 0);
+
+        // Even if suspend eventually returns later, `then` must never run twice.
+        let _ = unblock_susp_tx.send(());
+        clock.cancel();
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(relaunch_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shutdown_hung_suspend_plus_hung_callback_still_hits_3s_absolute_deadline() {
+        let clock = FakeClock::new();
+        let (unblock_susp_tx, unblock_susp_rx) = std::sync::mpsc::channel::<()>();
+        let (cb_entered_tx, cb_entered_rx) = std::sync::mpsc::channel();
+        let (unblock_cb_tx, unblock_cb_rx) = std::sync::mpsc::channel::<()>();
+        let (term_tx, term_rx) = std::sync::mpsc::channel();
+
+        let c_fail = clock.clone();
+        let c_susp = clock.clone();
+        let term_tx_fail = term_tx.clone();
+
+        start_end_title_with(
+            move |d| {
+                if c_fail.sleep(d) {
+                    let _ = term_tx_fail.send(c_fail.now());
+                }
+            },
+            move |d| {
+                let _ = c_susp.sleep(d);
+            },
+            || {},
+            move || {
+                let _ = unblock_susp_rx.recv();
+            },
+            Box::new(move || {
+                let _ = cb_entered_tx.send(());
+                let _ = unblock_cb_rx.recv();
+            }),
+            |_| {},
+        );
+
+        clock.wait_registered(2);
+        // 1s: suspend deadline fires and enters the hung callback.
+        clock.advance(SUSPEND_DEADLINE);
+        cb_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // +2s (total 3s, NOT 1s + 3s = 4s): absolute failsafe terminates.
+        clock.advance(SHUTDOWN_DEADLINE - SUSPEND_DEADLINE);
+        let at = term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(at, SHUTDOWN_DEADLINE);
+
+        clock.cancel();
+        let _ = unblock_susp_tx.send(());
+        let _ = unblock_cb_tx.send(());
+    }
+
+    #[test]
+    fn shutdown_hung_sdk_and_hung_saver_both_terminate_at_3s_failsafe() {
+        for hang_saver in [false, true] {
+            let clock = FakeClock::new();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+            let (term_tx, term_rx) = std::sync::mpsc::channel();
+            let unblock_rx = std::sync::Arc::new(Mutex::new(Some(unblock_rx)));
+            let entered_tx = std::sync::Arc::new(Mutex::new(Some(entered_tx)));
+
+            let c_fail = clock.clone();
+            let c_susp = clock.clone();
+            let term_tx_fail = term_tx.clone();
+
+            start_end_title_with(
+                move |d| {
+                    if c_fail.sleep(d) {
+                        let _ = term_tx_fail.send(c_fail.now());
+                    }
+                },
+                move |d| {
+                    let _ = c_susp.sleep(d);
+                },
+                || {},
+                || {},
+                Box::new(|| {}),
+                move |timed_out| {
+                    let entered_sdk = entered_tx.clone();
+                    let unblock_sdk = unblock_rx.clone();
+                    let entered_save = entered_tx.clone();
+                    let unblock_save = unblock_rx.clone();
+                    run_end_sequence(
+                        timed_out,
+                        move || {
+                            if !hang_saver {
+                                if let Some(tx) = entered_sdk.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = unblock_sdk.lock().unwrap().take() {
+                                    let _ = rx.recv();
+                                }
+                            }
+                            larp_gpu::ShutdownOutcome::Healthy
+                        },
+                        move || {
+                            if hang_saver {
+                                if let Some(tx) = entered_save.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = unblock_save.lock().unwrap().take() {
+                                    let _ = rx.recv();
+                                }
+                            }
+                        },
+                        || {},
+                    );
+                },
+            );
+
+            clock.wait_registered(2);
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            clock.advance(SHUTDOWN_DEADLINE);
+            let at = term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(at, SHUTDOWN_DEADLINE);
+            clock.cancel();
+            let _ = unblock_tx.send(());
+        }
+    }
+
+    #[test]
+    fn shutdown_healthy_path_saves_cache_and_runs_relaunch_once_while_loss_or_timeout_bypasses_save() {
+        // 1. Healthy path: relaunch once, gpu shutdown once, cache saved once.
+        let clock = FakeClock::new();
+        let (term_tx, term_rx) = std::sync::mpsc::channel();
+        let relaunch = std::sync::Arc::new(AtomicUsize::new(0));
+        let gpu = std::sync::Arc::new(AtomicUsize::new(0));
+        let saved = std::sync::Arc::new(AtomicUsize::new(0));
+        let c_fail = clock.clone();
+        let c_susp = clock.clone();
+        let r_c = relaunch.clone();
+        let g_c = gpu.clone();
+        let s_c = saved.clone();
+
+        start_end_title_with(
+            move |d| {
+                let _ = c_fail.sleep(d);
+            },
+            move |d| {
+                let _ = c_susp.sleep(d);
+            },
+            || {},
+            || {},
+            Box::new(move || {
+                r_c.fetch_add(1, Ordering::SeqCst);
+            }),
+            move |timed_out| {
+                assert!(!timed_out);
+                let g_c = g_c.clone();
+                let s_c = s_c.clone();
+                let term_tx = term_tx.clone();
+                run_end_sequence(
+                    timed_out,
+                    move || {
+                        g_c.fetch_add(1, Ordering::SeqCst);
+                        larp_gpu::ShutdownOutcome::Healthy
+                    },
+                    move || {
+                        s_c.fetch_add(1, Ordering::SeqCst);
+                    },
+                    move || {
+                        let _ = term_tx.send(());
+                    },
+                );
+            },
+        );
+
+        term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(relaunch.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu.load(Ordering::SeqCst), 1);
+        assert_eq!(saved.load(Ordering::SeqCst), 1);
+        // Advancing past suspend deadline must never double-run relaunch or save.
+        clock.advance(SUSPEND_DEADLINE);
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(relaunch.load(Ordering::SeqCst), 1);
+        assert_eq!(saved.load(Ordering::SeqCst), 1);
+        clock.cancel();
+
+        // 2. Confirmed device loss and GPU teardown timeout: cache save MUST be bypassed.
+        for outcome in [
+            larp_gpu::ShutdownOutcome::DeviceLost,
+            larp_gpu::ShutdownOutcome::TimedOut,
+        ] {
+            let saved = std::sync::Arc::new(AtomicUsize::new(0));
+            let terminated = std::sync::Arc::new(AtomicUsize::new(0));
+            let s_c = saved.clone();
+            let t_c = terminated.clone();
+            run_end_sequence(
+                false,
+                move || outcome,
+                move || {
+                    s_c.fetch_add(1, Ordering::SeqCst);
+                },
+                move || {
+                    t_c.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            assert_eq!(saved.load(Ordering::SeqCst), 0);
+            assert_eq!(terminated.load(Ordering::SeqCst), 1);
+        }
     }
 }
