@@ -89,10 +89,10 @@ pub(super) fn select_compact_drop_heaps(
 }
 
 fn movable(r: &Record, hosted: &Arc<Hosted>) -> bool {
-    // Reject any loaded texture (and its entire alias group) so `level_image`
+    // Reject any loaded or cpu_read texture (and its entire alias group) so `level_image`
     // direct readback can never observe an uncopied `COPY_DEST` relocation
     // destination between `MIPS` unlock and `Host::mips_send` submission (A1).
-    r.changes.is_empty() && hosted.settled() && r.loaded.is_none()
+    r.changes.is_empty() && hosted.settled() && r.loaded.is_none() && !r.range.cpu_read
 }
 
 fn users_all_shown(store: &Store, g: &Group) -> bool {
@@ -105,7 +105,9 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
 }
 
 fn still_movable(m: &mut Mips, g: &Group) -> bool {
-    users_all_shown(&m.store, g)
+    !m.reclaim
+        .is_texture_draining(Arc::as_ptr(&g.hosted) as usize, g.hosted.heap())
+        && users_all_shown(&m.store, g)
         && g.handles.iter().all(|member| {
             record(m, member.handle).is_ok_and(|r| {
                 r.next_change == member.next_change
@@ -158,6 +160,13 @@ fn publish_group(
     {
         entry.hosted = new.clone();
     }
+    m.reclaim.note_drain(
+        Arc::as_ptr(&g.hosted) as usize,
+        Arc::as_ptr(new) as usize,
+        g.hosted.heap(),
+        p.bytes,
+        crate::host::started_fences().next_submission(),
+    );
 }
 
 /// Submission-thread entry point (`Host::mips_send` -> `mips::submission()`).
@@ -547,14 +556,31 @@ fn snapshot_candidates(
     frame: u64,
     evicted: &mut Vec<Arc<Hosted>>,
 ) -> Vec<Group> {
+    m.retire_reclaim(crate::host::completed_fences(), frame);
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
     let mut blocked: HashSet<*const Hosted> = HashSet::new();
     let mut blocked_heaps: HashSet<u64> = HashSet::new();
+    // Exclude any sparse heap currently draining until its last GPU fence retires.
+    for &heap in sparse {
+        if m.reclaim.is_heap_draining(heap) {
+            blocked_heaps.insert(heap);
+        }
+    }
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else {
             continue;
         };
+        // Any open change referencing a texture on a sparse heap pins that heap.
+        for c in &r.changes {
+            if let Some(h) = c.hosted.as_ref() {
+                let heap = h.heap();
+                if rank(heap).is_some() {
+                    blocked.insert(Arc::as_ptr(h));
+                    blocked_heaps.insert(heap);
+                }
+            }
+        }
         let Some((first, shape, hosted)) = r.shown.as_ref() else {
             continue;
         };
@@ -563,7 +589,10 @@ fn snapshot_candidates(
             continue;
         };
         let key = Arc::as_ptr(hosted);
-        if !movable(r, hosted) || single_plane_subresources(hosted.desc()).is_none() {
+        if !movable(r, hosted)
+            || single_plane_subresources(hosted.desc()).is_none()
+            || m.reclaim.is_texture_draining(key as usize, heap)
+        {
             blocked.insert(key);
             blocked_heaps.insert(heap);
             continue;
@@ -589,14 +618,19 @@ fn snapshot_candidates(
     }
     let mut candidates = Vec::with_capacity(groups.len());
     for (key, g) in groups {
-        if blocked.contains(&key) || !users_all_shown(&m.store, &g) {
+        let alias_shared = g.handles.len() > 1
+            || g.name
+                .and_then(|name| m.store.by_name.get(&name))
+                .is_some_and(|s| s.users > 1);
+        if blocked.contains(&key) || alias_shared || !users_all_shown(&m.store, &g) {
             blocked_heaps.insert(g.hosted.heap());
         } else {
             candidates.push(g);
         }
     }
     // Drop kept textures only from the top `COMPACT_DROP_HEAPS` emptiest
-    // unblocked sparse heaps that can genuinely empty.
+    // unblocked sparse heaps that can genuinely empty (excluding draining,
+    // blocked, pinned, and alias-shared heaps).
     let drop_heaps = select_compact_drop_heaps(sparse, &blocked_heaps, COMPACT_DROP_HEAPS);
     if !drop_heaps.is_empty() {
         let dropped = m
@@ -657,6 +691,8 @@ mod tests {
                     sent: true,
                 })
             }),
+            demand_frame: 0,
+            return_eligible_seq: 0,
         }
     }
 
@@ -675,6 +711,85 @@ mod tests {
         assert!(!selected.contains(&70));
         assert!(!selected.contains(&80));
         assert_eq!(COMPACT_DROP_HEAPS, 6);
+    }
+
+    #[test]
+    fn compact_snapshot_enforces_six_plus_one_drop_cap_and_excludes_draining_pinned_alias_heaps() {
+        use crate::host::QueueFences;
+
+        let shape = test_shape();
+        let mut m = Mips::default();
+        let mut evicted = Vec::new();
+
+        // Heaps 1..=7 are clean eligible sparse heaps with kept textures (6 + 1 candidates).
+        // Heap 100: draining; Heap 101: pinned (`cpu_read`); Heap 102: alias-shared (2 handles).
+        let mut kept_names = Vec::new();
+        for (i, heap) in [100u64, 1, 101, 2, 102, 3, 4, 5, 6, 7].into_iter().enumerate() {
+            let name = Name { path: 1, index: i as u32, first: 0 };
+            let hosted = Hosted::for_compaction_test(heap);
+            m.store.tick += 1;
+            let tick = m.store.tick;
+            m.store.by_name.insert(
+                name,
+                Stored {
+                    hosted,
+                    key: [0; 14],
+                    users: 0,
+                    since: tick,
+                    bytes: 4096,
+                    hashes: None,
+                },
+            );
+            m.store.kept.insert(tick, name);
+            m.store.kept_bytes += 4096;
+            kept_names.push((heap, name));
+        }
+
+        // Mark heap 100 as draining with an unretired fence.
+        m.reclaim.note_drain(
+            1,
+            2,
+            100,
+            4096,
+            QueueFences { submission: u64::MAX, copy: 0, early: 0, back: 0 },
+        );
+
+        // Pin heap 101 with a `cpu_read` record.
+        let mut pinned_rec = make_record(Hosted::for_compaction_test(101), shape.clone(), None, false);
+        pinned_rec.range.cpu_read = true;
+        insert(&mut m, pinned_rec, &mut evicted);
+
+        // Make heap 102 alias-shared across two handles.
+        let shared = Hosted::for_compaction_test(102);
+        let shared_name = Name { path: 99, index: 1, first: 0 };
+        insert(&mut m, make_record(shared.clone(), shape.clone(), Some(shared_name), false), &mut evicted);
+        insert(&mut m, make_record(shared.clone(), shape.clone(), Some(shared_name), false), &mut evicted);
+        m.store.by_name.insert(
+            shared_name,
+            Stored {
+                hosted: shared,
+                key: [0; 14],
+                users: 2,
+                since: 0,
+                bytes: 4096,
+                hashes: None,
+            },
+        );
+
+        let sparse = [100u64, 1, 101, 2, 102, 3, 4, 5, 6, 7];
+        let _order = snapshot_candidates(&mut m, &sparse, 1, &mut evicted);
+
+        // Exactly COMPACT_DROP_HEAPS (6) emptiest eligible heaps (1..=6) had kept textures dropped;
+        // the 7th eligible heap (7) and all excluded heaps (100, 101, 102) kept theirs untouched.
+        assert_eq!(evicted.len(), COMPACT_DROP_HEAPS);
+        for (heap, name) in kept_names {
+            let still_present = m.store.by_name.contains_key(&name);
+            if (1..=6).contains(&heap) {
+                assert!(!still_present, "eligible heap {heap} within cap 6 must drop");
+            } else {
+                assert!(still_present, "heap {heap} (7th or excluded) must NOT be dropped");
+            }
+        }
     }
 
     #[test]

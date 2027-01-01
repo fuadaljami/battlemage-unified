@@ -63,6 +63,8 @@ fn make_record(desc: [u32; 14], first: u32, content: Option<Content>) -> Record 
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: None,
+        demand_frame: 0,
+        return_eligible_seq: 0,
     }
 }
 

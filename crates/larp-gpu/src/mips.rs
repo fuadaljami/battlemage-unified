@@ -425,6 +425,13 @@ struct Record {
     /// its bytes' size; it has no changes, and shows its one texture from
     /// its hand-out on.
     loaded: Option<Box<Loading>>,
+    /// Most recent frame on which this handle was actively demanded (`hand_out`,
+    /// `set_levels`, `view_of`), used to separate active demand from cold textures.
+    demand_frame: u64,
+    /// Monotonic sequence assigned when this handle first became eligible to
+    /// return from `ASIDE -> Card` (0 while on Card); preserved across steady
+    /// requests so an old binding never starves behind newer arrivals.
+    return_eligible_seq: u64,
 }
 
 impl Record {
@@ -531,6 +538,169 @@ struct Mips {
     /// By the address of their bytes.
     buffers: BTreeMap<usize, Buffer>,
     store: Store,
+    /// Fence-tracked in-flight drains and pending promotions (`3C-08`).
+    reclaim: ReclaimState,
+}
+
+impl Mips {
+    fn retire_reclaim(&mut self, completed: crate::host::QueueFences, frame: u64) {
+        self.reclaim.retire(completed, frame);
+        self.store.retire_going(completed, frame);
+    }
+}
+
+/// Frames within which a handle's last `view_of`/`set_levels`/`hand_out` counts
+/// as active demand when ordering `ASIDE -> Card` return candidates.
+const ACTIVE_DEMAND_WINDOW: u64 = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InFlightDrain {
+    source_key: usize,
+    dest_key: usize,
+    source_heap: u64,
+    bytes: u64,
+    fences: crate::host::QueueFences,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPromotion {
+    dest_key: usize,
+    bytes: u64,
+    fences: crate::host::QueueFences,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackedEviction {
+    bytes: u64,
+    fences: crate::host::QueueFences,
+    /// Frame when all queue fences were first observed retired (`None` until then).
+    retired_frame: Option<u64>,
+}
+
+#[derive(Default)]
+struct ReclaimState {
+    drains: Vec<InFlightDrain>,
+    promotions: Vec<PendingPromotion>,
+    retired_drain_credit: VecDeque<TrackedEviction>,
+    next_return_seq: u64,
+}
+
+impl ReclaimState {
+    fn alloc_return_seq(&mut self) -> u64 {
+        self.next_return_seq = self.next_return_seq.saturating_add(1);
+        self.next_return_seq
+    }
+
+    pub(super) fn note_drain(
+        &mut self,
+        source_key: usize,
+        dest_key: usize,
+        source_heap: u64,
+        bytes: u64,
+        fences: crate::host::QueueFences,
+    ) {
+        self.drains.push(InFlightDrain {
+            source_key,
+            dest_key,
+            source_heap,
+            bytes,
+            fences,
+        });
+    }
+
+    fn note_promotion(&mut self, dest_key: usize, bytes: u64, fences: crate::host::QueueFences) {
+        self.promotions.push(PendingPromotion { dest_key, bytes, fences });
+    }
+
+    /// Retires in-flight drains and pending promotions ONLY once EVERY queue in
+    /// `fences` has retired (handling cross-queue lag). Retired drains convert
+    /// into bounded-lifetime eviction credit for headroom accounting.
+    pub(super) fn retire(&mut self, completed: crate::host::QueueFences, frame: u64) {
+        let mut i = 0;
+        while i < self.drains.len() {
+            if completed.retired(self.drains[i].fences) {
+                let done = self.drains.swap_remove(i);
+                self.retired_drain_credit.push_back(TrackedEviction {
+                    bytes: done.bytes,
+                    fences: done.fences,
+                    retired_frame: Some(frame),
+                });
+            } else {
+                i += 1;
+            }
+        }
+        self.promotions.retain(|p| !completed.retired(p.fences));
+        self.retired_drain_credit
+            .retain(|e| e.retired_frame.is_some_and(|at| frame < at.saturating_add(GOING_FRAMES)));
+    }
+
+    fn pending_promotion_bytes(&self) -> u64 {
+        self.promotions.iter().fold(0u64, |acc, p| acc.saturating_add(p.bytes))
+    }
+
+    fn in_flight_drain_bytes(&self) -> u64 {
+        self.drains.iter().fold(0u64, |acc, d| acc.saturating_add(d.bytes))
+    }
+
+    fn retired_drain_credit_bytes(&self) -> u64 {
+        self.retired_drain_credit
+            .iter()
+            .filter(|e| e.retired_frame.is_some())
+            .fold(0u64, |acc, e| acc.saturating_add(e.bytes))
+    }
+
+    pub(super) fn is_heap_draining(&self, heap: u64) -> bool {
+        heap != 0 && self.drains.iter().any(|d| d.source_heap == heap)
+    }
+
+    pub(super) fn is_texture_draining(&self, key: usize, heap: u64) -> bool {
+        self.is_heap_draining(heap)
+            || self.drains.iter().any(|d| d.source_key == key || d.dest_key == key)
+    }
+}
+
+/// Priority metadata for anti-starvation `ASIDE -> Card` return ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReturnPriority {
+    active_demand: bool,
+    eligible_seq: u64,
+    last_demand: u64,
+    tie_key: u64,
+}
+
+/// Orders return/promotion candidates so active demand is always served before
+/// inactive work, and within each tier guarantees `reserve = max(1, max_batch / 4)`
+/// slots for the oldest-eligible work (smallest `eligible_seq`) BEFORE sorting
+/// remaining ties newest-first (recency). Prevents starvation of an old
+/// continuously requested mip under steady new arrivals.
+fn order_return_candidates<T>(items: Vec<(ReturnPriority, T)>, max_batch: usize) -> Vec<T> {
+    let (mut active, mut inactive): (Vec<_>, Vec<_>) =
+        items.into_iter().partition(|(p, _)| p.active_demand);
+    let mut out = order_tier_anti_starvation(&mut active, max_batch);
+    out.extend(order_tier_anti_starvation(&mut inactive, max_batch));
+    out
+}
+
+fn order_tier_anti_starvation<T>(tier: &mut Vec<(ReturnPriority, T)>, max_batch: usize) -> Vec<T> {
+    if tier.len() <= 1 {
+        return tier.drain(..).map(|(_, item)| item).collect();
+    }
+    let reserve = if max_batch == 0 {
+        0
+    } else {
+        (max_batch / 4).max(1).min(tier.len())
+    };
+    // Oldest-eligible first for the reserved guarantee slots.
+    tier.sort_unstable_by_key(|(p, _)| (p.eligible_seq, p.tie_key));
+    let mut rest = tier.split_off(reserve);
+    // Recency / newest-first for remaining ties after the reserved oldest-eligible slice.
+    rest.sort_unstable_by_key(|(p, _)| {
+        (std::cmp::Reverse(p.last_demand), std::cmp::Reverse(p.eligible_seq), p.tie_key)
+    });
+    let mut out = Vec::with_capacity(tier.len() + rest.len());
+    out.extend(tier.drain(..).map(|(_, item)| item));
+    out.extend(rest.into_iter().map(|(_, item)| item));
+    out
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
@@ -951,6 +1121,8 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: None,
+        demand_frame: crate::frame::current(),
+        return_eligible_seq: 0,
     };
     let mips = levels_of(&record);
     let mut evicted = Vec::new();
@@ -1029,6 +1201,7 @@ pub fn set_levels(handle: u64, first: u32) -> Option<u32> {
             return None;
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        r.demand_frame = crate::frame::current();
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
         let repair = repair_end(r, first, before);
@@ -1238,6 +1411,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     with_mips(|m| match record(m, handle) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
+            r.demand_frame = crate::frame::current();
             if crate::resource::placed_desc_key(resource) != r.key {
                 let (texinfo, class) = (r.range.texinfo, r.range.class);
                 premise(OTHER_DESC, || {
@@ -2110,9 +2284,10 @@ struct Store {
     kept: BTreeMap<u64, Name>,
     tick: u64,
     kept_bytes: u64,
-    /// Bytes dropped that the system may count still: submissions started
-    /// and the frame at the drop, the bytes.
-    going: VecDeque<(u64, u64, u64)>,
+    /// Dropped textures whose GPU fences have not all retired yet, or that
+    /// retired within the last [`GOING_FRAMES`] frames. Unretired entries
+    /// NEVER contribute eviction credit (handling cross-queue lag).
+    going: VecDeque<TrackedEviction>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The base kept-side ceiling before commit pressure (zero without a budget).
@@ -2234,8 +2409,7 @@ impl Store {
             return;
         }
         self.looked = Some(frame);
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        self.retire_going(crate::host::completed_fences(), frame);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
@@ -2254,7 +2428,7 @@ impl Store {
         let floor = kept_floor(self.limit, f.used, target, f.budget);
         self.floor = Some(floor);
         self.trim_to_limit(frame, evicted);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let going = self.retired_going_bytes();
         if asked == 0 {
             return;
         }
@@ -2343,15 +2517,43 @@ impl Store {
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
     /// (counted) and returns `(Arc<Hosted>, bytes)` for deferred drop outside `MIPS`.
     fn drop_named_deferred(&mut self, frame: u64, name: Name) -> Option<(Arc<Hosted>, u64)> {
+        let _ = frame;
         let s = self.by_name.remove(&name)?;
         notify_pooled_release(&s.hosted);
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.going.push_back(TrackedEviction {
+            bytes: s.bytes,
+            fences: crate::host::started_fences(),
+            retired_frame: None,
+        });
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some((s.hosted, s.bytes))
+    }
+
+    /// Marks evictions as retired ONLY once every queue in `fences` has retired
+    /// (no premature credit under cross-queue lag) and prunes entries older
+    /// than [`GOING_FRAMES`] post-retirement.
+    fn retire_going(&mut self, completed: crate::host::QueueFences, frame: u64) {
+        for entry in &mut self.going {
+            if entry.retired_frame.is_none() && completed.retired(entry.fences) {
+                entry.retired_frame = Some(frame);
+            }
+        }
+        self.going.retain(|entry| match entry.retired_frame {
+            None => true,
+            Some(at) => frame < at.saturating_add(GOING_FRAMES),
+        });
+    }
+
+    /// Evicted bytes whose last GPU fence across ALL queues has already retired.
+    fn retired_going_bytes(&self) -> u64 {
+        self.going
+            .iter()
+            .filter(|entry| entry.retired_frame.is_some())
+            .fold(0u64, |acc, entry| acc.saturating_add(entry.bytes))
     }
 }
 
@@ -2778,6 +2980,8 @@ pub(crate) fn stop_compaction_worker_bounded(timeout: std::time::Duration) -> bo
 
 /// Checks whether sampled-only textures should migrate between Card and L0 `ASIDE`,
 /// gated strictly on `texheap::has_aside()` and paced by [`places_plan`].
+/// Computes return headroom strictly AFTER subtracting pending promotions and
+/// in-flight drains, crediting ONLY fence-retired evictions across all queues.
 fn check_places(frame: u64) {
     if !crate::texheap::has_aside() {
         return;
@@ -2791,24 +2995,36 @@ fn check_places(frame: u64) {
     let target = f.target();
     let over_target = f.used > target;
     let aside_taken = crate::texheap::aside_bytes().map_or(0, |[_, taken]| taken);
-    let change = if over_target {
-        PlaceMove::Aside(f.used.saturating_sub(target))
-    } else if aside_taken > 0 && f.used.saturating_add(64 << 20) < target {
-        PlaceMove::Back(target.saturating_sub(f.used))
-    } else {
-        return;
-    };
     let small_card = crate::cardmem::small_card();
     let last_aside = LAST_ASIDE_FRAME.load(Relaxed);
-    let Some(plan) = places_plan(change, small_card, over_target, frame, last_aside) else {
-        return;
-    };
     let mut ahead = Vec::new();
     {
         let Ok(mut guard) = MIPS.try_lock() else { return };
         let Some(m) = guard.as_mut() else { return };
+        m.retire_reclaim(crate::host::completed_fences(), frame);
+        let retired_credit = m
+            .store
+            .retired_going_bytes()
+            .saturating_add(m.reclaim.retired_drain_credit_bytes());
+        let headroom = crate::texheap::effective_headroom(
+            target,
+            f.used,
+            m.reclaim.pending_promotion_bytes(),
+            m.reclaim.in_flight_drain_bytes(),
+            retired_credit,
+        );
+        let change = if over_target {
+            PlaceMove::Aside(f.used.saturating_sub(target))
+        } else if aside_taken > 0 && headroom > (64 << 20) {
+            PlaceMove::Back(headroom.saturating_sub(64 << 20))
+        } else {
+            return;
+        };
+        let Some(plan) = places_plan(change, small_card, over_target, frame, last_aside) else {
+            return;
+        };
         let _zone = larp_tracy::zone!("mips: change places card/aside");
-        let moved = change_places(m, plan, &mut ahead);
+        let moved = change_places(m, plan, frame, &mut ahead);
         NEXT_FRAME.store(frame.saturating_add(plan.next_every), Relaxed);
         if plan.aside && moved > 0 {
             LAST_ASIDE_FRAME.store(frame, Relaxed);
@@ -2819,58 +3035,131 @@ fn check_places(frame: u64) {
 
 /// Whether a record is eligible for synchronous Card/ASIDE relocation (`change_places`).
 fn change_places_movable(r: &Record, hosted: &Arc<Hosted>) -> bool {
-    r.changes.is_empty() && hosted.settled() && r.loaded.is_none()
+    r.changes.is_empty() && hosted.settled() && r.loaded.is_none() && !r.range.cpu_read
 }
 
-/// Moves settled sampled-only textures between Card and L0 `ASIDE` via `texheap::move_to`,
-/// sharing `compact()`'s exact GPU copy + barrier + descriptor-rebind + fenced release path.
-fn change_places(m: &mut Mips, plan: PlacesPlan, ahead: &mut Vec<Weak<Hosted>>) -> usize {
-    let Some(host) = crate::host::host() else { return 0 };
+/// Collects and orders eligible candidates for `change_places`, excluding
+/// draining, blocked, pinned, and alias-shared textures/heaps, and blocking
+/// re-promotion of any texture or heap while it is draining.
+fn collect_place_candidates(
+    m: &mut Mips,
+    plan: PlacesPlan,
+    frame: u64,
+) -> Vec<(Arc<Hosted>, Option<Name>, Vec<u64>)> {
     struct Group {
         hosted: Arc<Hosted>,
         name: Option<Name>,
         handles: Vec<u64>,
+        last_demand: u64,
+        eligible_seq: u64,
     }
     let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
     let mut blocked: HashSet<*const Hosted> = HashSet::new();
-    for (index, slot) in m.slots.iter().enumerate() {
-        let Some(r) = slot.record.as_ref() else { continue };
+    let mut excluded_heaps: HashSet<u64> = HashSet::new();
+    for (index, slot) in m.slots.iter_mut().enumerate() {
+        let Some(r) = slot.record.as_mut() else { continue };
+        // Any open change referencing a hosted texture pins that texture's heap.
+        for c in &r.changes {
+            if let Some(h) = c.hosted.as_ref() {
+                blocked.insert(Arc::as_ptr(h));
+                let heap = h.heap();
+                if heap != 0 {
+                    excluded_heaps.insert(heap);
+                }
+            }
+        }
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
         let desc = hosted.desc();
-        // Exclude RT/DS/UAV/MSAA textures before inspecting handles or calling move_to.
-        if (desc.Flags.0 & (0x1 | 0x2 | 0x4)) != 0 || desc.SampleDesc.Count != 1 {
+        let key = Arc::as_ptr(hosted);
+        let heap = hosted.heap();
+        // Exclude draining, RT/DS/UAV/MSAA, pinned (`loaded`/`cpu_read`), or unsettled textures.
+        if (desc.Flags.0 & (0x1 | 0x2 | 0x4)) != 0
+            || desc.SampleDesc.Count != 1
+            || !change_places_movable(r, hosted)
+            || m.reclaim.is_texture_draining(key as usize, heap)
+        {
+            blocked.insert(key);
+            if heap != 0 {
+                excluded_heaps.insert(heap);
+            }
             continue;
         }
-        let key = Arc::as_ptr(hosted);
-        // Reject any loaded texture (and its entire alias group) so `level_image`
-        // direct readback can never observe an uncopied `COPY_DEST` relocation (A1).
-        let movable = change_places_movable(r, hosted);
-        if !movable {
-            blocked.insert(key);
-            continue;
+        if !plan.aside && r.return_eligible_seq == 0 {
+            r.return_eligible_seq = m.reclaim.alloc_return_seq();
         }
         let handle = handle_of(index as u32, slot.generation);
-        groups
-            .entry(key)
-            .or_insert_with(|| Group { hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
-            .handles
-            .push(handle);
+        let entry = groups.entry(key).or_insert_with(|| Group {
+            hosted: hosted.clone(),
+            name: r.shown_name,
+            handles: Vec::new(),
+            last_demand: r.demand_frame,
+            eligible_seq: r.return_eligible_seq,
+        });
+        if entry.name != r.shown_name {
+            blocked.insert(key);
+            if heap != 0 {
+                excluded_heaps.insert(heap);
+            }
+        }
+        entry.last_demand = entry.last_demand.max(r.demand_frame);
+        if r.return_eligible_seq != 0 {
+            entry.eligible_seq = if entry.eligible_seq == 0 {
+                r.return_eligible_seq
+            } else {
+                entry.eligible_seq.min(r.return_eligible_seq)
+            };
+        }
+        entry.handles.push(handle);
     }
-    let order: Vec<Group> = groups
-        .into_iter()
-        .filter(|(key, g)| {
-            !blocked.contains(key)
-                && match g.name {
-                    Some(name) => m
-                        .store
-                        .by_name
-                        .get(&name)
-                        .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
-                    None => g.handles.len() == 1,
-                }
-        })
-        .map(|(_, g)| g)
-        .collect();
+    let mut eligible: Vec<(ReturnPriority, (Arc<Hosted>, Option<Name>, Vec<u64>))> = Vec::new();
+    for (key, g) in groups {
+        let heap = g.hosted.heap();
+        let alias_shared = g.handles.len() > 1
+            || g.name
+                .and_then(|name| m.store.by_name.get(&name))
+                .is_some_and(|s| s.users > 1);
+        let users_ok = match g.name {
+            Some(name) => m
+                .store
+                .by_name
+                .get(&name)
+                .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
+            None => g.handles.len() == 1,
+        };
+        if blocked.contains(&key)
+            || alias_shared
+            || !users_ok
+            || (heap != 0 && excluded_heaps.contains(&heap))
+            || m.reclaim.is_texture_draining(key as usize, heap)
+        {
+            continue;
+        }
+        let active_demand = g.last_demand.saturating_add(ACTIVE_DEMAND_WINDOW) >= frame;
+        let tie_key = g.handles.iter().copied().min().unwrap_or(0);
+        let prio = ReturnPriority {
+            active_demand,
+            eligible_seq: g.eligible_seq,
+            last_demand: g.last_demand,
+            tie_key,
+        };
+        eligible.push((prio, (g.hosted, g.name, g.handles)));
+    }
+    if plan.aside {
+        // When draining Card -> ASIDE, evict inactive / coldest textures first.
+        eligible.sort_unstable_by_key(|(p, _)| (p.active_demand, p.last_demand, p.tie_key));
+        eligible.into_iter().map(|(_, item)| item).collect()
+    } else {
+        // When promoting/returning ASIDE -> Card, serve active demand first and
+        // reserve guaranteed oldest-eligible slots before recency sorting ties.
+        order_return_candidates(eligible, plan.most_textures)
+    }
+}
+
+/// Moves settled sampled-only textures between Card and L0 `ASIDE` via `texheap::move_to`,
+/// sharing `compact()`'s exact GPU copy + barrier + descriptor-rebind + fenced release path.
+fn change_places(m: &mut Mips, plan: PlacesPlan, frame: u64, ahead: &mut Vec<Weak<Hosted>>) -> usize {
+    let Some(host) = crate::host::host() else { return 0 };
+    let order = collect_place_candidates(m, plan, frame);
     let target = if plan.aside {
         crate::texheap::MoveTo::Aside
     } else if plan.wanted == 0 {
@@ -2878,13 +3167,14 @@ fn change_places(m: &mut Mips, plan: PlacesPlan, ahead: &mut Vec<Weak<Hosted>>) 
     } else {
         crate::texheap::MoveTo::Card
     };
+    let fences = crate::host::started_fences().next_submission();
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
-    for g in order {
+    for (old_hosted, name, handles) in order {
         if moved >= plan.most_textures || bytes >= plan.most_bytes || refused >= plan.most_refused {
             break;
         }
-        let Some(old) = g.hosted.made() else { continue };
-        let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
+        let Some(old) = old_hosted.made() else { continue };
+        let Some(count) = single_plane_subresources(old_hosted.desc()) else { continue };
         let (texture, size) = match crate::texheap::move_to(host, old, target) {
             crate::texheap::MoveResult::Moved(texture, size) => (texture, size),
             crate::texheap::MoveResult::AlreadyThere => continue,
@@ -2893,23 +3183,36 @@ fn change_places(m: &mut Mips, plan: PlacesPlan, ahead: &mut Vec<Weak<Hosted>>) 
                 continue;
             }
         };
-        let new = g.hosted.moved(texture, size);
+        let new = old_hosted.moved(texture, size);
         let mut ops = vec![Op::Copy {
-            from: g.hosted.clone(),
+            from: old_hosted.clone(),
             into: new.clone(),
             subresources: (0..count).map(|i| (i, i)).collect(),
         }];
-        for &handle in &g.handles {
+        let return_seq = if plan.aside { m.reclaim.alloc_return_seq() } else { 0 };
+        for &handle in &handles {
             let Ok(r) = record_in(&mut m.slots, handle) else { continue };
             let Some((first, shape, _)) = r.shown.clone() else { continue };
             exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops), ahead);
             r.shown = Some((first, shape, new.clone()));
+            r.return_eligible_seq = return_seq;
             r.bump_mutation_epoch();
         }
-        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
-            && Arc::ptr_eq(&s.hosted, &g.hosted)
+        if let Some(s) = name.and_then(|name| m.store.by_name.get_mut(&name))
+            && Arc::ptr_eq(&s.hosted, &old_hosted)
         {
-            s.hosted = new;
+            s.hosted = new.clone();
+        }
+        if plan.aside {
+            m.reclaim.note_drain(
+                Arc::as_ptr(&old_hosted) as usize,
+                Arc::as_ptr(&new) as usize,
+                old_hosted.heap(),
+                size,
+                fences,
+            );
+        } else {
+            m.reclaim.note_promotion(Arc::as_ptr(&new) as usize, size, fences);
         }
         moved += 1;
         bytes += size;
@@ -3217,6 +3520,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
+        demand_frame: crate::frame::current(),
+        return_eligible_seq: 0,
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
@@ -4597,6 +4902,8 @@ mod bare_object_tests {
                 }),
                 sent: false,
             })),
+            demand_frame: 0,
+            return_eligible_seq: 0,
         };
 
         let base = LOADED_UNSENT.load(Ordering::Acquire);
@@ -4664,6 +4971,8 @@ mod bare_object_tests {
             cpu_slices: BTreeMap::new(),
             cpu_image: None,
             loaded: None,
+            demand_frame: 0,
+            return_eligible_seq: 0,
         };
         assert!(change_places_movable(&rec, &hosted));
         rec.loaded = Some(Box::new(Loading {
@@ -4678,6 +4987,204 @@ mod bare_object_tests {
             !change_places_movable(&rec, &hosted),
             "loaded record must be excluded from synchronous change_places relocation (A1)"
         );
+    }
+
+    #[test]
+    fn cross_queue_fence_lag_prevents_premature_eviction_credit() {
+        use crate::host::QueueFences;
+        const MIB: u64 = 1 << 20;
+
+        let mut store = Store::default();
+        let target_fences = QueueFences { submission: 10, copy: 5, early: 3, back: 2 };
+        store.going.push_back(TrackedEviction {
+            bytes: 128 * MIB,
+            fences: target_fences,
+            retired_frame: None,
+        });
+
+        // Graphics submission retired (10 -> 12), but copy/early/back queues lag behind:
+        // ZERO eviction credit is allowed until EVERY queue fence retires.
+        store.retire_going(QueueFences { submission: 12, copy: 4, early: 3, back: 2 }, 100);
+        assert_eq!(store.retired_going_bytes(), 0);
+        store.retire_going(QueueFences { submission: 12, copy: 5, early: 2, back: 2 }, 101);
+        assert_eq!(store.retired_going_bytes(), 0);
+        store.retire_going(QueueFences { submission: 12, copy: 5, early: 3, back: 1 }, 102);
+        assert_eq!(store.retired_going_bytes(), 0);
+
+        // Once the last lagging queue retires, eviction credit becomes available immediately.
+        store.retire_going(QueueFences { submission: 12, copy: 5, early: 3, back: 2 }, 103);
+        assert_eq!(store.retired_going_bytes(), 128 * MIB);
+        assert_eq!(
+            crate::texheap::effective_headroom(7000 * MIB, 6900 * MIB, 40 * MIB, 20 * MIB, store.retired_going_bytes()),
+            168 * MIB
+        );
+
+        // Credit stays for GOING_FRAMES after retirement, then expires.
+        store.retire_going(QueueFences { submission: 15, copy: 8, early: 6, back: 5 }, 103 + GOING_FRAMES);
+        assert_eq!(store.retired_going_bytes(), 0);
+    }
+
+    #[test]
+    fn anti_starvation_return_order_bounds_old_mip_latency_under_steady_new_arrivals() {
+        // 8 older active mips (seq 1..=8), plus our continuously requested old mip at seq 9.
+        // Every tick, 6 brand-new actively demanded mips arrive and batch budget is 4.
+        // Pure newest-first would starve seq 9 forever; anti-starvation guarantees service
+        // within <= 9 ticks (reserve = max(1, 4 / 4) = 1 oldest-eligible slot per tick).
+        let mut waiting: Vec<(ReturnPriority, u64)> = (1..=9u64)
+            .map(|seq| {
+                (
+                    ReturnPriority {
+                        active_demand: true,
+                        eligible_seq: seq,
+                        last_demand: 1,
+                        tie_key: seq,
+                    },
+                    seq,
+                )
+            })
+            .collect();
+        // Also add an older INACTIVE mip that must NOT jump ahead of active demand.
+        waiting.push((
+            ReturnPriority {
+                active_demand: false,
+                eligible_seq: 0,
+                last_demand: 0,
+                tie_key: 9999,
+            },
+            9999,
+        ));
+
+        let max_batch = 4usize;
+        let mut next_seq = 10u64;
+        let mut old_served_tick = None;
+        let mut inactive_served_before_old = false;
+        let mut newest_also_served = false;
+
+        for tick in 2..=20u64 {
+            // Continuously request our old mip (seq 9) every tick without resetting eligible_seq.
+            for (p, id) in &mut waiting {
+                if *id == 9 {
+                    p.last_demand = tick;
+                }
+            }
+            // Inject 6 brand-new actively demanded arrivals every tick.
+            let newest_this_tick = next_seq + 5;
+            for _ in 0..6 {
+                let seq = next_seq;
+                next_seq += 1;
+                waiting.push((
+                    ReturnPriority {
+                        active_demand: true,
+                        eligible_seq: seq,
+                        last_demand: tick,
+                        tie_key: seq,
+                    },
+                    seq,
+                ));
+            }
+            let ordered = order_return_candidates(waiting.clone(), max_batch);
+            let served: HashSet<u64> = ordered.into_iter().take(max_batch).collect();
+            if served.contains(&newest_this_tick) {
+                newest_also_served = true;
+            }
+            if served.contains(&9999) && old_served_tick.is_none() {
+                inactive_served_before_old = true;
+            }
+            if served.contains(&9) {
+                old_served_tick = Some(tick);
+                break;
+            }
+            waiting.retain(|(_, id)| !served.contains(id));
+        }
+
+        assert!(!inactive_served_before_old, "active demand must always beat inactive work");
+        assert!(newest_also_served, "non-reserved batch slots must still serve newest arrivals");
+        let served_at = old_served_tick.expect("continuously requested old mip must not starve");
+        assert!(
+            served_at <= 10,
+            "old mip (seq 9 behind 8 older items with reserve=1/tick) must be served by tick 10, got {served_at}"
+        );
+    }
+
+    #[test]
+    fn re_promotion_blocked_while_texture_or_heap_is_draining_until_all_fences_retire() {
+        use crate::host::QueueFences;
+        const MIB: u64 = 1 << 20;
+
+        let desc = [3, 0, 0, 0, 64, 0, 64, (1 << 16) | 1, 28, 1, 0, 1, 0, 0];
+        let key = crate::resource::placed_desc_key(&desc);
+        let shape = crate::texevents::handle_shape(&key, 0).expect("valid shape");
+
+        let src = Hosted::for_compaction_test(10);
+        let dst_aside = Hosted::for_compaction_test(20);
+        let other_on_draining_heap = Hosted::for_compaction_test(10);
+        let clean_aside = Hosted::for_compaction_test(30);
+
+        let make_rec = |hosted: Arc<Hosted>| Record {
+            range: Range {
+                kind: Kind::Whole,
+                texinfo: 0,
+                class: 0,
+                desc: [0; 14],
+                first: 0,
+                size: 0,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: [0; 14],
+            shown: Some((0, shape.clone(), hosted)),
+            shown_name: None,
+            shown_whole: true,
+            shown_hashes: None,
+            target: 0,
+            changes: VecDeque::new(),
+            next_change: 0,
+            mutation_epoch: next_mutation_epoch(),
+            short: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+            demand_frame: 100,
+            return_eligible_seq: 1,
+        };
+
+        let mut m = Mips::default();
+        let mut evicted = Vec::new();
+        let h_dst = insert(&mut m, make_rec(dst_aside.clone()), &mut evicted);
+        let h_same_heap = insert(&mut m, make_rec(other_on_draining_heap.clone()), &mut evicted);
+        let h_clean = insert(&mut m, make_rec(clean_aside.clone()), &mut evicted);
+
+        let drain_fences = QueueFences { submission: 20, copy: 7, early: 0, back: 3 };
+        m.reclaim.note_drain(
+            Arc::as_ptr(&src) as usize,
+            Arc::as_ptr(&dst_aside) as usize,
+            src.heap(),
+            64 * MIB,
+            drain_fences,
+        );
+        assert_eq!(m.reclaim.in_flight_drain_bytes(), 64 * MIB);
+        assert_eq!(m.reclaim.retired_drain_credit_bytes(), 0);
+
+        let back_plan = places_plan(PlaceMove::Back(128 * MIB), false, false, 100, 0).unwrap();
+        // While back queue lags (back=2 < 3), drain stays active: dst_aside and heap 10 are blocked.
+        m.retire_reclaim(QueueFences { submission: 25, copy: 9, early: 1, back: 2 }, 100);
+        let candidates = collect_place_candidates(&mut m, back_plan, 100);
+        let picked_handles: Vec<u64> = candidates.iter().flat_map(|(_, _, hs)| hs.iter().copied()).collect();
+        assert!(!picked_handles.contains(&h_dst), "draining destination texture must not be re-promoted");
+        assert!(!picked_handles.contains(&h_same_heap), "draining source heap must stay excluded");
+        assert!(picked_handles.contains(&h_clean), "unrelated clean texture remains eligible");
+        assert_eq!(m.reclaim.retired_drain_credit_bytes(), 0);
+
+        // Once all queue fences retire, drain finishes, credit activates, and re-promotion unblocks.
+        m.retire_reclaim(QueueFences { submission: 25, copy: 9, early: 1, back: 3 }, 101);
+        assert_eq!(m.reclaim.in_flight_drain_bytes(), 0);
+        assert_eq!(m.reclaim.retired_drain_credit_bytes(), 64 * MIB);
+        let candidates_after = collect_place_candidates(&mut m, back_plan, 101);
+        let picked_after: Vec<u64> = candidates_after.iter().flat_map(|(_, _, hs)| hs.iter().copied()).collect();
+        assert!(picked_after.contains(&h_dst));
+        assert!(picked_after.contains(&h_same_heap));
+        assert!(picked_after.contains(&h_clean));
     }
 }
 

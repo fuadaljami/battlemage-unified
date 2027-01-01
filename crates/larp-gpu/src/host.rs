@@ -2912,6 +2912,76 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// Monotonic fence snapshot across all host queues that may read or copy
+/// textures (`submission`, `copy_queue`, `early_fence`, `back_queue`).
+/// Every queue is compared independently so fast graphics retirement never
+/// masks lag on an asynchronous copy queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QueueFences {
+    pub(crate) submission: u64,
+    pub(crate) copy: u64,
+    pub(crate) early: u64,
+    pub(crate) back: u64,
+}
+
+impl QueueFences {
+    /// Whether every queue in `self` has retired at least the values in `target`.
+    #[inline]
+    pub(crate) fn retired(self, target: Self) -> bool {
+        self.submission >= target.submission
+            && self.copy >= target.copy
+            && self.early >= target.early
+            && self.back >= target.back
+    }
+
+    /// Snapshot representing the next submission flight (`submission + 1`)
+    /// plus the latest copy-queue fences already signalled.
+    #[inline]
+    pub(crate) fn next_submission(self) -> Self {
+        Self {
+            submission: self.submission.saturating_add(1),
+            ..self
+        }
+    }
+}
+
+/// Highest fences started/signalled across all host queues (lock-free).
+pub(crate) fn started_fences() -> QueueFences {
+    let submission = started();
+    let (copy, early, back) = HOST
+        .get()
+        .and_then(|o| o.as_ref())
+        .map(|h| {
+            (
+                h.copy_sent.load(Ordering::Acquire),
+                h.early_sent.load(Ordering::Acquire),
+                h.back_sent.load(Ordering::Acquire),
+            )
+        })
+        .unwrap_or((0, 0, 0));
+    QueueFences { submission, copy, early, back }
+}
+
+/// Highest fences observed completed across all host queues (device-removed
+/// fences conservatively report `0` via [`completed_value`]).
+pub(crate) fn completed_fences() -> QueueFences {
+    let submission = finished();
+    let (copy, early, back) = HOST
+        .get()
+        .and_then(|o| o.as_ref())
+        .map(|h| {
+            (
+                completed_value(&h.copy_fence, "copy queue"),
+                completed_value(&h.early_fence, "early copy queue"),
+                h.back_queue
+                    .as_ref()
+                    .map_or(0, |(_, f)| completed_value(f, "back copy queue")),
+            )
+        })
+        .unwrap_or((0, 0, 0));
+    QueueFences { submission, copy, early, back }
+}
+
 /// `LARP_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
 /// per run, so device creation and the pipeline watchdog see one answer.
 pub(crate) fn d3d12_debug_on() -> bool {

@@ -572,6 +572,24 @@ fn empty_ceiling(most: u64, block: u64, pressure: crate::commit_pressure::Commit
     }
 }
 
+/// Computes safe Card VRAM headroom for promotions/returns strictly AFTER
+/// subtracting `pending_promotions` and `in_flight_drains`. Only fence-retired
+/// eviction bytes (`retired_evictions`, strictly `0` until the last GPU fence
+/// across all queues retires) may offset reported `used`.
+pub(crate) fn effective_headroom(
+    target: u64,
+    used: u64,
+    pending_promotions: u64,
+    in_flight_drains: u64,
+    retired_evictions: u64,
+) -> u64 {
+    let committed = used
+        .saturating_sub(retired_evictions)
+        .saturating_add(pending_promotions)
+        .saturating_add(in_flight_drains);
+    target.saturating_sub(committed)
+}
+
 /// Called once a frame from `cardmem::look()` (outside `LOOK`): under commit
 /// pressure trims spare empty texture heaps down to [`empty_ceiling`].
 pub(crate) fn keep_empty(most: u64) {
@@ -638,6 +656,21 @@ mod tests {
         // Small card (4 MiB blocks): Tight floors at 8 MiB, Critical = 0.
         assert_eq!(empty_ceiling(32 << 20, BLOCK_SMALL_CARD, Tight), 2 * BLOCK_SMALL_CARD);
         assert_eq!(empty_ceiling(32 << 20, BLOCK_SMALL_CARD, Critical), 0);
+    }
+
+    #[test]
+    fn effective_headroom_subtracts_pending_promotions_and_in_flight_drains_first() {
+        const MIB: u64 = 1 << 20;
+        let target = 7000 * MIB;
+        let used = 6800 * MIB;
+        // Raw room is 200 MiB; pending promotions (70) + in-flight drains (80) leave 50 MiB.
+        assert_eq!(super::effective_headroom(target, used, 70 * MIB, 80 * MIB, 0), 50 * MIB);
+        // Saturates cleanly to 0 when pending work exceeds raw room.
+        assert_eq!(super::effective_headroom(target, used, 150 * MIB, 100 * MIB, 0), 0);
+        // Retired eviction credit (only after last GPU fence retires) restores headroom safely.
+        assert_eq!(super::effective_headroom(target, used, 70 * MIB, 80 * MIB, 120 * MIB), 170 * MIB);
+        // Overflow safety.
+        assert_eq!(super::effective_headroom(target, u64::MAX, 10 * MIB, 10 * MIB, 0), 0);
     }
 
     /// Serializes tests that exercise the process-global `fail_growths` hook or `growth()`.
