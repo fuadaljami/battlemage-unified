@@ -64,11 +64,49 @@ fn reverb_enabled() -> bool {
     })
 }
 
-/// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
+#[inline(always)]
+pub(super) fn sanitize_sample(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Copies one mono `BLOCK_SIZE` block into `clean`, replacing any non-finite
+/// sample (`NaN`, `±Inf`) with silence (`0.0`) before dry capture or wet FFT.
+#[inline]
+pub(super) fn sanitize_block(input: &[f32; BLOCK_SIZE], clean: &mut [f32; BLOCK_SIZE]) {
+    for (c, &s) in clean.iter_mut().zip(input) {
+        *c = sanitize_sample(s);
+    }
+}
+
+/// Sanitizes a block's linear gain ramp `[start, end]` into `(gain_start, gain_step)`.
+/// Non-finite endpoints map to `0.0`; if `end - start` overflows, falls back to
+/// `end / BLOCK_SIZE - start / BLOCK_SIZE` so every interpolated gain stays finite.
+#[inline]
+pub(super) fn sanitize_gain_ramp(gains: [f32; 2]) -> (f32, f32) {
+    let g0 = sanitize_sample(gains[0]);
+    let g1 = sanitize_sample(gains[1]);
+    let denom = BLOCK_SIZE as f32;
+    let diff = g1 - g0;
+    let step = if diff.is_finite() {
+        diff / denom
+    } else {
+        g1 / denom - g0 / denom
+    };
+    (g0, sanitize_sample(step))
+}
+
+/// Dry bypass for a convolution stream, sanitizing input before dry capture,
+/// applying the same gain ramp and mono channel mapping as wet convolution,
+/// and zeroing any non-finite final output.
 fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+    let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
+    let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
+    let mut clean = [0.0f32; BLOCK_SIZE];
+    sanitize_block(input, &mut clean);
+    let (gain_start, gain_step) = sanitize_gain_ramp(gains);
     for i in 0..BLOCK_SIZE {
-        output[i] = input[i] * (gains[0] + gain_step * i as f32);
+        let g = gain_start + gain_step * (i as f32);
+        output[i] = sanitize_sample(clean[i] * g);
     }
 }
 
@@ -369,10 +407,9 @@ pub extern "system" fn XDspSubmitCommand(
             };
             input.clear();
             // SAFETY: the title's input buffer holds one block of the stream
-            // (1024 mono frames).
-            input.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(command.input, BLOCK_SIZE)
-            });
+            // (1024 mono frames). Sanitize non-finite samples before worker handoff.
+            let raw_input = unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) };
+            input.extend(raw_input.iter().map(|&s| sanitize_sample(s)));
             let job = Job {
                 work: work.clone(),
                 input,
@@ -477,6 +514,113 @@ mod tests {
         dry_passthrough(&input, &mut output, [0.25, 0.75]);
         assert!((output[0] - 0.25).abs() < 1e-6);
         assert!((output[BLOCK_SIZE - 1] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dry_wet_and_combined_sanitize_non_finite_inputs_and_gains() {
+        // 1. Dry-only impulse & non-finite input sanitization.
+        let mut impulse = vec![0.0f32; BLOCK_SIZE];
+        impulse[0] = 1.0;
+        let mut dry_out = vec![0.0f32; BLOCK_SIZE];
+        dry_passthrough(&impulse, &mut dry_out, [0.25, 0.75]);
+        assert!((dry_out[0] - 0.25).abs() < 1e-6);
+        assert!(dry_out[1..].iter().all(|&s| s == 0.0));
+
+        let mut clean_in = vec![0.0f32; BLOCK_SIZE];
+        clean_in[0] = 1.0;
+        clean_in[100] = 0.25;
+        let mut dirty_in = clean_in.clone();
+        dirty_in[7] = f32::NAN;
+        dirty_in[8] = f32::INFINITY;
+        dirty_in[9] = f32::NEG_INFINITY;
+
+        let mut dry_clean = vec![0.0f32; BLOCK_SIZE];
+        let mut dry_dirty = vec![0.0f32; BLOCK_SIZE];
+        dry_passthrough(&clean_in, &mut dry_clean, [0.5, 1.0]);
+        dry_passthrough(&dirty_in, &mut dry_dirty, [0.5, 1.0]);
+        assert!(dry_dirty.iter().all(|s| s.is_finite()));
+        assert_eq!(dry_dirty, dry_clean);
+
+        // 2. Wet-only and combined dry+wet output with `non_finite_input_is_silence` across
+        // multiple partitions (confirming no duplicate dry in wet path and exact clean parity).
+        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        ir[FFT_SIZE + 2 * 7] = 0.5;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut conv_dirty = ConvolutionState::from_desc(&desc).unwrap();
+        let mut conv_clean = ConvolutionState::from_desc(&desc).unwrap();
+        let zeros = vec![0.0f32; BLOCK_SIZE];
+        let (mut wet_dirty, mut wet_clean) = (vec![0.0f32; BLOCK_SIZE], vec![0.0f32; BLOCK_SIZE]);
+
+        for (block, (d_in, c_in)) in [
+            (&dirty_in, &clean_in),
+            (&zeros, &zeros),
+            (&zeros, &zeros),
+            (&zeros, &zeros),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let gains = [0.25, 0.75];
+            dry_passthrough(d_in, &mut dry_dirty, gains);
+            dry_passthrough(c_in, &mut dry_clean, gains);
+            conv_dirty.process(d_in, &mut wet_dirty, gains);
+            conv_clean.process(c_in, &mut wet_clean, gains);
+
+            assert!(dry_dirty.iter().all(|s| s.is_finite()), "dry block {block}");
+            assert!(wet_dirty.iter().all(|s| s.is_finite()), "wet block {block}");
+            assert_eq!(dry_dirty, dry_clean, "dry parity block {block}");
+            assert_eq!(wet_dirty, wet_clean, "wet parity block {block}");
+
+            let combined_dirty: Vec<f32> = dry_dirty
+                .iter()
+                .zip(&wet_dirty)
+                .map(|(&d, &w)| sanitize_sample(d + w))
+                .collect();
+            let combined_clean: Vec<f32> = dry_clean
+                .iter()
+                .zip(&wet_clean)
+                .map(|(&d, &w)| sanitize_sample(d + w))
+                .collect();
+            assert!(
+                combined_dirty.iter().all(|s| s.is_finite()),
+                "combined block {block}"
+            );
+            assert_eq!(combined_dirty, combined_clean, "combined parity block {block}");
+        }
+
+        // 3. NaN/Inf gains and overflow protection on both dry and wet paths.
+        for bad_gains in [
+            [f32::NAN, 1.0],
+            [1.0, f32::NAN],
+            [f32::NAN, f32::NAN],
+            [f32::INFINITY, 1.0],
+            [1.0, f32::NEG_INFINITY],
+            [f32::MAX, -f32::MAX],
+        ] {
+            let mut out_dry = vec![1.0f32; BLOCK_SIZE];
+            let mut out_wet = vec![1.0f32; BLOCK_SIZE];
+            dry_passthrough(&impulse, &mut out_dry, bad_gains);
+            conv_clean.process(&impulse, &mut out_wet, bad_gains);
+            assert!(
+                out_dry.iter().all(|s| s.is_finite()),
+                "dry non-finite for gains {bad_gains:?}"
+            );
+            assert!(
+                out_wet.iter().all(|s| s.is_finite()),
+                "wet non-finite for gains {bad_gains:?}"
+            );
+            if bad_gains[0].is_nan() && bad_gains[1].is_nan() {
+                assert!(out_dry.iter().all(|&s| s == 0.0));
+                assert!(out_wet.iter().all(|&s| s == 0.0));
+            }
+        }
+
+        // Overflowing dry product `f32::MAX * 4.0 -> Inf` zeroes to silence.
+        let huge = vec![f32::MAX; BLOCK_SIZE];
+        let mut out_huge = vec![1.0f32; BLOCK_SIZE];
+        dry_passthrough(&huge, &mut out_huge, [4.0, 4.0]);
+        assert!(out_huge.iter().all(|&s| s == 0.0));
     }
 
     #[test]

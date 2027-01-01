@@ -5,7 +5,9 @@ use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
     fft1024, pack_zero_padded_input, r2c_unpack,
 };
-use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
+use super::{
+    BLOCK_SIZE, CONVOLUTION, StreamDesc, sanitize_block, sanitize_gain_ramp, sanitize_sample,
+};
 
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 
@@ -66,8 +68,8 @@ impl ConvolutionState {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
             let mut spec = Spectrum::ZERO;
             for b in 0..HALF_BINS {
-                spec.re[b] = part[2 * b];
-                spec.im[b] = part[2 * b + 1];
+                spec.re[b] = sanitize_sample(part[2 * b]);
+                spec.im[b] = sanitize_sample(part[2 * b + 1]);
             }
             ir_partitions.push(spec);
         }
@@ -88,9 +90,7 @@ impl ConvolutionState {
         // it would turn every output sample to NaN for as many blocks as the
         // response has partitions.
         let mut clean = [0.0f32; BLOCK_SIZE];
-        for (c, &s) in clean.iter_mut().zip(input) {
-            *c = if s.is_finite() { s } else { 0.0 };
-        }
+        sanitize_block(input, &mut clean);
         let plan = fft_plan();
         pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
         fft1024::<false, true>(&mut self.fft_buf, plan);
@@ -120,15 +120,14 @@ impl ConvolutionState {
         bit_reverse_swap(&mut self.fft_buf, plan);
         fft1024::<true, false>(&mut self.fft_buf, plan);
 
-        let gain_start = gains[0];
-        let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+        let (gain_start, gain_step) = sanitize_gain_ramp(gains);
         for j in 0..CFFT_HALF {
             let i0 = 2 * j;
             let i1 = i0 + 1;
             let g0 = gain_start + gain_step * (i0 as f32);
             let g1 = gain_start + gain_step * (i1 as f32);
-            output[i0] = self.fft_buf.re[CFFT_HALF + j] * IFFT_SCALE * g0;
-            output[i1] = self.fft_buf.im[CFFT_HALF + j] * IFFT_SCALE * g1;
+            output[i0] = sanitize_sample(self.fft_buf.re[CFFT_HALF + j] * IFFT_SCALE * g0);
+            output[i1] = sanitize_sample(self.fft_buf.im[CFFT_HALF + j] * IFFT_SCALE * g1);
         }
     }
 }
