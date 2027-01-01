@@ -396,9 +396,10 @@ pub(crate) const fn rt_record_units(jobs: usize, copies: usize, is_intel: bool) 
 }
 
 /// Cut units charged by [`with_state`] (upscaler / external layer dispatches):
-/// `16` on Intel, `4` off-Intel.
+/// `80` on Intel, `4` off-Intel. First XeSS frame measured ~25 KB of command
+/// memory on B580 (80 * 340 = 27,200 B).
 pub(crate) const fn with_state_units(is_intel: bool) -> u32 {
-    if is_intel { 16 } else { 4 }
+    if is_intel { 80 } else { 4 }
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -707,18 +708,27 @@ enum ImmediateStateOp {
     CopyMemory,
 }
 
+/// Units of a copy, clear, resolve, or viewport/copy-memory state write.
+/// Measured on B580 (driver 32.0.101.9261, donor probe): copy 1,024 B,
+/// clear 1,110 B, viewport 1,456 B.
+pub(crate) const fn copy_units(is_intel: bool) -> u32 {
+    if is_intel { 5 } else { 1 }
+}
+
 fn immediate_state_units(op: ImmediateStateOp, is_intel: bool) -> u32 {
     if !is_intel {
         return 0;
     }
     match op {
         ImmediateStateOp::Topology
-        | ImmediateStateOp::Viewports
         | ImmediateStateOp::Scissors
         | ImmediateStateOp::BlendFactor
         | ImmediateStateOp::StencilRef
         | ImmediateStateOp::DepthBounds => 1,
-        ImmediateStateOp::Targets | ImmediateStateOp::SyncWait | ImmediateStateOp::CopyMemory => 2,
+        ImmediateStateOp::Targets | ImmediateStateOp::SyncWait => 2,
+        ImmediateStateOp::CopyMemory => copy_units(true),
+        // Dearest immediate state measured on B580 (1,456 B).
+        ImmediateStateOp::Viewports => copy_units(true),
     }
 }
 
@@ -733,12 +743,13 @@ fn barrier_groups_units(group_count: u32, host_commands: u32, is_intel: bool) ->
 }
 
 fn copy_resource_units(bracketed_textures: u32, is_intel: bool) -> u32 {
+    let copy = copy_units(is_intel);
     if bracketed_textures == 0 {
-        1
+        copy
     } else {
         // 1 CopyResource + 2 Barrier calls (pre/post bracket).
         let per_call = barrier_groups_units(1, bracketed_textures, is_intel);
-        1u32.saturating_add(per_call.saturating_mul(2))
+        copy.saturating_add(per_call.saturating_mul(2))
     }
 }
 
@@ -2295,7 +2306,7 @@ extern "system" fn copy_buffer_region(
 ) {
     note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
-    maybe_cut(this, 1);
+    maybe_cut(this, copy_units(crate::host::is_intel()));
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -2497,7 +2508,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     if !crate::host::enhanced_barriers_supported() {
-        maybe_cut(this, 1);
+        maybe_cut(this, copy_units(crate::host::is_intel()));
         let Some(list) = host_list(this) else {
             return;
         };
@@ -2537,7 +2548,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_side(src),
     ) {
         if unlike(dst, src) {
-            maybe_cut(this, 1);
+            maybe_cut(this, copy_units(crate::host::is_intel()));
             if let Some(list) = host_list(this) {
                 list.leave_mesh();
             }
@@ -2645,7 +2656,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             }
         }
     } else {
-        maybe_cut(this, 1);
+        maybe_cut(this, copy_units(crate::host::is_intel()));
         let Some(list) = host_list(this) else {
             return;
         };
@@ -2694,7 +2705,7 @@ extern "system" fn copy_texture_region(
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
     let (Some(&dst), Some(&src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
-        maybe_cut(this, 1);
+        maybe_cut(this, copy_units(crate::host::is_intel()));
         return;
     };
     let enhanced = crate::host::enhanced_barriers_supported();
@@ -2752,7 +2763,7 @@ extern "system" fn copy_texture_region(
         return;
     };
     if unlike(dst.resource, src.resource) {
-        maybe_cut(this, 1);
+        maybe_cut(this, copy_units(crate::host::is_intel()));
         if let Some(list) = host_list(this) {
             list.leave_mesh();
         }
@@ -3405,7 +3416,7 @@ extern "system" fn resolve(
 ) {
     note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: resolve");
-    maybe_cut(this, 1);
+    maybe_cut(this, copy_units(crate::host::is_intel()));
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -3479,7 +3490,7 @@ extern "system" fn clear_rtv(
 ) {
     note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: clear");
-    maybe_cut(this, 1);
+    maybe_cut(this, copy_units(crate::host::is_intel()));
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -3535,7 +3546,7 @@ extern "system" fn clear_dsv(
 ) {
     note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: clear");
-    maybe_cut(this, 1);
+    maybe_cut(this, copy_units(crate::host::is_intel()));
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
@@ -5752,12 +5763,63 @@ mod list_cut_tests {
 
     #[test]
     fn copy_resource_units_charges_bracket_barriers_on_intel() {
-        assert_eq!(copy_resource_units(0, true), 1);
-        assert_eq!(copy_resource_units(1, true), 3);
-        assert_eq!(copy_resource_units(2, true), 5);
+        assert_eq!(copy_units(true), 5);
+        assert_eq!(copy_units(false), 1);
+
+        assert_eq!(copy_resource_units(0, true), 5);
+        assert_eq!(copy_resource_units(1, true), 7);
+        assert_eq!(copy_resource_units(2, true), 9);
+        assert_eq!(copy_resource_units(u32::MAX, true), 5 + BARRIER_MAX_UNITS * 2);
+
         assert_eq!(copy_resource_units(0, false), 1);
         assert_eq!(copy_resource_units(1, false), 3);
         assert_eq!(copy_resource_units(2, false), 3);
+        assert_eq!(copy_resource_units(u32::MAX, false), 3);
+
+        // Intel copy fill boundary: 162 + 5 = 167 keeps; 163 + 5 = 168 cuts before recording.
+        assert_eq!(
+            decide_cut(162, copy_units(true), 192, true),
+            CutDecision::Keep(167)
+        );
+        assert_eq!(
+            decide_cut(163, copy_units(true), 192, true),
+            CutDecision::Cut { next_units: INTEL_REPLAY_OVERHEAD + 5 }
+        );
+    }
+
+    #[test]
+    fn immediate_state_units_charges_viewport_and_copy_memory_on_intel_only() {
+        assert_eq!(immediate_state_units(ImmediateStateOp::Topology, true), 1);
+        assert_eq!(immediate_state_units(ImmediateStateOp::Scissors, true), 1);
+        assert_eq!(immediate_state_units(ImmediateStateOp::BlendFactor, true), 1);
+        assert_eq!(immediate_state_units(ImmediateStateOp::StencilRef, true), 1);
+        assert_eq!(immediate_state_units(ImmediateStateOp::DepthBounds, true), 1);
+        assert_eq!(immediate_state_units(ImmediateStateOp::Targets, true), 2);
+        assert_eq!(immediate_state_units(ImmediateStateOp::SyncWait, true), 2);
+        assert_eq!(immediate_state_units(ImmediateStateOp::Viewports, true), 5);
+        assert_eq!(immediate_state_units(ImmediateStateOp::CopyMemory, true), 5);
+
+        for op in [
+            ImmediateStateOp::Topology,
+            ImmediateStateOp::Viewports,
+            ImmediateStateOp::Scissors,
+            ImmediateStateOp::BlendFactor,
+            ImmediateStateOp::StencilRef,
+            ImmediateStateOp::DepthBounds,
+            ImmediateStateOp::Targets,
+            ImmediateStateOp::SyncWait,
+            ImmediateStateOp::CopyMemory,
+        ] {
+            assert_eq!(immediate_state_units(op, false), 0);
+        }
+        assert_eq!(
+            decide_cut(162, immediate_state_units(ImmediateStateOp::Viewports, true), 192, true),
+            CutDecision::Keep(167)
+        );
+        assert_eq!(
+            decide_cut(163, immediate_state_units(ImmediateStateOp::Viewports, true), 192, true),
+            CutDecision::Cut { next_units: INTEL_REPLAY_OVERHEAD + 5 }
+        );
     }
 
     #[test]
@@ -6158,7 +6220,7 @@ mod list_cut_tests {
         assert!(!host.matches_targets(&[rtv_a], Some(dsv_a)));
         units += immediate_state_units(ImmediateStateOp::Targets, true);
         host.record_targets(&[rtv_a], Some(dsv_a));
-        assert_eq!(units, 8);
+        assert_eq!(units, 12);
 
         // Repeated identical calls: all 7 skip charging cut_units and record telemetry.
         if host.matches_topology(4) {
@@ -6196,7 +6258,7 @@ mod list_cut_tests {
         } else {
             units += immediate_state_units(ImmediateStateOp::Targets, true);
         }
-        assert_eq!(units, 8);
+        assert_eq!(units, 12);
 
         let after: [u64; DEDUP_KINDS] = std::array::from_fn(|i| DEDUP_SKIPPED[i].load(Relaxed));
         for i in 0..DEDUP_KINDS {
@@ -6756,22 +6818,22 @@ mod list_cut_tests {
 
     #[test]
     fn with_state_units_charges_and_cuts_before_intel_eff_168() {
-        assert_eq!(with_state_units(true), 16);
+        assert_eq!(with_state_units(true), 80);
         assert_eq!(with_state_units(false), 4);
         assert_eq!(effective_cut_limit(192, true), 168);
 
         // Just under eff=168 keeps the current list; reaching 168 cuts before recording.
         assert_eq!(
-            decide_cut(151, with_state_units(true), 192, true),
+            decide_cut(87, with_state_units(true), 192, true),
             CutDecision::Keep(167)
         );
         assert_eq!(
-            decide_cut(152, with_state_units(true), 192, true),
-            CutDecision::Cut { next_units: INTEL_REPLAY_OVERHEAD + 16 }
+            decide_cut(88, with_state_units(true), 192, true),
+            CutDecision::Cut { next_units: INTEL_REPLAY_OVERHEAD + 80 }
         );
         assert_eq!(
             decide_cut(160, with_state_units(true), 192, true),
-            CutDecision::Cut { next_units: INTEL_REPLAY_OVERHEAD + 16 }
+            CutDecision::Cut { next_units: INTEL_REPLAY_OVERHEAD + 80 }
         );
     }
 
