@@ -28,8 +28,10 @@ use super::{Pick, QUEUED, State, file, save, share, state};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct F10Latch {
     physically_down: bool,
+    wm_down: bool,
     pending_edge: bool,
     wait_release_on_focus: bool,
+    unmatched_poll_downs: u32,
 }
 
 impl F10Latch {
@@ -39,7 +41,14 @@ impl F10Latch {
         if !foreground {
             return false;
         }
-        if is_repeat {
+        if is_repeat || self.wm_down {
+            self.physically_down = true;
+            self.wm_down = true;
+            return false;
+        }
+        self.wm_down = true;
+        if self.unmatched_poll_downs > 0 {
+            self.unmatched_poll_downs -= 1;
             self.physically_down = true;
             return false;
         }
@@ -53,29 +62,39 @@ impl F10Latch {
     }
 
     /// Records a `WM_SYSKEYUP` or `WM_KEYUP` for `VK_F10`.
-    /// Preserves any unconsumed `pending_edge` from a quick tap before the next poll.
+    /// Preserves any unconsumed `pending_edge` from a quick tap before the next poll,
+    /// and refuses to clear `physically_down` while an unmatched poll edge is held.
     pub(crate) fn on_key_up(&mut self) {
-        self.physically_down = false;
-        self.wait_release_on_focus = false;
+        self.wm_down = false;
+        if self.unmatched_poll_downs == 0 {
+            self.physically_down = false;
+            self.wait_release_on_focus = false;
+        }
     }
 
     /// Window lost focus: if F10 is physically down, prevent rearming on focus regain
     /// until F10 is observed physically released.
     pub(crate) fn on_focus_lost(&mut self, physically_down_now: bool) {
         self.pending_edge = false;
+        self.wm_down = false;
+        self.unmatched_poll_downs = 0;
         if self.physically_down || physically_down_now {
             self.physically_down = true;
             self.wait_release_on_focus = true;
+        } else {
+            self.physically_down = false;
+            self.wait_release_on_focus = false;
         }
     }
 
-    /// Window regained focus: if F10 is physically down at focus regain, require
-    /// a release before arming the next edge.
+    /// Window regained focus: require a release iff F10 is physically down now;
+    /// otherwise clear stale down/wait flags from focus loss.
     pub(crate) fn on_focus_gained(&mut self, physically_down_now: bool) {
-        if physically_down_now {
-            self.physically_down = true;
-            self.wait_release_on_focus = true;
-        }
+        self.pending_edge = false;
+        self.wm_down = false;
+        self.unmatched_poll_downs = 0;
+        self.physically_down = physically_down_now;
+        self.wait_release_on_focus = physically_down_now;
     }
 
     /// Polls the latch with foreground status and physical high-bit state
@@ -83,13 +102,10 @@ impl F10Latch {
     pub(crate) fn poll(&mut self, foreground: bool, physical_high_bit_down: bool) -> bool {
         if !foreground {
             self.pending_edge = false;
-            if physical_high_bit_down {
-                self.physically_down = true;
-                self.wait_release_on_focus = true;
-            } else {
-                self.physically_down = false;
-                self.wait_release_on_focus = false;
-            }
+            self.wm_down = false;
+            self.unmatched_poll_downs = 0;
+            self.physically_down = physical_high_bit_down;
+            self.wait_release_on_focus = physical_high_bit_down;
             return false;
         }
         if self.pending_edge {
@@ -97,6 +113,7 @@ impl F10Latch {
             if !physical_high_bit_down {
                 // Quick tap released before poll (or missed keyup): ready for next press.
                 self.physically_down = false;
+                self.wm_down = false;
                 self.wait_release_on_focus = false;
             }
             return true;
@@ -104,6 +121,7 @@ impl F10Latch {
         if !physical_high_bit_down {
             // Physical key up: self-heals missed WM_KEYUP / WM_SYSKEYUP.
             self.physically_down = false;
+            self.wm_down = false;
             self.wait_release_on_focus = false;
             return false;
         }
@@ -111,6 +129,7 @@ impl F10Latch {
             return false;
         }
         self.physically_down = true;
+        self.unmatched_poll_downs = self.unmatched_poll_downs.saturating_add(1);
         true
     }
 
@@ -121,8 +140,10 @@ impl F10Latch {
 
 static F10_LATCH: Mutex<F10Latch> = Mutex::new(F10Latch {
     physically_down: false,
+    wm_down: false,
     pending_edge: false,
     wait_release_on_focus: false,
+    unmatched_poll_downs: 0,
 });
 
 pub(crate) fn on_f10_key_down(foreground: bool, is_repeat: bool) -> bool {
@@ -2119,6 +2140,78 @@ mod dialog_cap_tests {
         // Release while focused -> rearms cleanly.
         assert!(!latch.poll(true, false));
         assert!(latch.poll(true, true), "fresh press after release fires once");
+    }
+
+    #[test]
+    fn f10_latch_delayed_wm_double_toggle_interleaved_keyup_and_focus_release() {
+        // 1a. Single-tap delayed WM after poll already observed down and up.
+        let mut latch = F10Latch::default();
+        assert!(latch.poll(true, true));
+        assert!(!latch.poll(true, false));
+        assert!(
+            !latch.on_key_down(true, false),
+            "delayed WM_SYSKEYDOWN must pair with poll edge, not double-toggle"
+        );
+        latch.on_key_up();
+        assert!(!latch.poll(true, false));
+
+        // 1b. Two fast taps before WM pumps, with duplicate WM_KEYDOWN after each WM_SYSKEYDOWN:
+        //     must produce exactly 2 toggles total.
+        let mut toggles = 0u32;
+        toggles += u32::from(latch.poll(true, true));
+        toggles += u32::from(latch.poll(true, false));
+        toggles += u32::from(latch.poll(true, true));
+        toggles += u32::from(latch.poll(true, false));
+        toggles += u32::from(latch.on_key_down(true, false)); // Tap #1 WM_SYSKEYDOWN
+        toggles += u32::from(latch.on_key_down(true, false)); // Tap #1 dup WM_KEYDOWN
+        latch.on_key_up(); // Tap #1 WM_SYSKEYUP
+        toggles += u32::from(latch.on_key_down(true, false)); // Tap #2 WM_SYSKEYDOWN
+        toggles += u32::from(latch.on_key_down(true, false)); // Tap #2 dup WM_KEYDOWN
+        latch.on_key_up(); // Tap #2 WM_SYSKEYUP
+        toggles += u32::from(latch.poll(true, false));
+        assert_eq!(toggles, 2, "two fast taps with duplicate WM_KEYDOWN must toggle exactly twice");
+
+        // 1c. Interleaved Tap #1 delayed WM_SYSKEYUP while Tap #2 is physically held:
+        //     must NOT clear physically_down or fire phantom Toggle #3.
+        let mut latch = F10Latch::default();
+        assert!(latch.poll(true, true)); // Tap #1 down (Toggle #1)
+        assert!(!latch.poll(true, false)); // Tap #1 up
+        assert!(latch.poll(true, true)); // Tap #2 down and still held (Toggle #2)
+        assert!(!latch.on_key_down(true, false)); // delayed Tap #1 WM_SYSKEYDOWN
+        latch.on_key_up(); // delayed Tap #1 WM_SYSKEYUP while Tap #2 still held
+        assert!(
+            !latch.poll(true, true),
+            "interleaved Tap #1 keyup must not fire phantom Toggle #3 during Tap #2"
+        );
+        assert!(!latch.on_key_down(true, false)); // delayed Tap #2 WM_SYSKEYDOWN
+        latch.on_key_up(); // Tap #2 WM_SYSKEYUP
+        assert!(!latch.poll(true, false));
+
+        // 1d. Quick WM-first tap (WM down + WM up before poll) still fires exactly once.
+        let mut latch = F10Latch::default();
+        assert!(latch.on_key_down(true, false));
+        latch.on_key_up();
+        assert!(latch.poll(true, false));
+        assert!(!latch.poll(true, false));
+
+        // 2. Focus regain clears stale down/wait flags iff F10 is physically released.
+        let mut latch = F10Latch::default();
+        latch.on_focus_lost(true);
+        latch.on_focus_gained(false);
+        assert!(
+            latch.on_key_down(true, false),
+            "focus regain while F10 is released must clear stale wait_release_on_focus"
+        );
+        assert!(latch.poll(true, true));
+
+        let mut latch = F10Latch::default();
+        latch.on_focus_lost(true);
+        latch.on_focus_gained(true);
+        assert!(
+            !latch.on_key_down(true, false),
+            "focus regain while F10 is still held must stay blocked until release"
+        );
+        assert!(!latch.poll(true, true));
     }
 
     #[test]

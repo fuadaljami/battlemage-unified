@@ -723,7 +723,15 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
-    let fg = host_focused();
+    menu_input_for_focus(pads, keys, host_focused())
+}
+
+fn menu_input_for_focus(
+    pads: &[Option<PadState>; PADS],
+    keys: &[KeyState],
+    host_fg: bool,
+) -> bool {
+    let fg = host_fg && !mouse::ime_composing();
     let f10_down = keys.iter().any(|k| k.virtual_key == 0x79) || f10_physically_down();
     menu_input_with(pads, keys, fg, f10_down)
 }
@@ -754,14 +762,45 @@ pub(super) fn host_focused() -> bool {
     true
 }
 
-#[cfg(windows)]
-pub(super) fn f10_physically_down() -> bool {
-    host::f10_physically_down()
+#[cfg(test)]
+static F10_PHYSICAL_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(super) struct ScopedF10PhysicalOverride(u8);
+
+#[cfg(test)]
+impl ScopedF10PhysicalOverride {
+    pub(super) fn set(down: bool) -> Self {
+        let prev = F10_PHYSICAL_OVERRIDE.swap(
+            if down { 2 } else { 1 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Self(prev)
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(test)]
+impl Drop for ScopedF10PhysicalOverride {
+    fn drop(&mut self) {
+        F10_PHYSICAL_OVERRIDE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub(super) fn f10_physically_down() -> bool {
-    false
+    #[cfg(test)]
+    match F10_PHYSICAL_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    #[cfg(windows)]
+    {
+        host::f10_physically_down()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]

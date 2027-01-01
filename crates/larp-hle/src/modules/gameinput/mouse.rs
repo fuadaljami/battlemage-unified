@@ -526,19 +526,55 @@ impl KeyboardTracker {
         if self.ime_composing {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(polled.len().max(self.held.len()));
+        let entries: Vec<(TrackedKey, Option<u8>)> = self
+            .held
+            .drain(..)
+            .map(|entry| {
+                let mapped_vk = (entry.scan_code != 0)
+                    .then(|| current_vk_for_scan(entry.scan_code))
+                    .flatten();
+                (entry, mapped_vk)
+            })
+            .collect();
         let mut consumed = vec![false; polled.len()];
-        let mut next_held = Vec::with_capacity(self.held.len());
-        for entry in self.held.drain(..) {
-            let mapped_vk = (entry.scan_code != 0)
-                .then(|| current_vk_for_scan(entry.scan_code))
-                .flatten();
-            let matched = polled.iter().enumerate().find(|&(i, k)| {
-                !consumed[i]
-                    && (mapped_vk == Some(k.virtual_key) || k.virtual_key == entry.original_vk)
-            });
-            if let Some((idx, k)) = matched {
-                consumed[idx] = true;
+        let mut matched_idx: Vec<Option<usize>> = vec![None; entries.len()];
+
+        // Pass 1: match ALL held entries by current-layout mapped_vk first so a
+        // fallback original_vk match on an earlier entry cannot steal another slot.
+        for (e_idx, (_, mapped_vk)) in entries.iter().enumerate() {
+            if let Some(mvk) = *mapped_vk
+                && let Some((p_idx, _)) = polled
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, k)| !consumed[i] && k.virtual_key == mvk)
+            {
+                consumed[p_idx] = true;
+                matched_idx[e_idx] = Some(p_idx);
+            }
+        }
+
+        // Pass 2: for still-unmatched entries only, fall back to original_vk.
+        for (e_idx, (entry, _)) in entries.iter().enumerate() {
+            if matched_idx[e_idx].is_some() {
+                continue;
+            }
+            if let Some((p_idx, _)) = polled
+                .iter()
+                .enumerate()
+                .find(|&(i, k)| !consumed[i] && k.virtual_key == entry.original_vk)
+            {
+                consumed[p_idx] = true;
+                matched_idx[e_idx] = Some(p_idx);
+            }
+        }
+
+        // Pass 3: emit matched entries in original `self.held` order, then append
+        // unconsumed non-IME/non-packet polled keys.
+        let mut out = Vec::with_capacity(polled.len().max(entries.len()));
+        let mut next_held = Vec::with_capacity(entries.len());
+        for ((entry, _), m_idx) in entries.into_iter().zip(matched_idx) {
+            if let Some(p_idx) = m_idx {
+                let k = polled[p_idx];
                 next_held.push(entry);
                 out.push(KeyState {
                     scan_code: if entry.scan_code != 0 {
@@ -4155,6 +4191,7 @@ pub fn handle_window_message(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .set_ime_composing(false);
+            crate::settings::menu::on_f10_focus_gained(super::f10_physically_down());
             false
         }
         WM_IME_COMPOSITION
@@ -4181,6 +4218,7 @@ pub fn handle_window_message(
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                 crate::settings::menu::on_f10_focus_gained(super::f10_physically_down());
             }
+            LAST_POLL_FOCUSED.store(true, Ordering::Relaxed);
             arm_drop_pause();
             if owns_capture(target) {
                 os_clip_center(hwnd);
@@ -4190,6 +4228,7 @@ pub fn handle_window_message(
         }
         wm::WM_KILLFOCUS => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                LAST_POLL_FOCUSED.store(false, Ordering::Relaxed);
                 note_focus_release(target);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -4211,6 +4250,7 @@ pub fn handle_window_message(
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                    LAST_POLL_FOCUSED.store(false, Ordering::Relaxed);
                     note_focus_release(target);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -4234,6 +4274,7 @@ pub fn handle_window_message(
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                     crate::settings::menu::on_f10_focus_gained(super::f10_physically_down());
                 }
+                LAST_POLL_FOCUSED.store(true, Ordering::Relaxed);
                 arm_drop_pause();
                 if owns_capture(target) {
                     os_clip_center(hwnd);
@@ -4382,12 +4423,19 @@ pub fn handle_window_message(
         }
         wm::WM_SYSKEYDOWN => {
             let (vk, scan, is_repeat) = decode_win32_key(wparam, lparam);
+            if is_ime_or_packet_vk(vk) {
+                return false;
+            }
             let dead = layout_is_dead_key(vk);
-            if !is_ime_or_packet_vk(vk) {
+            let ime_active = {
                 let mut tracker = KEYBOARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = tracker.on_key_down(vk, scan, is_repeat, dead);
+                tracker.ime_composing
+            };
+            if ime_active {
+                return false;
             }
-            if !is_repeat && !is_ime_or_packet_vk(vk) {
+            if !is_repeat {
                 DROP_PAUSE
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -6897,6 +6945,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
             DROP_PAUSE_MB.store(0, Ordering::Relaxed);
+            LAST_POLL_FOCUSED.store(true, Ordering::Relaxed);
             KEEP_CLIP
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -6941,6 +6990,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
             DROP_PAUSE_MB.store(0, Ordering::Relaxed);
+            LAST_POLL_FOCUSED.store(true, Ordering::Relaxed);
             KEEP_CLIP
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -8891,11 +8941,14 @@ mod tests {
         assert_eq!(keep_clip_with(1_300_000, false), KeepClipAction::None);
 
         // 4. Held F10 across focus loss + focus regain must NOT rearm or close menu.
-        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
-        assert!(super::super::menu_input_with(&[None; super::super::PADS], &[], false, true));
-        assert!(!handle_window_message(hwnd, wm::WM_SETFOCUS, 0, 0));
-        assert!(super::super::menu_input_with(&[None; super::super::PADS], &f10_and_w, true, true));
-        assert!(crate::settings::is_open(), "held F10 across focus regain must not rearm");
+        {
+            let _f10_held = super::super::ScopedF10PhysicalOverride::set(true);
+            assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+            assert!(super::super::menu_input_with(&[None; super::super::PADS], &[], false, true));
+            assert!(!handle_window_message(hwnd, wm::WM_SETFOCUS, 0, 0));
+            assert!(super::super::menu_input_with(&[None; super::super::PADS], &f10_and_w, true, true));
+            assert!(crate::settings::is_open(), "held F10 across focus regain must not rearm");
+        }
 
         // 5. Release F10, then press F10 once more -> closes menu, keeps quit withheld.
         assert!(!handle_window_message(hwnd, wm::WM_SYSKEYUP, 0x79, 0));
@@ -8917,5 +8970,291 @@ mod tests {
         assert_eq!(filter_drop_pause_keys(vec![ks(b'W')]).len(), 1);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f10_focus_regain_held_and_released_via_wm_focus_and_activate() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _settings_lock = crate::settings::test_globals();
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        let tmp = std::env::temp_dir().join(format!("larp-wc10b-focus-{}.ini", std::process::id()));
+        let _ = std::fs::write(&tmp, "");
+
+        const TEST_RAW: usize = 0x5102;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+
+        for (lose_msg, gain_msg, gain_wparam) in [
+            (wm::WM_KILLFOCUS, wm::WM_SETFOCUS, 0usize),
+            (wm::WM_ACTIVATE, wm::WM_ACTIVATE, 1usize),
+        ] {
+            crate::settings::load(tmp.clone());
+            assert!(set_capture(hwnd, true));
+
+            // Open menu with F10 down.
+            assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+            assert!(super::super::menu_input_with(&[None; super::super::PADS], &[ks(0x79)], true, true));
+            assert!(crate::settings::is_open());
+
+            // Held across focus loss + focus regain -> must NOT rearm or close menu.
+            {
+                let _f10_held = super::super::ScopedF10PhysicalOverride::set(true);
+                assert!(!handle_window_message(hwnd, lose_msg, 0, 0));
+                assert!(super::super::menu_input_with(&[None; super::super::PADS], &[], false, true));
+                assert!(!handle_window_message(hwnd, gain_msg, gain_wparam, 0));
+                assert!(super::super::menu_input_with(&[None; super::super::PADS], &[ks(0x79)], true, true));
+                assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+                assert!(crate::settings::is_open(), "held F10 across {gain_msg:#x} must stay blocked");
+            }
+
+            // Released while unfocused -> focus regain clears stale down/wait flags so next press toggles.
+            {
+                let _f10_up = super::super::ScopedF10PhysicalOverride::set(false);
+                assert!(!handle_window_message(hwnd, lose_msg, 0, 0));
+                assert!(!handle_window_message(hwnd, gain_msg, gain_wparam, 0));
+                assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+                assert!(super::super::menu_input_with(&[None; super::super::PADS], &[ks(0x79)], true, true));
+                assert!(!crate::settings::is_open(), "released F10 on {gain_msg:#x} must allow next press");
+            }
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ime_composing_gates_menu_input_without_end_false_toggle() {
+        let _settings_lock = crate::settings::test_globals();
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        let tmp = std::env::temp_dir().join(format!("larp-wc10b-ime-menu-{}.ini", std::process::id()));
+        let _ = std::fs::write(&tmp, "");
+
+        const TEST_RAW: usize = 0x5103;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+
+        // Case A: poll runs while IME composing, then F10 stays held across WM_IME_ENDCOMPOSITION.
+        crate::settings::load(tmp.clone());
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_window_message(hwnd, WM_IME_STARTCOMPOSITION, 0, 0));
+        {
+            let _f10_held = super::super::ScopedF10PhysicalOverride::set(true);
+            assert!(!super::super::menu_input(&[None; super::super::PADS], &[ks(0x79)]));
+            assert!(!crate::settings::is_open());
+            assert!(!super::super::menu_input_for_focus(&[None; super::super::PADS], &[ks(0x79)], true));
+            assert!(!crate::settings::is_open(), "IME composition must gate menu_input F10 toggle");
+            assert!(!handle_window_message(hwnd, WM_IME_ENDCOMPOSITION, 0, 0));
+            assert!(!super::super::menu_input_for_focus(&[None; super::super::PADS], &[ks(0x79)], true));
+            assert!(!crate::settings::is_open(), "holding F10 across WM_IME_ENDCOMPOSITION must not toggle");
+        }
+        {
+            let _f10_up = super::super::ScopedF10PhysicalOverride::set(false);
+            assert!(!super::super::menu_input_for_focus(&[None; super::super::PADS], &[], true));
+            assert!(!crate::settings::is_open());
+        }
+        {
+            let _f10_press = super::super::ScopedF10PhysicalOverride::set(true);
+            assert!(super::super::menu_input_for_focus(&[None; super::super::PADS], &[ks(0x79)], true));
+            assert!(crate::settings::is_open(), "fresh F10 press after release toggles cleanly");
+        }
+
+        // Case B: sub-8 ms F10 -> WM_IME_ENDCOMPOSITION with no poll during IME.
+        crate::settings::load(tmp.clone());
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_window_message(hwnd, WM_IME_STARTCOMPOSITION, 0, 0));
+        {
+            let _f10_held = super::super::ScopedF10PhysicalOverride::set(true);
+            assert!(!handle_window_message(hwnd, WM_IME_ENDCOMPOSITION, 0, 0));
+            assert!(!super::super::menu_input_for_focus(&[None; super::super::PADS], &[ks(0x79)], true));
+            assert!(!crate::settings::is_open(), "sub-8 ms F10 across IME end must hold off until release");
+        }
+        {
+            let _f10_up = super::super::ScopedF10PhysicalOverride::set(false);
+            assert!(!super::super::menu_input_for_focus(&[None; super::super::PADS], &[], true));
+            assert!(!crate::settings::is_open());
+        }
+        {
+            let _f10_press = super::super::ScopedF10PhysicalOverride::set(true);
+            assert!(super::super::menu_input_for_focus(&[None; super::super::PADS], &[ks(0x79)], true));
+            assert!(crate::settings::is_open());
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_focus_messages_sync_last_poll_focused_for_drop_pause() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x5104;
+        const OTHER_RAW: usize = 0x9999;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        let other = OTHER_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+
+        // Non-owning window WM_KILLFOCUS / WM_ACTIVATE(0) must not flip LAST_POLL_FOCUSED.
+        assert!(!handle_window_message(other, wm::WM_KILLFOCUS, 0, 0));
+        assert!(LAST_POLL_FOCUSED.load(Ordering::Relaxed));
+        assert!(!handle_window_message(other, wm::WM_ACTIVATE, 0, 0));
+        assert!(LAST_POLL_FOCUSED.load(Ordering::Relaxed));
+
+        // Owning window WM_KILLFOCUS / WM_ACTIVATE(0) clears LAST_POLL_FOCUSED.
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!LAST_POLL_FOCUSED.load(Ordering::Relaxed));
+        LAST_POLL_FOCUSED.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_ACTIVATE, 0, 0));
+        assert!(!LAST_POLL_FOCUSED.load(Ordering::Relaxed));
+
+        // Both WM_SETFOCUS and WM_ACTIVATE(WA_ACTIVE) set LAST_POLL_FOCUSED=true so
+        // a fresh 'W' pressed before on_focus_poll_gained() is preserved while held 'A' stays suppressed.
+        for (gain_msg, gain_wparam) in [(wm::WM_SETFOCUS, 0usize), (wm::WM_ACTIVATE, 1usize)] {
+            LAST_POLL_FOCUSED.store(true, Ordering::Relaxed);
+            KEYBOARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner()).on_focus_lost();
+            DROP_PAUSE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            assert!(set_capture(hwnd, true));
+
+            let key_a = KeyState {
+                scan_code: 0x1E,
+                virtual_key: b'A',
+                ..Default::default()
+            };
+            let key_w = KeyState {
+                scan_code: 0x11,
+                virtual_key: b'W',
+                ..Default::default()
+            };
+            assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, b'A' as usize, 0x1E << 16));
+            on_focus_poll_lost();
+            assert!(!LAST_POLL_FOCUSED.load(Ordering::Relaxed));
+
+            assert!(!handle_window_message(hwnd, gain_msg, gain_wparam, 0));
+            assert!(LAST_POLL_FOCUSED.load(Ordering::Relaxed));
+            assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, b'W' as usize, 0x11 << 16));
+            on_focus_poll_gained();
+
+            let filtered = filter_drop_pause_keys(vec![key_a, key_w]);
+            assert_eq!(filtered.len(), 1, "fresh 'W' must survive while pre-focus 'A' stays suppressed");
+            assert_eq!(filtered[0].virtual_key, b'W');
+            assert!(filter_drop_pause_keys(vec![key_a]).is_empty(), "'A' stays suppressed until release");
+            assert!(filter_drop_pause_keys(vec![]).is_empty());
+            assert_eq!(filter_drop_pause_keys(vec![key_a]).len(), 1, "'A' works again after release");
+        }
+    }
+
+    #[test]
+    fn resolve_polled_two_pass_mapped_vk_priority_and_no_slot_stealing() {
+        // 1. Intra-entry mapped_vk priority over original_vk.
+        let mut tracker = KeyboardTracker::default();
+        assert!(tracker.on_key_down(b'A', 0x10, false, false).is_some());
+        let polled = [
+            KeyState {
+                scan_code: 0x00,
+                virtual_key: b'A',
+                dead_key: false,
+                ..Default::default()
+            },
+            KeyState {
+                scan_code: 0x10,
+                virtual_key: b'Z',
+                dead_key: true,
+                ..Default::default()
+            },
+        ];
+        let resolved = tracker.resolve_polled(&polled, |sc| (sc == 0x10).then_some(b'Z'));
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].virtual_key, b'A');
+        assert_eq!(resolved[0].scan_code, 0x10);
+        assert!(resolved[0].dead_key, "must match mapped_vk 'Z' slot rather than orig 'A'");
+        assert_eq!(resolved[1].virtual_key, b'A');
+        assert!(!resolved[1].dead_key, "unconsumed polled 'A' remains separate");
+
+        // 2. Cross-entry slot-stealing prevention: Entry2's mapped_vk 'A' claims polled 'A'
+        //    before Entry1 can fall back to its original_vk 'A'.
+        let mut tracker = KeyboardTracker::default();
+        assert!(tracker.on_key_down(b'A', 0x10, false, false).is_some());
+        assert!(tracker.on_key_down(b'Q', 0x1E, false, false).is_some());
+        let polled = [ks(b'A')];
+        let resolved = tracker.resolve_polled(&polled, |sc| match sc {
+            0x10 => Some(b'Z'),
+            0x1E => Some(b'A'),
+            _ => None,
+        });
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].virtual_key, b'Q');
+        assert_eq!(resolved[0].scan_code, 0x1E);
+        assert_eq!(tracker.held.len(), 1);
+        assert_eq!(tracker.held[0].original_vk, b'Q');
+
+        // 3. Preserves original self.held order when Entry1 matches Pass 2 and Entry2 matches Pass 1.
+        let mut tracker = KeyboardTracker::default();
+        assert!(tracker.on_key_down(b'X', 0x2D, false, false).is_some());
+        assert!(tracker.on_key_down(b'Y', 0x15, false, false).is_some());
+        let polled = [ks(b'M'), ks(b'X')];
+        let resolved = tracker.resolve_polled(&polled, |sc| match sc {
+            0x2D => Some(b'Z'), // fallback to orig 'X'
+            0x15 => Some(b'M'), // matches mapped 'M' in pass 1
+            _ => None,
+        });
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].virtual_key, b'X');
+        assert_eq!(resolved[1].virtual_key, b'Y');
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wm_syskeydown_guarded_during_ime_composition_preserves_non_ime_f10_and_alt_f4() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _settings_lock = crate::settings::test_globals();
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let _f10_up = super::super::ScopedF10PhysicalOverride::set(false);
+
+        const TEST_RAW: usize = 0x5105;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+
+        arm_drop_pause();
+        assert!(!handle_window_message(hwnd, WM_IME_STARTCOMPOSITION, 0, 0));
+
+        // During IME composition, WM_SYSKEYDOWN for F10, VK_PROCESSKEY, and 'W' must not
+        // latch F10, drop capture, touch DROP_PAUSE, or record held keys.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0x44 << 16));
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0xE5, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, b'W' as usize, 0x11 << 16));
+        assert!(owns_capture(TEST_RAW));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+        assert!(!crate::settings::menu::poll_f10_latch(true, false));
+        assert!(DROP_PAUSE.lock().unwrap_or_else(|e| e.into_inner()).fresh_vks.is_empty());
+        assert!(KEYBOARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner()).held.is_empty());
+
+        // Ending IME restores normal WM_SYSKEYDOWN handling (Alt+F4 and F10).
+        assert!(!handle_window_message(hwnd, WM_IME_ENDCOMPOSITION, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x73 /* Alt+F4 */, 0x3E << 16));
+        assert!(KEYBOARD_TRACKER.lock().unwrap_or_else(|e| e.into_inner()).held.iter().any(|k| k.original_vk == 0x73));
+        assert!(DROP_PAUSE.lock().unwrap_or_else(|e| e.into_inner()).fresh_vks.contains(&0x73));
+        assert!(!crate::modules::lifecycle::title_ending());
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYUP, 0x73, 0x3E << 16));
+
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0x44 << 16));
+        assert!(!owns_capture(TEST_RAW));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        assert!(crate::settings::menu::poll_f10_latch(true, true));
     }
 }
