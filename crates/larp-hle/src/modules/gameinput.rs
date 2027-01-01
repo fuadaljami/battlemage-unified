@@ -525,9 +525,16 @@ trait Source: Send {
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
     fn rumbler(&self) -> Rumbler;
+    /// Sets motor speeds on the underlying host backend (XInput/SDL) directly,
+    /// bypassing PlayStation HID routing wrappers so route handoffs can stop
+    /// the previous physical backend without diversion.
+    fn inner_rumbler(&self) -> Rumbler {
+        self.rumbler()
+    }
 }
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
+type PsRumbler = Box<dyn FnMut(u64, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
     if mouse::mnk_enabled() {
@@ -1048,8 +1055,12 @@ pub struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
-    /// Sets motor speeds on the host; taken by the rumble thread alone.
-    rumbler: Mutex<Rumbler>,
+    /// Sets motor speeds on the underlying host backend (XInput/SDL); taken by
+    /// the rumble thread alone. Never lock simultaneously with `ps_rumbler`.
+    inner_rumbler: Mutex<Rumbler>,
+    /// Sets motor speeds on a PlayStation HID pad by id; taken by the rumble
+    /// thread alone. Never lock simultaneously with `inner_rumbler`.
+    ps_rumbler: Mutex<PsRumbler>,
     /// The motor levels the title asked for last on each pad and the rumble
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
@@ -1059,6 +1070,37 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+}
+
+struct RumbleState {
+    seen: [feedback::Feedback; PADS],
+    title_held: [(u16, u16); PADS],
+    routes: [feedback::FallbackRouteState; PADS],
+    fallback_seen: feedback::Feedback,
+    fallback_at: Option<Instant>,
+    fallback_held: (u16, u16),
+}
+
+impl Default for RumbleState {
+    fn default() -> Self {
+        Self {
+            seen: [feedback::Feedback::default(); PADS],
+            title_held: [(0, 0); PADS],
+            routes: [feedback::FallbackRouteState::default(); PADS],
+            fallback_seen: feedback::Feedback::default(),
+            fallback_at: None,
+            fallback_held: (0, 0),
+        }
+    }
+}
+
+struct RumbleEnv {
+    now_instant: Instant,
+    feedback: feedback::Feedback,
+    usb_haptics_active: bool,
+    live_disabled: bool,
+    polled_fallback: feedback::Motors,
+    use_sdl: bool,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1086,7 +1128,8 @@ impl Hub {
                 hub: std::ptr::null(),
             },
             devices: std::array::from_fn(Device::new),
-            rumbler: Mutex::new(source.rumbler()),
+            inner_rumbler: Mutex::new(source.inner_rumbler()),
+            ps_rumbler: Mutex::new(Box::new(playstation::rumble)),
             rumble: [const { AtomicU64::new(0) }; PADS],
             connected: [const { AtomicBool::new(false) }; PADS],
             source: Mutex::new(source),
@@ -1110,6 +1153,43 @@ impl Hub {
         }
     }
 
+    #[cfg(test)]
+    fn for_rumble_test(inner_rumbler: Rumbler, ps_rumbler: PsRumbler) -> Hub {
+        struct DummySource;
+        impl Source for DummySource {
+            fn pad(&mut self, _: usize) -> Option<PadState> {
+                None
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                Vec::new()
+            }
+            fn rumbler(&self) -> Rumbler {
+                Box::new(|_, _, _| {})
+            }
+        }
+        Hub {
+            object: Object {
+                vtable: &INPUT,
+                hub: std::ptr::null(),
+            },
+            devices: std::array::from_fn(Device::new),
+            inner_rumbler: Mutex::new(inner_rumbler),
+            ps_rumbler: Mutex::new(ps_rumbler),
+            rumble: [const { AtomicU64::new(0) }; PADS],
+            connected: [const { AtomicBool::new(false) }; PADS],
+            source: Mutex::new(Box::new(DummySource)),
+            state: Mutex::new(State {
+                mapped: true,
+                taps: Default::default(),
+                slots: Default::default(),
+                callbacks: Vec::new(),
+                pending: Vec::new(),
+                running: Vec::new(),
+            }),
+            returned: Condvar::new(),
+        }
+    }
+
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
@@ -1126,56 +1206,66 @@ impl Hub {
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
-            let mut seen = [feedback::Feedback::default(); PADS];
-            let mut routes = [feedback::FallbackRouteState::default(); PADS];
-            let mut fallback_at: Option<Instant> = None;
-            let mut fallback_active = false;
+            let mut state = RumbleState::default();
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble(&mut seen, &mut routes, &mut fallback_at, &mut fallback_active);
+                hub.rumble(&mut state);
             }
         });
         hub
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad, routes `PadHaptics` fallback motors to a
-    /// single owner when DualSense USB audio haptics is inactive, and sends a
-    /// stop before any route change or when in-game feedback is muted.
-    fn rumble(
+    /// time, composes held title rumble with `PadHaptics` fallback motors via
+    /// `.max()` on the primary pad when DualSense USB audio haptics is inactive,
+    /// and guarantees an explicit stop on the old backend before any route or
+    /// feedback generation handoff.
+    fn rumble(&self, state: &mut RumbleState) {
+        let env = RumbleEnv {
+            now_instant: Instant::now(),
+            feedback: feedback::Feedback::current(),
+            usb_haptics_active: haptics::usb_endpoint_active(),
+            live_disabled: haptics::is_live_disabled(),
+            polled_fallback: haptics::take_fallback_motors(),
+            use_sdl: SDL.is_some(),
+        };
+        self.rumble_step(state, env, |slot| PS_SLOT_IDS[slot].load(Ordering::Relaxed));
+    }
+
+    fn rumble_step(
         &self,
-        seen: &mut [feedback::Feedback; PADS],
-        routes: &mut [feedback::FallbackRouteState; PADS],
-        fallback_at: &mut Option<Instant>,
-        fallback_active: &mut bool,
+        state: &mut RumbleState,
+        env: RumbleEnv,
+        ps_id_for_slot: impl Fn(usize) -> u64,
     ) {
         const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_millis(80);
-        let now = feedback::Feedback::current();
-        let usb_haptics_active = haptics::usb_endpoint_active();
-        let polled_fallback = haptics::take_fallback_motors();
-        let fallback_update: Option<(u16, u16)> = if usb_haptics_active || !now.enabled() {
-            *fallback_at = None;
-            *fallback_active = false;
-            Some((0, 0))
-        } else if polled_fallback.0 != 0 {
-            let speeds = polled_fallback.at(now);
+        let now = env.feedback;
+
+        if state.fallback_seen != now {
+            state.fallback_seen = now;
+            state.fallback_at = None;
+            state.fallback_held = (0, 0);
+        }
+        if env.usb_haptics_active || !now.enabled() || env.live_disabled {
+            state.fallback_at = None;
+            state.fallback_held = (0, 0);
+        } else if env.polled_fallback.0 != 0 {
+            let speeds = env.polled_fallback.at(now);
             if speeds != (0, 0) {
-                *fallback_at = Some(Instant::now());
-                *fallback_active = true;
+                state.fallback_at = Some(env.now_instant);
+                state.fallback_held = speeds;
             } else {
-                *fallback_at = None;
-                *fallback_active = false;
+                state.fallback_at = None;
+                state.fallback_held = (0, 0);
             }
-            Some(speeds)
-        } else if *fallback_active
-            && fallback_at.is_some_and(|t| t.elapsed() >= FALLBACK_IDLE_TIMEOUT)
+        } else if state.fallback_held != (0, 0)
+            && state
+                .fallback_at
+                .is_some_and(|t| env.now_instant.saturating_duration_since(t) >= FALLBACK_IDLE_TIMEOUT)
         {
-            *fallback_at = None;
-            *fallback_active = false;
-            Some((0, 0))
-        } else {
-            None
-        };
+            state.fallback_at = None;
+            state.fallback_held = (0, 0);
+        }
 
         let mut primary_slot = None;
         let mut connected = [false; PADS];
@@ -1186,58 +1276,72 @@ impl Hub {
                 primary_slot = Some(slot);
             }
         }
-        let use_sdl = SDL.is_some();
 
         for (slot, wanted) in self.rumble.iter().enumerate() {
-            let motors = feedback::Motors(wanted.swap(0, Ordering::Relaxed));
-            let mut title_drove_nonzero = false;
-            if motors.needs_send(&mut seen[slot], now) {
-                let (low, high) = motors.at(now);
-                (lock(&self.rumbler))(slot, low, high);
-                title_drove_nonzero = (low, high) != (0, 0);
+            if state.seen[slot] != now || !now.enabled() || !connected[slot] {
+                state.title_held[slot] = (0, 0);
             }
-            let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+            state.seen[slot] = now;
+
+            let motors = feedback::Motors(wanted.swap(0, Ordering::Relaxed));
+            let title_updated = motors.0 != 0;
+            if title_updated {
+                state.title_held[slot] = if connected[slot] {
+                    motors.at(now)
+                } else {
+                    (0, 0)
+                };
+            }
+
+            let slot_fallback = if primary_slot == Some(slot) {
+                state.fallback_held
+            } else {
+                (0, 0)
+            };
+            let title = state.title_held[slot];
+            let effective = (
+                title.0.max(slot_fallback.0),
+                title.1.max(slot_fallback.1),
+            );
+
+            let ps_id = ps_id_for_slot(slot);
             let inputs = feedback::PadRouteInputs {
                 feedback: now,
                 connected: connected[slot],
-                usb_haptics_active,
+                usb_haptics_active: env.usb_haptics_active && title == (0, 0),
                 ps_hid_id: (ps_id != u64::MAX).then_some(ps_id),
-                xinput_slot: (!use_sdl && connected[slot]).then_some(slot),
-                gameinput_slot: (use_sdl && connected[slot]).then_some(slot),
+                xinput_slot: (!env.use_sdl && connected[slot]).then_some(slot),
+                gameinput_slot: (env.use_sdl && connected[slot]).then_some(slot),
             };
-            let is_primary = primary_slot == Some(slot);
-            let slot_fallback = if is_primary {
-                fallback_update
-            } else {
-                Some((0, 0))
-            };
-            let apply_speeds = match slot_fallback {
-                Some(speeds) if !(title_drove_nonzero && speeds != (0, 0)) => Some(speeds),
-                None if routes[slot].needs_handoff(inputs) => Some((0, 0)),
-                _ => None,
-            };
-            if let Some(speeds) = apply_speeds {
-                routes[slot].apply(
-                    inputs,
-                    speeds,
-                    |old| match old {
-                        feedback::MotorRoute::PlayStationHid(id) => playstation::rumble(id, 0, 0),
-                        feedback::MotorRoute::XInput(s) | feedback::MotorRoute::GameInput(s) => {
-                            (lock(&self.rumbler))(s, 0, 0);
+
+            state.routes[slot].apply_dedup(
+                inputs,
+                effective,
+                title_updated,
+                |old| match old {
+                    feedback::MotorRoute::PlayStationHid(id) => {
+                        (lock(&self.ps_rumbler))(id, 0, 0);
+                    }
+                    feedback::MotorRoute::XInput(s) | feedback::MotorRoute::GameInput(s) => {
+                        (lock(&self.inner_rumbler))(s, 0, 0);
+                    }
+                    feedback::MotorRoute::None | feedback::MotorRoute::UsbHaptics => {}
+                },
+                |owner, low, high| match owner {
+                    feedback::MotorRoute::PlayStationHid(id) => {
+                        (lock(&self.ps_rumbler))(id, low, high);
+                        // Preserve takeover-race parity with `rumbler_with`: if the HID slot
+                        // was released while a non-zero send was in flight, re-stop it immediately.
+                        if (low != 0 || high != 0) && ps_id_for_slot(slot) != id {
+                            (lock(&self.ps_rumbler))(id, 0, 0);
                         }
-                        feedback::MotorRoute::None | feedback::MotorRoute::UsbHaptics => {}
-                    },
-                    |owner, low, high| match owner {
-                        feedback::MotorRoute::PlayStationHid(id) => {
-                            playstation::rumble(id, low, high)
-                        }
-                        feedback::MotorRoute::XInput(s) | feedback::MotorRoute::GameInput(s) => {
-                            (lock(&self.rumbler))(s, low, high);
-                        }
-                        feedback::MotorRoute::None | feedback::MotorRoute::UsbHaptics => {}
-                    },
-                );
-            }
+                    }
+                    feedback::MotorRoute::XInput(s) | feedback::MotorRoute::GameInput(s) => {
+                        (lock(&self.inner_rumbler))(s, low, high);
+                    }
+                    feedback::MotorRoute::None | feedback::MotorRoute::UsbHaptics => {}
+                },
+            );
         }
     }
 
@@ -1580,6 +1684,10 @@ impl Source for PlayStationSource {
 
     fn rumbler(&self) -> Rumbler {
         self.rumbler_with(playstation::rumble)
+    }
+
+    fn inner_rumbler(&self) -> Rumbler {
+        self.inner.inner_rumbler()
     }
 }
 
@@ -2752,5 +2860,502 @@ mod playstation_source_tests {
         assert_eq!(poll(), [Some(xb), Some(ds), None, None]);
         assert_eq!(owners(), [NONE, 42, NONE, NONE]);
         reset();
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum RumbleCall {
+        Inner(usize, u16, u16),
+        PsHid(u64, u16, u16),
+    }
+
+    fn make_rumble_test_hub() -> (Hub, Arc<Mutex<Vec<RumbleCall>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let inner_log = log.clone();
+        let ps_log = log.clone();
+        let hub = Hub::for_rumble_test(
+            Box::new(move |slot, lo, hi| {
+                inner_log.lock().unwrap().push(RumbleCall::Inner(slot, lo, hi));
+            }),
+            Box::new(move |id, lo, hi| {
+                ps_log.lock().unwrap().push(RumbleCall::PsHid(id, lo, hi));
+            }),
+        );
+        (hub, log)
+    }
+
+    #[test]
+    fn hub_rumble_splits_inner_and_ps_hid_on_bidirectional_handoff() {
+        let (hub, log) = make_rumble_test_hub();
+        hub.connected[0].store(true, Ordering::Release);
+        let mut state = RumbleState::default();
+        let gen0 = feedback::Feedback::INITIAL;
+        let t0 = Instant::now();
+
+        // Start on XInput(0) with active title rumble.
+        hub.rumble[0].store(gen0.motors(1000, 2000).0, Ordering::Relaxed);
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0,
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 1000, 2000)]
+        );
+
+        // Handoff XInput(0) -> PlayStationHid(77): stop MUST hit inner_rumbler(0, 0, 0),
+        // NEVER diverted to ps_rumbler(77, 0, 0), before ps_rumbler(77, 1000, 2000).
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(4),
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |slot| if slot == 0 { 77 } else { u64::MAX },
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![
+                RumbleCall::Inner(0, 0, 0),
+                RumbleCall::PsHid(77, 1000, 2000),
+            ]
+        );
+
+        // Reverse handoff PlayStationHid(77) -> XInput(0): stop hits ps_rumbler(77, 0, 0)
+        // before inner_rumbler(0, 1000, 2000).
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(8),
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![
+                RumbleCall::PsHid(77, 0, 0),
+                RumbleCall::Inner(0, 1000, 2000),
+            ]
+        );
+
+        // Takeover race parity: if ps_id_for_slot(0) changes during non-zero PsHid send,
+        // ps_rumbler immediately sends a follow-up (id, 0, 0) stop.
+        let race_log = Arc::new(Mutex::new(Vec::new()));
+        let race_ps_slot = Arc::new(AtomicU64::new(88));
+        let race_ps_slot_cb = race_ps_slot.clone();
+        let race_log_ps = race_log.clone();
+        let race_hub = Hub::for_rumble_test(
+            Box::new(|_, _, _| {}),
+            Box::new(move |id, lo, hi| {
+                race_log_ps.lock().unwrap().push(RumbleCall::PsHid(id, lo, hi));
+                if lo != 0 || hi != 0 {
+                    race_ps_slot_cb.store(u64::MAX, Ordering::Relaxed);
+                }
+            }),
+        );
+        race_hub.connected[0].store(true, Ordering::Release);
+        race_hub.rumble[0].store(gen0.motors(500, 600).0, Ordering::Relaxed);
+        let mut race_state = RumbleState::default();
+        race_hub.rumble_step(
+            &mut race_state,
+            RumbleEnv {
+                now_instant: t0,
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |slot| if slot == 0 { race_ps_slot.load(Ordering::Relaxed) } else { u64::MAX },
+        );
+        assert_eq!(
+            *race_log.lock().unwrap(),
+            vec![
+                RumbleCall::PsHid(88, 500, 600),
+                RumbleCall::PsHid(88, 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn hub_rumble_preserves_held_title_rumble_and_avoids_idle_spam() {
+        let (hub, log) = make_rumble_test_hub();
+        hub.connected[0].store(true, Ordering::Release);
+        let mut state = RumbleState::default();
+        let gen0 = feedback::Feedback::INITIAL;
+        let t0 = Instant::now();
+
+        // Title sets held rumble (12000, 15000).
+        hub.rumble[0].store(gen0.motors(12000, 15000).0, Ordering::Relaxed);
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0,
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 12000, 15000)]
+        );
+
+        // (a) Fallback silence ticks: held title rumble survives AND does not spam 250 Hz writes.
+        for ms in [4u64, 8, 12, 100] {
+            hub.rumble_step(
+                &mut state,
+                RumbleEnv {
+                    now_instant: t0 + Duration::from_millis(ms),
+                    feedback: gen0,
+                    usb_haptics_active: false,
+                    live_disabled: false,
+                    polled_fallback: feedback::Motors::default(),
+                    use_sdl: false,
+                },
+                |_| u64::MAX,
+            );
+        }
+        assert!(log.lock().unwrap().is_empty(), "unchanged held title rumble must not spam");
+
+        // (b) Higher fallback peak composes via .max(), then FALLBACK_IDLE_TIMEOUT returns
+        // to held title level (12000, 15000), NOT (0, 0).
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(104),
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: gen0.motors(40000, 8000),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 40000, 15000)]
+        );
+
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(184),
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 12000, 15000)]
+        );
+
+        // (c) Unrelated slot DualSense USB connect (usb_haptics_active = true) does NOT stop
+        // active held title rumble on XInput(0).
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(188),
+                feedback: gen0,
+                usb_haptics_active: true,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(state.routes[0].owner(), feedback::MotorRoute::XInput(0));
+
+        // (d) live_disabled = true also keeps held title rumble intact.
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(192),
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: true,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert!(log.lock().unwrap().is_empty());
+
+        // Explicit title set_rumble(0, 0) stops cleanly and transitions to UsbHaptics if USB is active.
+        hub.rumble[0].store(gen0.motors(0, 0).0, Ordering::Relaxed);
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(196),
+                feedback: gen0,
+                usb_haptics_active: true,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 0, 0)]
+        );
+        assert_eq!(state.routes[0].owner(), feedback::MotorRoute::UsbHaptics);
+    }
+
+    #[test]
+    fn hub_rumble_fallback_only_stops_immediately_on_live_disabled_and_usb_active() {
+        let (hub, log) = make_rumble_test_hub();
+        hub.connected[0].store(true, Ordering::Release);
+        let mut state = RumbleState::default();
+        let gen0 = feedback::Feedback::INITIAL;
+        let t0 = Instant::now();
+
+        // Fallback-only active on XInput(0).
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0,
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: gen0.motors(32760, 49140),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 32760, 49140)]
+        );
+
+        // live_disabled = true stops on the very next tick (4 ms < 80 ms timeout).
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(4),
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: true,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 0, 0)]
+        );
+
+        // Restart fallback-only, then usb_haptics_active = true stops immediately (4 ms < 80 ms).
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(8),
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: gen0.motors(20000, 10000),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 20000, 10000)]
+        );
+
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(12),
+                feedback: gen0,
+                usb_haptics_active: true,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 0, 0)]
+        );
+        assert_eq!(state.routes[0].owner(), feedback::MotorRoute::UsbHaptics);
+    }
+
+    #[test]
+    fn hub_rumble_simultaneous_title_and_fallback_handoff_stops_old_before_next() {
+        let (hub, log) = make_rumble_test_hub();
+        hub.connected[0].store(true, Ordering::Release);
+        let mut state = RumbleState::default();
+        let gen0 = feedback::Feedback::INITIAL;
+        let t0 = Instant::now();
+
+        // Establish XInput(0) with title rumble.
+        hub.rumble[0].store(gen0.motors(10000, 30000).0, Ordering::Relaxed);
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0,
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 10000, 30000)]
+        );
+
+        // Simultaneous non-zero title update + non-zero fallback during XInput(0) -> PlayStationHid(99).
+        hub.rumble[0].store(gen0.motors(12000, 25000).0, Ordering::Relaxed);
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(4),
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: gen0.motors(45000, 5000),
+                use_sdl: false,
+            },
+            |slot| if slot == 0 { 99 } else { u64::MAX },
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![
+                RumbleCall::Inner(0, 0, 0),
+                RumbleCall::PsHid(99, 45000, 25000),
+            ]
+        );
+    }
+
+    #[test]
+    fn hub_rumble_mute_and_mute_unmute_generation_bump_clear_held_without_replay() {
+        let (hub, log) = make_rumble_test_hub();
+        hub.connected[0].store(true, Ordering::Release);
+        let mut state = RumbleState::default();
+        let gen0 = feedback::Feedback::INITIAL;
+        let gen1_muted = gen0.with_strength(0);
+        let gen2_resumed = gen1_muted.with_strength(10);
+        let t0 = Instant::now();
+
+        // Active held title + fallback at gen0.
+        hub.rumble[0].store(gen0.motors(15000, 20000).0, Ordering::Relaxed);
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0,
+                feedback: gen0,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: gen0.motors(30000, 10000),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 30000, 20000)]
+        );
+
+        // Direct mute-then-unmute generation bump (0 -> 2) between worker ticks, even with
+        // stale gen0 mailbox entries still present: must stop XInput(0) and NEVER replay held effects.
+        hub.rumble[0].store(gen0.motors(55555, 6666).0, Ordering::Relaxed);
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(4),
+                feedback: gen2_resumed,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: gen0.motors(44444, 33333),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 0, 0)]
+        );
+
+        // Subsequent tick at gen2_resumed remains silent (held state stayed cleared).
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(8),
+                feedback: gen2_resumed,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert!(log.lock().unwrap().is_empty());
+
+        // Fresh gen2 rumble works, then explicit mute (gen2 -> gen3) stops immediately.
+        let gen3_muted = gen2_resumed.with_strength(0);
+        hub.rumble[0].store(gen2_resumed.motors(7000, 8000).0, Ordering::Relaxed);
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(12),
+                feedback: gen2_resumed,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 7000, 8000)]
+        );
+
+        hub.rumble_step(
+            &mut state,
+            RumbleEnv {
+                now_instant: t0 + Duration::from_millis(16),
+                feedback: gen3_muted,
+                usb_haptics_active: false,
+                live_disabled: false,
+                polled_fallback: feedback::Motors::default(),
+                use_sdl: false,
+            },
+            |_| u64::MAX,
+        );
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec![RumbleCall::Inner(0, 0, 0)]
+        );
     }
 }

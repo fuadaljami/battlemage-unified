@@ -113,6 +113,26 @@ fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
     HapticsSetting::Auto
 }
 
+fn should_install_hook(setting: HapticsSetting) -> bool {
+    setting != HapticsSetting::Off
+}
+
+#[cfg(any(windows, test))]
+fn should_start_player(setting: HapticsSetting, ps_present: bool) -> bool {
+    setting == HapticsSetting::ForceOn || ps_present
+}
+
+/// Whether live PadHaptics capture has been disabled from the F10 menu.
+#[cfg(windows)]
+pub(super) fn is_live_disabled() -> bool {
+    LIVE_DISABLED.load(Ordering::Acquire)
+}
+
+#[cfg(not(windows))]
+pub(super) fn is_live_disabled() -> bool {
+    false
+}
+
 /// Stereo frames from the mixer to the player.
 struct Ring {
     data: Box<[[f32; 2]]>,
@@ -304,7 +324,7 @@ fn publish_fallback_for_generation(
     left: &[f32],
     right: &[f32],
 ) {
-    if !captured.enabled() || usb_endpoint_active() {
+    if !captured.enabled() || usb_endpoint_active() || is_live_disabled() {
         return;
     }
     let now = super::feedback::Feedback::current();
@@ -313,8 +333,11 @@ fn publish_fallback_for_generation(
     }
     let (low, high) = fallback_motors_from_haptics(left, right);
     let packed = captured.motors(low, high).0;
-    // Re-check after computing peaks so a mute or USB connect edge cannot store stale rumble.
-    if !usb_endpoint_active() && super::feedback::Feedback::current() == captured {
+    // Re-check after computing peaks so a mute, live-disable, or USB connect edge cannot store stale rumble.
+    if !usb_endpoint_active()
+        && !is_live_disabled()
+        && super::feedback::Feedback::current() == captured
+    {
         FALLBACK_MOTORS.store(packed, Ordering::Release);
     }
 }
@@ -633,16 +656,9 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
-    match setting {
-        HapticsSetting::Off => {
-            tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
-            return;
-        }
-        HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
-            tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
-            return;
-        }
-        HapticsSetting::Auto | HapticsSetting::ForceOn => {}
+    if !should_install_hook(setting) {
+        tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
+        return;
     }
     LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
@@ -709,7 +725,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
-    if setting == HapticsSetting::ForceOn || super::playstation::present() {
+    if should_start_player(setting, super::playstation::present()) {
         start_player();
     } else {
         tracing::info!(
@@ -1469,5 +1485,65 @@ mod tests {
         let gen2 = Feedback::current();
         push_capture_for_generation(gen0, &[1.0], &[1.0]);
         assert_eq!(take_fallback_motors().at(gen2), (0, 0));
+    }
+
+    #[test]
+    fn hook_install_allows_auto_without_dualsense_and_live_disabled_suppresses_fallback() {
+        // Hook installs for Auto (even when LARP_DUALSENSE=0 / no DualSense present) and ForceOn,
+        // and only skips when explicitly disabled via LARP_DS_HAPTICS=0 (HapticsSetting::Off).
+        assert!(should_install_hook(HapticsSetting::Auto));
+        assert!(should_install_hook(HapticsSetting::ForceOn));
+        assert!(!should_install_hook(HapticsSetting::Off));
+
+        // Under Auto with no DualSense present (e.g. LARP_DUALSENSE=0 -> present() == false),
+        // the WASAPI USB player does NOT start while fallback synthesis stays active.
+        assert!(!should_start_player(HapticsSetting::Auto, false));
+        assert!(should_start_player(HapticsSetting::Auto, true));
+        assert!(should_start_player(HapticsSetting::ForceOn, false));
+
+        #[cfg(windows)]
+        {
+            use super::super::feedback::{self, Feedback};
+
+            let _test_guard = feedback::TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            struct Restore;
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    LIVE_DISABLED.store(false, Ordering::Release);
+                    set_usb_endpoint_active(false);
+                    FALLBACK_MOTORS.store(0, Ordering::Release);
+                    feedback::set_feedback_strength(10);
+                    *lock() = None;
+                }
+            }
+            let _restore = Restore;
+
+            feedback::set_feedback_strength(10);
+            *lock() = None;
+            set_usb_endpoint_active(false);
+            LIVE_DISABLED.store(false, Ordering::Release);
+            FALLBACK_MOTORS.store(0, Ordering::Release);
+
+            let gen0 = Feedback::current();
+            assert!(!is_live_disabled());
+            push_capture_for_generation(gen0, &[0.5], &[0.5]);
+            assert_eq!(take_fallback_motors().at(gen0), (32760, 32760));
+
+            LIVE_DISABLED.store(true, Ordering::Release);
+            assert!(is_live_disabled());
+            push_capture_for_generation(gen0, &[1.0], &[1.0]);
+            assert_eq!(
+                take_fallback_motors().0,
+                0,
+                "LIVE_DISABLED must suppress fallback motor publication immediately"
+            );
+
+            LIVE_DISABLED.store(false, Ordering::Release);
+            push_capture_for_generation(gen0, &[0.25], &[0.75]);
+            assert_eq!(take_fallback_motors().at(gen0), (16380, 49140));
+        }
     }
 }

@@ -23,7 +23,7 @@ impl Feedback {
         self.0 & 1 == 0
     }
 
-    fn with_strength(self, strength: u32) -> Self {
+    pub(super) fn with_strength(self, strength: u32) -> Self {
         if strength <= 10 && (strength != 0) != self.enabled() {
             Self(self.0.wrapping_add(1))
         } else {
@@ -76,6 +76,7 @@ impl Motors {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn needs_send(self, previous: &mut Feedback, now: Feedback) -> bool {
         let changed = *previous != now;
         *previous = now;
@@ -160,14 +161,22 @@ impl FallbackRouteState {
         self.owner
     }
 
-    pub(super) fn needs_handoff(&self, inputs: PadRouteInputs) -> bool {
-        self.owner != resolve_motor_route(inputs) || self.generation != inputs.feedback
-    }
-
+    #[cfg(test)]
     pub(super) fn apply(
         &mut self,
         inputs: PadRouteInputs,
         motors: (u16, u16),
+        stop: impl FnMut(MotorRoute),
+        send: impl FnMut(MotorRoute, u16, u16),
+    ) {
+        self.apply_dedup(inputs, motors, true, stop, send);
+    }
+
+    pub(super) fn apply_dedup(
+        &mut self,
+        inputs: PadRouteInputs,
+        motors: (u16, u16),
+        force_send: bool,
         mut stop: impl FnMut(MotorRoute),
         mut send: impl FnMut(MotorRoute, u16, u16),
     ) {
@@ -187,7 +196,9 @@ impl FallbackRouteState {
         match self.owner {
             MotorRoute::None | MotorRoute::UsbHaptics => {}
             owner => {
-                if motors != (0, 0) || self.last_sent != (0, 0) {
+                if motors != self.last_sent
+                    || (force_send && (motors != (0, 0) || self.last_sent != (0, 0)))
+                {
                     send(owner, motors.0, motors.1);
                     self.last_sent = motors;
                 }

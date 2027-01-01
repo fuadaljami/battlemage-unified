@@ -286,6 +286,9 @@ impl Source for Scripted {
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
     }
+    fn inner_rumbler(&self) -> super::Rumbler {
+        self.host.inner_rumbler()
+    }
 }
 
 /// When the process was created; the script's seconds count from it.
