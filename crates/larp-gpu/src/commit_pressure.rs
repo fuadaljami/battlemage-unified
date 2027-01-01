@@ -76,7 +76,7 @@ fn enabled_for(on_wine: bool) -> bool {
 /// How short the system is of Windows commit headroom.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum CommitPressure {
+pub enum CommitPressure {
     Normal = 0,
     Tight = 1,
     Critical = 2,
@@ -111,7 +111,9 @@ impl CommitPressure {
     fn action(self) -> &'static str {
         match self {
             Self::Normal => "kept mip textures and spare empty heaps back to their usual ceilings",
-            Self::Tight => "kept mip textures halved and spare empty texture heaps trimmed toward floor",
+            Self::Tight => {
+                "kept mip textures halved, upload-staging spares capped at 32 MiB, and spare empty texture heaps trimmed toward floor"
+            }
             Self::Critical => {
                 "kept mip textures emptied, mip-ahead paused, and spare empty heaps/upload staging trimmed"
             }
@@ -127,8 +129,13 @@ static WARNED: AtomicU8 = AtomicU8::new(0);
 
 /// Current commit-pressure level: one relaxed atomic load, zero syscalls.
 #[inline]
-pub(crate) fn current() -> CommitPressure {
+pub fn current() -> CommitPressure {
     CommitPressure::from_stored(LEVEL.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+pub(crate) fn swap_level_for_test(level: CommitPressure) -> CommitPressure {
+    CommitPressure::from_stored(LEVEL.swap(level as u8, Ordering::AcqRel))
 }
 
 /// One sample of Windows system commit and physical RAM, in bytes.
@@ -238,14 +245,19 @@ pub(crate) fn note(reading: Reading) {
     if now > was {
         crate::mips::trim_kept(now);
         crate::texheap::trim_empty_for_pressure(now);
+        let finished = crate::host::finished();
+        let now_ms = crate::host::now_ms();
         if now == CommitPressure::Critical {
             let _ = crate::heaps::trim_empty_all();
-            let finished = crate::host::finished();
-            let now_ms = crate::host::now_ms();
             crate::shadow::trim_uploads_aggressive(finished, now_ms);
             crate::heapfeed::trim_uploads_aggressive(finished, now_ms);
             crate::scatter::trim_uploads_aggressive(finished, now_ms);
             let _ = crate::shadow::trim_snapshots();
+        } else {
+            // `Tight`: enforce the 32 MiB upload-staging spare cap immediately.
+            crate::shadow::trim_uploads(finished, now_ms);
+            crate::heapfeed::trim_uploads(finished, now_ms);
+            crate::scatter::trim_uploads(finished, now_ms);
         }
     }
 }

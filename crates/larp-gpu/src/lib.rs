@@ -27,6 +27,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod commit_pressure;
+pub use commit_pressure::{CommitPressure, current as commit_pressure};
 mod pix;
 mod made;
 mod heaps;

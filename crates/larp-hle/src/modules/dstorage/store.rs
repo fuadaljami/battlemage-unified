@@ -59,8 +59,12 @@ const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
-/// Decoded bytes waiting for the writer.
+/// Decoded bytes waiting for the writer under normal RAM headroom (256 MiB).
 const QUEUE_BYTES: u64 = 256 << 20;
+/// Bounded volatile in-RAM decoded write-queue cap under `Tight` commit/RAM
+/// pressure (32 MiB); `Critical` sheds the volatile queue to `0` while keeping
+/// persistent `data.bin`/`index.bin` disk hits intact (`3C-07`).
+const QUEUE_BYTES_TIGHT: u64 = 32 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
 /// What the store leaves free on its drive: the rest of the cache, the
 /// logs and a page file on the same drive need room too, and a full drive
@@ -526,6 +530,58 @@ fn append_entry(
     Ok(WriteOutcome::Stored)
 }
 
+/// Maximum volatile in-RAM decoded bytes queued for background disk persistence
+/// at commit/RAM `pressure`. Keeps 12 GB B580 at full 256 MiB under `Normal`,
+/// bounds volatile copies to 32 MiB under `Tight`, and sheds to `0` under
+/// `Critical` without disturbing persistent `data.bin`/`index.bin` disk hits.
+fn volatile_queue_limit(pressure: larp_gpu::CommitPressure) -> u64 {
+    match pressure {
+        larp_gpu::CommitPressure::Normal => QUEUE_BYTES,
+        larp_gpu::CommitPressure::Tight => QUEUE_BYTES_TIGHT,
+        larp_gpu::CommitPressure::Critical => 0,
+    }
+}
+
+/// Atomically reserves `n` volatile queue bytes iff `pending + n <= limit`.
+fn try_reserve_pending(pending: &AtomicU64, n: u64, limit: u64) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    pending
+        .fetch_update(Acquire, Relaxed, |cur| {
+            let next = cur.checked_add(n)?;
+            (next <= limit).then_some(next)
+        })
+        .is_ok()
+}
+
+/// Sheds newest volatile unwritten copies from `store.queue` until `pending <= limit`
+/// (dropping `Kept` buffers outside the queue lock), leaving persistent
+/// `store.index` / `data.bin` / `index.bin` disk hits completely untouched.
+fn shed_volatile_queue_to(store: &Store, pending: &AtomicU64, limit: u64) -> usize {
+    if pending.load(Relaxed) <= limit {
+        return 0;
+    }
+    let mut dropped = Vec::new();
+    let mut to_shed = pending.load(Relaxed).saturating_sub(limit);
+    {
+        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while to_shed > 0 {
+            let Some(entry) = queue.pop_back() else {
+                break;
+            };
+            to_shed = to_shed.saturating_sub(entry.bytes.0.len() as u64);
+            dropped.push(entry);
+        }
+    }
+    let count = dropped.len();
+    drop(dropped);
+    if count > 0 {
+        DROPPED.fetch_add(count as u64, Relaxed);
+    }
+    count
+}
+
 /// The writer: appends each queued entry not already stored, data record
 /// first, then its index record, then makes it visible. Stops cleanly after
 /// any write error so late-enqueued entries do not overwrite or spam logs.
@@ -534,6 +590,10 @@ fn write(store: &Store, mut files: Files) {
     let mut room = Room::new();
     let dir = store.data.parent().map(Path::to_path_buf).unwrap_or_default();
     loop {
+        let limit = volatile_queue_limit(larp_gpu::commit_pressure());
+        if limit < QUEUE_BYTES {
+            let _ = shed_volatile_queue_to(store, &PENDING, limit);
+        }
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
@@ -833,7 +893,8 @@ impl Wanted<'_> {
         }
     }
 
-    /// A copy of `bytes` for the writer, if its queue has room for them.
+    /// A copy of `bytes` for the writer, if its volatile queue has room under
+    /// current commit/RAM pressure. Never affects persistent disk hits.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
         if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
             return None;
@@ -842,9 +903,14 @@ impl Wanted<'_> {
             OVER_CAP.fetch_add(1, Relaxed);
             return None;
         }
+        let limit = volatile_queue_limit(larp_gpu::commit_pressure());
+        if limit < QUEUE_BYTES
+            && let Some(store) = STORE.get()
+        {
+            let _ = shed_volatile_queue_to(store, &PENDING, limit);
+        }
         let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
-            PENDING.fetch_sub(n, Relaxed);
+        if !try_reserve_pending(&PENDING, n, limit) {
             DROPPED.fetch_add(1, Relaxed);
             return None;
         }
@@ -1675,5 +1741,65 @@ mod tests {
         assert_eq!(recovered_files.data.metadata().unwrap().len(), expected_data_end);
         assert_eq!(Wanted { key: e_a.key, file: &file }.get_from(&recovered).unwrap().bytes(), p_a.as_slice());
         assert!(Wanted { key: e_b.key, file: &file }.get_from(&recovered).is_none());
+    }
+
+    #[test]
+    fn volatile_write_queue_bounds_and_sheds_under_pressure_while_persistent_disk_hits_stay_intact() {
+        use larp_gpu::CommitPressure::{Critical, Normal, Tight};
+
+        assert_eq!(volatile_queue_limit(Normal), QUEUE_BYTES);
+        assert_eq!(volatile_queue_limit(Tight), QUEUE_BYTES_TIGHT);
+        assert_eq!(volatile_queue_limit(Critical), 0);
+
+        let dir = TempDir::new("volatile-pressure");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let file = fake_file("G:\\data\\persist.rpf");
+        let mut write_buf = Vec::new();
+
+        // Persist one entry to `data.bin`/`index.bin`.
+        let persisted_payload = vec![0x6Du8; 8192];
+        let e_disk = make_entry(&file, 0x1000, persisted_payload.clone());
+        append_entry(&store, &mut files, &e_disk, &mut write_buf).expect("persist disk entry");
+        let wanted_disk = Wanted { key: e_disk.key, file: &file };
+
+        // Queue volatile in-RAM decoded copies using a dedicated pending counter (isolated from sibling tests).
+        let writing = AtomicBool::new(true);
+        let pending = AtomicU64::new(0);
+        let chunk_size = 16 << 20; // 16 MiB each
+        // Tight (32 MiB cap): accepts 2 * 16 MiB, rejects 3rd without overshooting.
+        assert!(try_reserve_pending(&pending, chunk_size, volatile_queue_limit(Tight)));
+        assert!(try_reserve_pending(&pending, chunk_size, volatile_queue_limit(Tight)));
+        assert!(!try_reserve_pending(&pending, chunk_size, volatile_queue_limit(Tight)));
+        assert_eq!(pending.load(Relaxed), QUEUE_BYTES_TIGHT);
+        // Normal (256 MiB cap, B580 12 GB eligible): accepts additional chunks cleanly.
+        assert!(try_reserve_pending(&pending, chunk_size, volatile_queue_limit(Normal)));
+        assert_eq!(pending.load(Relaxed), 48 << 20);
+        // Critical (0 cap): rejects immediately without growing pending.
+        assert!(!try_reserve_pending(&pending, 4096, volatile_queue_limit(Critical)));
+
+        // Exercise real `Kept` byte accounting and queue shedding on `store.queue`.
+        let before_pending = PENDING.load(Relaxed);
+        for i in 0..5u64 {
+            let entry = make_entry(&file, 0x20_000 + i * 0x1000, vec![0x5Au8; 4096]);
+            assert!(enqueue_entry(&store, &writing, entry));
+        }
+        assert!(PENDING.load(Relaxed) >= before_pending + 5 * 4096);
+
+        // Under Tight pressure (limit = before_pending + 2 * 4096), excess volatile copies are shed cleanly.
+        let tight_limit = before_pending + 2 * 4096;
+        let shed_tight = shed_volatile_queue_to(&store, &PENDING, tight_limit);
+        assert!(shed_tight >= 3);
+        assert!(PENDING.load(Relaxed) <= tight_limit);
+
+        // Under Critical pressure (limit = before_pending), remaining volatile copies are shed cleanly.
+        let _ = shed_volatile_queue_to(&store, &PENDING, before_pending);
+        assert!(store.queue.lock().unwrap().is_empty());
+
+        // Persistent `data.bin`/`index.bin` disk hits remain 100% intact throughout pressure shedding!
+        assert_eq!(
+            wanted_disk.get_from(&store).expect("persistent disk hit must stay intact").bytes(),
+            persisted_payload.as_slice()
+        );
     }
 }

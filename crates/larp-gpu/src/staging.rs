@@ -41,6 +41,9 @@ const IDLE_MS_SMALL_OVER: u64 = 2_000;
 /// Maximum idle spare arenas retained (excluding the `current` arena).
 const MAX_IDLE_ARENAS: usize = 4;
 const MAX_IDLE_ARENAS_SMALL_OVER: usize = 2;
+/// Maximum eligible free upload-staging spares retained under `Tight` commit/RAM
+/// pressure (`3C-07`: 32 MiB cap, never altering B580's 64 MiB texheap blocks).
+const PRESSURE_SPARE_CAP_BYTES: u64 = 32 << 20;
 
 fn arena_sizes(small_card: bool) -> (u64, u64) {
     if small_card {
@@ -56,6 +59,25 @@ fn idle_ms(small_card: bool, over_target: bool) -> u64 {
 
 fn max_idle_arenas(small_card: bool, over_target: bool) -> usize {
     if small_card && over_target { MAX_IDLE_ARENAS_SMALL_OVER } else { MAX_IDLE_ARENAS }
+}
+
+/// Effective idle upload-staging spare count under commit/RAM `pressure`:
+/// - `Normal`: unchanged (`max_idle_arenas`)
+/// - `Tight`: capped so total eligible free spares never exceed 32 MiB
+/// - `Critical`: `0` (all eligible free spares released)
+fn max_idle_arenas_under(
+    small_card: bool,
+    over_target: bool,
+    arena_bytes: u64,
+    pressure: crate::commit_pressure::CommitPressure,
+) -> usize {
+    use crate::commit_pressure::CommitPressure;
+    let base = max_idle_arenas(small_card, over_target);
+    match pressure {
+        CommitPressure::Normal => base,
+        CommitPressure::Tight => base.min((PRESSURE_SPARE_CAP_BYTES / arena_bytes.max(1)) as usize),
+        CommitPressure::Critical => 0,
+    }
 }
 
 fn trim_slots<T>(
@@ -482,7 +504,8 @@ impl Staging {
         let small = crate::cardmem::small_card();
         let over = small && crate::cardmem::over_target();
         let limit_ms = idle_ms(small, over);
-        let max_idle = max_idle_arenas(small, over);
+        let (arena_bytes, _) = arena_sizes(small);
+        let max_idle = max_idle_arenas_under(small, over, arena_bytes, pressure);
         trim_slots(&mut self.arenas, self.current, finished, now, limit_ms, max_idle, |a| &mut a.usage)
             .into_iter()
             .map(|a| a.buffer)
@@ -841,5 +864,56 @@ mod tests {
         let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+    }
+
+    #[test]
+    fn commit_pressure_caps_free_upload_spares_at_32_mib_without_touching_in_flight() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+
+        // 12 GB B580 (16 MiB arenas): Normal keeps 4 (64 MiB), Tight caps at 2 (32 MiB), Critical = 0.
+        assert_eq!(max_idle_arenas_under(false, false, ARENA, Normal), 4);
+        assert_eq!(max_idle_arenas_under(false, false, ARENA, Tight), 2);
+        assert_eq!(max_idle_arenas_under(false, false, ARENA, Tight) as u64 * ARENA, PRESSURE_SPARE_CAP_BYTES);
+        assert_eq!(max_idle_arenas_under(false, false, ARENA, Critical), 0);
+
+        // 8 GB small card (8 MiB arenas): Tight never exceeds 32 MiB; over-target stays at 2 (16 MiB).
+        assert_eq!(max_idle_arenas_under(true, false, ARENA_SMALL_CARD, Tight), 4);
+        assert_eq!(
+            max_idle_arenas_under(true, false, ARENA_SMALL_CARD, Tight) as u64 * ARENA_SMALL_CARD,
+            PRESSURE_SPARE_CAP_BYTES
+        );
+        assert_eq!(max_idle_arenas_under(true, true, ARENA_SMALL_CARD, Tight), 2);
+        assert_eq!(max_idle_arenas_under(true, false, ARENA_SMALL_CARD, Critical), 0);
+
+        // Exercise `trim_slots` with 5 idle spares + 1 current + 1 in-flight under Tight (cap = 2 spares).
+        struct Dummy {
+            id: usize,
+            usage: Usage,
+        }
+        let mk_idle = |id: usize, since: u64| {
+            Some(Dummy {
+                id,
+                usage: Usage { sent_in: 1, waiting: 0, idle_since: Some(since) },
+            })
+        };
+        let mut slots = vec![
+            mk_idle(0, 100), // current
+            Some(Dummy { id: 1, usage: Usage { sent_in: 5, waiting: 0, idle_since: None } }), // in-flight
+            mk_idle(2, 10),
+            mk_idle(3, 20),
+            mk_idle(4, 30),
+            mk_idle(5, 40),
+        ];
+        let tight_cap = max_idle_arenas_under(false, false, ARENA, Tight);
+        let released: Vec<usize> = trim_slots(&mut slots, Some(0), 2, 100, IDLE_MS, tight_cap, |d| &mut d.usage)
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        // Oldest two spares (2, 3) dropped; newest two spares (4, 5) kept = 32 MiB; current + in-flight untouched.
+        assert_eq!(released, vec![2, 3]);
+        assert!(slots[0].is_some());
+        assert!(slots[1].is_some());
+        assert!(slots[4].is_some());
+        assert!(slots[5].is_some());
     }
 }

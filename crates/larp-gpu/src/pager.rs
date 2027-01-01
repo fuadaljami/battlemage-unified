@@ -645,13 +645,17 @@ impl Locked {
     /// overflow into `L0 ASIDE` survives local L1 saturation without
     /// deadlocking the streaming pause.
     fn pause_ceiling(&self, look: u64, room: u64) -> u64 {
+        let pressure = crate::commit_pressure::current();
         let prev_look = CEILING_LOOK.load(Acquire);
         let ceiling = CEILING.load(Relaxed);
-        if ceiling != 0 && prev_look == look {
+        if ceiling != 0
+            && prev_look == look
+            && pressure == crate::commit_pressure::CommitPressure::Normal
+        {
             return ceiling;
         }
         let used = self.used();
-        let ceiling = pause_ceiling_for(used, OWN.load(Relaxed), room, has_aside());
+        let ceiling = pause_ceiling_for_pressure(used, OWN.load(Relaxed), room, has_aside(), pressure);
         CEILING.store(ceiling, Relaxed);
         CEILING_LOOK.store(look, Release);
         ceiling
@@ -792,6 +796,30 @@ fn pause_ceiling_for(used: u64, own: u64, room: u64, has_aside: bool) -> u64 {
         fresh = fresh.max(used.saturating_add(LOAN_STEP).min(own));
     }
     fresh.max(used)
+}
+
+/// Computes the pause/save loan ceiling under commit/RAM `pressure`:
+/// under `Tight` or `Critical` pressure, loans draw ONLY from real card
+/// headroom via [`loan_ceiling`] — NEVER forcing `used + LOAN_STEP` growth
+/// when `room == 0` even if L0 `ASIDE` is active (since L0 `ASIDE` uses
+/// system RAM).
+fn pause_ceiling_for_pressure(
+    used: u64,
+    own: u64,
+    room: u64,
+    has_aside: bool,
+    pressure: crate::commit_pressure::CommitPressure,
+) -> u64 {
+    let allow_aside_floor = has_aside && pressure == crate::commit_pressure::CommitPressure::Normal;
+    pause_ceiling_for(used, own, room, allow_aside_floor)
+}
+
+/// Real-headroom save loan: draws strictly through [`loan_ceiling`] and [`loan`]
+/// with zero forced growth whenever `room` is `None` or `Some(0)`.
+#[cfg(test)]
+fn save_headroom_loan(used: u64, asked: u64, budget: u64, own: u64, room: Option<u64>) -> Option<u64> {
+    let ceiling = loan_ceiling(used, own, room);
+    loan(used, asked, budget, ceiling)
 }
 
 /// The most the pool may hold in a streaming pause, at a look at the card:
@@ -2981,6 +3009,100 @@ mod tests {
         assert!(t.lend(20 * MIB));
         assert_eq!(CEILING.load(Relaxed), 3977 * MIB);
         assert_eq!(TEST_BUDGET.load(Relaxed), 3977 * MIB);
+    }
+
+    #[test]
+    fn sixteen_gib_host_sweep_preserves_b580_3977_8gb_discrete_and_uma_floors() {
+        // 8 GiB discrete with 7472 MiB usable: floor64K(max(1536, 7472/3)) = 2490.625 MiB.
+        let discrete_8g = auto_stream_budget(0, 7472 * MIB, 8 << 30, false);
+        assert_eq!(discrete_8g, ((7472 * MIB) / 3) & !0xFFFF);
+        assert_eq!(discrete_8g, 2_611_609_600);
+        // Rejects 5120 / 4608 MiB floors; small-card FG/LiteGi reserves still apply below 10 GiB.
+        assert_eq!(
+            auto_stream_budget_for_mode(0, 7472 * MIB, 8 << 30, false, true, false),
+            (discrete_8g - LITE_GI_SMALL_CARD_RESERVE).max(SMALL_CARD_MIN_CATEGORY_TARGET) & !0xFFFF
+        );
+        // 12 GB Arc B580: auto_stream_budget returns 0 so native 3977 MB stream budget stands untouched.
+        assert_eq!(auto_stream_budget(0, 11 << 30, 12 << 30, false), 0);
+        assert_eq!(auto_stream_budget_for_mode(0, 11 << 30, 12 << 30, false, true, true), 0);
+        assert_eq!(auto_stream_budget(3977 * MIB, 11 << 30, 12 << 30, false), 3977 * MIB);
+        // UMA on 16 GiB host (6144 MiB budget): max(2400, 2048) = 2400 MiB floor preserved.
+        assert_eq!(auto_stream_budget(0, 6144 * MIB, 128 * MIB, true), UMA_STREAM_BUDGET_FLOOR);
+        assert_eq!(auto_stream_budget_for_mode(0, 6144 * MIB, 128 * MIB, true, true, true), UMA_STREAM_BUDGET_FLOOR);
+    }
+
+    #[test]
+    fn repeated_save_under_pressure_uses_real_headroom_repays_and_never_forces_growth_at_zero_room() {
+        use crate::commit_pressure::{CommitPressure, swap_level_for_test};
+
+        // Pure helper: save loan draws strictly from real headroom and refuses at zero/unknown room.
+        assert_eq!(save_headroom_loan(2000 * MIB, 16 * MIB, 2000 * MIB, 3977 * MIB, Some(0)), None);
+        assert_eq!(save_headroom_loan(2000 * MIB, 16 * MIB, 2000 * MIB, 3977 * MIB, None), None);
+        assert_eq!(
+            save_headroom_loan(2000 * MIB, 16 * MIB, 2000 * MIB, 3977 * MIB, Some(128 * MIB)),
+            Some(2080 * MIB)
+        );
+        // Under Tight/Critical pressure, even with has_aside=true, room==0 NEVER forces +LOAN_STEP growth.
+        assert_eq!(
+            pause_ceiling_for_pressure(2000 * MIB, 3977 * MIB, 0, true, CommitPressure::Tight),
+            2000 * MIB
+        );
+        assert_eq!(
+            pause_ceiling_for_pressure(2000 * MIB, 3977 * MIB, 0, true, CommitPressure::Critical),
+            2000 * MIB
+        );
+
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        let prev = swap_level_for_test(CommitPressure::Tight);
+        struct ResetPressure(CommitPressure);
+        impl Drop for ResetPressure {
+            fn drop(&mut self) {
+                let _ = swap_level_for_test(self.0);
+            }
+        }
+        let _reset = ResetPressure(prev);
+
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        T_HAS_ASIDE.store(true, Relaxed);
+        let t = Locked::take();
+
+        // 1. Blocked save at zero headroom (room == 0) under Tight pressure: fails cleanly, no forced growth.
+        crate::cardmem::set_room(Some(0));
+        assert!(!t.lend(16 * MIB), "zero real headroom under pressure must refuse without forced growth");
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MIB);
+        assert_eq!(LOANS.load(Relaxed), 0);
+
+        // 2. Repeated save cycles when real headroom exists (96 MiB): makes bounded progress and repays cleanly.
+        let mut peak_budget = 2000 * MIB;
+        for _ in 0..3 {
+            T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+            TEST_USED.store(2000 * MIB, Relaxed);
+            crate::cardmem::set_room(Some(96 * MIB));
+            assert!(t.lend(32 * MIB));
+            peak_budget = peak_budget.max(TEST_BUDGET.load(Relaxed));
+            assert!(TEST_BUDGET.load(Relaxed) <= 2096 * MIB, "loan must stay bounded by used + real room");
+            TEST_USED.store(2032 * MIB, Relaxed);
+            // Request exceeding remaining real headroom fails cleanly without overgrowing.
+            assert!(!t.lend(128 * MIB));
+            assert!(TEST_BUDGET.load(Relaxed) <= 2096 * MIB);
+
+            // End of save/pause: loan repays cleanly as use drops back to lowered budget.
+            T_PAUSE.store(0, Relaxed);
+            t.settle();
+            assert_eq!(TEST_BUDGET.load(Relaxed), 2032 * MIB);
+            TEST_USED.store(1950 * MIB, Relaxed);
+            t.settle();
+            assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MIB);
+        }
+        assert_eq!(peak_budget, 2096 * MIB);
+
+        // 3. Critical pressure at room == 0 also refuses cleanly with zero forced growth.
+        let _ = swap_level_for_test(CommitPressure::Critical);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        TEST_USED.store(2000 * MIB, Relaxed);
+        crate::cardmem::set_room(Some(0));
+        assert!(!t.lend(4 * MIB));
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MIB);
     }
 
     /// With no figures of the card's memory, nothing is lent in the pause
