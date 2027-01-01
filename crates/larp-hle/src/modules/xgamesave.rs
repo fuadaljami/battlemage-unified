@@ -1826,7 +1826,7 @@ mod crash_tests {
             return;
         };
         if stop.parse() == Ok(STEPS.fetch_add(1, Ordering::SeqCst) + 1) {
-            println!("STOPPED");
+            larp_core::out::println!("STOPPED");
             let _ = std::io::stdout().flush();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
@@ -1905,7 +1905,7 @@ mod crash_tests {
             delete(&root, "Slot")
         };
         assert_eq!(hr, S_OK);
-        println!("FINISHED");
+        larp_core::out::println!("FINISHED");
     }
 
     /// Kills a process in the middle of an update (and of a deletion) at

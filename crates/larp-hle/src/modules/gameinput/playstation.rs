@@ -2935,7 +2935,7 @@ mod tests {
         while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        eprintln!("sending the fixed trigger effect for 8 seconds");
+        larp_core::out::eprintln!("sending the fixed trigger effect for 8 seconds");
         std::thread::sleep(Duration::from_secs(8));
     }
 
@@ -3264,7 +3264,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         let ids: Vec<u64> = pads().iter().map(|&(id, _)| id).collect();
-        eprintln!("PlayStation pads: {ids:?}");
+        larp_core::out::eprintln!("PlayStation pads: {ids:?}");
         for &id in &ids {
             rumble(id, 0xFFFF, 0x8000);
         }
@@ -3282,7 +3282,7 @@ mod tests {
             let now = pads();
             if now != last {
                 for (id, pad) in &now {
-                    eprintln!(
+                    larp_core::out::eprintln!(
                         "pad {id}: buttons {:#06x} lt {:.2} rt {:.2} left ({:.2}, {:.2}) right ({:.2}, {:.2})",
                         pad.buttons,
                         pad.left_trigger,

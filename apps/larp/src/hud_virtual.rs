@@ -204,6 +204,6 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
     // SAFETY: memory remains allocated until process termination.
     let actual = unsafe { (*(memory as *const AtomicU64)).load(Ordering::Relaxed) };
     STAGE_ADDRESS.store(memory, Ordering::Release);
-    println!("hud            experimental virtual stage {}x{} ({} verified patches)", actual as u32, actual >> 32, applied);
+    larp_core::out::println!("hud            experimental virtual stage {}x{} ({} verified patches)", actual as u32, actual >> 32, applied);
     Ok(())
 }

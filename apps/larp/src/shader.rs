@@ -93,7 +93,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             }
             let path = entry.path();
             if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE {
-                eprintln!("skipping large file {}", path.display());
+                larp_core::out::eprintln!("skipping large file {}", path.display());
                 continue;
             }
             let Ok(data) = std::fs::read(path) else {
@@ -102,7 +102,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             let mut found_here = 0;
             for source in sources(&data) {
                 let Some(bytes) = source.bytes() else {
-                    eprintln!("corrupt record {}{}", path.display(), source.label());
+                    larp_core::out::eprintln!("corrupt record {}{}", path.display(), source.label());
                     continue;
                 };
                 let Ok(container) = Container::parse(&bytes) else {
@@ -184,50 +184,50 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
                 if verbose {
-                    println!("{}{}: {line}", path.display(), source.label());
+                    larp_core::out::println!("{}{}: {line}", path.display(), source.label());
                     for l in &listing {
-                        println!("{l}");
+                        larp_core::out::println!("{l}");
                     }
                 }
             }
             t.files_with_shaders += usize::from(found_here > 0);
         }
     }
-    println!(
+    larp_core::out::println!(
         "containers found       {} (in {} files)",
         t.containers, t.files_with_shaders
     );
-    println!("  with DXIL part       {}", t.with_dxil_part);
-    println!("  with LLVM bitcode    {}", t.with_bitcode);
-    println!("  PC-standard layout   {}", t.standard_layout);
-    println!("  XDAT prefix          {}", t.xdat);
-    println!("  xbop trailer         {}", t.xbop);
+    larp_core::out::println!("  with DXIL part       {}", t.with_dxil_part);
+    larp_core::out::println!("  with LLVM bitcode    {}", t.with_bitcode);
+    larp_core::out::println!("  PC-standard layout   {}", t.standard_layout);
+    larp_core::out::println!("  XDAT prefix          {}", t.xdat);
+    larp_core::out::println!("  xbop trailer         {}", t.xbop);
     for (k, n) in &t.kinds {
-        println!("  {k:<20} {n}");
+        larp_core::out::println!("  {k:<20} {n}");
     }
-    println!("  with native code     {}", t.with_native);
+    larp_core::out::println!("  with native code     {}", t.with_native);
     for (stage, n) in &t.native_stages {
-        println!("    {:<18} {n}", format!("{stage:?}"));
+        larp_core::out::println!("    {:<18} {n}", format!("{stage:?}"));
     }
     for (e, n) in &t.native_errors {
-        println!("  native unreadable    {n}: {e}");
+        larp_core::out::println!("  native unreadable    {n}: {e}");
     }
     if t.with_native > 0 {
-        println!(
+        larp_core::out::println!(
             "  decoded programs     {} ({} instructions)",
             t.decoded, t.instructions
         );
         for (e, n) in &t.decode_errors {
-            println!("  decode failed        {n}: {e}");
+            larp_core::out::println!("  decode failed        {n}: {e}");
         }
         let mut unnamed: Vec<_> = t.unnamed.iter().collect();
         unnamed.sort_by_key(|&(_, n)| std::cmp::Reverse(*n));
         for (op, n) in unnamed.iter().take(10) {
-            println!("  opcode not in table  {op} x{n}");
+            larp_core::out::println!("  opcode not in table  {op} x{n}");
         }
     }
     if t.containers == 0 {
-        println!("(none found: shaders may sit in compressed or encrypted archives)");
+        larp_core::out::println!("(none found: shaders may sit in compressed or encrypted archives)");
     }
     Ok(())
 }

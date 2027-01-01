@@ -169,7 +169,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "panel_shown" {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
-        println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        larp_core::out::println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
         return;
     }
     match o.store {
@@ -188,10 +188,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 other => Err(format!("unknown controls option: {other}")),
             };
             if let Err(e) = res {
-                println!("settings       menu: controls.ini not written ({e})");
+                larp_core::out::println!("settings       menu: controls.ini not written ({e})");
             }
             let now = o.key != "vehicle_auto_center" || crate::vehicle::auto_center_hook_active();
-            println!(
+            larp_core::out::println!(
                 "settings       menu: {} -> {}{}",
                 o.key,
                 name(o.values[to].1),
@@ -203,33 +203,33 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         larp_gpu::overlay::panels::set(o.key, value);
-        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        larp_core::out::println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
         return;
     }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
-        println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        larp_core::out::println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
     if o.key == "ds_trigger_strength" {
         crate::modules::gameinput::set_dualsense_trigger_intensity(value);
-        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        larp_core::out::println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_lightbar" {
         crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
-        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        larp_core::out::println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_touchpad_click" {
         crate::modules::gameinput::set_touchpad_click_enabled(value != "0");
-        println!("settings       menu: ds_touchpad_click -> {}", name(o.values[to].1));
+        larp_core::out::println!("settings       menu: ds_touchpad_click -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_haptics" {
         let now = crate::modules::gameinput::set_dualsense_haptics(value);
-        println!(
+        larp_core::out::println!(
             "settings       menu: ds_haptics -> {}{}",
             name(o.values[to].1),
             if now { "" } else { " at the next start" }
@@ -240,10 +240,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         if let Ok(db) = value.parse::<f32>() {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
-        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        larp_core::out::println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
         return;
     }
-    println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    larp_core::out::println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 
 /// Alt+Enter switched the window (`larp_gpu::on_alt_enter`): the display
@@ -265,7 +265,7 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
         return;
     }
     menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
-    println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
+    larp_core::out::println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
@@ -653,7 +653,7 @@ pub(super) fn apply_recommended_preset_with(
             Ok(()) => format!("written to {}", s.path.display()),
             Err(e) => format!("not written to {} ({e})", s.path.display()),
         };
-        println!(
+        larp_core::out::println!(
             "settings       menu: preset recommended ({} options); {saved}",
             staged.len()
         );
@@ -778,7 +778,7 @@ pub(super) fn apply_quality_preset(s: &mut State, preset_idx: usize) {
             Ok(()) => format!("written to {}", s.path.display()),
             Err(e) => format!("not written to {} ({e})", s.path.display()),
         };
-        println!(
+        larp_core::out::println!(
             "settings       menu: preset {} ({} options); {saved}",
             preset.id,
             staged.len()
@@ -821,12 +821,12 @@ pub(super) fn restart() -> bool {
     }
     match cmd.spawn() {
         Ok(_) => {
-            println!("settings       menu: restarting");
+            larp_core::out::println!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
             std::process::exit(0);
         }
         Err(e) => {
-            println!("settings       menu: restart not started ({e})");
+            larp_core::out::println!("settings       menu: restart not started ({e})");
             false
         }
     }
@@ -844,7 +844,7 @@ static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
 /// cause of 0x887A0005, #2925).
 pub fn shader_heap_is(read: Option<Option<u32>>) {
     if let Some(line) = heap_line(read) {
-        println!("nvidia         {line}");
+        larp_core::out::println!("nvidia         {line}");
     }
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
 }
@@ -903,7 +903,7 @@ pub(super) fn set_heap(mb: u32) -> bool {
     if started {
         *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
     }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
+    larp_core::out::println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
     started
 }
 

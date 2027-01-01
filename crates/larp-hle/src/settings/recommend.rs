@@ -618,9 +618,9 @@ pub(super) fn open(s: &mut State, first: bool) -> bool {
     let hw = hardware();
     let p = propose(hw, extra::heap());
     let r = review(s, hw, &p, first);
-    println!("settings       recommended for {}:", hardware_line(hw));
+    larp_core::out::println!("settings       recommended for {}:", hardware_line(hw));
     for c in &r.changes {
-        println!(
+        larp_core::out::println!(
             "settings         {} = {} (now {}){}",
             c.line.key,
             c.line.value,
@@ -693,13 +693,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         Button::Apply => {
             let n = apply(s, &r.changes);
             menu::set_value(s, PROMPT_KEY, Some("done"));
-            println!("settings       recommended settings: {n} applied on the player's yes");
+            larp_core::out::println!("settings       recommended settings: {n} applied on the player's yes");
             s.menu.note = Some(larp_core::i18n::format("recommend.applied", &[&n]));
             // The menu stays open on what was changed.
         }
         Button::Never => {
             menu::set_value(s, PROMPT_KEY, Some("never"));
-            println!("settings       recommended settings: never ask");
+            larp_core::out::println!("settings       recommended settings: never ask");
             menu::close(s);
         }
         // Asked again at the next start, while the first start's question stands.

@@ -1103,7 +1103,7 @@ mod tests {
         let old_unmounted_a = run_mt(&|| usize::from(old_narrow(unmounted_a.as_ptr()).is_some()));
         let new_unmounted_a = run_mt(&|| usize::from(narrow(unmounted_a.as_ptr()).is_some()));
 
-        eprintln!(
+        larp_core::out::eprintln!(
             "8T x {iters} calls:\n\
              wide   unmounted: old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\
              wide   mounted:   old={:.2} ms -> new={:.2} ms, speedup={:.2}x\n\

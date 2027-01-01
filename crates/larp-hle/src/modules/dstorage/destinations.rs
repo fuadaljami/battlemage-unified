@@ -96,7 +96,7 @@ mod tests {
         for indexed in if timing { &[false, true, true, false][..] } else { &[true][..] } {
             let (result, elapsed) = run(*indexed);
             assert_eq!(baseline, result);
-            if timing { println!("requests={count} probes={probes} indexed={indexed} intersect={} ms={:.3}",
+            if timing { larp_core::out::println!("requests={count} probes={probes} indexed={indexed} intersect={} ms={:.3}",
                 result.iter().filter(|&&v| v).count(), elapsed.as_secs_f64() * 1000.0); }
         }
     }

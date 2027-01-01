@@ -1301,28 +1301,28 @@ fn print_audit_summary(
     let b3_flagged = audits.iter().filter(|a| a.bucket3_score > 0).count();
     let seen_count = audits.iter().filter(|a| a.seen_ms.is_some()).count();
 
-    println!("=== larp audit ({}) ===", profile.as_str());
-    println!("catalog       : {}", shaders_bin.display());
-    println!(
+    larp_core::out::println!("=== larp audit ({}) ===", profile.as_str());
+    larp_core::out::println!("catalog       : {}", shaders_bin.display());
+    larp_core::out::println!(
         "records       : {total_records} total, {unique_count} unique, {} audited ({truncated_bytes} trailing truncated bytes skipped)",
         audits.len()
     );
-    println!(
+    larp_core::out::println!(
         "translation   : {ok_count} ok, {fail_count} failed ({elapsed_ms:.1} ms wall)"
     );
-    println!(
+    larp_core::out::println!(
         "coverage      : {seen_count} seen in {} card-times log(s) ({} ledger entries), {} UNSEEN",
         card_times.len(),
         coverage_entries,
         audits.len().saturating_sub(seen_count)
     );
-    println!(
+    larp_core::out::println!(
         "by_hash ref   : {} ({} whole, {} stripped_gone)",
         if by_hash.loaded { "loaded" } else { "not found (pass --repo DIR)" },
         by_hash.whole.len(),
         by_hash.stripped_gone.len()
     );
-    println!(
+    larp_core::out::println!(
         "risk counts   : Bucket1 {b1_def} DEFINITE / {b1_prob} PROBABLE ({b1_uncovered} without whole.rs rule); Bucket3 {b3_flagged} CS spill candidates"
     );
 
@@ -1337,8 +1337,8 @@ fn print_audit_summary(
             .then_with(|| b.bucket1_score.cmp(&a.bucket1_score))
             .then_with(|| a.container_hash.cmp(&b.container_hash))
     });
-    println!("\n--- Bucket 1: Wave32 Correctness Risk (top {} of {}) ---", top.min(b1.len()), b1.len());
-    println!(
+    larp_core::out::println!("\n--- Bucket 1: Wave32 Correctness Risk (top {} of {}) ---", top.min(b1.len()), b1.len());
+    larp_core::out::println!(
         "{:<16} {:<16} {:<4} {:<8} {:>5} {:<13} {:<18} {:<7} {:<8} {:<24} {}",
         "container", "code_key", "stg", "tier", "score", "threads", "rule", "lds_m", "xlat", "seen", "signals"
     );
@@ -1349,7 +1349,7 @@ fn print_audit_summary(
             "-".to_owned()
         };
         let xlat = if a.translate_ok { "ok" } else { "ERR" };
-        println!(
+        larp_core::out::println!(
             "{:<16} {:<16} {:<4} {:<8} {:>5} {:<13} {:<18} {:<7} {:<8} {:<24} {}",
             a.container_hash,
             a.code_key,
@@ -1373,13 +1373,13 @@ fn print_audit_summary(
             .then_with(|| b.dxil_bytes.cmp(&a.dxil_bytes))
             .then_with(|| a.container_hash.cmp(&b.container_hash))
     });
-    println!("\n--- Bucket 2: Xe2 Perf Cliff Score (top {} of {}) ---", top.min(b2.len()), b2.len());
-    println!(
+    larp_core::out::println!("\n--- Bucket 2: Xe2 Perf Cliff Score (top {} of {}) ---", top.min(b2.len()), b2.len());
+    larp_core::out::println!(
         "{:<16} {:<16} {:<4} {:>7} {:>8} {:>6} {:>4} {:>5} {:>5} {:>4} {:>4} {:>4} {:>5} {:<24}",
         "container", "code_key", "stg", "score", "dxil_B", "inst", "loop", "mleg", "sload", "pc", "ds", "bar", "cvt", "seen"
     );
     for a in b2.iter().take(top) {
-        println!(
+        larp_core::out::println!(
             "{:<16} {:<16} {:<4} {:>7} {:>8} {:>6} {:>4} {:>5} {:>5} {:>4} {:>4} {:>4} {:>5} {:<24}",
             a.container_hash,
             a.code_key,
@@ -1406,18 +1406,18 @@ fn print_audit_summary(
             .then_with(|| b.eff_vgprs.cmp(&a.eff_vgprs))
             .then_with(|| a.container_hash.cmp(&b.container_hash))
     });
-    println!(
+    larp_core::out::println!(
         "\n--- Bucket 3: Alchemist SIMD32 Register-Spill Risk (top {} of {}) ---",
         top.min(b3.len()),
         b3.len()
     );
-    println!(
+    larp_core::out::println!(
         "{:<16} {:<16} {:>6} {:>9} {:>5} {:>6} {:>4} {:>8} {:<13} {:<24}",
         "container", "code_key", "score", "vgpr(d/s)", "w32f", "inst", "loop", "dxil_B", "threads", "seen"
     );
     for a in b3.iter().take(top) {
         let w32f = a.isa.has_wave32_forcing_ops() || a.lds_meetings[0] > 0 || !a.wave64;
-        println!(
+        larp_core::out::println!(
             "{:<16} {:<16} {:>6} {:>9} {:>5} {:>6} {:>4} {:>8} {:<13} {:<24}",
             a.container_hash,
             a.code_key,
@@ -1808,10 +1808,10 @@ fn run_diff_manifest(
     let after = parse_manifest_tsv(&after_text)?;
     let diff = diff_manifests(&before, &after);
 
-    println!("=== larp audit --diff-manifest ===");
-    println!("before       : {}", before_path.display());
-    println!("after        : {}", after_path.display());
-    println!(
+    larp_core::out::println!("=== larp audit --diff-manifest ===");
+    larp_core::out::println!("before       : {}", before_path.display());
+    larp_core::out::println!("after        : {}", after_path.display());
+    larp_core::out::println!(
         "total={} unchanged={} changed={} added={} removed={} newly_failed={} newly_fixed={}",
         diff.total,
         diff.unchanged,
@@ -1823,12 +1823,12 @@ fn run_diff_manifest(
     );
 
     if !diff.diffs.is_empty() {
-        println!(
+        larp_core::out::println!(
             "\n--- Differences (showing {} of {}) ---",
             top.min(diff.diffs.len()),
             diff.diffs.len()
         );
-        println!(
+        larp_core::out::println!(
             "{:<16} {:<12} {:<4} {:>9} -> {:<9} {}",
             "container", "kind", "stg", "before_B", "after_B", "status/hash"
         );
@@ -1857,7 +1857,7 @@ fn run_diff_manifest(
                     format!("{bh} -> {ah}")
                 }
             };
-            println!(
+            larp_core::out::println!(
                 "{:<16} {:<12} {:<4} {:>9} -> {:<9} {}",
                 d.container_hash,
                 d.kind.as_str(),

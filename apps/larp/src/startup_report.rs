@@ -40,7 +40,7 @@ pub(crate) fn run(log: Option<PathBuf>) -> Result<()> {
             )?
         }
     };
-    eprintln!("Reading {}", path.display());
+    larp_core::out::eprintln!("Reading {}", path.display());
     let mut bytes = Vec::new();
     File::open(&path)
         .context("opening startup log")?
@@ -51,7 +51,7 @@ pub(crate) fn run(log: Option<PathBuf>) -> Result<()> {
         bytes.len() as u64 <= MAX_LOG_BYTES,
         "startup log is larger than 64 MiB"
     );
-    print!("{}", summarize(&crate::ziplogs::decode_text(&bytes))?);
+    larp_core::out::print!("{}", summarize(&crate::ziplogs::decode_text(&bytes))?);
     Ok(())
 }
 

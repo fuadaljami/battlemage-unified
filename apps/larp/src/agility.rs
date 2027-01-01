@@ -48,7 +48,7 @@ pub fn choose() {
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
     D3D12SDKVersion.store(version, Ordering::Relaxed);
-    eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
+    larp_core::out::eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
 }
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is

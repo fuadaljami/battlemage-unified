@@ -5,7 +5,6 @@
 //! `shader_replace`, `shader_cache`, and PR #376 scoped `pipeline::blobs`
 //! store used by `larp run` so cached outputs match `larp run` byte-for-byte.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -75,9 +74,7 @@ pub(crate) fn format_done(
 }
 
 fn emit_stdout(line: &str) {
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}");
-    let _ = out.flush();
+    larp_core::out::println_flushed!("{line}");
 }
 
 /// Resolves the title's `settings.ini` when available: from `LARP_GAME_DIR`'s
@@ -170,7 +167,7 @@ fn install_ctrl_handler() {
         // SAFETY: valid process-lifetime console control handler.
         let ok = unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
         if ok == 0 {
-            eprintln!(
+            larp_core::out::eprintln!(
                 "warning: SetConsoleCtrlHandler failed ({}); Ctrl+C may not flush warm cache cleanly",
                 std::io::Error::last_os_error()
             );

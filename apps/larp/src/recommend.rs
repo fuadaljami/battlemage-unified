@@ -41,47 +41,47 @@ fn settings_file(exe: Option<&Path>) -> Result<PathBuf> {
 pub fn run(exe: Option<&Path>, apply: bool, heap: Option<Option<u32>>) -> Result<()> {
     let hw = recommend::hardware();
     let proposal = recommend::propose(hw, heap);
-    println!("this PC        {}", recommend::hardware_line(hw));
-    println!("class          {:?}, {:?}", proposal.family, proposal.tier);
+    larp_core::out::println!("this PC        {}", recommend::hardware_line(hw));
+    larp_core::out::println!("class          {:?}, {:?}", proposal.family, proposal.tier);
     let settings = settings_file(exe);
     let changes = match &settings {
         Ok(path) => {
-            println!("settings       {}", path.display());
+            larp_core::out::println!("settings       {}", path.display());
             recommend::changes(&proposal, &recommend::current_in_files(path))
         }
         // Without the title's files: against a new install's (nothing set).
         Err(e) => {
-            println!("settings       not found ({e}); shown against a new install");
+            larp_core::out::println!("settings       not found ({e}); shown against a new install");
             recommend::changes(&proposal, &|place: Place, key: &str| if place == Place::Menu && key == "console" { "series-x".to_owned() } else { String::new() })
         }
     };
     if changes.is_empty() {
-        println!("\nNothing to change: the settings match the recommendation for this PC.");
+        larp_core::out::println!("\nNothing to change: the settings match the recommendation for this PC.");
     } else {
-        println!("\nRecommended (now -> recommended):");
+        larp_core::out::println!("\nRecommended (now -> recommended):");
     }
     for c in &changes {
-        println!("  {} : {} -> {}", c.line.key, c.from, c.line.value);
-        println!("      {}", larp_core::i18n::text(c.line.why));
-        println!("      [{}]", c.line.evidence);
+        larp_core::out::println!("  {} : {} -> {}", c.line.key, c.from, c.line.value);
+        larp_core::out::println!("      {}", larp_core::i18n::text(c.line.why));
+        larp_core::out::println!("      [{}]", c.line.evidence);
         if c.line.key == "console" {
-            println!("      (the series-s.cmd and series-x.cmd launchers name the console themselves: start {}.cmd)", c.line.value);
+            larp_core::out::println!("      (the series-s.cmd and series-x.cmd launchers name the console themselves: start {}.cmd)", c.line.value);
         }
     }
     if !proposal.advice.is_empty() {
-        println!("\n{}", larp_core::i18n::text("recommend.advice"));
+        larp_core::out::println!("\n{}", larp_core::i18n::text("recommend.advice"));
         for a in &proposal.advice {
-            println!("  - {}", a.text());
+            larp_core::out::println!("  - {}", a.text());
         }
     }
     if !apply {
         if !changes.is_empty() {
-            println!("\nNothing was changed. `larp recommend --apply` writes these lines; F10 has the same under \"{}\".", larp_core::i18n::text("recommend.row.label"));
+            larp_core::out::println!("\nNothing was changed. `larp recommend --apply` writes these lines; F10 has the same under \"{}\".", larp_core::i18n::text("recommend.row.label"));
         }
         return Ok(());
     }
     let path = settings?;
     let n = recommend::apply_to_files(&path, &changes).with_context(|| format!("writing {}", path.display()))?;
-    println!("\n{n} written to {} and the menu's file beside it. A variable or launcher option that sets the same thing still goes first.", path.display());
+    larp_core::out::println!("\n{n} written to {} and the menu's file beside it. A variable or launcher option that sets the same thing still goes first.", path.display());
     Ok(())
 }

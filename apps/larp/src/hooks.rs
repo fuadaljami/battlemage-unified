@@ -428,7 +428,7 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
                 pool_mb = pool >> 20,
                 "hook: UI memory pool patched for custom resolution"
             );
-            println!(
+            larp_core::out::println!(
                 "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
                 pool >> 20
             );
@@ -2611,7 +2611,7 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> Resu
     // `base`, and no title code runs yet.
     let res = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) };
     if !finish_upscaler_detour("frame_upscaler_fsr_render_size", f.rva, false, res, |e| {
-        println!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
+        larp_core::out::println!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
         larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
     })? {
         return Ok(false);
@@ -2626,7 +2626,7 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> Resu
     // `base`, and no title code runs yet.
     let res = unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) };
     if !finish_upscaler_detour("frame_upscaler_pick_mode", f.rva, false, res, |e| {
-        println!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+        larp_core::out::println!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
         larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
     })? {
         return Ok(false);

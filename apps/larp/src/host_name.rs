@@ -24,7 +24,7 @@ pub fn configured() -> Option<String> {
             value = name,
             "LARP_HOST_NAME is not a plain file name (e.g. `host.exe`): ignored"
         );
-        eprintln!("LARP_HOST_NAME={name} is not a plain file name: ignored.");
+        larp_core::out::eprintln!("LARP_HOST_NAME={name} is not a plain file name: ignored.");
         return None;
     }
     Some(name.to_owned())

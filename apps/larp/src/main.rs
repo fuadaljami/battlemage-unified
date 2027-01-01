@@ -723,28 +723,28 @@ fn show_config() -> Result<()> {
     let game = describe_game_dir(cfg.game_dir.as_deref());
     let tag = larp_core::i18n::language();
     let lang_name = larp_core::i18n::language_name(tag).unwrap_or(tag);
-    println!("language    : {tag} ({lang_name})");
-    println!("game_dir    : {game}");
-    println!("cache_dir   : {}", cfg.cache_dir.display());
-    println!("data_dir    : {}", cfg.data_dir.display());
+    larp_core::out::println!("language    : {tag} ({lang_name})");
+    larp_core::out::println!("game_dir    : {game}");
+    larp_core::out::println!("cache_dir   : {}", cfg.cache_dir.display());
+    larp_core::out::println!("data_dir    : {}", cfg.data_dir.display());
     let title_paths = cfg
         .game_dir
         .as_deref()
         .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
         .and_then(|manifest| title_profile_paths(&cfg.data_dir, &manifest));
     if let Some((title_id, profile, saves, storage)) = title_paths {
-        println!("title_id    : {title_id:08X}");
-        println!("profile_dir : {}", profile.display());
-        println!("saves_dir   : {}", saves.display());
-        println!("storage_dir : {}", storage.display());
+        larp_core::out::println!("title_id    : {title_id:08X}");
+        larp_core::out::println!("profile_dir : {}", profile.display());
+        larp_core::out::println!("saves_dir   : {}", saves.display());
+        larp_core::out::println!("storage_dir : {}", storage.display());
     } else {
-        println!(
+        larp_core::out::println!(
             "save_paths  : (unresolved; LARP_GAME_DIR must contain MicrosoftGame.config with Game/TitleId)"
         );
     }
     for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
-            println!("POLICY VIOLATION: {e}");
+            larp_core::out::println!("POLICY VIOLATION: {e}");
         }
     }
     Ok(())

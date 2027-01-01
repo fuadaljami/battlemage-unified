@@ -166,7 +166,7 @@ pub fn print(options: &str) {
     let system = system();
     larp_core::runinfo::set("larp", format!("build {} ({}), commit {}", build_name(), flavor(build_name()), commit()));
     for line in lines(build_name(), commit(), exe.as_deref().and_then(hash_file), &system, options, &env) {
-        println!("{line}");
+        larp_core::out::println!("{line}");
     }
 }
 

@@ -318,17 +318,17 @@ impl Drs {
         let bytes = if let Some(app) = app {
             let name = self.profile_name(app.profile)?;
             let bytes = self.heap(app.profile)?;
-            println!(
+            larp_core::out::println!(
                 "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}",
                 app.name, describe(bytes)
             );
             bytes
         } else {
-            println!("{label}: in no profile, shader heap not set (the driver's 512 MiB); lookup \"{exe}\"");
+            larp_core::out::println!("{label}: in no profile, shader heap not set (the driver's 512 MiB); lookup \"{exe}\"");
             None
         };
         if !same_profile {
-            eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
+            larp_core::out::eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
         }
         Ok((bytes.map(|b| b >> 20), same_profile))
     }
@@ -440,7 +440,7 @@ pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
     match exe.and_then(|key| drs.report_heap(&key, Some("nvidia         effective application"))) {
         Ok(read) => Some(read),
         Err(error) => {
-            eprintln!("nvidia         effective shader heap unknown: {error}");
+            larp_core::out::eprintln!("nvidia         effective shader heap unknown: {error}");
             None
         }
     }
@@ -459,21 +459,21 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     drs.set_heap(ours, bytes)?;
     for exe in exes {
         match drs.profile_of(exe)? {
-            Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
+            Some((_, name)) if name == PROFILE => larp_core::out::println!("{exe}: already in \"{PROFILE}\""),
             Some((handle, name)) => {
                 drs.set_heap(handle, bytes)?;
-                println!(
+                larp_core::out::println!(
                     "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
                 );
             }
             None => {
                 drs.add_app(ours, exe)?;
-                println!("{exe}: added to \"{PROFILE}\"");
+                larp_core::out::println!("{exe}: added to \"{PROFILE}\"");
             }
         }
     }
     drs.save()?;
-    println!(
+    larp_core::out::println!(
         "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
     );
     Ok(())
@@ -485,11 +485,11 @@ pub fn remove() -> Result<()> {
         Some(handle) => {
             drs.delete_profile(handle)?;
             drs.save()?;
-            println!(
+            larp_core::out::println!(
                 "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
             );
         }
-        None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
+        None => larp_core::out::println!("there is no profile \"{PROFILE}\": nothing to remove"),
     }
     Ok(())
 }

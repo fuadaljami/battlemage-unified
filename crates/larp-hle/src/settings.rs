@@ -992,7 +992,7 @@ pub fn load(path: PathBuf) {
             let text = file::default_text();
             FRESH.store(true, Ordering::Relaxed);
             match save(&path, &text) {
-                Ok(()) => println!(
+                Ok(()) => larp_core::out::println!(
                     "settings       {} written with its defaults",
                     path.display()
                 ),
@@ -1088,7 +1088,7 @@ pub fn load(path: PathBuf) {
                 .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
         })
         .collect();
-    println!(
+    larp_core::out::println!(
         "settings       {}: {}{}",
         path.display(),
         if set.is_empty() {
@@ -1121,7 +1121,7 @@ pub fn load(path: PathBuf) {
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
-        println!("resolution     the title's output size this run: {given}");
+        larp_core::out::println!("resolution     the title's output size this run: {given}");
     }
     crate::modules::gameinput::set_touchpad_click_enabled(
         menu_value(&path, "ds_touchpad_click").as_deref() != Some("0"),
@@ -1557,7 +1557,7 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("{} {} (the title's {})", key, o.number(applied), o.number(was)));
         }
         if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != applied {
-            println!(
+            larp_core::out::println!(
                 "frame rate     the title's settings held a cap of {was} frames a second: made {applied} (LARP_FRAME_RATE)"
             );
         }
@@ -1574,7 +1574,7 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     if first {
-        println!(
+        larp_core::out::println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {
                 "nothing of ours in it".to_owned()
@@ -1582,7 +1582,7 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
-        println!("{}", title_values_line(&own));
+        larp_core::out::println!("{}", title_values_line(&own));
     }
 }
 
@@ -1734,7 +1734,7 @@ unsafe fn hand_over(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
-    println!(
+    larp_core::out::println!(
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),
         given.join(", "),

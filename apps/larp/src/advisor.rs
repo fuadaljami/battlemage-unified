@@ -16,14 +16,14 @@ pub fn check(heap: Option<Option<u32>>) {
     // 1. NVIDIA shader heap check
     if let Some(heap_mb) = heap {
         if heap_mb.is_none_or(|mb| mb < 1024) {
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", nv_heap_fix(std::env::current_exe().ok().as_deref()));
+            larp_core::out::eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
+            larp_core::out::eprintln!("{}", nv_heap_fix(std::env::current_exe().ok().as_deref()));
         }
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
+        larp_core::out::eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
 }
 

@@ -788,16 +788,16 @@ pub fn run() -> Result<()> {
     let zip_path = write_zip_unique(&out_dir, stamp, &entries)?;
 
     for (name, _) in &entries {
-        println!("in the zip: {name}");
+        larp_core::out::println!("in the zip: {name}");
     }
     if entries.is_empty() {
-        println!("No log files found yet.");
+        larp_core::out::println!("No log files found yet.");
     }
     let kb = fs::metadata(&zip_path)
         .map_or(0, |m| m.len())
         .div_ceil(1024);
-    println!("Logs zipped ({kb} KB): {}", zip_path.display());
-    println!("Review the ZIP before sharing. File names and other personal information may remain.");
+    larp_core::out::println!("Logs zipped ({kb} KB): {}", zip_path.display());
+    larp_core::out::println!("Review the ZIP before sharing. File names and other personal information may remain.");
     Ok(())
 }
 

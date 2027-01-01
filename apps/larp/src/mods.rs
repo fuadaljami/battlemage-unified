@@ -275,7 +275,7 @@ pub fn load_mfg() {
                 "MFG Unlocker (external) not loaded because DLSS Unlocked is already active (avoids 0xC0000005 crash in nvngx_dlss.dll)"
             );
         }
-        eprintln!(
+        larp_core::out::eprintln!(
             "MFG Unlocker (external) skipped: DLSS Unlocked is already active (loading both crashes nvngx_dlss.dll)."
         );
         return;
@@ -310,7 +310,7 @@ pub fn load_mfg() {
             path = %proxy.display(),
             "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
         );
-        eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
+        larp_core::out::eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
         warn_ampere_external_unlocker_dlss();
         return;
     }
@@ -335,12 +335,12 @@ pub fn load_mfg() {
                 );
             }
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            larp_core::out::eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
             warn_ampere_external_unlocker_dlss();
         }
         Err(code) => {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
-            eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
+            larp_core::out::eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
         }
     }
 }
@@ -574,12 +574,12 @@ fn log_mod_event(event: ModEvent) {
             }
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-            eprintln!("Mod {name} loaded ({}).", dll.display());
+            larp_core::out::eprintln!("Mod {name} loaded ({}).", dll.display());
         }
         ModEvent::Failed(dll, code) => {
             let name = file_stem(&dll);
             tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
-            eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+            larp_core::out::eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
         }
         ModEvent::LeftToHost { asi, host } => {
             let name = file_stem(&asi);
@@ -590,7 +590,7 @@ fn log_mod_event(event: ModEvent) {
                 host = %host.display(),
                 "mod left to its plugin host"
             );
-            eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
+            larp_core::out::eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
         }
     }
 }
@@ -656,7 +656,7 @@ fn load_winmm(host_name: Option<&str>) {
             let path = module_file_name_string(module, &mut path);
             let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
             tracing::info!(path = %path, host = %host, "winmm.dll already loaded by MFG Unlocker");
-            println!("mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded");
+            larp_core::out::println!("mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded");
         } else {
             tracing::debug!("mods: skipping load_winmm (external MFG Unlocker already active)");
         }
@@ -681,7 +681,7 @@ fn load_winmm(host_name: Option<&str>) {
     }
     if module.is_null() {
         tracing::warn!("winmm.dll did not load");
-        eprintln!("mods: winmm.dll did not load.");
+        larp_core::out::eprintln!("mods: winmm.dll did not load.");
         return;
     }
     let mut path = [0u16; 520];
@@ -698,7 +698,7 @@ fn load_winmm(host_name: Option<&str>) {
     let when = if already { "already loaded at startup" } else { "loaded now" };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
-    println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
+    larp_core::out::println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
     if !is_system && !mfg_asked() {
         tracing::info!(
             "if this winmm.dll is MFG Unlocker, enable F10 -> Frames -> MFG Unlocker, under Compatibility mods (or LARP_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
@@ -706,7 +706,7 @@ fn load_winmm(host_name: Option<&str>) {
     }
     if is_system && beside.is_some() {
         tracing::warn!("a winmm.dll beside larp.exe exists, but Windows' own is the one loaded");
-        println!("mods           winmm.dll beside larp.exe NOT in use: Windows' own was loaded first");
+        larp_core::out::println!("mods           winmm.dll beside larp.exe NOT in use: Windows' own was loaded first");
     }
 }
 

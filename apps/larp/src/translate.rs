@@ -270,7 +270,7 @@ fn walk_and_translate(
             {
                 Ok(input) => input,
                 Err(e) => {
-                    eprintln!("warning: skipping {}: {e}", entry.path().display());
+                    larp_core::out::eprintln!("warning: skipping {}: {e}", entry.path().display());
                     continue;
                 }
             };
@@ -298,7 +298,7 @@ fn walk_and_translate(
                             Ok(v) => Some(v),
                             Err(e) => {
                                 if !validator_err_reported.swap(true, Ordering::Relaxed) {
-                                    eprintln!("warning: worker failed to load DXIL validator: {e}");
+                                    larp_core::out::eprintln!("warning: worker failed to load DXIL validator: {e}");
                                 }
                                 None
                             }
@@ -358,7 +358,7 @@ pub fn run(
     let dll = validate.then(Validator::default_path).flatten();
     let validators = if validate {
         let first = Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
-        println!(
+        larp_core::out::println!(
             "validator    {}",
             dll.as_ref()
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
@@ -382,15 +382,15 @@ pub fn run(
         dll.as_deref(),
         device.as_ref(),
     );
-    println!(
+    larp_core::out::println!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
     );
-    println!(
+    larp_core::out::println!(
         "programs     {} translated of {} ({} IR instructions)",
         t.translated, t.programs, t.instructions
     );
-    println!(
+    larp_core::out::println!(
         "structured   {} of {} ({} vector instructions, {} guarded, {} on opaque masks; \
          branches {} per lane, {} uniform)",
         t.structured,
@@ -401,60 +401,60 @@ pub fn run(
         t.lane_branches,
         t.uniform_branches
     );
-    println!(
+    larp_core::out::println!(
         "resources    {} of {} tracked (descriptors {} loaded, {} built, {} constant; \
          {} scalar accesses; {} with a computed term)",
         t.tracked, t.translated, t.loaded, t.built, t.constant, t.scalar, t.dynamic
     );
-    println!(
+    larp_core::out::println!(
         "  used-resource entries {}: {} not traced {:?}; {} traced parameters not listed",
         t.used,
         t.untraced_used.values().sum::<usize>(),
         t.untraced_used,
         t.unlisted
     );
-    println!(
+    larp_core::out::println!(
         "I/O          {} of {} vertex and pixel programs raised ({} interpolations, \
          {} vertex values; exports {:?}, {} still f16 pairs)",
         t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
     );
-    println!(
+    larp_core::out::println!(
         "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
         t.emitted, t.emit_programs, t.validated, t.pipelines
     );
-    println!(
+    larp_core::out::println!(
         "             {} emitted of {} compute programs; {} validated, {} pipelines",
         t.cs_emitted, t.cs_programs, t.cs_validated, t.cs_pipelines
     );
-    println!(
+    larp_core::out::println!(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
-    println!(
+    larp_core::out::println!(
         "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
          without a live lane leaves at, {} every lane goes on past; listed with --list); {} \
          translated with them leaving at the kill, as before",
         t.live_quads, t.live_quad_kills[0], t.live_quad_kills[1], t.live_quads_before
     );
-    println!(
+    larp_core::out::println!(
         "LDS meetings {} compute programs whose console waves are two host waves meeting around their \
          LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
         t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
     );
     let [_, refused, untranslated] = shader_replace::counts();
-    println!(
+    larp_core::out::println!(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
         t.replaced
     );
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
-        println!("{l}");
+        larp_core::out::println!("{l}");
     }
     let mut failed: Vec<_> = t.failed.into_iter().collect();
     failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
     for (reason, (n, example)) in failed {
-        println!("  {n:>7}  {reason}  (e.g. {example})");
+        larp_core::out::println!("  {n:>7}  {reason}  (e.g. {example})");
     }
     Ok(())
 }

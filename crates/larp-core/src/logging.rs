@@ -41,7 +41,7 @@
 //!   past 200 characters.
 
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 
@@ -308,6 +308,10 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+fn ansi_enabled(stderr_is_terminal: bool, no_color: Option<&std::ffi::OsStr>) -> bool {
+    stderr_is_terminal && no_color.is_none_or(|v| v.is_empty())
+}
+
 pub fn init() {
     let filter = filter(
         std::env::var("LARP_LOG").ok(),
@@ -321,12 +325,17 @@ pub fn init() {
         })
         .clone();
     let writer = AsyncMakeWriter { core };
+    let use_ansi = ansi_enabled(
+        std::io::stderr().is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
     if tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
+                .with_ansi(use_ansi)
                 .with_writer(writer),
         )
         .try_init()
@@ -520,5 +529,44 @@ mod tests {
         assert_eq!(out.lines().count(), 200);
         assert!(out.contains("t0-m0"));
         assert!(out.contains("t3-m49"));
+    }
+
+    #[test]
+    fn ansi_gating_respects_terminal_and_no_color() {
+        use super::ansi_enabled;
+        use std::ffi::OsStr;
+
+        assert!(ansi_enabled(true, None));
+        assert!(ansi_enabled(true, Some(OsStr::new(""))));
+        assert!(!ansi_enabled(true, Some(OsStr::new("1"))));
+        assert!(!ansi_enabled(false, None));
+        assert!(!ansi_enabled(false, Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn redirected_logs_emit_zero_ansi_escape_bytes() {
+        use super::{AsyncLogCore, AsyncMakeWriter, ansi_enabled};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let sink = CaptureSink::default();
+        let core = AsyncLogCore::new(sink.clone());
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_ansi(ansi_enabled(false, None))
+                .with_writer(AsyncMakeWriter { core }),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("redirected info message");
+            tracing::warn!("redirected warn message");
+            tracing::error!("redirected error message");
+        });
+        let out = sink.text();
+        assert!(out.contains("redirected info message"));
+        assert!(out.contains("redirected error message"));
+        assert!(
+            !out.as_bytes().contains(&0x1B),
+            "redirected logs must emit zero ANSI escape bytes: {out:?}"
+        );
     }
 }

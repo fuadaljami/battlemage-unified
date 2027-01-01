@@ -44,7 +44,7 @@ fn benchmark_submit_capacity_with_real_commands() {
         }
         submit_ns.sort_unstable();
         held_ns.sort_unstable();
-        println!("submit_capacity batch={batch} rounds={rounds} command_bytes={} retained_commands={retained} retained_bytes={} vector_growth_events={growth} submit_p50_ns={} submit_p99_ns={} mutex_hold_p50_ns={} mutex_hold_p99_ns={}",
+        larp_core::out::println!("submit_capacity batch={batch} rounds={rounds} command_bytes={} retained_commands={retained} retained_bytes={} vector_growth_events={growth} submit_p50_ns={} submit_p99_ns={} mutex_hold_p50_ns={} mutex_hold_p99_ns={}",
             size_of::<Command>(), retained * size_of::<Command>(), submit_ns[rounds / 2], submit_ns[rounds * 99 / 100], held_ns[rounds / 2], held_ns[rounds * 99 / 100]);
     }
 }

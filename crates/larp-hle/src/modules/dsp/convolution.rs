@@ -777,7 +777,7 @@ mod tests {
 
                 ref_rounds[round] = ref_us;
                 scalar_rounds[round] = scalar_us;
-                eprintln!(
+                larp_core::out::eprintln!(
                     "partitions={num_partitions:2} round {}/{ROUNDS}: main_ref={ref_us:6.2} us/blk, scalar_r2c={scalar_us:6.2} us/blk ({:.2}x)",
                     round + 1,
                     ref_us / scalar_us
@@ -786,7 +786,7 @@ mod tests {
 
             let ref_med = median5(ref_rounds);
             let scalar_med = median5(scalar_rounds);
-            eprintln!(
+            larp_core::out::eprintln!(
                 "partitions={num_partitions:2} median ({ROUNDS} alternating rounds): main_ref={ref_med:6.2} us/blk, scalar_r2c={scalar_med:6.2} us/blk (speedup={:.2}x)",
                 ref_med / scalar_med
             );

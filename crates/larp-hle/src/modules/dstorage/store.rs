@@ -1423,7 +1423,7 @@ mod tests {
             }
             let new_write = t3.elapsed();
             let mb = (count * bytes_len) as f64 / (1024.0 * 1024.0);
-            eprintln!(
+            larp_core::out::eprintln!(
                 "write {label} ({mb:.1} MiB): old={:.2} ms ({:.0} MiB/s) -> new={:.2} ms ({:.0} MiB/s), speedup={:.2}x",
                 old_write.as_secs_f64() * 1e3,
                 mb / old_write.as_secs_f64(),
@@ -1435,7 +1435,7 @@ mod tests {
 
         let read_mb = (iters * payload_len) as f64 / (1024.0 * 1024.0);
         let mt_read_mb = (threads * per_thread * payload_len) as f64 / (1024.0 * 1024.0);
-        eprintln!(
+        larp_core::out::eprintln!(
             "sink={sink}\n\
              read 1T ({read_mb:.0} MiB): old={:.2} ms ({:.0} MiB/s) -> new={:.2} ms ({:.0} MiB/s), speedup={:.2}x\n\
              read 8T ({mt_read_mb:.0} MiB): old={:.2} ms ({:.0} MiB/s) -> new={:.2} ms ({:.0} MiB/s), speedup={:.2}x",

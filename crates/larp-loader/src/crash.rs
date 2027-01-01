@@ -37,25 +37,27 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
-        let print = std::panic::take_hook();
+        let _prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            print(info);
-            append_to_log(&format!(
+            let text = format!(
                 "larp: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
-            ));
+            );
+            // Persist crashes.log FIRST, completely independent of stderr.
+            append_to_log(&text);
+            larp_core::out::eprint_best_effort(&text);
         }));
     }
 }
 
 /// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// log, with the title's last debug output, and prints it on a best-effort,
+/// non-blocking basis.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
-    eprint!("{text}");
+    let text = format!("{text}\n{}", title_output());
     append_to_log(&text);
+    larp_core::out::eprint_best_effort(&text);
 }
 
 fn append_to_log(text: &str) {
@@ -73,6 +75,7 @@ fn append_to_file(file: &std::path::Path, text: &str) {
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
         let _ = f.write_all(entry.as_bytes());
+        let _ = f.flush();
     }
 }
 
@@ -564,20 +567,20 @@ fn access_violation_detail(
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if info.is_null() {
         let text = format!("larp: {what}: null exception pointers\n");
-        eprint!("{text}");
         if to_file {
             append_to_log(&text);
         }
+        larp_core::out::eprint_best_effort(&text);
         return;
     }
     // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
     let pointers = unsafe { &*info };
     if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
         let text = format!("larp: {what}: exception record or context is null\n");
-        eprint!("{text}");
         if to_file {
             append_to_log(&text);
         }
+        larp_core::out::eprint_best_effort(&text);
         return;
     }
     // SAFETY: both pointers were checked above and come from the system.
@@ -599,11 +602,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else {
         String::new()
     };
-    // Printed line by line (a fault while unwinding must not lose the
-    // lines before it), and kept for the file.
+    // Collected first so `crashes.log` is persisted before any best-effort stderr write.
     let mut text = String::new();
     let mut line = |l: String| {
-        eprintln!("{l}");
         text.push_str(&l);
         text.push('\n');
     };
@@ -719,10 +720,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if to_file {
         let said = title_output();
-        eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);
     }
+    larp_core::out::eprint_best_effort(&text);
 }
 
 /// Words listed below and in all around a register's value ([`words_near`]).
@@ -1309,5 +1310,120 @@ mod clwb_loop_tests {
             );
             assert_eq!(chunk[3], "", "unexpected trailing line: {:?}", chunk);
         }
+    }
+
+    #[test]
+    fn append_to_file_preserves_previous_crash_entries() {
+        let path = std::env::temp_dir().join(format!(
+            "larp-crash-append-preserve-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "previous crash entry #1\n").unwrap();
+        append_to_file(&path, "new crash entry #2\n");
+        append_to_file(&path, "new crash entry #3\n");
+        let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let p1 = content.find("previous crash entry #1").expect("prior crash retained");
+        let p2 = content.find("new crash entry #2").expect("second crash appended");
+        let p3 = content.find("new crash entry #3").expect("third crash appended");
+        assert!(p1 < p2 && p2 < p3);
+    }
+
+    #[test]
+    fn log_crash_child_helper_entry() {
+        let Ok(file) = std::env::var("CARGO_TEST_CRASH_PIPE_FILE") else {
+            return;
+        };
+        let mode = std::env::var("CARGO_TEST_CRASH_PIPE_MODE").unwrap_or_default();
+        log_crashes_to(std::path::PathBuf::from(file));
+        if mode == "full" {
+            // Saturate the OS pipe buffer without blocking this thread so stderr is full.
+            let payload = "F".repeat(128 * 1024);
+            larp_core::out::eprint_best_effort(&payload);
+        }
+        log_crash(&format!("crash-marker-{mode}"));
+        larp_core::out::println!("stdout-after-crash-{mode}");
+        if mode == "broken" {
+            larp_core::out::eprintln!("stderr-after-crash-{mode}");
+        } else {
+            larp_core::out::eprint_best_effort("stderr-after-crash-full\n");
+        }
+    }
+
+    #[test]
+    fn broken_pipe_and_full_pipe_still_persist_crashes_log_without_panic_or_hang() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        if std::env::var_os("CARGO_TEST_CRASH_PIPE_FILE").is_some() {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+
+        // 1. Broken pipe on stderr (parent closes read end immediately; stdout goes to null so libtest harness itself does not panic).
+        let broken_log = std::env::temp_dir().join(format!(
+            "larp-crash-broken-pipe-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&broken_log, "prior-broken-entry\n").unwrap();
+        let mut child_broken = Command::new(&exe)
+            .args([
+                "--exact",
+                "crash::clwb_loop_tests::log_crash_child_helper_entry",
+                "--nocapture",
+            ])
+            .env("CARGO_TEST_CRASH_PIPE_FILE", &broken_log)
+            .env("CARGO_TEST_CRASH_PIPE_MODE", "broken")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child_broken.stderr.take());
+        let st_broken = child_broken.wait().unwrap();
+        assert!(st_broken.success(), "broken-pipe child failed: {st_broken}");
+        let broken_text = std::fs::read_to_string(&broken_log).unwrap();
+        let _ = std::fs::remove_file(&broken_log);
+        assert!(broken_text.contains("prior-broken-entry"));
+        assert!(broken_text.contains("crash-marker-broken"));
+
+        // 2. Full pipe on stderr (parent holds unread stderr handle open; child must not hang).
+        let full_log = std::env::temp_dir().join(format!(
+            "larp-crash-full-pipe-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&full_log, "prior-full-entry\n").unwrap();
+        let mut child_full = Command::new(&exe)
+            .args([
+                "--exact",
+                "crash::clwb_loop_tests::log_crash_child_helper_entry",
+                "--nocapture",
+            ])
+            .env("CARGO_TEST_CRASH_PIPE_FILE", &full_log)
+            .env("CARGO_TEST_CRASH_PIPE_MODE", "full")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _unread_stderr = child_full.stderr.take();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(st) = child_full.try_wait().unwrap() {
+                break Some(st);
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = child_full.kill();
+                let _ = child_full.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(_unread_stderr);
+        let st_full = status.expect("full-pipe child hung instead of returning promptly");
+        assert!(st_full.success(), "full-pipe child failed: {st_full}");
+        let full_text = std::fs::read_to_string(&full_log).unwrap();
+        let _ = std::fs::remove_file(&full_log);
+        assert!(full_text.contains("prior-full-entry"));
+        assert!(full_text.contains("crash-marker-full"));
     }
 }

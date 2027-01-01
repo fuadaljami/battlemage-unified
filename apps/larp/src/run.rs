@@ -29,8 +29,8 @@ pub fn run(
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
     match build {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
+        Some(build) => larp_core::out::println!("build          {} ({hash})", build.label),
+        None => larp_core::out::println!("build          unknown ({hash})"),
     }
 
     let title_dir = title_dir(exe);
@@ -67,7 +67,7 @@ pub fn run(
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
-    println!(
+    larp_core::out::println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
         image.info().image_base
@@ -81,7 +81,7 @@ pub fn run(
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     let snapshots = cfg.data_subdir(&format!("{:08X}", title.id))?.join("snapshots");
     larp_gpu::capture::set_snapshot_dir(snapshots);
-    println!(
+    larp_core::out::println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
         storage.display(),
@@ -101,11 +101,11 @@ pub fn run(
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
-    println!("console        {}", larp_hle::console::current().name());
+    larp_core::out::println!("console        {}", larp_hle::console::current().name());
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
-        println!("title dll      {name} at {:#x}", dll.base());
+        larp_core::out::println!("title dll      {name} at {:#x}", dll.base());
         larp_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
 
@@ -121,7 +121,7 @@ pub fn run(
     // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
     let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
-        println!(
+        larp_core::out::println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
             report.hle,
             report.host,
@@ -129,7 +129,7 @@ pub fn run(
             report.missing.len()
         );
         for m in &report.missing {
-            println!("  missing      {}!{}", m.dll, m.symbol);
+            larp_core::out::println!("  missing      {}!{}", m.dll, m.symbol);
         }
     };
     for (name, dll) in &dlls {
@@ -138,7 +138,7 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if !execute {
-        println!("not executing (pass --execute to start the title)");
+        larp_core::out::println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
 
@@ -220,8 +220,8 @@ pub fn run(
 
             if let Some(b) = build {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
+                    Ok(()) => larp_core::out::println!("prompts        {label}: hook placed"),
+                    Err(refused) => larp_core::out::println!("prompts        {label}: {refused}"),
                 }
             }
         }
@@ -259,7 +259,7 @@ pub fn run(
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
             let _ = larp_core::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+            larp_core::out::println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }
@@ -417,7 +417,7 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
-    println!("title exited with {code}");
+    larp_core::out::println!("title exited with {code}");
     Ok(())
 }
 
@@ -463,7 +463,7 @@ fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::
         match cache_dir_at(&dir) {
             Ok(dir) => {
                 let fixed = from == PipelinesFrom::Env && pipelines_override(None, setting.as_deref()).is_some();
-                println!(
+                larp_core::out::println!(
                     "pipelines      kept in {} (from {by}){}",
                     dir.display(),
                     if fixed { "; fixed by the environment: pipeline_cache_dir (LARP_PIPELINE_CACHE_DIR)" } else { "" }
@@ -585,7 +585,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         return Ok(());
     }
     let not_used = |why: &str| -> Result<()> {
-        println!("dlss           not used: {why}");
+        larp_core::out::println!("dlss           not used: {why}");
         dlss::not_used(why);
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode).map_err(anyhow::Error::msg)?;
@@ -593,7 +593,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         Ok(())
     };
     let Some(mode) = mode else {
-        println!("dlss           not used: no hooks for this build (the upscaler's pick)");
+        larp_core::out::println!("dlss           not used: no hooks for this build (the upscaler's pick)");
         dlss::not_used("no hooks for this build (the upscaler's pick)");
         return Ok(());
     };
@@ -618,11 +618,11 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     ] {
         match prepared {
             Ok(line) => {
-                println!("dlss           {name}: {line}");
+                larp_core::out::println!("dlss           {name}: {line}");
                 ready = true;
             }
             Err(why) => {
-                println!("dlss           {name} not there: {why}");
+                larp_core::out::println!("dlss           {name} not there: {why}");
                 dlss::missing(upscaler, &why);
             }
         }
@@ -631,9 +631,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         not_used("neither DLSS, FSR, DittoSR nor XeSS is there")?;
         // #4191: frame generation goes by the layer's upscaler, and the menu
         // still takes it; said here, with what an UPDATE package alone lacks.
-        println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
+        larp_core::out::println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
         if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
-            println!("dlss           {hint}");
+            larp_core::out::println!("dlss           {hint}");
         }
         return Ok(());
     }
@@ -651,7 +651,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         // Each generator's answer: NGX's where DLSS's prepare made it
         // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
         for line in larp_hle::dlssfg::prepare() {
-            println!("dlss           {line}");
+            larp_core::out::println!("dlss           {line}");
         }
     }
     Ok(())
@@ -743,7 +743,7 @@ impl LateDlls {
                 // As at startup: Bink imports of DLLs loaded later too.
                 let resolver = larp_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
-                    println!(
+                    larp_core::out::println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
                     );
@@ -1110,7 +1110,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let manifest = match read_optional_manifest(&title_dir.join("MicrosoftGame.config")) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("larp: {e:#}");
+            larp_core::out::eprintln!("larp: {e:#}");
             return (stream, card);
         }
     };
@@ -1220,7 +1220,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             // SAFETY: at the start, before any thread of ours reads the environment.
             unsafe { std::env::set_var(var, to) };
             larp_hle::settings::set_by_menu(var);
-            println!("settings       menu: {var}={to}");
+            larp_core::out::println!("settings       menu: {var}={to}");
         }
     }
     // Overlay customization toggles live strictly in `menu_style.ini` (zero new LARP_* env vars).
@@ -1263,12 +1263,12 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
         return None;
     }
     let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
-        eprintln!(
+        larp_core::out::eprintln!(
             "LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone"
         );
         return None;
     };
-    eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    larp_core::out::eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_stop = std::sync::Arc::clone(&stop);
     let worker = std::thread::Builder::new()
@@ -1288,7 +1288,7 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
             worker: Some(worker),
         }),
         Err(error) => {
-            eprintln!(
+            larp_core::out::eprintln!(
                 "LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}"
             );
             None
