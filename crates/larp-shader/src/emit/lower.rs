@@ -21616,23 +21616,226 @@ mod int_image_load_tests {
         // A pixel program cannot declare its wave size, and the host may run a
         // wave32 one in waves of 64 lanes (RADV does). Its lane's own number,
         // `v_mbcnt_lo_u32_b32 vN, -1, x`, is 0 to 31 on the console, so the host
-        // lane is masked to the console's wave: one `and` more than the same
-        // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
-        // all get 32, and glass that dithers by lane number shows bands.
-        let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
-        let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
-        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
-        // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
-        // It takes the same lane, so in a wave32 program it is masked too (one
-        // `and` more): no lane of the console's wave is past 31, and it adds
-        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
-        // The pair, low half then high half added to it, is how a 64-lane wave's
-        // lane number is taken. Both instructions use the one masked lane: one
-        // `and` more for the two of them.
-        let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+        // lane is masked to the console's wave. Without it lanes 32 to 63 all
+        // get 32, and glass that dithers by lane number shows bands.
+        // Evaluate the emitted DXIL over all 64 lanes of a wave64 host directly
+        // (with same-op `& 31` absorption folding `(lane & 31) & 31 -> lane & 31`
+        // on the low half, `dxil_ands` alone would miss the folded reuse).
+        fn eval_lane_ps(dxil: &[u8], lane: u32) -> u32 {
+            #[derive(Clone, Copy, Debug)]
+            enum Val {
+                I1(bool),
+                I32(u32),
+                F32(f32),
+                Opaque,
+            }
+            impl Val {
+                fn as_u32(self) -> u32 {
+                    match self {
+                        Self::I32(v) => v,
+                        other => panic!("expected i32, got {other:?}"),
+                    }
+                }
+                fn as_bool(self) -> bool {
+                    match self {
+                        Self::I1(v) => v,
+                        other => panic!("expected i1, got {other:?}"),
+                    }
+                }
+                fn as_f32(self) -> f32 {
+                    match self {
+                        Self::F32(v) => v,
+                        other => panic!("expected f32, got {other:?}"),
+                    }
+                }
+            }
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Ty {
+                Void,
+                I1,
+                I32,
+                F32,
+                Func(usize),
+                Other,
+            }
+            let mut types = Vec::new();
+            let mut globals_and_funcs = 0usize;
+            let mut symtab = std::collections::HashMap::<usize, String>::new();
+            let mut consts = Vec::new();
+            let mut cur_cty = 0usize;
+            let mut instrs: Vec<(u64, Vec<u64>)> = Vec::new();
+            let mut in_func = false;
+            dxil_records(dxil, |blk, code, ops| match blk {
+                Some(17) => {
+                    if code == 1 || code == 19 {
+                        return;
+                    }
+                    let ty = match code {
+                        2 => Ty::Void,
+                        3 => Ty::F32,
+                        7 => match ops[0] {
+                            1 => Ty::I1,
+                            32 => Ty::I32,
+                            _ => Ty::Other,
+                        },
+                        21 => Ty::Func(ops[1] as usize),
+                        _ => Ty::Other,
+                    };
+                    types.push(ty);
+                }
+                Some(8) => {
+                    if code == 7 || code == 8 {
+                        globals_and_funcs += 1;
+                    }
+                }
+                Some(14) => {
+                    if code == 1 && ops.len() > 1 {
+                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                        symtab.insert(ops[0] as usize, s);
+                    }
+                }
+                Some(11) => match code {
+                    1 => cur_cty = ops[0] as usize,
+                    2 => consts.push(match types[cur_cty] {
+                        Ty::I1 => Val::I1(false),
+                        Ty::I32 => Val::I32(0),
+                        Ty::F32 => Val::F32(0.0),
+                        _ => Val::Opaque,
+                    }),
+                    3 | 7 => consts.push(Val::Opaque),
+                    4 => {
+                        let raw = ops[0];
+                        let v = if raw & 1 != 0 {
+                            (!(raw >> 1)).wrapping_add(1)
+                        } else {
+                            raw >> 1
+                        };
+                        consts.push(match types[cur_cty] {
+                            Ty::I1 => Val::I1((v & 1) != 0),
+                            _ => Val::I32(v as u32),
+                        });
+                    }
+                    6 => consts.push(Val::F32(f32::from_bits(ops[0] as u32))),
+                    _ => {}
+                },
+                Some(12) => {
+                    if code == 1 {
+                        in_func = true;
+                    } else if in_func {
+                        instrs.push((code, ops.to_vec()));
+                    }
+                }
+                _ => {}
+            });
+            let mut values = vec![Val::Opaque; globals_and_funcs];
+            values.extend(consts);
+            let mut stored = None;
+            for &(code, ref ops) in &instrs {
+                let id = values.len();
+                let arg = |rel: u64| values[id - rel as usize];
+                match code {
+                    2 => {
+                        let (a, b, op) = (arg(ops[0]).as_u32(), arg(ops[1]).as_u32(), ops[2]);
+                        let r = match op {
+                            0 => a.wrapping_add(b),
+                            1 => a.wrapping_sub(b),
+                            7 => a.wrapping_shl(b & 31),
+                            8 => a.wrapping_shr(b & 31),
+                            9 => ((a as i32).wrapping_shr(b & 31)) as u32,
+                            10 => a & b,
+                            11 => a | b,
+                            12 => a ^ b,
+                            _ => panic!("lane_ps eval binop {op}"),
+                        };
+                        values.push(Val::I32(r));
+                    }
+                    3 => {
+                        let v = arg(ops[0]);
+                        let cast_op = ops[2];
+                        let out = match cast_op {
+                            5 => Val::F32(v.as_u32() as f32),
+                            _ => v,
+                        };
+                        values.push(out);
+                    }
+                    10 | 11 | 12 => {}
+                    28 => {
+                        let (x, y, p) = (arg(ops[0]).as_u32(), arg(ops[1]).as_u32(), ops[2]);
+                        let r = match p {
+                            32 => x == y,
+                            33 => x != y,
+                            34 => x > y,
+                            35 => x >= y,
+                            36 => x < y,
+                            37 => x <= y,
+                            _ => panic!("lane_ps eval icmp {p}"),
+                        };
+                        values.push(Val::I1(r));
+                    }
+                    29 => {
+                        let (t, f, c) = (arg(ops[0]), arg(ops[1]), arg(ops[2]).as_bool());
+                        values.push(if c { t } else { f });
+                    }
+                    34 => {
+                        let fty = types[ops[2] as usize];
+                        let is_void = matches!(fty, Ty::Func(ret) if types[ret] == Ty::Void);
+                        let callee_id = id - ops[3] as usize;
+                        let name = symtab.get(&callee_id).map(String::as_str).unwrap_or("");
+                        let args: Vec<Val> = ops[4..].iter().map(|&r| arg(r)).collect();
+                        let res = match name {
+                            "dx.op.waveGetLaneIndex" => Val::I32(lane),
+                            "dx.op.unaryBits.i32" => {
+                                assert_eq!(args[0].as_u32(), 31);
+                                Val::I32(args[1].as_u32().count_ones())
+                            }
+                            "dx.op.storeOutput.f32" => {
+                                stored = Some(args[4].as_f32() as u32);
+                                Val::Opaque
+                            }
+                            other => panic!("lane_ps eval unsupported call {other}"),
+                        };
+                        if !is_void {
+                            values.push(res);
+                        }
+                    }
+                    other => panic!("lane_ps eval opcode {other}"),
+                }
+            }
+            stored.expect("lane_ps eval missing storeOutput")
+        }
+
+        // Low half alone: wave32 masks lane to 0..31 (and folds redundant `(lane & 31) & 31`).
+        let lo_w32 = emit_lane_number_ps(false, true, false);
+        let lo_w64 = emit_lane_number_ps(true, true, false);
+        assert_eq!(dxil_ands(&lo_w32), dxil_ands(&lo_w64), "redundant `(lane & 31) & 31` folds on low half");
+        for lane in 0u32..64 {
+            assert_eq!(eval_lane_ps(&lo_w32, lane), lane & 31, "wave32 lo lane {lane}");
+            assert_eq!(eval_lane_ps(&lo_w64, lane), lane.min(32), "wave64 lo lane {lane}");
+        }
+
+        // High half alone: wave32 always returns 0 across all 64 host lanes, with one extra `and`.
+        let hi_w32 = emit_lane_number_ps(false, false, true);
+        let hi_w64 = emit_lane_number_ps(true, false, true);
+        assert_eq!(
+            dxil_ands(&hi_w32),
+            dxil_ands(&hi_w64) + 1,
+            "`and`s, high half: wave32 {}, wave64 {}",
+            dxil_ands(&hi_w32),
+            dxil_ands(&hi_w64)
+        );
+        for lane in 0u32..64 {
+            assert_eq!(eval_lane_ps(&hi_w32, lane), 0, "wave32 hi lane {lane}");
+            assert_eq!(eval_lane_ps(&hi_w64, lane), lane.saturating_sub(32), "wave64 hi lane {lane}");
+        }
+
+        // Low + high pair: wave32 wraps at 32 (`lane & 31`); wave64 counts 0..63.
+        let pair_w32 = emit_lane_number_ps(false, true, true);
+        let pair_w64 = emit_lane_number_ps(true, true, true);
+        assert_eq!(dxil_ands(&pair_w32), dxil_ands(&pair_w64), "redundant `& 31` folds on lo+hi pair");
+        for lane in 0u32..64 {
+            assert_eq!(eval_lane_ps(&pair_w32, lane), lane & 31, "wave32 pair lane {lane}");
+            assert_eq!(eval_lane_ps(&pair_w64, lane), lane, "wave64 pair lane {lane}");
+        }
     }
 
     /// A pixel program that interpolates a 16-bit input (attribute 0's x, at the

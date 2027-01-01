@@ -1313,7 +1313,7 @@ impl Module {
                     };
                     return Some(self.k(ty, bits, r));
                 }
-                match (op, ka, kb) {
+                if let Some(v) = match (op, ka, kb) {
                     (
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
                         _,
@@ -1330,7 +1330,59 @@ impl Module {
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
                     _ => None,
+                } {
+                    return Some(v);
                 }
+                if (1..=64).contains(&bits)
+                    && matches!(op, Bin::And | Bin::Or | Bin::Xor)
+                    && self.type_of(a) == ty
+                    && self.type_of(b) == ty
+                    && !self.is_undef_or_poison_int(a)
+                    && !self.is_undef_or_poison_int(b)
+                {
+                    let is_not = |cand: V, target: V| -> bool {
+                        let V::Inst(j) = cand else { return false };
+                        let inst = &self.insts[j as usize];
+                        if inst.ty != ty {
+                            return false;
+                        }
+                        let Op::Bin(Bin::Xor, p, q) = inst.op else {
+                            return false;
+                        };
+                        (p == target && self.int_k(q) == Some((bits, all)))
+                            || (q == target && self.int_k(p) == Some((bits, all)))
+                    };
+                    if is_not(b, a) || is_not(a, b) {
+                        let r = if op == Bin::And { 0 } else { all };
+                        return Some(self.k(ty, bits, r));
+                    }
+                    if matches!(op, Bin::And | Bin::Or) {
+                        let dual = if op == Bin::And { Bin::Or } else { Bin::And };
+                        for (inner_v, other) in [(b, a), (a, b)] {
+                            let V::Inst(j) = inner_v else { continue };
+                            let inst = &self.insts[j as usize];
+                            if inst.ty != ty {
+                                continue;
+                            }
+                            if let Op::Bin(inner_op, p, q) = inst.op
+                                && (p == other || q == other)
+                                && !self.is_undef_or_poison_int(p)
+                                && !self.is_undef_or_poison_int(q)
+                            {
+                                if inner_op == dual {
+                                    // Lattice absorption: `x & (x | y) -> x`, `x | (x & y) -> x`.
+                                    return Some(other);
+                                }
+                                if inner_op == op {
+                                    // Same-op idempotence: `x & (x & y) -> x & y`,
+                                    // `x | (x | y) -> x | y`.
+                                    return Some(inner_v);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
@@ -12474,6 +12526,245 @@ mod tests {
                     matches!(k.m.insts[id as usize].op, Op::Cast(Cast::Trunc, v) if v == before_src),
                     "negative case {idx} op changed"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn int_complement_and_absorption_identities() {
+        // 1. Bitwise truth tables and randomized masks across i1/i8/i16/i32/i64.
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for bits in [1u32, 8, 16, 32, 64] {
+            let all = mask(bits);
+            for _ in 0..128 {
+                let x = next_u64() & all;
+                let y = next_u64() & all;
+                let nx = x ^ all;
+                assert_eq!(x & nx, 0);
+                assert_eq!(x | nx, all);
+                assert_eq!(x ^ nx, all);
+                assert_eq!(x & (x | y), x);
+                assert_eq!(x | (x & y), x);
+                assert_eq!(x & (x & y), x & y);
+                assert_eq!(x | (x | y), x | y);
+            }
+        }
+
+        // 2. All integer widths (i1, i8, i16, i32, i64): complement (all 4 operand orders)
+        //    and lattice/same-op AND/OR absorption (all 4 symmetric orders), plus partial NOT,
+        //    XOR nonmatches, mixed-op nonmatches, distinct operands, and undef/poison rejection.
+        for bits in [1u32, 8, 16, 32, 64] {
+            let mut k = kit();
+            let wt = k.m.int(bits);
+            let all = mask(bits);
+            let all_k = k.m.k(wt, bits, all);
+            let zero_k = k.m.k(wt, bits, 0);
+            let k0 = k.m.i32(0);
+            let k1 = k.m.i32(1);
+            let k2 = k.m.i32(2);
+            let r0 = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let r1 = k.m.call(k.b, k.reads, vec![k1, k0]);
+            let r2 = k.m.call(k.b, k.reads, vec![k2, k0]);
+            let to_w = |m: &mut Module, b: usize, v: V| -> V {
+                if bits < 32 {
+                    m.cast(b, Cast::Trunc, v, wt)
+                } else if bits == 32 {
+                    v
+                } else {
+                    m.cast(b, Cast::ZExt, v, wt)
+                }
+            };
+            let x = to_w(&mut k.m, k.b, r0);
+            let y = to_w(&mut k.m, k.b, r1);
+            let z = to_w(&mut k.m, k.b, r2);
+
+            // Complement: both Xor operand orders × both outer operand orders.
+            let not_xr = k.m.bin(k.b, Bin::Xor, x, all_k);
+            let not_xl = k.m.bin(k.b, Bin::Xor, all_k, x);
+            for (op, want) in [(Bin::And, zero_k), (Bin::Or, all_k), (Bin::Xor, all_k)] {
+                for nx in [not_xr, not_xl] {
+                    for (lhs, rhs) in [(x, nx), (nx, x)] {
+                        let inst = k.m.bin(k.b, op, lhs, rhs);
+                        let V::Inst(id) = inst else { unreachable!() };
+                        let mut ch = false;
+                        assert_eq!(
+                            k.m.simplify(id, &mut ch),
+                            Some(want),
+                            "bits={bits} complement {op:?}"
+                        );
+                    }
+                }
+            }
+
+            // Lattice absorption: `x & (x | y) -> x`, `x | (x & y) -> x` (all 4 orders).
+            let x_or_y = k.m.bin(k.b, Bin::Or, x, y);
+            let y_or_x = k.m.bin(k.b, Bin::Or, y, x);
+            let x_and_y = k.m.bin(k.b, Bin::And, x, y);
+            let y_and_x = k.m.bin(k.b, Bin::And, y, x);
+            for inner in [x_or_y, y_or_x] {
+                for (lhs, rhs) in [(x, inner), (inner, x)] {
+                    let inst = k.m.bin(k.b, Bin::And, lhs, rhs);
+                    let V::Inst(id) = inst else { unreachable!() };
+                    let mut ch = false;
+                    assert_eq!(k.m.simplify(id, &mut ch), Some(x), "bits={bits} and-or absorb");
+                }
+            }
+            for inner in [x_and_y, y_and_x] {
+                for (lhs, rhs) in [(x, inner), (inner, x)] {
+                    let inst = k.m.bin(k.b, Bin::Or, lhs, rhs);
+                    let V::Inst(id) = inst else { unreachable!() };
+                    let mut ch = false;
+                    assert_eq!(k.m.simplify(id, &mut ch), Some(x), "bits={bits} or-and absorb");
+                }
+            }
+
+            // Same-op idempotent absorption: `x & (x & y) -> x & y`, `x | (x | y) -> x | y`.
+            for inner in [x_and_y, y_and_x] {
+                for (lhs, rhs) in [(x, inner), (inner, x)] {
+                    let inst = k.m.bin(k.b, Bin::And, lhs, rhs);
+                    let V::Inst(id) = inst else { unreachable!() };
+                    let mut ch = false;
+                    assert_eq!(
+                        k.m.simplify(id, &mut ch),
+                        Some(inner),
+                        "bits={bits} same-op and absorb"
+                    );
+                }
+            }
+            for inner in [x_or_y, y_or_x] {
+                for (lhs, rhs) in [(x, inner), (inner, x)] {
+                    let inst = k.m.bin(k.b, Bin::Or, lhs, rhs);
+                    let V::Inst(id) = inst else { unreachable!() };
+                    let mut ch = false;
+                    assert_eq!(
+                        k.m.simplify(id, &mut ch),
+                        Some(inner),
+                        "bits={bits} same-op or absorb"
+                    );
+                }
+            }
+
+            // Negative cases: XOR absorption, partial NOT, distinct SSA operands, undef/poison.
+            let x_xor_y = k.m.bin(k.b, Bin::Xor, x, y);
+            let y_xor_x = k.m.bin(k.b, Bin::Xor, y, x);
+            let x_add_y = k.m.bin(k.b, Bin::Add, x, y);
+            let y_or_z = k.m.bin(k.b, Bin::Or, y, z);
+            let y_and_z = k.m.bin(k.b, Bin::And, y, z);
+            let not_y = k.m.bin(k.b, Bin::Xor, y, all_k);
+            let undef_w = k.m.undef(wt);
+            let not_undef = k.m.bin(k.b, Bin::Xor, undef_w, all_k);
+            let x_or_undef = k.m.bin(k.b, Bin::Or, x, undef_w);
+            let x_and_undef = k.m.bin(k.b, Bin::And, x, undef_w);
+            let sh_oob_k = k.m.k(wt, bits, u64::from(bits));
+            let poison_sh = k.m.bin(k.b, Bin::Shl, x, sh_oob_k);
+            let not_poison = k.m.bin(k.b, Bin::Xor, poison_sh, all_k);
+            let x_or_poison = k.m.bin(k.b, Bin::Or, x, poison_sh);
+
+            let mut refused = vec![
+                // NO XOR absorption (outer XOR or inner XOR):
+                k.m.bin(k.b, Bin::Xor, x, x_xor_y),
+                k.m.bin(k.b, Bin::Xor, x_xor_y, x),
+                k.m.bin(k.b, Bin::Xor, x, y_xor_x),
+                k.m.bin(k.b, Bin::Xor, x, x_and_y),
+                k.m.bin(k.b, Bin::Xor, x, x_or_y),
+                k.m.bin(k.b, Bin::And, x, x_xor_y),
+                k.m.bin(k.b, Bin::And, x_xor_y, x),
+                k.m.bin(k.b, Bin::Or, x, x_xor_y),
+                k.m.bin(k.b, Bin::Or, x_xor_y, x),
+                // Mixed non-bitwise inner op:
+                k.m.bin(k.b, Bin::And, x, x_add_y),
+                k.m.bin(k.b, Bin::Or, x, x_add_y),
+                // Distinct operands:
+                k.m.bin(k.b, Bin::And, x, not_y),
+                k.m.bin(k.b, Bin::Or, x, not_y),
+                k.m.bin(k.b, Bin::Xor, x, not_y),
+                k.m.bin(k.b, Bin::And, x, y_or_z),
+                k.m.bin(k.b, Bin::Or, x, y_and_z),
+                // Undef / poison:
+                k.m.bin(k.b, Bin::And, undef_w, not_undef),
+                k.m.bin(k.b, Bin::Or, undef_w, not_undef),
+                k.m.bin(k.b, Bin::Xor, undef_w, not_undef),
+                k.m.bin(k.b, Bin::And, x, x_or_undef),
+                k.m.bin(k.b, Bin::Or, x, x_and_undef),
+                k.m.bin(k.b, Bin::And, poison_sh, not_poison),
+                k.m.bin(k.b, Bin::And, x, x_or_poison),
+            ];
+            if bits > 1 {
+                // Partial NOT mask (all ^ 1): must NOT trigger complement.
+                let partial_k = k.m.k(wt, bits, all ^ 1);
+                let partial_not = k.m.bin(k.b, Bin::Xor, x, partial_k);
+                refused.push(k.m.bin(k.b, Bin::And, x, partial_not));
+                refused.push(k.m.bin(k.b, Bin::Or, x, partial_not));
+                refused.push(k.m.bin(k.b, Bin::Xor, x, partial_not));
+            }
+            for (idx, v) in refused.into_iter().enumerate() {
+                let V::Inst(id) = v else { unreachable!() };
+                let mut ch = false;
+                assert_eq!(
+                    k.m.simplify(id, &mut ch),
+                    None,
+                    "bits={bits} negative case {idx} must not fold"
+                );
+                assert!(!ch, "bits={bits} negative case {idx} mutated");
+            }
+        }
+
+        // 3. Mismatched widths: inner i16 Xor(x16, -1) widened via ZExt/SExt must not match i32.
+        {
+            let mut k = kit();
+            let (i16t, i32t) = (k.m.int(16), k.m.int(32));
+            let k0 = k.m.i32(0);
+            let x32 = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let x16 = k.m.cast(k.b, Cast::Trunc, x32, i16t);
+            let all16 = k.m.k(i16t, 16, 0xFFFF);
+            let not16 = k.m.bin(k.b, Bin::Xor, x16, all16);
+            let zext_not16 = k.m.cast(k.b, Cast::ZExt, not16, i32t);
+            let sext_not16 = k.m.cast(k.b, Cast::SExt, not16, i32t);
+            let and_z = k.m.bin(k.b, Bin::And, x32, zext_not16);
+            let and_s = k.m.bin(k.b, Bin::And, x32, sext_not16);
+            for v in [and_z, and_s] {
+                let V::Inst(id) = v else { unreachable!() };
+                let mut ch = false;
+                assert_eq!(k.m.simplify(id, &mut ch), None);
+                assert!(!ch);
+            }
+        }
+
+        // 4. Floating-point fixtures: NaN payloads and ±0.0 remain completely untouched.
+        {
+            let mut k = kit();
+            let f32t = k.m.float();
+            let k0 = k.m.i32(0);
+            let r = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let x = k.m.cast(k.b, Cast::Bitcast, r, f32t);
+            let pos0 = k.m.f32(0x0000_0000);
+            let neg0 = k.m.f32(0x8000_0000);
+            let qnan = k.m.f32(0x7FC0_1234);
+            let snan = k.m.f32(0x7F80_0001);
+            let one = k.m.f32(1.0f32.to_bits());
+            let fp_ops = [
+                k.m.bin(k.b, Bin::Add, x, pos0),
+                k.m.bin(k.b, Bin::Add, neg0, pos0),
+                k.m.bin(k.b, Bin::Sub, x, pos0),
+                k.m.bin(k.b, Bin::Mul, x, one),
+                k.m.bin(k.b, Bin::Add, qnan, pos0),
+                k.m.bin(k.b, Bin::Add, snan, neg0),
+            ];
+            for (idx, v) in fp_ops.into_iter().enumerate() {
+                let V::Inst(id) = v else { unreachable!() };
+                let mut ch = false;
+                assert_eq!(
+                    k.m.simplify(id, &mut ch),
+                    None,
+                    "FP fixture {idx} must never simplify in integer Op::Bin"
+                );
+                assert!(!ch);
             }
         }
     }
