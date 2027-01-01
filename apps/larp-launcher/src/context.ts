@@ -27,6 +27,8 @@ import type {
   SettingsPatch,
   SnapshotInfo,
   StartDto,
+  VirageProgressPayload,
+  VirageSessionSummary,
   WarmProgressPayload,
 } from "./ipc-contract";
 
@@ -74,6 +76,10 @@ export interface LauncherContextValue {
   benching: boolean;
   benchReports: BenchReportDto[];
   refreshBenchReports: () => Promise<BenchReportDto[]>;
+  virageProgress: VirageProgressPayload | null;
+  viraging: boolean;
+  virageSessions: VirageSessionSummary[];
+  refreshVirageSessions: () => Promise<VirageSessionSummary[]>;
   starting: boolean;
   loading: boolean;
   extrasStatus: ExtrasStatus;

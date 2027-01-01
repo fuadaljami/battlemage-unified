@@ -48,6 +48,8 @@ import {
   type SnapshotInfo,
   type StartDto,
   type UiPrefs,
+  type VirageProgressPayload,
+  type VirageSessionSummary,
   type WarmProgressPayload,
 } from "./ipc-contract";
 import brandIcon from "./assets/brand-icon.png";
@@ -274,6 +276,8 @@ export default function App() {
   }, []);
   const [benchProgress, setBenchProgress] = useState<BenchProgressPayload | null>(null);
   const [benchReports, setBenchReports] = useState<BenchReportDto[]>([]);
+  const [virageProgress, setVirageProgress] = useState<VirageProgressPayload | null>(null);
+  const [virageSessions, setVirageSessions] = useState<VirageSessionSummary[]>([]);
   const [customHeroBanner, setCustomHeroBanner] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const wizardCheckedRef = useRef(false);
@@ -323,7 +327,8 @@ export default function App() {
   const running = gameStatus.running;
   const warming = Boolean(warmProgress?.running);
   const benching = Boolean(benchProgress?.running);
-  const hardLocked = warming || benching || starting;
+  const viraging = Boolean(virageProgress?.running);
+  const hardLocked = warming || benching || viraging || starting;
   const disabled = running || hardLocked;
 
   useEffect(() => {
@@ -530,11 +535,23 @@ export default function App() {
     setCrashDiagnosis(null);
   }, []);
 
+  const refreshVirageSessions = useCallback(async (): Promise<VirageSessionSummary[]> => {
+    try {
+      const list = await ipc.listVirageSessions();
+      setVirageSessions(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
   // Load initial bench reports + custom hero banner + doctor/crash diagnosis after bootstrap unlocks
   useEffect(() => {
     if (loading || !bootstrap) return;
     void refreshBenchReports();
+    void refreshVirageSessions();
     void ipc.benchStatus().then(setBenchProgress).catch(() => {});
+    void ipc.virageStatus().then(setVirageProgress).catch(() => {});
     void refreshDoctor();
     void refreshCrashDiagnosis(null);
     if (bootstrap.state.customHeroBannerPath) {
@@ -542,7 +559,7 @@ export default function App() {
     } else {
       setCustomHeroBanner(null);
     }
-  }, [loading, bootstrap?.state.customHeroBannerPath, refreshBenchReports, refreshDoctor, refreshCrashDiagnosis]);
+  }, [loading, bootstrap?.state.customHeroBannerPath, refreshBenchReports, refreshVirageSessions, refreshDoctor, refreshCrashDiagnosis]);
 
   const hydratorRef = useRef<BootstrapHydrator | null>(null);
   if (!hydratorRef.current) {
@@ -732,6 +749,14 @@ export default function App() {
         setBenchProgress(payload);
         if (!payload.running && (payload.status === "done" || payload.reportPath)) {
           void refreshBenchReports();
+        }
+      })
+    );
+    track(
+      onLauncherEvent(IPC_EVENTS.VIRAGE_PROGRESS, (payload) => {
+        setVirageProgress(payload);
+        if (!payload.running && payload.sessionDir) {
+          void refreshVirageSessions();
         }
       })
     );
@@ -1323,6 +1348,10 @@ export default function App() {
     benching,
     benchReports,
     refreshBenchReports,
+    virageProgress,
+    viraging,
+    virageSessions,
+    refreshVirageSessions,
     starting,
     loading,
     extrasStatus,
@@ -1702,7 +1731,7 @@ export default function App() {
           {/* Main Content Column */}
           <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
             {/* Status banner: hard lock during warm/bench, calm restart notice while game is running */}
-            {(benching || warming) && (
+            {(benching || viraging || warming) && (
               <div
                 className="flex items-center gap-2 px-4 py-1.5 text-[12px] font-semibold flex-none"
                 style={{
@@ -1718,11 +1747,15 @@ export default function App() {
                     ? benchProgress?.currentZoneName
                       ? uiT("shell.benchLockBannerZone", { zone: benchProgress.currentZoneName })
                       : uiT("shell.benchLockBanner")
-                    : uiT("shell.warmLockBanner")}
+                    : viraging
+                      ? virageProgress?.status === "downloading" || virageProgress?.status === "verifying"
+                        ? virageProgress.message || "Downloading PortWatch VIrage v1.1.2…"
+                        : uiT("shell.benchLockBanner")
+                      : uiT("shell.warmLockBanner")}
                 </span>
               </div>
             )}
-            {running && !benching && !warming && (
+            {running && !benching && !viraging && !warming && (
               <div
                 className="flex items-center gap-2 px-4 py-1.5 text-[12px] font-medium flex-none"
                 style={{
@@ -1852,14 +1885,14 @@ export default function App() {
           <div className="flex items-center gap-2 min-w-0 truncate">
             <span
               className={`l-dot ${
-                running ? "l-dot-ok" : warming || benching ? "l-dot-accent" : runtimeReady ? "l-dot-ok" : "l-dot-warn"
+                running ? "l-dot-ok" : warming || benching || viraging ? "l-dot-accent" : runtimeReady ? "l-dot-ok" : "l-dot-warn"
               }`}
             />
             <span className="truncate">
               v{appVersion} ·{" "}
               {running
                 ? uiT("shell.running")
-                : benching
+                : benching || viraging
                   ? uiT("shell.benchmarking")
                   : warming
                     ? uiT("shell.precompiling")

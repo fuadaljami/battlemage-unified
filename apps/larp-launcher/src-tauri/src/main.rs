@@ -15,6 +15,7 @@ mod schema;
 mod sdk;
 mod settings_io;
 mod state;
+mod virage;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1381,6 +1382,83 @@ async fn stop_benchmark(app: State<'_, AppState>) -> Reply<bool> {
 }
 
 #[tauri::command]
+async fn virage_package_status(app: State<'_, AppState>) -> Reply<virage::ViragePackageStatus> {
+    let st = app.inner().clone();
+    blocking(move || Ok(virage::package_status(&st.data_dir))).await
+}
+
+#[tauri::command]
+async fn virage_download_package(
+    app_handle: AppHandle,
+    app: State<'_, AppState>,
+) -> Reply<virage::ViragePackageStatus> {
+    let st = app.inner().clone();
+    blocking(move || st.runner.download_virage_package(app_handle, st.data_dir.clone())).await
+}
+
+#[tauri::command]
+fn virage_cancel_download(app: State<'_, AppState>) -> bool {
+    app.runner.cancel_virage_download()
+}
+
+#[tauri::command]
+fn virage_status(app: State<'_, AppState>) -> virage::VirageProgressPayload {
+    app.runner.virage_status()
+}
+
+#[tauri::command]
+async fn start_virage_benchmark(
+    app_handle: AppHandle,
+    app: State<'_, AppState>,
+    mode: virage::VirageMode,
+) -> Reply<virage::VirageProgressPayload> {
+    let st = app.inner().clone();
+    blocking(move || {
+        st.runner.start_virage_benchmark(
+            app_handle,
+            mode,
+            st.data_dir.clone(),
+            st.state.clone(),
+            st.settings_io.clone(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn stop_virage_benchmark(app: State<'_, AppState>) -> Reply<bool> {
+    let st = app.inner().clone();
+    blocking(move || st.runner.stop_virage_benchmark()).await
+}
+
+#[tauri::command]
+async fn list_virage_sessions(
+    app: State<'_, AppState>,
+) -> Reply<Vec<virage::VirageSessionSummary>> {
+    let st = app.inner().clone();
+    blocking(move || Ok(virage::list_sessions(&st.data_dir))).await
+}
+
+#[tauri::command]
+async fn open_virage_sessions_folder(app: State<'_, AppState>) -> Reply<String> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let dir = virage::sessions_root(&st.data_dir);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed creating sessions folder {}: {e}", dir.display()))?;
+        #[cfg(windows)]
+        {
+            std::process::Command::new("explorer.exe")
+                .arg(&dir)
+                .spawn()
+                .map_err(|e| format!("Failed opening Explorer for {}: {e}", dir.display()))?;
+        }
+        Ok(dir.to_string_lossy().into_owned())
+    })
+    .await
+}
+
+#[tauri::command]
 async fn force_quit_app(
     app_handle: AppHandle,
     app: State<'_, AppState>,
@@ -1645,6 +1723,14 @@ fn main() {
             bench_status,
             start_benchmark,
             stop_benchmark,
+            virage_package_status,
+            virage_download_package,
+            virage_cancel_download,
+            virage_status,
+            start_virage_benchmark,
+            stop_virage_benchmark,
+            list_virage_sessions,
+            open_virage_sessions_folder,
             force_quit_app,
             start_presentmon_capture,
             run_larp_recommend,

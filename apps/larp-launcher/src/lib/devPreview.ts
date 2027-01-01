@@ -425,6 +425,65 @@ export function installDevPreviewIfNeeded(): void {
           };
         case "bench_status":
           return { running: false, status: "idle", routeName: "", currentZoneIndex: 0, totalZones: 0, currentZoneName: "", completedZones: [], elapsedMs: 0, shotsEnabled: false, reportPath: null, message: "" };
+        case "virage_package_status":
+          return {
+            installed: false,
+            version: "v1.1.2",
+            packageName: "virage-v1.1.2-headless-win-x64",
+            packageDir: "D:\\Runners\\data\\virage\\package\\v1.1.2",
+            modulePath: null,
+            moduleSha256: null,
+            expectedModuleSha256: "2580427766ef25a444a28f999bb4827416abc5f7e747dc63c3ab61119255116",
+            expectedZipSize: 5_167_057,
+            hasValidatorApp: false,
+            error: "PortWatch VIrage v1.1.2 package is not installed yet.",
+          };
+        case "virage_download_package":
+          return {
+            installed: true,
+            version: "v1.1.2",
+            packageName: "virage-v1.1.2-headless-win-x64",
+            packageDir: "D:\\Runners\\data\\virage\\package\\v1.1.2",
+            modulePath: "D:\\Runners\\data\\virage\\package\\v1.1.2\\mods\\VIrage.asi",
+            moduleSha256: "2580427766ef25a444a28f999bb4827416abc5f7e747dc63c3ab61119255116",
+            expectedModuleSha256: "2580427766ef25a444a28f999bb4827416abc5f7e747dc63c3ab61119255116",
+            expectedZipSize: 5_167_057,
+            hasValidatorApp: true,
+            error: null,
+          };
+        case "virage_cancel_download":
+        case "stop_virage_benchmark":
+          return false;
+        case "virage_status":
+          return {
+            running: false,
+            status: "idle",
+            mode: null,
+            preset: "",
+            route: "",
+            downloadedBytes: 0,
+            totalBytes: 5_167_057,
+            elapsedMs: 0,
+            sessionDir: null,
+            message: "",
+          };
+        case "start_virage_benchmark":
+          return {
+            running: true,
+            status: "running",
+            mode: args.mode ?? "quick",
+            preset: args.mode === "portWatchReference" ? "portwatch-series-s" : "quick",
+            route: args.mode === "portWatchReference" ? "tracks/virage-reference.toml" : "routes/city_60s.flight",
+            downloadedBytes: 5_167_057,
+            totalBytes: 5_167_057,
+            elapsedMs: 0,
+            sessionDir: "D:\\Runners\\data\\virage\\sessions\\preview",
+            message: "Preview run started.",
+          };
+        case "list_virage_sessions":
+          return [];
+        case "open_virage_sessions_folder":
+          return "D:\\Runners\\data\\virage\\sessions";
         case "preset_preview":
           return [
             { file: "settings.ini", key: "global_illumination_quality", current: "high", target: "medium", when: "reset" },

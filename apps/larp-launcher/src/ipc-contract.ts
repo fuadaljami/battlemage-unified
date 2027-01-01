@@ -21,6 +21,7 @@ export const IPC_EVENTS = {
   SAVE_SNAPSHOT: "larp://save-snapshot",
   WARM_PROGRESS: "larp://warm-progress",
   BENCH_PROGRESS: "larp://bench-progress",
+  VIRAGE_PROGRESS: "larp://virage-progress",
 } as const;
 
 export interface GameStatusPayload {
@@ -137,6 +138,66 @@ export interface BenchProgressPayload {
   message: string;
 }
 
+export type VirageMode = "quick" | "portWatchReference";
+
+export type VirageRunStatus =
+  | "idle"
+  | "downloading"
+  | "verifying"
+  | "running"
+  | "completed"
+  | "incomplete"
+  | "cancelled"
+  | "error";
+
+export interface ViragePackageStatus {
+  installed: boolean;
+  version: string;
+  packageName: string;
+  packageDir: string;
+  modulePath: string | null;
+  moduleSha256: string | null;
+  expectedModuleSha256: string;
+  expectedZipSize: number;
+  hasValidatorApp: boolean;
+  error: string | null;
+}
+
+export interface VirageProgressPayload {
+  running: boolean;
+  status: VirageRunStatus;
+  mode: VirageMode | null;
+  preset: string;
+  route: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  elapsedMs: number;
+  sessionDir: string | null;
+  message: string;
+}
+
+export interface VirageSessionSummary {
+  id: string;
+  sessionDir: string;
+  status: VirageRunStatus;
+  mode: VirageMode;
+  preset: string;
+  route: string;
+  consoleProfile: string;
+  expectedRuns: number;
+  warmupRuns: number;
+  observedPasses: number;
+  passFiles: string[];
+  completed: boolean;
+  validated: boolean;
+  benchStateLoaded: boolean;
+  exitCode: number | null;
+  startedEpoch: number;
+  endedEpoch: number | null;
+  hasPortManifest: boolean;
+  error: string | null;
+}
+
 export interface EventPayloads {
   [IPC_EVENTS.STATUS]: GameStatusPayload;
   [IPC_EVENTS.LOG]: LogLinePayload;
@@ -145,6 +206,7 @@ export interface EventPayloads {
   [IPC_EVENTS.SAVE_SNAPSHOT]: SnapshotInfo;
   [IPC_EVENTS.WARM_PROGRESS]: WarmProgressPayload;
   [IPC_EVENTS.BENCH_PROGRESS]: BenchProgressPayload;
+  [IPC_EVENTS.VIRAGE_PROGRESS]: VirageProgressPayload;
 }
 
 export function onLauncherEvent<K extends keyof EventPayloads>(
@@ -640,7 +702,7 @@ export interface SdkImportResult {
 // Runner & Diagnostics DTOs (`runner.rs`)
 // ---------------------------------------------------------------------------
 
-export type LaunchMode = "normal" | "cardTimes" | "dredOnly" | "debugDred30s" | "benchmark";
+export type LaunchMode = "normal" | "cardTimes" | "dredOnly" | "debugDred30s" | "benchmark" | "virage";
 
 export interface PresentMonResult {
   outputCsv: string;
@@ -782,6 +844,19 @@ export const ipc = {
   startBenchmark: (routePath: string, shotsEnabled: boolean) =>
     invoke<BenchProgressPayload>("start_benchmark", { routePath, shotsEnabled }),
   stopBenchmark: () => invoke<boolean>("stop_benchmark"),
+  viragePackageStatus: () =>
+    invoke<ViragePackageStatus>("virage_package_status"),
+  virageDownloadPackage: () =>
+    invoke<ViragePackageStatus>("virage_download_package"),
+  virageCancelDownload: () => invoke<boolean>("virage_cancel_download"),
+  virageStatus: () => invoke<VirageProgressPayload>("virage_status"),
+  startVirageBenchmark: (mode: VirageMode) =>
+    invoke<VirageProgressPayload>("start_virage_benchmark", { mode }),
+  stopVirageBenchmark: () => invoke<boolean>("stop_virage_benchmark"),
+  listVirageSessions: () =>
+    invoke<VirageSessionSummary[]>("list_virage_sessions"),
+  openVirageSessionsFolder: () =>
+    invoke<string>("open_virage_sessions_folder"),
   forceQuitApp: (stopRunningGame: boolean) =>
     invoke<void>("force_quit_app", { stopRunningGame }),
   startPresentmonCapture: () =>
