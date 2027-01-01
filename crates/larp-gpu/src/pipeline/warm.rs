@@ -488,11 +488,472 @@ pub struct WarmSummary {
     pub elapsed_ms: u64,
 }
 
+/// Cache readiness state reported by [`inspect_preparation`] (VIrage #181 v1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreparationState {
+    Ready,
+    Partial,
+    Empty,
+    #[default]
+    Unknown,
+}
+
+impl PreparationState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Partial => "partial",
+            Self::Empty => "empty",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Read-only shader/pipeline preparation snapshot (VIrage #181 v1).
+///
+/// Unknown count fields remain `None` and are omitted from JSON output;
+/// [`Default`] reports [`PreparationState::Unknown`] and never claims `"ready"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreparationStatus {
+    pub state: PreparationState,
+    pub shaders_total: Option<usize>,
+    pub shaders_ready: Option<usize>,
+    pub pipelines_total: Option<usize>,
+    pub pipelines_ready: Option<usize>,
+    pub pipelines_failed: Option<usize>,
+    pub pipelines_unsupported: Option<usize>,
+}
+
+impl PreparationStatus {
+    pub const fn empty() -> Self {
+        Self {
+            state: PreparationState::Empty,
+            shaders_total: None,
+            shaders_ready: None,
+            pipelines_total: None,
+            pipelines_ready: None,
+            pipelines_failed: None,
+            pipelines_unsupported: None,
+        }
+    }
+
+    pub const fn unknown() -> Self {
+        Self {
+            state: PreparationState::Unknown,
+            shaders_total: None,
+            shaders_ready: None,
+            pipelines_total: None,
+            pipelines_ready: None,
+            pipelines_failed: None,
+            pipelines_unsupported: None,
+        }
+    }
+}
+
+/// Pure classifier for [`PreparationState`]:
+/// - `"ready"` ONLY when a valid non-empty catalog exists AND every supported
+///   shader and pipeline is cached on disk with `0` failed.
+/// - `"partial"` when a catalog exists and some entries are ready or failed.
+/// - `"empty"` when catalog is absent/empty or all known ready/failed counts are 0.
+/// - `"unknown"` when readiness counts cannot be determined (never defaults to `"ready"`).
+pub fn compute_preparation_state(
+    catalog_found: bool,
+    shaders_total: Option<usize>,
+    shaders_ready: Option<usize>,
+    pipelines_total: Option<usize>,
+    pipelines_ready: Option<usize>,
+    pipelines_failed: Option<usize>,
+    pipelines_unsupported: Option<usize>,
+) -> PreparationState {
+    if !catalog_found {
+        return PreparationState::Empty;
+    }
+    if shaders_total == Some(0) && pipelines_total == Some(0) {
+        return PreparationState::Empty;
+    }
+
+    let failed = pipelines_failed.unwrap_or(0);
+    let unsupported = pipelines_unsupported.unwrap_or(0);
+    if let (Some(st), Some(sr), Some(pt), Some(pr), Some(pf)) = (
+        shaders_total,
+        shaders_ready,
+        pipelines_total,
+        pipelines_ready,
+        pipelines_failed,
+    ) {
+        let supported_pipelines = pt.saturating_sub(unsupported);
+        if (st > 0 || supported_pipelines > 0)
+            && sr >= st
+            && pr >= supported_pipelines
+            && pf == 0
+        {
+            return PreparationState::Ready;
+        }
+    }
+
+    if failed > 0
+        || shaders_ready.is_some_and(|r| r > 0)
+        || pipelines_ready.is_some_and(|r| r > 0)
+    {
+        return PreparationState::Partial;
+    }
+
+    let shaders_empty = shaders_total == Some(0) || shaders_ready == Some(0);
+    let pipelines_empty = pipelines_total == Some(0) || pipelines_ready == Some(0);
+    if shaders_empty && pipelines_empty && failed == 0 {
+        return PreparationState::Empty;
+    }
+
+    PreparationState::Unknown
+}
+
+/// Returns whether the active PR #376 scoped pipeline blob store is persisting
+/// compiled PSO blobs on disk (rather than disabled or memory-only).
+pub fn blobs_persisted() -> bool {
+    super::blobs::entries_dir().is_some()
+}
+
 /// Returns whether `pipelines_dir` contains either `created-shaders.bin` or
 /// `created-pipelines.bin`.
 pub fn has_catalog(pipelines_dir: &Path) -> bool {
     pipelines_dir.join(super::created::SHADERS_FILE).is_file()
         || pipelines_dir.join(super::created::FILE).is_file()
+}
+
+/// Read-only cache readiness inspection for `pipelines_dir` (deriving the
+/// sibling `shaders` directory from `pipelines_dir.parent()` when present).
+///
+/// Strictly read-only: never creates directories or files on disk and never
+/// triggers shader translation or D3D12 PSO compilation.
+pub fn inspect_preparation(pipelines_dir: &Path) -> PreparationStatus {
+    let sibling_shaders = pipelines_dir.parent().map(|p| p.join("shaders"));
+    inspect_preparation_in(pipelines_dir, sibling_shaders.as_deref())
+}
+
+/// Read-only cache readiness inspection with an explicit `shaders_dir`
+/// (supports split `LARP_CACHE_DIR` vs `LARP_PIPELINE_CACHE_DIR`).
+///
+/// Strictly read-only: never creates directories or files on disk.
+pub fn inspect_preparation_in(
+    pipelines_dir: &Path,
+    shaders_dir: Option<&Path>,
+) -> PreparationStatus {
+    if !has_catalog(pipelines_dir) {
+        return PreparationStatus::empty();
+    }
+
+    let Ok((shaders, pipelines, _without_shader)) = load_catalog(pipelines_dir, false) else {
+        return PreparationStatus::unknown();
+    };
+    if shaders.is_empty() && pipelines.is_empty() {
+        return PreparationStatus {
+            state: PreparationState::Empty,
+            shaders_total: Some(0),
+            shaders_ready: Some(0),
+            pipelines_total: Some(0),
+            pipelines_ready: Some(0),
+            pipelines_failed: Some(0),
+            pipelines_unsupported: Some(0),
+        };
+    }
+
+    let shaders_total = Some(shaders.len());
+    let pipelines_total = Some(pipelines.len());
+
+    // Open shader replacements read-only (best effort) before inspecting the
+    // warm manifest so `shader_replace::identity()` matches `larp run`/`warm`.
+    let _ = crate::shader_replace::open();
+
+    // Ensure `blobs::dir()` is populated (strictly in-memory; never creates dirs).
+    if super::blobs::dir().is_none() {
+        super::blobs::use_pipeline_cache(pipelines_dir.to_path_buf());
+    }
+
+    let bad_keys = super::make::bad_keys_in(pipelines_dir);
+
+    let Some(_host) = crate::host::host() else {
+        let mut unsupported = 0usize;
+        let mut failed = 0usize;
+        for p in &pipelines {
+            if super::make::left_out(p.shaders()).is_some() {
+                unsupported += 1;
+            } else if bad_keys.contains(p.key()) {
+                failed += 1;
+            }
+        }
+        let state = compute_preparation_state(
+            true,
+            shaders_total,
+            None,
+            pipelines_total,
+            None,
+            Some(failed),
+            Some(unsupported),
+        );
+        return PreparationStatus {
+            state,
+            shaders_total,
+            shaders_ready: None,
+            pipelines_total,
+            pipelines_ready: None,
+            pipelines_failed: Some(failed),
+            pipelines_unsupported: Some(unsupported),
+        };
+    };
+    crate::descriptor::host::probe_view_limit();
+
+    let mut unsupported = 0usize;
+    let mut failed = 0usize;
+    for p in &pipelines {
+        if super::make::left_out(p.shaders()).is_some() {
+            unsupported += 1;
+        } else if bad_keys.contains(p.key()) {
+            failed += 1;
+        }
+    }
+
+    // Inspect PR #376 scoped pipeline blobs strictly read-only.
+    let mut ready_pipeline_ptrs: HashSet<usize> = HashSet::new();
+    let pipelines_ready = if !super::blobs::is_enabled() {
+        Some(0)
+    } else if let Some(base_entries_dir) = super::blobs::entries_dir() {
+        let effective_entries_dir = resolve_inspect_entries_dir(pipelines_dir, base_entries_dir);
+        let use_store_index = effective_entries_dir == base_entries_dir;
+        if !effective_entries_dir.is_dir() {
+            Some(0)
+        } else if let Some(manifest_entries) =
+            super::manifest::inspect_entries_in(&effective_entries_dir)
+        {
+            let mut ready = 0usize;
+            for p in &pipelines {
+                if super::make::left_out(p.shaders()).is_some() || bad_keys.contains(p.key()) {
+                    continue;
+                }
+                if !super::blobs::enabled_for(is_compute_pipeline(p)) {
+                    continue;
+                }
+                let Some(key_bytes) = super::manifest::hex16_key(p.key()) else {
+                    continue;
+                };
+                let Some(blob_bytes) = manifest_entries.get(&key_bytes) else {
+                    continue;
+                };
+                let blob_name = super::manifest::to_hex_key(blob_bytes);
+                let present = if use_store_index {
+                    super::blobs::on_disk(&blob_name)
+                } else {
+                    blob_file_present(&effective_entries_dir, &blob_name)
+                };
+                if present {
+                    ready += 1;
+                    ready_pipeline_ptrs.insert(Arc::as_ptr(p) as usize);
+                }
+            }
+            Some(ready)
+        } else if !dir_has_any_blob_file(&effective_entries_dir) {
+            Some(0)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Any resolved shader referenced solely by pipelines that are already cached
+    // on disk (under this exact verified manifest/host/replacements identity)
+    // is effectively prepared (covers `without_translation` replacements and
+    // Stage 1 manifest-skipped shaders).
+    let covered_by_ready_pipelines: HashSet<usize> = skippable_stage1_shaders(
+        &pipelines,
+        |p| p.shaders().iter().map(|s| Arc::as_ptr(s) as usize),
+        |p| ready_pipeline_ptrs.contains(&(Arc::as_ptr(p) as usize)),
+    );
+
+    // Inspect content-addressed shader cache strictly read-only.
+    let shaders_ready = match shaders_dir {
+        None => None,
+        Some(dir) if !dir.is_dir() => {
+            if covered_by_ready_pipelines.is_empty() {
+                Some(0)
+            } else {
+                let count = shaders
+                    .iter()
+                    .filter(|item| match item {
+                        WarmShader::Resolved(s) => {
+                            covered_by_ready_pipelines.contains(&(Arc::as_ptr(s) as usize))
+                        }
+                        WarmShader::Unreferenced(_) => false,
+                    })
+                    .count();
+                Some(count)
+            }
+        }
+        Some(dir) => match scan_shader_cache_dir(dir) {
+            None => None,
+            Some(present) => {
+                let build = super::manifest::shader_cache_build_digest();
+                let wave32 = larp_shader::emit::host_uses_wave32();
+                let mut ready = 0usize;
+                for item in &shaders {
+                    let hit = match item {
+                        WarmShader::Resolved(s) => {
+                            covered_by_ready_pipelines.contains(&(Arc::as_ptr(s) as usize))
+                                || present.contains(&shader_cache_key(&build, wave32, s.container()))
+                        }
+                        WarmShader::Unreferenced(bytes) => {
+                            present.contains(&shader_cache_key(&build, wave32, bytes))
+                        }
+                    };
+                    if hit {
+                        ready += 1;
+                    }
+                }
+                Some(ready)
+            }
+        },
+    };
+
+    let pipelines_failed = Some(failed);
+    let pipelines_unsupported = Some(unsupported);
+    let state = compute_preparation_state(
+        true,
+        shaders_total,
+        shaders_ready,
+        pipelines_total,
+        pipelines_ready,
+        pipelines_failed,
+        pipelines_unsupported,
+    );
+    PreparationStatus {
+        state,
+        shaders_total,
+        shaders_ready,
+        pipelines_total,
+        pipelines_ready,
+        pipelines_failed,
+        pipelines_unsupported,
+    }
+}
+
+fn resolve_inspect_entries_dir(pipelines_dir: &Path, base_entries_dir: &Path) -> std::path::PathBuf {
+    if let Some(root) = super::blobs::dir() {
+        if root.as_path() == pipelines_dir {
+            return base_entries_dir.to_path_buf();
+        }
+        if let Ok(rel) = base_entries_dir.strip_prefix(root) {
+            return pipelines_dir.join(rel);
+        }
+    }
+    base_entries_dir.to_path_buf()
+}
+
+fn blob_file_present(entries_dir: &Path, name: &str) -> bool {
+    if name.len() != 32 {
+        return false;
+    }
+    std::fs::metadata(entries_dir.join(&name[..2]).join(&name[2..]))
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn dir_has_any_blob_file(entries_dir: &Path) -> bool {
+    let Ok(buckets) = std::fs::read_dir(entries_dir) else {
+        return false;
+    };
+    for bucket in buckets.flatten() {
+        let name = bucket.file_name();
+        let Some(prefix) = name.to_str() else { continue };
+        if prefix.len() != 2 || !prefix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            continue;
+        }
+        if !bucket.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(bucket.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let fname = file.file_name();
+            let Some(rest) = fname.to_str() else { continue };
+            if rest.len() == 30
+                && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                && file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn shader_cache_key(build: &[u8; 32], wave32: bool, container: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"shader.dxil");
+    h.update(&[0]);
+    h.update(&2u32.to_le_bytes());
+    h.update(build);
+    h.update(&[u8::from(wave32)]);
+    h.update(&[u8::from(larp_shader::emit::differs_by_diagnostics(container))]);
+    h.update(&larp_shader::emit::rules_for(container));
+    h.update(container);
+    *h.finalize().as_bytes()
+}
+
+fn lower_hex_byte(pair: &[u8]) -> Option<u8> {
+    let nib = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    Some((nib(pair[0])? << 4) | nib(pair[1])?)
+}
+
+fn parse_shader_cache_key_parts(prefix: &str, rest: &str) -> Option<[u8; 32]> {
+    let p = prefix.as_bytes();
+    let r = rest.as_bytes();
+    if p.len() != 2 || r.len() != 62 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out[0] = lower_hex_byte(p)?;
+    for (slot, chunk) in out[1..].iter_mut().zip(r.chunks_exact(2)) {
+        *slot = lower_hex_byte(chunk)?;
+    }
+    Some(out)
+}
+
+fn scan_shader_cache_dir(dir: &Path) -> Option<HashSet<[u8; 32]>> {
+    let buckets = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+        Err(_) => return None,
+    };
+    let mut present = HashSet::new();
+    for bucket in buckets {
+        let bucket = bucket.ok()?;
+        let bname = bucket.file_name();
+        let Some(prefix) = bname.to_str() else { continue };
+        if prefix.len() != 2 || lower_hex_byte(prefix.as_bytes()).is_none() {
+            continue;
+        }
+        if !bucket.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let files = match std::fs::read_dir(bucket.path()) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for file in files {
+            let file = file.ok()?;
+            let fname = file.file_name();
+            let Some(rest) = fname.to_str() else { continue };
+            let Some(key) = parse_shader_cache_key_parts(prefix, rest) else { continue };
+            if file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                present.insert(key);
+            }
+        }
+    }
+    Some(present)
 }
 
 /// Offline warm entry point: translates missing shaders into `shader_cache` and
@@ -696,7 +1157,7 @@ fn load_catalog(
     let (mut stored, _) = super::created::ListedShaders::new(&shader_bytes);
 
     let list_bytes = super::created::read_or_empty(&pipelines_dir.join(super::created::FILE))?;
-    let with_variant = super::created::quads();
+    let with_variant = super::created::quads_in(pipelines_dir);
     let quad_all = super::make::quad_prewarm();
 
     let mut states = super::created::GraphicsStates::default();
@@ -2294,5 +2755,150 @@ mod tests {
         assert_eq!(verified.load(Ordering::Relaxed), 1);
         assert_eq!(noted.load(Ordering::Relaxed), 0);
         assert_eq!(forgotten.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn compute_preparation_state_enforces_strict_ready_rules() {
+        // Default must never claim Ready.
+        assert_eq!(PreparationStatus::default().state, PreparationState::Unknown);
+        assert_eq!(PreparationStatus::empty().state, PreparationState::Empty);
+
+        // Missing or empty catalog -> Empty.
+        assert_eq!(
+            compute_preparation_state(false, None, None, None, None, None, None),
+            PreparationState::Empty
+        );
+        assert_eq!(
+            compute_preparation_state(true, Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)),
+            PreparationState::Empty
+        );
+
+        // Ready ONLY when all supported shaders & pipelines are ready and 0 failed.
+        assert_eq!(
+            compute_preparation_state(
+                true,
+                Some(100),
+                Some(100),
+                Some(500),
+                Some(498),
+                Some(0),
+                Some(2)
+            ),
+            PreparationState::Ready
+        );
+
+        // Any failure -> Partial (never Ready).
+        assert_eq!(
+            compute_preparation_state(
+                true,
+                Some(100),
+                Some(100),
+                Some(500),
+                Some(499),
+                Some(1),
+                Some(0)
+            ),
+            PreparationState::Partial
+        );
+
+        // Incomplete ready counts -> Partial.
+        assert_eq!(
+            compute_preparation_state(
+                true,
+                Some(100),
+                Some(50),
+                Some(500),
+                Some(0),
+                Some(0),
+                Some(0)
+            ),
+            PreparationState::Partial
+        );
+
+        // Zero ready with valid catalog -> Empty.
+        assert_eq!(
+            compute_preparation_state(
+                true,
+                Some(100),
+                Some(0),
+                Some(500),
+                Some(0),
+                Some(0),
+                Some(0)
+            ),
+            PreparationState::Empty
+        );
+
+        // Indeterminate counts -> Unknown (never Ready).
+        assert_eq!(
+            compute_preparation_state(true, Some(100), None, Some(500), None, Some(0), Some(0)),
+            PreparationState::Unknown
+        );
+        // Partial shaders ready + unknown pipelines ready -> Partial (never Ready).
+        assert_eq!(
+            compute_preparation_state(
+                true,
+                Some(100),
+                Some(100),
+                Some(500),
+                None,
+                Some(0),
+                Some(0)
+            ),
+            PreparationState::Partial
+        );
+    }
+
+    #[test]
+    fn inspect_preparation_nonexistent_dir_is_read_only_and_empty() {
+        let root = std::env::temp_dir().join(format!(
+            "larp-warm-inspect-empty-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let pipelines = root.join("pipelines");
+        assert!(!root.exists());
+        let status = inspect_preparation(&pipelines);
+        assert_eq!(status.state, PreparationState::Empty);
+        assert_eq!(status.shaders_total, None);
+        assert_eq!(status.pipelines_total, None);
+        assert!(
+            !root.exists(),
+            "inspect_preparation must not create any directories or files"
+        );
+    }
+
+    #[test]
+    fn shader_cache_key_matches_pipeline_cache_key_encoding() {
+        struct DummyConverter;
+        impl larp_pipeline::Converter for DummyConverter {
+            fn id(&self) -> &'static str {
+                "shader.dxil"
+            }
+            fn version(&self) -> u32 {
+                2
+            }
+            fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let build = [0xABu8; 32];
+        let wave32 = true;
+        let container = b"DXBC-test-container-bytes";
+        let rules = larp_shader::emit::rules_for(container);
+        let diag = larp_shader::emit::differs_by_diagnostics(container);
+        let input = [
+            &build[..],
+            &[u8::from(wave32)],
+            &[u8::from(diag)],
+            &rules[..],
+            container,
+        ]
+        .concat();
+        let expected_hex = larp_pipeline::CacheKey::new(&DummyConverter, &input).to_hex();
+        let got_bytes = shader_cache_key(&build, wave32, container);
+        let parsed = parse_shader_cache_key_parts(&expected_hex[..2], &expected_hex[2..]).unwrap();
+        assert_eq!(got_bytes, parsed);
     }
 }

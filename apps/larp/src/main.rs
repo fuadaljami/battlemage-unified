@@ -23,6 +23,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod port_cli;
 mod recommend;
 mod record_guard;
 mod record_room;
@@ -36,9 +37,10 @@ mod warm;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
@@ -194,8 +196,14 @@ struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
+    /// Print VIrage #181 v1 port metadata and read-only cache readiness JSON to stdout and exit.
+    #[arg(long, global = true, conflicts_with = "port_prepare")]
+    port_info: bool,
+    /// Run full offline shader and pipeline cache warmup with periodic VIrage #181 v1 JSON progress on stdout.
+    #[arg(long, global = true)]
+    port_prepare: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -403,10 +411,116 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
-fn main() -> Result<()> {
+enum CliDispatch {
+    PortInfo {
+        exe: Option<PathBuf>,
+        console: Option<Console>,
+    },
+    PortPrepare {
+        exe: Option<PathBuf>,
+        jobs: Option<usize>,
+    },
+    Standard(Command),
+}
+
+fn resolve_cli_dispatch(cli: Cli) -> std::result::Result<CliDispatch, String> {
+    if cli.port_info {
+        return match cli.command {
+            None => Ok(CliDispatch::PortInfo {
+                exe: None,
+                console: None,
+            }),
+            Some(Command::Run { exe, console, .. }) => Ok(CliDispatch::PortInfo {
+                exe: Some(exe),
+                console,
+            }),
+            Some(Command::Warm { .. }) => Ok(CliDispatch::PortInfo {
+                exe: None,
+                console: None,
+            }),
+            Some(_) => Err("--port-info is only supported top-level or with `run` / `warm`".to_owned()),
+        };
+    }
+    if cli.port_prepare {
+        return match cli.command {
+            None => Ok(CliDispatch::PortPrepare {
+                exe: None,
+                jobs: None,
+            }),
+            Some(Command::Run { exe, .. }) => Ok(CliDispatch::PortPrepare {
+                exe: Some(exe),
+                jobs: None,
+            }),
+            Some(Command::Warm {
+                jobs,
+                shaders_only,
+                drawn_only,
+            }) => {
+                if shaders_only || drawn_only {
+                    return Err(
+                        "--port-prepare requires full offline warm (cannot be combined with --shaders-only or --drawn-only)"
+                            .to_owned(),
+                    );
+                }
+                Ok(CliDispatch::PortPrepare {
+                    exe: None,
+                    jobs: jobs.map(std::num::NonZeroUsize::get),
+                })
+            }
+            Some(_) => {
+                Err("--port-prepare is only supported top-level or with `run` / `warm`".to_owned())
+            }
+        };
+    }
+    match cli.command {
+        Some(command) => Ok(CliDispatch::Standard(command)),
+        None => Err("a subcommand (or --port-info / --port-prepare) is required".to_owned()),
+    }
+}
+
+fn main() -> ExitCode {
     configure_mimalloc();
-    let cli = Cli::parse();
-    let is_run = matches!(cli.command, Command::Run { .. });
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = err.exit_code() as u8;
+            let _ = err.print();
+            return ExitCode::from(code);
+        }
+    };
+    let lang = cli.lang.clone();
+    let dispatch = match resolve_cli_dispatch(cli) {
+        Ok(d) => d,
+        Err(msg) => {
+            let err = Cli::command().error(clap::error::ErrorKind::InvalidSubcommand, msg);
+            let _ = err.print();
+            return ExitCode::from(2);
+        }
+    };
+
+    match dispatch {
+        CliDispatch::PortInfo { exe, console } => {
+            agility::choose();
+            larp_core::logging::init();
+            port_cli::run_port_info(exe.as_deref(), console)
+        }
+        CliDispatch::PortPrepare { exe, jobs } => {
+            agility::choose();
+            larp_core::logging::init();
+            port_cli::run_port_prepare(exe.as_deref(), jobs)
+        }
+        CliDispatch::Standard(command) => match run_standard_command(lang.as_deref(), command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                larp_core::out::eprintln!("Error: {err:?}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn run_standard_command(lang: Option<&str>, command: Command) -> Result<()> {
+    let is_run = matches!(command, Command::Run { .. });
     // Before anything can make a window or ask for a key (Wine X11 UseXIM).
     let input_method = is_run.then(larp_hle::input_method::settle);
     agility::choose();
@@ -416,8 +530,8 @@ fn main() -> Result<()> {
     }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    larp_core::i18n::initialize(cli.lang.as_deref());
-    match cli.command {
+    larp_core::i18n::initialize(lang);
+    match command {
         Command::Inspect {
             file,
             imports,
@@ -600,6 +714,126 @@ mod tests {
         .is_ok());
     }
 
+    #[test]
+    fn port_cli_clap_matrix_and_exit_codes() {
+        use super::{CliDispatch, Console, resolve_cli_dispatch};
+
+        // Top-level --port-info and --port-prepare.
+        let info_top = resolve_cli_dispatch(Cli::try_parse_from(["larp", "--port-info"]).unwrap())
+            .expect("top-level --port-info");
+        assert!(matches!(
+            info_top,
+            CliDispatch::PortInfo {
+                exe: None,
+                console: None
+            }
+        ));
+
+        let prep_top =
+            resolve_cli_dispatch(Cli::try_parse_from(["larp", "--port-prepare"]).unwrap())
+                .expect("top-level --port-prepare");
+        assert!(matches!(
+            prep_top,
+            CliDispatch::PortPrepare {
+                exe: None,
+                jobs: None
+            }
+        ));
+
+        // Under `run` with exact real-run args/env + trailing title args.
+        let info_run = resolve_cli_dispatch(
+            Cli::try_parse_from([
+                "larp",
+                "run",
+                "game.exe",
+                "--execute",
+                "--console",
+                "series-s",
+                "--port-info",
+                "--",
+                "-skipToIIS",
+            ])
+            .unwrap(),
+        )
+        .expect("run --port-info");
+        assert!(matches!(
+            info_run,
+            CliDispatch::PortInfo {
+                exe: Some(ref p),
+                console: Some(Console::SeriesS)
+            } if p == std::path::Path::new("game.exe")
+        ));
+
+        let prep_run = resolve_cli_dispatch(
+            Cli::try_parse_from(["larp", "run", "game.exe", "--execute", "--port-prepare"])
+                .unwrap(),
+        )
+        .expect("run --port-prepare");
+        assert!(matches!(
+            prep_run,
+            CliDispatch::PortPrepare {
+                exe: Some(ref p),
+                jobs: None
+            } if p == std::path::Path::new("game.exe")
+        ));
+
+        // Under `warm` with explicit --jobs.
+        let prep_warm = resolve_cli_dispatch(
+            Cli::try_parse_from(["larp", "warm", "--jobs", "16", "--port-prepare"]).unwrap(),
+        )
+        .expect("warm --jobs 16 --port-prepare");
+        assert!(matches!(
+            prep_warm,
+            CliDispatch::PortPrepare {
+                exe: None,
+                jobs: Some(16)
+            }
+        ));
+
+        let info_warm =
+            resolve_cli_dispatch(Cli::try_parse_from(["larp", "warm", "--port-info"]).unwrap())
+                .expect("warm --port-info");
+        assert!(matches!(
+            info_warm,
+            CliDispatch::PortInfo {
+                exe: None,
+                console: None
+            }
+        ));
+
+        // Conflict: --port-info + --port-prepare -> clap exit code 2.
+        for args in [
+            &["larp", "--port-info", "--port-prepare"][..],
+            &["larp", "run", "game.exe", "--port-info", "--port-prepare"][..],
+        ] {
+            let err = Cli::try_parse_from(args).err().expect("conflict must error");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert_eq!(err.exit_code(), 2);
+        }
+
+        // Bare `larp` (neither subcommand nor --port-info/--port-prepare) -> exit 2 path.
+        let bare = Cli::try_parse_from(["larp"]).unwrap();
+        assert!(resolve_cli_dispatch(bare).is_err());
+
+        // Unsupported partial warm flags with --port-prepare -> exit 2 path.
+        for flag in ["--shaders-only", "--drawn-only"] {
+            let cli = Cli::try_parse_from(["larp", "warm", flag, "--port-prepare"]).unwrap();
+            assert!(
+                resolve_cli_dispatch(cli).is_err(),
+                "{flag} must be rejected with --port-prepare"
+            );
+        }
+
+        // Unsupported subcommand with --port-info / --port-prepare -> exit 2 path.
+        for flag in ["--port-info", "--port-prepare"] {
+            let cli = Cli::try_parse_from(["larp", "config", flag]).unwrap();
+            assert!(
+                resolve_cli_dispatch(cli).is_err(),
+                "config {flag} must be rejected"
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn nv_profile_remove_rejects_install_and_executable_arguments() {
@@ -765,44 +999,44 @@ fn warm_cli_parses_options_and_rejects_zero_jobs() {
     let default = Cli::try_parse_from(["larp", "warm"]).expect("bare `larp warm` should parse");
     assert!(matches!(
         default.command,
-        Command::Warm {
+        Some(Command::Warm {
             jobs: None,
             shaders_only: false,
             drawn_only: false,
-        }
+        })
     ));
 
     let with_jobs =
         Cli::try_parse_from(["larp", "warm", "--jobs", "4"]).expect("--jobs 4 should parse");
     assert!(matches!(
         with_jobs.command,
-        Command::Warm {
+        Some(Command::Warm {
             jobs: Some(n),
             shaders_only: false,
             drawn_only: false,
-        } if n.get() == 4
+        }) if n.get() == 4
     ));
 
     let shaders_only = Cli::try_parse_from(["larp", "warm", "--shaders-only"])
         .expect("--shaders-only should parse");
     assert!(matches!(
         shaders_only.command,
-        Command::Warm {
+        Some(Command::Warm {
             jobs: None,
             shaders_only: true,
             drawn_only: false,
-        }
+        })
     ));
 
     let drawn_only = Cli::try_parse_from(["larp", "warm", "--drawn-only"])
         .expect("--drawn-only should parse");
     assert!(matches!(
         drawn_only.command,
-        Command::Warm {
+        Some(Command::Warm {
             jobs: None,
             shaders_only: false,
             drawn_only: true,
-        }
+        })
     ));
 
     let zero = Cli::try_parse_from(["larp", "warm", "--jobs", "0"]);
@@ -839,7 +1073,7 @@ fn audit_cli_parses_scan_and_diff_manifest_options() {
     .expect("audit scan args should parse");
     assert!(matches!(
         scan.command,
-        Command::Audit {
+        Some(Command::Audit {
             shaders_bin: Some(_),
             profile: audit::Profile::Alchemist,
             jobs,
@@ -851,7 +1085,7 @@ fn audit_cli_parses_scan_and_diff_manifest_options() {
             diff_manifest: None,
             expect_zero_diff: false,
             repo: None,
-        } if jobs.get() == 4 && only == &["512416d9", "888af37a"] && card_times.len() == 2
+        }) if jobs.get() == 4 && only == &["512416d9", "888af37a"] && card_times.len() == 2
     ));
 
     let diff = Cli::try_parse_from([
@@ -865,12 +1099,12 @@ fn audit_cli_parses_scan_and_diff_manifest_options() {
     .expect("audit diff-manifest args should parse");
     assert!(matches!(
         diff.command,
-        Command::Audit {
+        Some(Command::Audit {
             shaders_bin: None,
             diff_manifest: Some(ref pair),
             expect_zero_diff: true,
             ..
-        } if pair.len() == 2
+        }) if pair.len() == 2
     ));
 
     let zero_jobs = Cli::try_parse_from(["larp", "audit", "created-shaders.bin", "--jobs", "0"]);

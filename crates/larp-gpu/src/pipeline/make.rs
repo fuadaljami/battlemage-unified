@@ -4569,6 +4569,19 @@ pub(crate) fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 
+/// Reads active bad pipeline keys from `dir/warm-bad.txt` strictly read-only
+/// without mutating process-global `BAD_KEYS` or consulting `blobs::dir()`.
+pub(crate) fn bad_keys_in(dir: &std::path::Path) -> HashSet<String> {
+    if warm_bad_disabled() {
+        return HashSet::new();
+    }
+    let listed = std::fs::read_to_string(dir.join(WARM_BAD_FILE)).unwrap_or_default();
+    if listed.is_empty() {
+        return HashSet::new();
+    }
+    parse_bad_keys(&listed, &warm_fingerprint())
+}
+
 /// Serializes appends to `warm-bad.txt` so concurrent or repeated timeout
 /// recordings never corrupt or duplicate entries.
 static WARM_BAD_WRITE: Mutex<()> = Mutex::new(());

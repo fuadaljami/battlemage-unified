@@ -988,7 +988,13 @@ impl ShaderList {
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
+    super::blobs::dir().map_or_else(HashSet::new, |dir| quads_in(dir))
+}
+
+/// Reads `quad-pipelines.txt` from an explicit pipelines directory without
+/// consulting process-global `blobs::dir()`.
+pub(crate) fn quads_in(dir: &Path) -> HashSet<String> {
+    read_key_file(dir, QUADS_FILE)
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for.

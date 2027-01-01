@@ -322,6 +322,11 @@ fn evict_from(shaders: &[Arc<Shader>]) -> (usize, usize) {
 }
 
 impl Shader {
+    /// Raw console shader container bytes (read-only).
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -1328,7 +1333,11 @@ mod manifest;
 pub(crate) mod samplers;
 mod warm;
 
-pub use warm::{WarmOptions, WarmProgress, WarmStage, WarmSummary, has_catalog, warm_offline};
+pub use warm::{
+    PreparationState, PreparationStatus, WarmOptions, WarmProgress, WarmStage, WarmSummary,
+    blobs_persisted, compute_preparation_state, has_catalog, inspect_preparation,
+    inspect_preparation_in, warm_offline,
+};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

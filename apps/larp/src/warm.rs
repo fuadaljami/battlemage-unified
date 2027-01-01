@@ -13,7 +13,7 @@ use larp_gpu::pipeline::{WarmOptions, WarmProgress, WarmStage, WarmSummary};
 
 const NO_CATALOG_MESSAGE: &str = "No shader catalog found yet — run the game once to record shaders.";
 
-static CANCELLED: AtomicBool = AtomicBool::new(false);
+pub(crate) static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 /// Formats a `WARM_STAGE` progress line for `larp-launcher` and console users.
 pub(crate) fn format_progress(p: WarmProgress) -> String {
@@ -80,7 +80,7 @@ fn emit_stdout(line: &str) {
 /// Resolves the title's `settings.ini` when available: from `LARP_GAME_DIR`'s
 /// `MicrosoftGame.config`, else the single 8-hex-digit title folder under
 /// `cfg.data_dir`.
-fn find_settings(cfg: &larp_core::Config) -> Option<PathBuf> {
+pub(crate) fn find_settings(cfg: &larp_core::Config) -> Option<PathBuf> {
     if let Some(manifest) = cfg
         .game_dir
         .as_deref()
@@ -114,7 +114,7 @@ fn find_settings(cfg: &larp_core::Config) -> Option<PathBuf> {
 /// Resolves the pipelines folder matching `apps/larp/src/run.rs`:
 /// `LARP_PIPELINE_CACHE_DIR`, else `pipeline_cache_dir` in `settings.ini`,
 /// else `<cache_dir>/pipelines`.
-fn resolve_pipelines_dir(cfg: &larp_core::Config, settings: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_pipelines_dir(cfg: &larp_core::Config, settings: Option<&Path>) -> PathBuf {
     use larp_core::config::{PipelinesFrom, pipelines_override};
 
     let setting = settings.and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
@@ -143,7 +143,7 @@ fn resolve_pipelines_dir(cfg: &larp_core::Config, settings: Option<&Path>) -> Pa
 }
 
 #[cfg(windows)]
-fn install_ctrl_handler() {
+pub(crate) fn install_ctrl_handler() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -176,7 +176,7 @@ fn install_ctrl_handler() {
 }
 
 #[cfg(not(windows))]
-fn install_ctrl_handler() {}
+pub(crate) fn install_ctrl_handler() {}
 
 fn finish_warm_summary(
     summary: WarmSummary,

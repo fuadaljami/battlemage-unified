@@ -934,6 +934,43 @@ mod layer_tests {
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
         }
     }
+
+    #[test]
+    fn effective_snapshot_reads_settings_and_env_overrides_without_writes() {
+        let text = "[picture]\nupscaler = xess\nupscaler_mode = quality\nframe_generation = 2x\nframe_generator = xess\nframe_rate = 120\nresolution = 2560x1440\nhdr = off\n";
+        let snap = super::effective_snapshot_with(text, Some("borderless"), None, |_| None);
+        assert_eq!(snap.upscaler, "xess");
+        assert_eq!(snap.upscaler_mode.as_deref(), Some("quality"));
+        assert!(snap.frame_generation);
+        assert_eq!(snap.frame_generation_mode.as_deref(), Some("2x"));
+        assert_eq!(snap.frame_generator.as_deref(), Some("xess"));
+        assert_eq!(snap.frame_rate, Some(120));
+        assert_eq!(snap.resolution.as_deref(), Some("2560x1440"));
+        assert_eq!(snap.display_mode, "borderless");
+        assert_eq!(snap.hdr, Some(false));
+
+        // Env override wins over file values.
+        let env_snap = super::effective_snapshot_with(text, Some("borderless"), Some("windowed"), |def| {
+            match def.key {
+                "upscaler" => Some(2.0), // fsr
+                "frame_generation" => Some(0.0), // off
+                _ => None,
+            }
+        });
+        assert_eq!(env_snap.upscaler, "fsr");
+        assert!(!env_snap.frame_generation);
+        assert_eq!(env_snap.frame_generation_mode, None);
+        assert_eq!(env_snap.display_mode, "windowed");
+
+        // Missing file creates zero files/dirs.
+        let missing = std::env::temp_dir().join(format!(
+            "larp-settings-ro-missing-{}/settings.ini",
+            std::process::id()
+        ));
+        let _ = super::effective_snapshot(Some(&missing));
+        assert!(!missing.exists());
+        assert!(!missing.parent().unwrap().exists());
+    }
 }
 
 /// The console chosen in the settings menu for the next start: true for
@@ -943,6 +980,138 @@ pub fn chosen_console(settings: &Path) -> Option<bool> {
         "series-s" => Some(true),
         "series-x" => Some(false),
         _ => None,
+    }
+}
+
+/// Read-only snapshot of in-effect non-secret display/upscaler settings for
+/// `--port-info` (VIrage #181 v1). Never writes files or logs to stdout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveSettings {
+    pub upscaler: String,
+    pub upscaler_mode: Option<String>,
+    pub frame_generation: bool,
+    pub frame_generation_mode: Option<String>,
+    pub frame_generator: Option<String>,
+    pub frame_rate: Option<u32>,
+    pub resolution: Option<String>,
+    pub display_mode: String,
+    pub hdr: Option<bool>,
+    pub sync_interval: Option<u32>,
+}
+
+/// Resolves in-effect non-secret settings strictly read-only from `settings.ini`,
+/// `menu_style.ini`, and active environment overrides. Never creates files.
+pub fn effective_snapshot(settings_path: Option<&Path>) -> EffectiveSettings {
+    let text = settings_path
+        .and_then(|p| read_text(p).ok())
+        .unwrap_or_default();
+    let menu_display_mode = settings_path.and_then(|p| menu_value(p, "display_mode"));
+    let env_display_mode = larp_game::settings::STARTS
+        .iter()
+        .find(|s| s.key == "display_mode")
+        .and_then(|s| s.first)
+        .and_then(|var| std::env::var(var).ok());
+    effective_snapshot_with(&text, menu_display_mode.as_deref(), env_display_mode.as_deref(), |def| {
+        env(def).map(|(_, v)| v)
+    })
+}
+
+fn effective_snapshot_with(
+    text: &str,
+    menu_display_mode: Option<&str>,
+    env_display_mode: Option<&str>,
+    env_override: impl Fn(&Setting) -> Option<f64>,
+) -> EffectiveSettings {
+    let parsed_file = file::File::parse(text);
+    let mut file_picks: Vec<Pick> = vec![None; SETTINGS.len()];
+    for e in parsed_file.entries() {
+        if LAYER_KEYS.contains(&e.key) {
+            continue;
+        }
+        if let Some(idx) = SETTINGS.iter().position(|s| s.key == e.key)
+            && let Some(pick) = parse(&SETTINGS[idx], e.value)
+        {
+            file_picks[idx] = pick;
+        }
+    }
+
+    let value_of = |key: &str| -> Option<(&'static Setting, f64)> {
+        let idx = SETTINGS.iter().position(|s| s.key == key)?;
+        let def = &SETTINGS[idx];
+        let val = env_override(def).or_else(|| file_picks[idx].map(|i| def.choices[i].value))?;
+        Some((def, val))
+    };
+
+    let choice_text = |def: &'static Setting, val: f64| -> Option<&'static str> {
+        def.choices
+            .iter()
+            .find(|c| (c.value - val).abs() < 1e-4)
+            .map(|c| c.text)
+    };
+
+    let upscaler = match value_of("upscaler") {
+        Some((def, val)) => choice_text(def, val).unwrap_or("auto").to_owned(),
+        None => "auto".to_owned(),
+    };
+
+    let upscaler_mode = match value_of("upscaler_mode") {
+        Some((def, val)) => Some(
+            choice_text(def, val)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{val:.3}")),
+        ),
+        None if upscaler != "off" => Some("performance".to_owned()),
+        None => None,
+    };
+
+    let (frame_generation, frame_generation_mode) = match value_of("frame_generation") {
+        Some((def, val)) if val >= 0.5 => {
+            let mode = choice_text(def, val).map(str::to_owned);
+            (true, mode)
+        }
+        _ => (false, None),
+    };
+
+    let frame_generator = match value_of("frame_generator") {
+        Some((def, val)) if val >= 0.5 => choice_text(def, val).map(str::to_owned),
+        _ => None,
+    };
+
+    let frame_rate = value_of("frame_rate").map(|(_, v)| v.round() as u32);
+
+    let resolution = value_of("resolution").map(|(_, v)| {
+        let (w, h) = size_of(v);
+        format!("{w}x{h}")
+    });
+
+    let normalize_display_mode = |raw: &str| -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "borderless" => Some("borderless"),
+            "fullscreen" => Some("fullscreen"),
+            "windowed" => Some("windowed"),
+            _ => None,
+        }
+    };
+    let display_mode = env_display_mode
+        .and_then(normalize_display_mode)
+        .or_else(|| menu_display_mode.and_then(normalize_display_mode))
+        .unwrap_or("windowed")
+        .to_owned();
+
+    let hdr = value_of("hdr").map(|(_, v)| v >= 0.5);
+    let sync_interval = value_of(SYNC_INTERVAL_KEY).map(|(_, v)| (v.round() as u32).clamp(1, 4));
+
+    EffectiveSettings {
+        upscaler,
+        upscaler_mode,
+        frame_generation,
+        frame_generation_mode,
+        frame_generator,
+        frame_rate,
+        resolution,
+        display_mode,
+        hdr,
+        sync_interval,
     }
 }
 

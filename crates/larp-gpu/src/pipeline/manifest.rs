@@ -274,6 +274,30 @@ pub(crate) fn load() {
     }
 }
 
+/// Read-only inspection of `warm-manifest-v1.bin` inside `dir` for the
+/// current executable, host, and environment without mutating `MANIFEST`
+/// or touching disk for writes. Returns `None` when the manifest is
+/// disabled, missing, unreadable, or stale for this build/host.
+pub(crate) fn inspect_entries_in(dir: &Path) -> Option<HashMap<[u8; 16], [u8; 16]>> {
+    let mode = parse_mode(std::env::var_os("LARP_WARM_MANIFEST").as_deref());
+    if mode == Mode::Off {
+        return None;
+    }
+    let identity = identity_now(dir)?;
+    let bytes = std::fs::read(dir.join(FILE)).ok()?;
+    decode(&bytes, &identity)
+}
+
+/// Decodes a 32-lower-case-hex key into 16 bytes for read-only lookups.
+pub(crate) fn hex16_key(text: &str) -> Option<[u8; 16]> {
+    hex16(text)
+}
+
+/// Formats 16 raw bytes as 32 lower-case hex digits.
+pub(crate) fn to_hex_key(bytes: &[u8; 16]) -> String {
+    to_hex(bytes)
+}
+
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
@@ -676,6 +700,81 @@ fn translation_settings_for_alchemist(
             }
         }
     }
+    *hash.finalize().as_bytes()
+}
+
+/// Computes the exact read-only build digest matching `crate::shader_cache::build`
+/// without opening or creating the shader cache directory.
+pub(crate) fn shader_cache_build_digest() -> [u8; 32] {
+    let limit = larp_shader::emit::loop_limit();
+    let mut hash = blake3::Hasher::new();
+    for source in larp_shader::sources()
+        .iter()
+        .copied()
+        .chain([include_str!("../shader_cache.rs")])
+    {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash.update(&limit.to_le_bytes());
+    crate::descriptor::host::probe_view_limit();
+    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    hash.update(&[
+        u8::from(larp_shader::emit::host_uses_wave32()),
+        u8::from(larp_shader::emit::bvh_fences_enabled()),
+        u8::from(larp_shader::emit::heap_first_lane_enabled()),
+        u8::from(larp_shader::emit::coherent_views_enabled()),
+        u8::from(larp_shader::emit::loop_exit()),
+        u8::from(larp_shader::emit::join_edges()),
+    ]);
+    hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    for name in larp_shader::SWITCHES {
+        hash.update(name.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = std::env::var_os(name) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+    }
+    if let Some(value) = larp_shader::emit::no_live_quads_key() {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
+    let intel_forms = larp_shader::emit::intel_forms();
+    let min_wave = larp_shader::emit::host_min_wave();
+    if intel_forms != 0 {
+        hash.update(b"INTEL_FORMS=");
+        hash.update(&intel_forms.to_le_bytes());
+        hash.update(&min_wave.to_le_bytes());
+        hash.update(&[0]);
+    }
+    if larp_shader::emit::host_amd_windows() {
+        hash.update(b"HOST_AMD_WINDOWS=1\0");
+    }
+    if larp_shader::emit::host_amd() {
+        hash.update(b"HOST_AMD=1\0");
+    }
+    if larp_shader::emit::mesh_outputs_once() {
+        hash.update(b"MESH_OUTPUTS_ONCE=1\0");
+    }
+    if larp_shader::emit::host_amd_rdna2() {
+        hash.update(b"HOST_AMD_RDNA2=1\0");
+    }
+    let bary_settings = larp_shader::emit::bary_settings();
+    if bary_settings != 0 {
+        hash.update(b"BARY_SETTINGS=");
+        hash.update(&[bary_settings, 0]);
+    }
+    if !larp_shader::emit::host_doubles() {
+        hash.update(b"HOST_DOUBLES=0\0");
+    }
+    if larp_shader::emit::host_intel_xe_hpg() {
+        hash.update(b"HOST_INTEL_XE_HPG=1\0");
+    }
+    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     *hash.finalize().as_bytes()
 }
 
