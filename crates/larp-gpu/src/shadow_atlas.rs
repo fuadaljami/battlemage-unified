@@ -75,13 +75,43 @@ impl History {
     }
 }
 
+trait AtlasKey {
+    fn is_dead(&self) -> bool;
+}
+
+impl<T> AtlasKey for Weak<T> {
+    fn is_dead(&self) -> bool {
+        self.strong_count() == 0
+    }
+}
+
+#[cfg(test)]
+impl AtlasKey for usize {
+    fn is_dead(&self) -> bool {
+        false
+    }
+}
+
 struct BackupEntry<K = Weak<HostTexture>, B = ID3D12Resource> {
     atlas: K,
     backup: B,
     history: History,
 }
 
-fn backup_with<K, B: Clone>(
+fn prune_dead<K: AtlasKey, B>(entries: &mut Vec<BackupEntry<K, B>>) -> Vec<BackupEntry<K, B>> {
+    let mut dead = Vec::new();
+    let mut idx = 0;
+    while idx < entries.len() {
+        if entries[idx].atlas.is_dead() {
+            dead.push(entries.remove(idx));
+        } else {
+            idx += 1;
+        }
+    }
+    dead
+}
+
+fn backup_with<K: AtlasKey, B: Clone>(
     backups: &Mutex<Vec<BackupEntry<K, B>>>,
     matches: impl Fn(&K) -> bool,
     make_key: impl FnOnce() -> K,
@@ -92,17 +122,22 @@ fn backup_with<K, B: Clone>(
     let mut made = None;
     loop {
         let mut entries = backups.lock().unwrap_or_else(|e| e.into_inner());
+        let dead = prune_dead(&mut entries);
         if let Some(i) = entries.iter().position(|e| matches(&e.atlas)) {
             let mut entry = entries.remove(i);
             let result = entry.history.visit(role).then(|| entry.backup.clone());
             entries.push(entry);
+            drop(entries);
+            drop(dead);
             return result;
         }
         if role == Role::Tracer {
+            drop(entries);
+            drop(dead);
             return None;
         }
         if let Some(backup) = made.take() {
-            let evicted = (entries.len() == MAX_BACKUPS).then(|| entries.remove(0));
+            let evicted = (entries.len() >= MAX_BACKUPS).then(|| entries.remove(0));
             entries.push(BackupEntry {
                 atlas: (make_key.take().expect("key constructor used once"))(),
                 backup,
@@ -110,23 +145,30 @@ fn backup_with<K, B: Clone>(
             });
             let result = entries.last().unwrap().backup.clone();
             drop(entries);
+            drop(dead);
             drop(evicted);
             return Some(result);
         }
         drop(entries);
+        drop(dead);
         // Recheck after allocation in case another recorder won the race.
         made = Some(make_backup()?);
     }
 }
 
-fn invalidate_backup<K, B>(backups: &Mutex<Vec<BackupEntry<K, B>>>, matches: impl Fn(&K) -> bool) {
-    let mut entries = backups.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = entries.iter_mut().find(|e| matches(&e.atlas)) {
-        entry.history.invalidate();
-    }
+fn invalidate_backup<K: AtlasKey, B>(backups: &Mutex<Vec<BackupEntry<K, B>>>, matches: impl Fn(&K) -> bool) {
+    let dead = {
+        let mut entries = backups.lock().unwrap_or_else(|e| e.into_inner());
+        let dead = prune_dead(&mut entries);
+        if let Some(entry) = entries.iter_mut().find(|e| matches(&e.atlas)) {
+            entry.history.invalidate();
+        }
+        dead
+    };
+    drop(dead);
 }
 
-fn claim_denoise_backup<K, B: Clone>(
+fn claim_denoise_backup<K: AtlasKey, B: Clone>(
     next: &AtomicU32,
     busy: &'static [AtomicBool],
     backups: &Mutex<Vec<BackupEntry<K, B>>>,
@@ -669,6 +711,128 @@ mod tests {
             backup_with(&backups, |&k| k == 99, || 99, Role::Tracer, || None),
             None
         );
+    }
+
+    #[test]
+    fn dead_weak_owners_are_pruned_off_lock_without_evicting_live_oldest() {
+        struct DropGuard {
+            id: u32,
+            on_drop: Arc<dyn Fn(u32) + Send + Sync>,
+        }
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                (self.on_drop)(self.id);
+            }
+        }
+        #[derive(Clone)]
+        struct TrackedBackup(Arc<DropGuard>);
+
+        static BACKUPS: OnceLock<Mutex<Vec<BackupEntry<Weak<u8>, TrackedBackup>>>> =
+            OnceLock::new();
+        let backups = BACKUPS.get_or_init(|| Mutex::new(Vec::new()));
+        backups.lock().unwrap().clear();
+
+        let dropped: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let make = |id: u32| {
+            let dropped = Arc::clone(&dropped);
+            TrackedBackup(Arc::new(DropGuard {
+                id,
+                on_drop: Arc::new(move |dropped_id| {
+                    assert!(
+                        backups.try_lock().is_ok(),
+                        "detached backup {dropped_id} dropped while backups mutex was held"
+                    );
+                    dropped.lock().unwrap().push(dropped_id);
+                }),
+            }))
+        };
+
+        // Fill table to MAX_BACKUPS (4): oldest two stay live, newest two will die.
+        let live0 = Arc::new(0u8);
+        let live1 = Arc::new(1u8);
+        let dead2 = Arc::new(2u8);
+        let dead3 = Arc::new(3u8);
+        for (id, atlas) in [(10, &live0), (11, &live1), (12, &dead2), (13, &dead3)] {
+            let b = backup_with(
+                backups,
+                |k| k.as_ptr() == Arc::as_ptr(atlas),
+                || Arc::downgrade(atlas),
+                Role::Denoise,
+                || Some(make(id)),
+            )
+            .unwrap();
+            assert_eq!(b.0.id, id);
+        }
+        assert_eq!(backups.lock().unwrap().len(), MAX_BACKUPS);
+
+        // Drop the newest two owners so their Weak entries become definitively dead.
+        drop(dead2);
+        drop(dead3);
+        assert!(dropped.lock().unwrap().is_empty());
+
+        // Inserting a new live atlas prunes dead newest entries off-lock and preserves live oldest.
+        let live4 = Arc::new(4u8);
+        let b4 = backup_with(
+            backups,
+            |k| k.as_ptr() == Arc::as_ptr(&live4),
+            || Arc::downgrade(&live4),
+            Role::Denoise,
+            || Some(make(14)),
+        )
+        .unwrap();
+        assert_eq!(b4.0.id, 14);
+        drop(b4);
+        assert_eq!(*dropped.lock().unwrap(), vec![12, 13]);
+        assert_eq!(backups.lock().unwrap().len(), 3);
+
+        // Live oldest (`live0`) survived with `owed = true`, restores once, and moves to MRU.
+        let restored0 = backup_with(
+            backups,
+            |k| k.as_ptr() == Arc::as_ptr(&live0),
+            || Arc::downgrade(&live0),
+            Role::Tracer,
+            || panic!("tracer must not allocate"),
+        )
+        .expect("live oldest backup must be preserved and owed");
+        assert_eq!(restored0.0.id, 10);
+        drop(restored0);
+        assert!(backup_with(
+            backups,
+            |k| k.as_ptr() == Arc::as_ptr(&live0),
+            || Arc::downgrade(&live0),
+            Role::Tracer,
+            || panic!("tracer must not allocate"),
+        )
+        .is_none());
+
+        // Fill the remaining free slot (`live5`) and overflow with `live6`:
+        // LRU order before overflow is [live1, live4, live0, live5], so `live1` is evicted off-lock.
+        let live5 = Arc::new(5u8);
+        let _ = backup_with(
+            backups,
+            |k| k.as_ptr() == Arc::as_ptr(&live5),
+            || Arc::downgrade(&live5),
+            Role::Denoise,
+            || Some(make(15)),
+        )
+        .unwrap();
+        assert_eq!(backups.lock().unwrap().len(), MAX_BACKUPS);
+
+        let live6 = Arc::new(6u8);
+        let _ = backup_with(
+            backups,
+            |k| k.as_ptr() == Arc::as_ptr(&live6),
+            || Arc::downgrade(&live6),
+            Role::Denoise,
+            || Some(make(16)),
+        )
+        .unwrap();
+        assert_eq!(*dropped.lock().unwrap(), vec![12, 13, 11]);
+        assert_eq!(backups.lock().unwrap().len(), MAX_BACKUPS);
+
+        // Clean up static table outside lock before test exit.
+        let leftover = std::mem::take(&mut *backups.lock().unwrap());
+        drop(leftover);
     }
 
     #[test]
