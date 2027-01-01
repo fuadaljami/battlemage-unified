@@ -141,6 +141,9 @@ struct List {
     cut_units: u32,
     /// The kinds of work recorded since the reset ([`note_work`]).
     work: std::sync::atomic::AtomicU8,
+    /// Guest-level closed flag so duplicate `Close()` returns `E_FAIL` even
+    /// when `host` is `None`. Reopened only after a successful `reset()`.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -1923,6 +1926,7 @@ fn new_list(
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         cut_units: 0,
         work: std::sync::atomic::AtomicU8::new(0),
+        closed: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -1958,6 +1962,7 @@ extern "system" fn close(this: This) -> HRESULT {
             if !host.claim_close() {
                 return E_FAIL;
             }
+            list.closed.store(true, std::sync::atomic::Ordering::Release);
             let work = list.work.load(std::sync::atomic::Ordering::Relaxed);
             // A title list with cut parts (`!earlier.is_empty()`) must never be folded away.
             host.set_work(if list.earlier.is_empty() { work } else { work | W_OTHER });
@@ -1966,6 +1971,8 @@ extern "system" fn close(this: This) -> HRESULT {
             }
             crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
             host.close_claimed();
+        } else if list.closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return E_FAIL;
         }
     }
     S_OK
@@ -2022,6 +2029,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
     });
     drop(evicted);
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists, not recording concurrently.
+        let list = unsafe { &*this.cast::<List>() };
+        list.closed.store(false, std::sync::atomic::Ordering::Release);
+    }
     S_OK
 }
 
@@ -4923,6 +4935,7 @@ mod copy_bracket_tests {
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             cut_units: 0,
             work: std::sync::atomic::AtomicU8::new(0),
+            closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -5279,6 +5292,7 @@ mod pix_table_tests {
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             cut_units: 0,
             work: std::sync::atomic::AtomicU8::new(0),
+            closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -6434,6 +6448,7 @@ mod list_cut_tests {
                 open_events: std::sync::Mutex::new(OpenEvents::default()),
                 cut_units: 0,
                 work: std::sync::atomic::AtomicU8::new(0),
+                closed: std::sync::atomic::AtomicBool::new(false),
             })
         };
 
@@ -6602,6 +6617,7 @@ mod list_cut_tests {
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             cut_units: 0,
             work: std::sync::atomic::AtomicU8::new(0),
+            closed: std::sync::atomic::AtomicBool::new(false),
         });
         let this: This = std::ptr::from_ref::<List>(&*list).cast_mut().cast();
 
@@ -6963,6 +6979,7 @@ mod list_cut_tests {
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             cut_units,
             work: std::sync::atomic::AtomicU8::new(0),
+            closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -7199,6 +7216,7 @@ mod list_cut_tests {
                 open_events: std::sync::Mutex::new(OpenEvents::default()),
                 cut_units: 0,
                 work: std::sync::atomic::AtomicU8::new(0),
+                closed: std::sync::atomic::AtomicBool::new(false),
             })
         };
 
@@ -7404,6 +7422,44 @@ mod list_cut_tests {
             assert_eq!(close(this), E_FAIL);
             assert_eq!(log.close_count(), 2);
             log.assert_no_failures();
+        }
+
+        // 7. Hostless list (`list.host.is_none()`): duplicate Close returns
+        // E_FAIL; failed Reset (null allocator) keeps it closed; successful
+        // Reset reopens it for exactly one more Close.
+        {
+            let mut list = Box::new(List {
+                object: Object::new(&NEWER_LIST_FUNCTIONS),
+                kind: 0,
+                put: [0; 5],
+                reserved: [0; 64],
+                graphics_root_headers: [0; 128],
+                compute_root_headers: [0; 128],
+                pipeline_shadow: [0; 8],
+                newer: [0; 256],
+                uploads: Default::default(),
+                host: None,
+                state: Default::default(),
+                earlier: Vec::new(),
+                gate: Vec::new(),
+                taken: std::sync::atomic::AtomicBool::new(false),
+                worked: std::sync::atomic::AtomicBool::new(false),
+                syncs: std::sync::atomic::AtomicU32::new(0),
+                open_events: std::sync::Mutex::new(OpenEvents::default()),
+                cut_units: 0,
+                work: std::sync::atomic::AtomicU8::new(0),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let this: This = std::ptr::from_mut(list.as_mut()).cast();
+            let dummy_alloc: This = std::ptr::dangling();
+
+            assert_eq!(close(this), S_OK);
+            assert_eq!(close(this), E_FAIL);
+            assert_eq!(reset(this, std::ptr::null(), std::ptr::null()), E_INVALIDARG);
+            assert_eq!(close(this), E_FAIL);
+            assert_eq!(reset(this, dummy_alloc, std::ptr::null()), S_OK);
+            assert_eq!(close(this), S_OK);
+            assert_eq!(close(this), E_FAIL);
         }
     }
 }

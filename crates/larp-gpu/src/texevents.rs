@@ -4036,7 +4036,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
             resource,
             placed: false,
             desc,
-            host: crate::resource::host_copy_made(resource).filter(|h| h.touch_residency()),
+            host: crate::resource::host_copy_made(resource),
         }])
     };
     if count == 0 {
@@ -4090,7 +4090,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         p.fill = Fill::Unmap;
         p.told = true;
     });
-    let host = crate::resource::host_copy_made(resource).filter(|h| h.touch_residency());
+    let host = crate::resource::host_copy_made(resource);
     if wrote {
         add(LOCK_OF_HOST_WROTE, 1);
     }
@@ -4253,10 +4253,6 @@ fn feed_made(
             unmade.push(t.resource);
             continue;
         };
-        if !host.touch_residency() {
-            add(counts.left + kind, 1);
-            continue;
-        }
         if !counts.host_wrote && crate::texture::host_wrote(t.resource as usize)
             || t.placed && !crate::resource::evented(t.resource)
         {
@@ -4586,6 +4582,12 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
+    take_objects_with(|host| host.touch_residency())
+}
+
+fn take_objects_with(
+    mut is_resident: impl FnMut(&crate::resource::HostTexture) -> bool,
+) -> Vec<ObjectUpload> {
     let pending = with_queue(|q| std::mem::take(&mut q.objects));
     if pending.is_empty() {
         return pending;
@@ -4594,7 +4596,7 @@ pub(crate) fn take_objects() -> Vec<ObjectUpload> {
     let mut deferred: Vec<ObjectUpload> = Vec::new();
     for upload in pending {
         let already_deferred = deferred.iter().any(|d| Arc::ptr_eq(&d.host, &upload.host));
-        if !already_deferred && upload.host.touch_residency() {
+        if !already_deferred && is_resident(&upload.host) {
             ready.push(upload);
         } else {
             deferred.push(upload);
@@ -7047,5 +7049,76 @@ mod shown_tests {
         assert!(expired.iter().any(|(h, hst)| *h == slot2 && Arc::ptr_eq(hst, &tex2)));
         assert!(linger_over(slot2));
         assert_eq!(LINGERING.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod object_upload_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    static OBJECT_QUEUE_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn cold_evicted_object_upload_is_retained_until_resident_and_preserves_order() {
+        let _serial = OBJECT_QUEUE_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = with_queue(|q| std::mem::take(&mut q.objects));
+
+        let cold_host = crate::resource::HostTexture::mock_for_test([64, 64, 1], 0);
+        let warm_host = crate::resource::HostTexture::mock_for_test([64, 64, 1], 0);
+        let cold_resident = AtomicBool::new(false);
+
+        // Simulate CPU event capture while `cold_host` is nonresident: the
+        // capture path does NOT gate on `touch_residency()`, so both uploads
+        // for `cold_host` are enqueued alongside `warm_host`.
+        assert!(!cold_resident.load(Ordering::Acquire));
+        with_queue(|q| {
+            q.objects.push(ObjectUpload {
+                host: cold_host.clone(),
+                buffer: cold_host.texture.clone(),
+                copies: Vec::new(),
+                source: UploadSource::Unmap,
+            });
+            q.objects.push(ObjectUpload {
+                host: warm_host.clone(),
+                buffer: warm_host.texture.clone(),
+                copies: Vec::new(),
+                source: UploadSource::Made,
+            });
+            q.objects.push(ObjectUpload {
+                host: cold_host.clone(),
+                buffer: cold_host.texture.clone(),
+                copies: Vec::new(),
+                source: UploadSource::Lock,
+            });
+        });
+
+        let is_resident = |h: &crate::resource::HostTexture| {
+            if std::ptr::eq(h, Arc::as_ptr(&cold_host)) {
+                cold_resident.load(Ordering::Acquire)
+            } else {
+                true
+            }
+        };
+
+        // First drain while cold_host is nonresident: only warm_host emits;
+        // both cold_host uploads stay queued in FIFO order.
+        let first = take_objects_with(is_resident);
+        assert_eq!(first.len(), 1);
+        assert!(Arc::ptr_eq(&first[0].host, &warm_host));
+        assert!(matches!(first[0].source, UploadSource::Made));
+        assert_eq!(with_queue(|q| q.objects.len()), 2);
+
+        // Once residency succeeds, both cold_host uploads emit in order.
+        cold_resident.store(true, Ordering::Release);
+        let second = take_objects_with(is_resident);
+        assert_eq!(second.len(), 2);
+        assert!(Arc::ptr_eq(&second[0].host, &cold_host));
+        assert!(matches!(second[0].source, UploadSource::Unmap));
+        assert!(Arc::ptr_eq(&second[1].host, &cold_host));
+        assert!(matches!(second[1].source, UploadSource::Lock));
+        assert!(with_queue(|q| q.objects.is_empty()));
+
+        with_queue(|q| q.objects = saved);
     }
 }

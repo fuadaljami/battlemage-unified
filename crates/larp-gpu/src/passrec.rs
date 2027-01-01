@@ -601,9 +601,9 @@ fn host_texture(resource: usize, uav: bool) -> Option<Arc<crate::resource::HostT
         && copy.flags() & DEPTH_STENCIL != 0
         && let Some((_, Some(twin))) = crate::resource::host_side(resource as This)
     {
-        return Some(twin.colour.clone());
+        return twin.colour.touch_residency().then(|| twin.colour.clone());
     }
-    Some(copy)
+    copy.touch_residency().then_some(copy)
 }
 
 /// Before an execution of `p` on `list` (`what`: the command and its
@@ -690,12 +690,12 @@ pub(crate) fn before(
                 }
             }
             for (i, &t) in targets.iter().enumerate().filter(|(_, t)| **t != 0) {
-                if let Some(tex) = crate::resource::host_copy_made(t as This) {
+                if let Some(tex) = crate::resource::host_copy_made(t as This).filter(|h| h.touch_residency()) {
                     outputs.push((tex, format!("target {i}"), t));
                 }
             }
             if let Some((d, written)) = depth.filter(|d| d.0 != 0)
-                && let Some(tex) = crate::resource::host_copy_made(d as This)
+                && let Some(tex) = crate::resource::host_copy_made(d as This).filter(|h| h.touch_residency())
             {
                 if written {
                     outputs.push((tex, "depth".to_owned(), d));

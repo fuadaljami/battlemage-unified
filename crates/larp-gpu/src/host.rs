@@ -540,29 +540,41 @@ impl Drop for Host {
         crate::pipeline::wake_igc_waiters();
         let removed = probe_device_removed_host(self);
         // Stop and join the background compaction worker strictly before
-        // device/allocator teardown on healthy exit; on confirmed removal
-        // `latch_device_removed()` has already sealed the worker.
-        if !removed {
-            crate::mips::stop_compaction_worker();
+        // device/allocator teardown on healthy exit; on confirmed removal or
+        // after shutdown already ran, seal without blocking teardown.
+        if removed {
+            record_shutdown_outcome(&SHUTDOWN_DONE, crate::ShutdownOutcome::DeviceLost);
+            crate::mips::seal_compaction_worker();
+        } else if SHUTDOWN_DONE.load(Ordering::Acquire) != SHUTDOWN_UNSTARTED {
+            crate::mips::seal_compaction_worker();
+        } else if !crate::mips::stop_compaction_worker_bounded(std::time::Duration::from_millis(500)) {
+            crate::mips::seal_compaction_worker();
+            tracing::warn!(
+                "Host::drop: compaction worker did not stop within 500 ms; sealing and continuing teardown"
+            );
         }
         // Tear down presenter, XeFG, and standalone XeLL strictly before `self.device` drops
-        // (unless the run-ending latch is already raised, device is removed, or shutdown already completed).
-        if !removed && !SHUTDOWN_DONE.swap(true, Ordering::AcqRel) {
-            if let Some(mut presenter) = try_lock_bounded(
+        // (unless the run-ending latch is already raised, device is removed, or shutdown already ran).
+        if !removed && begin_shutdown_once(&SHUTTING_DOWN, &SHUTDOWN_DONE, false).is_ok() {
+            let outcome = if let Some(mut presenter) = try_lock_bounded(
                 &self.presenter,
                 std::time::Duration::from_millis(500),
                 std::time::Duration::from_millis(5),
                 || probe_device_removed_host(self),
             ) {
-                let _ = self.teardown_presenter_locked(
+                self.teardown_presenter_locked(
                     &mut presenter,
                     std::time::Duration::from_millis(500),
-                );
-            } else if !ending::latched() {
+                )
+            } else if probe_device_removed_host(self) {
+                crate::ShutdownOutcome::DeviceLost
+            } else {
                 tracing::warn!(
                     "Host::drop: presenter lock stayed held past 500 ms; skipping XeFG/XeLL destroy"
                 );
-            }
+                crate::ShutdownOutcome::TimedOut
+            };
+            record_shutdown_outcome(&SHUTDOWN_DONE, outcome);
         }
         // Release this host's pooled device-local bind buffers off-lock before
         // `self.device` drops, leaving any other live `Host` untouched.
@@ -572,8 +584,40 @@ impl Drop for Host {
     }
 }
 
+const SHUTDOWN_UNSTARTED: u8 = 0;
+const SHUTDOWN_IN_PROGRESS: u8 = 1;
+const SHUTDOWN_HEALTHY: u8 = 2;
+const SHUTDOWN_TIMED_OUT: u8 = 3;
+const SHUTDOWN_DEVICE_LOST: u8 = 4;
+
 static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static SHUTDOWN_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHUTDOWN_DONE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SHUTDOWN_UNSTARTED);
+
+fn shutdown_outcome_code(outcome: crate::ShutdownOutcome) -> u8 {
+    match outcome {
+        crate::ShutdownOutcome::Healthy => SHUTDOWN_HEALTHY,
+        crate::ShutdownOutcome::TimedOut => SHUTDOWN_TIMED_OUT,
+        crate::ShutdownOutcome::DeviceLost => SHUTDOWN_DEVICE_LOST,
+    }
+}
+
+fn decode_shutdown_outcome(code: u8) -> Option<crate::ShutdownOutcome> {
+    match code {
+        SHUTDOWN_HEALTHY => Some(crate::ShutdownOutcome::Healthy),
+        SHUTDOWN_TIMED_OUT => Some(crate::ShutdownOutcome::TimedOut),
+        SHUTDOWN_DEVICE_LOST => Some(crate::ShutdownOutcome::DeviceLost),
+        _ => None,
+    }
+}
+
+fn record_shutdown_outcome(
+    shutdown_done: &std::sync::atomic::AtomicU8,
+    outcome: crate::ShutdownOutcome,
+) -> crate::ShutdownOutcome {
+    let code = shutdown_outcome_code(outcome);
+    let prev = shutdown_done.fetch_max(code, Ordering::AcqRel);
+    decode_shutdown_outcome(prev.max(code)).unwrap_or(outcome)
+}
 
 /// Whether process shutdown has begun (`Host::drop` or `shutdown_presenter`).
 pub(crate) fn is_shutting_down() -> bool {
@@ -643,14 +687,22 @@ fn try_lock_bounded<T>(
 
 fn begin_shutdown_once(
     shutting_down: &std::sync::atomic::AtomicBool,
-    shutdown_done: &std::sync::atomic::AtomicBool,
+    shutdown_done: &std::sync::atomic::AtomicU8,
     ending: bool,
-) -> bool {
+) -> Result<(), u8> {
     shutting_down.store(true, Ordering::Release);
-    if shutdown_done.swap(true, Ordering::AcqRel) {
-        return false;
+    if ending {
+        let prev = shutdown_done.fetch_max(SHUTDOWN_DEVICE_LOST, Ordering::AcqRel);
+        return Err(prev.max(SHUTDOWN_DEVICE_LOST));
     }
-    !ending
+    shutdown_done
+        .compare_exchange(
+            SHUTDOWN_UNSTARTED,
+            SHUTDOWN_IN_PROGRESS,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .map(|_| ())
 }
 
 /// Shared presenter-shutdown orchestrator:
@@ -659,9 +711,12 @@ fn begin_shutdown_once(
 /// 2. Acquires `presenter` within `timeout`, aborting immediately if device
 ///    loss occurs mid-wait.
 /// 3. Runs `quiesce_and_teardown` only on a live device with the lock held.
+/// 4. Latches the first terminal `ShutdownOutcome` monotonically
+///    (`Healthy` < `TimedOut` < `DeviceLost`) so repeat calls after `TimedOut`
+///    never report `Healthy` and later device loss still upgrades to `DeviceLost`.
 fn shutdown_presenter_with<P, R, Q, S>(
     shutting_down: &std::sync::atomic::AtomicBool,
-    shutdown_done: &std::sync::atomic::AtomicBool,
+    shutdown_done: &std::sync::atomic::AtomicU8,
     mut is_removed: R,
     presenter: Option<&Mutex<P>>,
     timeout: std::time::Duration,
@@ -674,15 +729,14 @@ where
     S: FnMut(),
 {
     let removed = is_removed();
-    if !begin_shutdown_once(shutting_down, shutdown_done, removed) {
-        return if removed || is_removed() {
-            crate::ShutdownOutcome::DeviceLost
-        } else {
-            crate::ShutdownOutcome::Healthy
-        };
+    if let Err(state) = begin_shutdown_once(shutting_down, shutdown_done, removed) {
+        if removed || is_removed() {
+            return record_shutdown_outcome(shutdown_done, crate::ShutdownOutcome::DeviceLost);
+        }
+        return decode_shutdown_outcome(state).unwrap_or(crate::ShutdownOutcome::TimedOut);
     }
     let Some(presenter) = presenter else {
-        return crate::ShutdownOutcome::Healthy;
+        return record_shutdown_outcome(shutdown_done, crate::ShutdownOutcome::Healthy);
     };
     let Some(mut guard) = try_lock_bounded(
         presenter,
@@ -691,15 +745,16 @@ where
         &mut is_removed,
     ) else {
         if is_removed() {
-            return crate::ShutdownOutcome::DeviceLost;
+            return record_shutdown_outcome(shutdown_done, crate::ShutdownOutcome::DeviceLost);
         }
         on_lock_timeout();
-        return crate::ShutdownOutcome::TimedOut;
+        return record_shutdown_outcome(shutdown_done, crate::ShutdownOutcome::TimedOut);
     };
     if is_removed() {
-        return crate::ShutdownOutcome::DeviceLost;
+        return record_shutdown_outcome(shutdown_done, crate::ShutdownOutcome::DeviceLost);
     }
-    quiesce_and_teardown(&mut guard, timeout)
+    let outcome = quiesce_and_teardown(&mut guard, timeout);
+    record_shutdown_outcome(shutdown_done, outcome)
 }
 
 /// Shared locked presenter-teardown helper: bypasses SDK teardown whenever
@@ -19748,8 +19803,8 @@ impl HostList {
         // SAFETY: our list.
         match unsafe { self.cmd.Close() } {
             Ok(()) => {
-                self.close_state.finish_closing(true);
                 self.closed_side(LEASE_LIST);
+                self.close_state.finish_closing(true);
                 Ok(())
             }
             Err(e) => {
@@ -19861,11 +19916,11 @@ impl HostList {
                 // SAFETY: exclusive owner of an open list that the title surrendered.
                 match unsafe { self.cmd.Close() } {
                     Ok(()) => {
-                        self.close_state.finish_closing(true);
                         let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
                         if let Some(lease) = leases[LEASE_LIST].as_ref().filter(|l| l.recording()) {
                             lease.closed();
                         }
+                        self.close_state.finish_closing(true);
                         Ok(())
                     }
                     Err(e) => {
@@ -34028,23 +34083,32 @@ mod w9a_3a_tests {
 
     #[test]
     fn shutdown_latch_is_idempotent_and_respects_ending_latch() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-        // Normal path: sets SHUTTING_DOWN, runs once, subsequent calls are no-ops.
+        // Normal path: sets SHUTTING_DOWN, runs once, subsequent calls see IN_PROGRESS.
         let shutting_down = AtomicBool::new(false);
-        let shutdown_done = AtomicBool::new(false);
-        assert!(super::begin_shutdown_once(&shutting_down, &shutdown_done, false));
+        let shutdown_done = AtomicU8::new(super::SHUTDOWN_UNSTARTED);
+        assert_eq!(super::begin_shutdown_once(&shutting_down, &shutdown_done, false), Ok(()));
         assert!(shutting_down.load(Ordering::Acquire));
-        assert!(shutdown_done.load(Ordering::Acquire));
-        assert!(!super::begin_shutdown_once(&shutting_down, &shutdown_done, false));
+        assert_eq!(shutdown_done.load(Ordering::Acquire), super::SHUTDOWN_IN_PROGRESS);
+        assert_eq!(
+            super::begin_shutdown_once(&shutting_down, &shutdown_done, false),
+            Err(super::SHUTDOWN_IN_PROGRESS)
+        );
 
-        // Emergency ending path: latches SHUTTING_DOWN and SHUTDOWN_DONE but skips FFI.
+        // Emergency ending path: latches SHUTTING_DOWN and SHUTDOWN_DEVICE_LOST, skips FFI.
         let shutting_down2 = AtomicBool::new(false);
-        let shutdown_done2 = AtomicBool::new(false);
-        assert!(!super::begin_shutdown_once(&shutting_down2, &shutdown_done2, true));
+        let shutdown_done2 = AtomicU8::new(super::SHUTDOWN_UNSTARTED);
+        assert_eq!(
+            super::begin_shutdown_once(&shutting_down2, &shutdown_done2, true),
+            Err(super::SHUTDOWN_DEVICE_LOST)
+        );
         assert!(shutting_down2.load(Ordering::Acquire));
-        assert!(shutdown_done2.load(Ordering::Acquire));
-        assert!(!super::begin_shutdown_once(&shutting_down2, &shutdown_done2, false));
+        assert_eq!(shutdown_done2.load(Ordering::Acquire), super::SHUTDOWN_DEVICE_LOST);
+        assert_eq!(
+            super::begin_shutdown_once(&shutting_down2, &shutdown_done2, false),
+            Err(super::SHUTDOWN_DEVICE_LOST)
+        );
     }
 
     #[test]
@@ -34090,7 +34154,7 @@ mod w9a_3a_tests {
 
     #[test]
     fn shutdown_presenter_probes_only_initialized_device_and_bypasses_on_device_hung_and_fence_max() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
         use std::sync::Mutex;
         use std::time::Duration;
         use windows::Win32::Foundation::S_OK;
@@ -34099,7 +34163,7 @@ mod w9a_3a_tests {
         // 1. Uninitialized device: GetDeviceRemovedReason must NEVER be queried;
         // returns Healthy so normal exit still saves pipeline caches.
         let shutting_down = AtomicBool::new(false);
-        let shutdown_done = AtomicBool::new(false);
+        let shutdown_done = AtomicU8::new(super::SHUTDOWN_UNSTARTED);
         let reason_queries = AtomicUsize::new(0);
         let outcome = super::shutdown_presenter_with::<u32, _, _, _>(
             &shutting_down,
@@ -34133,7 +34197,7 @@ mod w9a_3a_tests {
         // queried BEFORE presenter lock, latches removal, and bypasses wedged lock,
         // GPU wait, retirement, and SDK teardown immediately.
         let shutting_down = AtomicBool::new(false);
-        let shutdown_done = AtomicBool::new(false);
+        let shutdown_done = AtomicU8::new(super::SHUTDOWN_UNSTARTED);
         let removal_latch = AtomicBool::new(false);
         let reason_calls = AtomicUsize::new(0);
         let retire_calls = AtomicUsize::new(0);
@@ -34188,7 +34252,7 @@ mod w9a_3a_tests {
         // 3. Fence returns UINT64_MAX: latches removal, skips normal retirement
         // and SDK teardown, and reports DeviceLost.
         let shutting_down = AtomicBool::new(false);
-        let shutdown_done = AtomicBool::new(false);
+        let shutdown_done = AtomicU8::new(super::SHUTDOWN_UNSTARTED);
         let removal_latch = AtomicBool::new(false);
         let retire_calls = AtomicUsize::new(0);
         let sdk_calls = AtomicUsize::new(0);
@@ -34226,9 +34290,11 @@ mod w9a_3a_tests {
         assert_eq!(sdk_calls.load(Ordering::SeqCst), 0);
 
         // 4. Wedged presenter lock on healthy device: returns TimedOut, skips
-        // retirement and SDK teardown without setting removal latch.
+        // retirement and SDK teardown without setting removal latch. Repeat
+        // call while healthy keeps returning TimedOut (never Healthy), and a
+        // later device loss upgrades and permanently latches DeviceLost.
         let shutting_down = AtomicBool::new(false);
-        let shutdown_done = AtomicBool::new(false);
+        let shutdown_done = AtomicU8::new(super::SHUTDOWN_UNSTARTED);
         let removal_latch = AtomicBool::new(false);
         let sdk_calls = AtomicUsize::new(0);
         let lock_timeouts = AtomicUsize::new(0);
@@ -34254,10 +34320,45 @@ mod w9a_3a_tests {
         assert_eq!(sdk_calls.load(Ordering::SeqCst), 0);
         drop(_wedged);
 
+        let repeat = super::shutdown_presenter_with(
+            &shutting_down,
+            &shutdown_done,
+            || removal_latch.load(Ordering::SeqCst),
+            Some(&presenter),
+            Duration::from_millis(20),
+            |_, _| panic!("repeat shutdown after TimedOut must not run teardown"),
+            || panic!("repeat shutdown after TimedOut must not re-timeout"),
+        );
+        assert_eq!(repeat, crate::ShutdownOutcome::TimedOut);
+
+        removal_latch.store(true, Ordering::SeqCst);
+        let upgraded = super::shutdown_presenter_with(
+            &shutting_down,
+            &shutdown_done,
+            || removal_latch.load(Ordering::SeqCst),
+            Some(&presenter),
+            Duration::from_millis(20),
+            |_, _| panic!("upgraded shutdown must not run teardown"),
+            || panic!("upgraded shutdown must not timeout"),
+        );
+        assert_eq!(upgraded, crate::ShutdownOutcome::DeviceLost);
+
+        removal_latch.store(false, Ordering::SeqCst);
+        let stays_lost = super::shutdown_presenter_with(
+            &shutting_down,
+            &shutdown_done,
+            || removal_latch.load(Ordering::SeqCst),
+            Some(&presenter),
+            Duration::from_millis(20),
+            |_, _| panic!("latched DeviceLost shutdown must not run teardown"),
+            || panic!("latched DeviceLost shutdown must not timeout"),
+        );
+        assert_eq!(stays_lost, crate::ShutdownOutcome::DeviceLost);
+
         // 5. Healthy initialized device: runs quiesce + retirement + SDK teardown
         // and returns Healthy (preserving normal-exit cache save).
         let shutting_down = AtomicBool::new(false);
-        let shutdown_done = AtomicBool::new(false);
+        let shutdown_done = AtomicU8::new(super::SHUTDOWN_UNSTARTED);
         let removal_latch = AtomicBool::new(false);
         let retire_calls = AtomicUsize::new(0);
         let sdk_calls = AtomicUsize::new(0);
