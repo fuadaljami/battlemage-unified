@@ -175,6 +175,12 @@ extern "system" fn completed(this: This) -> u64 {
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
+/// Whether `this` is one of our fences (null-checked before reading its vtable).
+#[inline]
+pub(crate) fn is_fence(this: This) -> bool {
+    // SAFETY: the caller's pointer is a live guest Object of ours or null.
+    !this.is_null() && unsafe { (*this).table() } == FUNCTIONS.0.as_ptr()
+}
 impl Fence {
     /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
     /// with a null event handle). Invokes `settle` once without holding

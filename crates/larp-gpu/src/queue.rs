@@ -1376,7 +1376,7 @@ extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
     }
 }
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
-    if fence.is_null() {
+    if !crate::fence::is_fence(fence) {
         return E_INVALIDARG;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
@@ -1402,7 +1402,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
 /// fence there.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
-    if fence.is_null() {
+    if !crate::fence::is_fence(fence) {
         return E_INVALIDARG;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
@@ -2366,6 +2366,133 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn signal_and_wait_reject_null_and_non_fence_objects_without_side_effects() {
+        static NON_FENCE_TABLE: Table<1> = Table([std::ptr::null()]);
+
+        let _serial = QUEUE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let make_queue = || -> This {
+            let desc = QueueDesc {
+                kind: 0,
+                priority: 0,
+                flags: 0,
+                nodes: 0,
+            };
+            let mut q: This = std::ptr::null();
+            assert_eq!(
+                create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
+                S_OK
+            );
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let refs = |obj: This| -> u32 {
+            object::add_ref(obj);
+            object::release(obj)
+        };
+
+        let q = make_queue();
+        let fake = Object::new(&NON_FENCE_TABLE);
+        assert_eq!(object::add_ref(&fake), 1);
+        let fake_ptr: This = &raw const fake;
+
+        assert!(!crate::fence::is_fence(std::ptr::null()));
+        assert!(!crate::fence::is_fence(fake_ptr));
+        assert!(!crate::fence::is_fence(q));
+
+        // Immediate path: reject null, mock non-fence Object, and a Queue passed as fence.
+        for bad in [std::ptr::null(), fake_ptr, q] {
+            assert_eq!(signal(q, bad, 7), E_INVALIDARG);
+            assert_eq!(signal2_x(q, bad, 7, std::ptr::null(), std::ptr::null()), E_INVALIDARG);
+            assert_eq!(wait(q, bad, 7), E_INVALIDARG);
+        }
+        assert_eq!(refs(fake_ptr), 1);
+        assert_eq!(refs(q), 1);
+        assert!(lock(&queue(q).held).is_empty());
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+
+        // Immediate path: valid fence works with balanced refcount.
+        let immediate = make_fence(0);
+        assert!(crate::fence::is_fence(immediate));
+        assert_eq!(signal(q, immediate, 2), S_OK);
+        assert_eq!(crate::fence::value(immediate), 2);
+        assert_eq!(refs(immediate), 1);
+        assert_eq!(wait(q, immediate, 2), S_OK);
+        assert_eq!(refs(immediate), 1);
+        assert!(lock(&queue(q).held).is_empty());
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+
+        // Held path: reject bad pointers without disturbing held queue state or refcounts.
+        let gate = make_fence(0);
+        let out_fence = make_fence(0);
+        assert_eq!(wait(q, gate, 1), S_OK);
+        let waiting_before = lock(&WAITING).len();
+        assert_eq!(lock(&queue(q).held).len(), 1);
+        assert_eq!(refs(gate), 2);
+
+        for bad in [std::ptr::null(), fake_ptr, q] {
+            assert_eq!(signal(q, bad, 9), E_INVALIDARG);
+            assert_eq!(signal2_x(q, bad, 9, std::ptr::null(), std::ptr::null()), E_INVALIDARG);
+            assert_eq!(wait(q, bad, 9), E_INVALIDARG);
+        }
+        assert_eq!(refs(fake_ptr), 1);
+        assert_eq!(refs(q), 1);
+        assert_eq!(refs(gate), 2);
+        assert_eq!(refs(out_fence), 1);
+        assert_eq!(lock(&queue(q).held).len(), 1);
+        assert_eq!(lock(&WAITING).len(), waiting_before);
+
+        // Held path: valid fence operations preserve ordering and refcount balance.
+        assert_eq!(signal(q, out_fence, 5), S_OK);
+        assert_eq!(wait(q, out_fence, 5), S_OK);
+        assert_eq!(signal(q, out_fence, 8), S_OK);
+        assert_eq!(lock(&queue(q).held).len(), 4);
+        assert_eq!(refs(out_fence), 4);
+        assert_eq!(crate::fence::value(out_fence), 0);
+
+        crate::fence::set(gate, 1);
+        let mut unpin = UnpinQueues::default();
+        let mut evicted = crate::host::RecycledBindBuffers::default();
+        {
+            let _guard = releasing(Releaser::Fence);
+            drain_held_with(false, &mut evicted, &mut unpin, |_, _| {});
+        }
+        drop(evicted);
+        unpin.flush();
+
+        assert_eq!(crate::fence::value(out_fence), 8);
+        assert_eq!(refs(gate), 1);
+        assert_eq!(refs(out_fence), 1);
+        assert!(lock(&queue(q).held).is_empty());
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+
+        assert_eq!(release_com(immediate), 0);
+        assert_eq!(release_com(gate), 0);
+        assert_eq!(release_com(out_fence), 0);
+        assert_eq!(release_com(q), 0);
+        assert_eq!(object::release(fake_ptr), 0);
     }
 
     /// Suspend returns only once what was sent to the card has landed: with
