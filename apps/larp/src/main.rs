@@ -8,6 +8,7 @@ mod agility;
 mod alone;
 mod audit;
 mod bench;
+mod bench_module;
 mod census;
 mod copyback;
 mod fgtools;
@@ -588,9 +589,14 @@ fn run_standard_command(lang: Option<&str>, command: Command) -> Result<()> {
             // A proxy or mod reads the process' name once, in its
             // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
+            let bench_mode = execute && bench_module::asked().is_some();
+            if bench_mode {
+                #[cfg(windows)]
+                bench_module::preload_system_winmm();
+            }
             #[cfg(windows)]
             let own = nvprofile::own_path();
-            let host = execute.then(host_name::apply);
+            let host = (execute && !bench_mode).then(host_name::apply);
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]

@@ -377,15 +377,21 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
-    // Automated benchmark runner (strictly opt-in via `LARP_BENCH_ROUTE`).
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe {
-        crate::bench::install(
-            larp_game::bench::config_from_env(),
-            &hash,
-            image.base(),
-            image.info().size_of_image as usize,
-        );
+    // Automated benchmark runner: single-module VIrage bridge (`LARP_BENCH_MODULE`)
+    // takes precedence and rejects simultaneous `LARP_BENCH_ROUTE`.
+    if let Some(module) = crate::bench_module::asked() {
+        crate::bench_module::load(&module, image.base(), image.info().size_of_image as usize)?;
+    } else {
+        // Automated benchmark runner (strictly opt-in via `LARP_BENCH_ROUTE`).
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe {
+            crate::bench::install(
+                larp_game::bench::config_from_env(),
+                &hash,
+                image.base(),
+                image.info().size_of_image as usize,
+            );
+        }
     }
     let late = LateDlls {
         host: resolver.host.clone(),
