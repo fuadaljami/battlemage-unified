@@ -259,6 +259,7 @@ float4 main(PSInput inp) : SV_Target0
 
         Texture2D<float4> bloomTex = ResourceDescriptorHeap[view_slot(tabB, 1248u)];
         float3 bloomRGB = bloomTex.Sample(s2, bloomUV).rgb;
+        bloomRGB = all(isfinite(bloomRGB)) ? bloomRGB : 0.0f.xxx;
 
         color = mad(r040.x, expScale * bloomRGB, localExp * color);
         color = max(color * inp.tc0.z, 0.0f);

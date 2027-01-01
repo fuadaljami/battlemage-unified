@@ -4469,4 +4469,32 @@ mod shadow_ray_tile_sync_tests {
         assert!(!super::is_nvidia_user_zero_gated("19acd330dacc8f32", "pixel"));
         assert!(!super::is_nvidia_user_zero_gated("0000000000000000", "pixel"));
     }
+
+    #[test]
+    fn bloom_composite_nonfinite_guard_without_fp16_cap() {
+        let source = include_str!("../../../shaders/replace/7c649c422f6208e4.pixel.hlsl");
+        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        let sample_idx = lines
+            .iter()
+            .position(|&l| l == "float3 bloomRGB = bloomTex.Sample(s2, bloomUV).rgb;")
+            .expect("bloomTex.Sample line");
+        let mad_idx = lines
+            .iter()
+            .position(|&l| l == "color = mad(r040.x, expScale * bloomRGB, localExp * color);")
+            .expect("bloom composite mad line");
+        assert!(sample_idx < mad_idx, "guard window must precede composite mad");
+        let between: Vec<&str> = lines[sample_idx + 1..mad_idx]
+            .iter()
+            .copied()
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(
+            between,
+            ["bloomRGB = all(isfinite(bloomRGB)) ? bloomRGB : 0.0f.xxx;"],
+            "expected only the non-finite bloomRGB guard between sample and composite"
+        );
+        assert!(!source.contains("65504"), "7c649c422f6208e4 must not introduce a 65504 FP16 cap");
+        assert!(!source.contains("finite_hdr"), "7c649c422f6208e4 must not import general finite_hdr");
+        assert!(super::is_nvidia_user_zero_gated("7c649c422f6208e4", "pixel"));
+    }
 }
