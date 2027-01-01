@@ -1642,11 +1642,10 @@ pub fn detect_legacy_settings_issues(
     let is_disabled_budget = |lc: &str| matches!(lc, "0" | "auto" | "default" | "off" | "none");
 
     // 1. Half-refresh VSync (`sync_interval = 2`) — only overridden when `frame_rate`
-    //    matches a valid nonzero game choice (`30|40|60|120|240`), matching
-    //    `crates/larp-game/src/settings.rs:415,825`.
-    let frame_rate_overrides_vsync = get_lc(settings, "frame_rate").is_some_and(|(_, fr_lc)| {
-        matches!(fr_lc.as_str(), "30" | "40" | "60" | "120" | "240")
-    });
+    //    matches a valid integer cap (`20..=240`), matching
+    //    `crates/larp-game/src/settings.rs`.
+    let frame_rate_overrides_vsync = get_lc(settings, "frame_rate")
+        .is_some_and(|(_, fr_lc)| schema::raw::parse_frame_rate_value(&fr_lc).is_some());
     if !frame_rate_overrides_vsync
         && let Some((raw, lc)) = get_lc(settings, "sync_interval")
         && lc == "2"
@@ -3985,9 +3984,10 @@ mfg_unlocker = 1
             );
         }
 
-        // `sync_interval=2` with uncapped or invalid `frame_rate` values (ignored by
-        // `crates/larp-game/src/settings.rs:415,825`) MUST still be flagged.
-        for uncapped_or_invalid in ["0", "default", "DEFAULT", "off", "144", "auto"] {
+        // `sync_interval=2` with uncapped or invalid `frame_rate` values MUST still be flagged.
+        for uncapped_or_invalid in [
+            "0", "19", "241", "60.5", "60.0", "abc", "", "default", "DEFAULT", "off", "auto",
+        ] {
             let mut s = BTreeMap::new();
             s.insert("sync_interval".into(), "2".into());
             s.insert("frame_rate".into(), uncapped_or_invalid.into());
@@ -3995,16 +3995,17 @@ mfg_unlocker = 1
             assert_eq!(
                 flagged.len(),
                 1,
-                "frame_rate={uncapped_or_invalid} must flag sync_interval=2"
+                "frame_rate={uncapped_or_invalid:?} must flag sync_interval=2"
             );
             assert_eq!(flagged[0].key, "sync_interval");
         }
 
-        // All valid nonzero `frame_rate` choices override `sync_interval=2`.
-        for valid_cap in ["30", "40", "60", "120", "240"] {
+        // All valid integer `frame_rate` caps (20..=240, including 45/75/90/144/165) override `sync_interval=2`.
+        for fps in schema::raw::FRAME_RATE_MIN..=schema::raw::FRAME_RATE_MAX {
+            let valid_cap = fps.to_string();
             let mut s = BTreeMap::new();
             s.insert("sync_interval".into(), "2".into());
-            s.insert("frame_rate".into(), valid_cap.into());
+            s.insert("frame_rate".into(), valid_cap.clone());
             let capped_issues = detect_legacy_settings_issues(&s, &BTreeMap::new(), &b580);
             assert!(
                 capped_issues.is_empty(),

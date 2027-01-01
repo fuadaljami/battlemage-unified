@@ -458,6 +458,7 @@ const VENDOR_LOCKS: Record<string, { vendor: GpuVendor; vendorName: string; badg
 };
 
 const SLIDER_SETTING_KEYS = new Set([
+  "frame_rate",
   "hdr_paper_white",
   "hdr_peak_nits",
   "exposure",

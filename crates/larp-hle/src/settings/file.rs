@@ -484,6 +484,10 @@ mod tests {
         assert!(keys.contains(&"upscaler"));
         assert!(keys.contains(&"frame_rate"));
         assert!(keys.contains(&"directional_shadow_quality"));
+        let fps_def = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate setting");
+        assert_eq!(values(fps_def), "default, 20 to 240");
+        assert!(fresh.contains("Values: default, 20 to 240."));
+        assert!(fresh.contains("frame_rate = default\n"));
 
         // Existing user INIs that still contain dead keys remain readable.
         let legacy = File::parse("[untested]\ntexture_quality = high\nasync_compute_enabled = on\n");

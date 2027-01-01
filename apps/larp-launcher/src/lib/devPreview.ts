@@ -78,10 +78,16 @@ export function installDevPreviewIfNeeded(): void {
       { text: "fsr", value: 1 },
       { text: "dlss", value: 2 },
     ], { kind: "start", reason: "Read at startup" }),
-    makeSetting("frame_rate", "Target Frame Rate", "Engine pacing target.", [
-      { text: "60", value: 60 },
-      { text: "120", value: 120 },
-    ], { kind: "now" }),
+    makeSetting(
+      "frame_rate",
+      "Target Frame Rate",
+      "Engine pacing target.",
+      Array.from({ length: 221 }, (_, i) => {
+        const fps = 20 + i;
+        return { text: String(fps), value: fps };
+      }),
+      { kind: "now" },
+    ),
     makeSetting("texture_detail", "Texture Detail", "Mipmap bias ceiling for streamed world textures.", [
       { text: "full", value: 0 },
       { text: "1 level down", value: 1 },

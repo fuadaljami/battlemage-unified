@@ -490,6 +490,15 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(None);
     }
+    if s.key == "frame_rate" {
+        let fps = larp_game::settings::parse_frame_rate_value(trimmed)?;
+        let idx = (fps - larp_game::settings::FRAME_RATE_MIN) as usize;
+        return s
+            .choices
+            .get(idx)
+            .filter(|c| (c.value - f64::from(fps)).abs() < 1e-4)
+            .map(|_| Some(idx));
+    }
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
         output_size_alias(trimmed)
     } else {
@@ -2168,6 +2177,22 @@ mod tests {
         assert_eq!(from_env("frame_rate", VAR, "144"), Some(144.0));
         assert_eq!(from_env("frame_rate", VAR, "off"), None);
         assert_eq!(from_env("frame_rate", VAR, "0"), None);
+    }
+
+    #[test]
+    fn frame_rate_parses_every_integer_20_to_240_and_rejects_invalid_strings() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate setting");
+        for fps in larp_game::settings::FRAME_RATE_MIN..=larp_game::settings::FRAME_RATE_MAX {
+            let text = fps.to_string();
+            let expected = Some(Some((fps - larp_game::settings::FRAME_RATE_MIN) as usize));
+            assert_eq!(parse(def, &text), expected, "frame_rate={text}");
+            assert_eq!(def.choices[expected.unwrap().unwrap()].value, f64::from(fps));
+        }
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "DEFAULT"), Some(None));
+        for bad in ["19", "241", "60.5", "60.0", "60.00001", "+60", "-60", "abc", "", "   ", "0", "off"] {
+            assert_eq!(parse(def, bad), None, "must reject frame_rate={bad:?}");
+        }
     }
 
     #[test]

@@ -208,6 +208,19 @@ pub fn validate_setting_value(key: &str, value: &str) -> Result<String, String> 
         .ok_or_else(|| format!("Unknown setting key '{key}'."))?;
 
     let trimmed = value.trim();
+    if canonical == "frame_rate" {
+        if trimmed.eq_ignore_ascii_case("default") {
+            return Ok("default".to_owned());
+        }
+        if let Some(fps) = raw::parse_frame_rate_value(trimmed) {
+            return Ok(fps.to_string());
+        }
+        return Err(format!(
+            "Invalid value '{trimmed}' for '{canonical}' (expected 'default' or an integer from {} to {}).",
+            raw::FRAME_RATE_MIN,
+            raw::FRAME_RATE_MAX
+        ));
+    }
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
         return Ok("default".to_owned());
     }
@@ -506,6 +519,22 @@ mod tests {
             .is_err()
         );
         assert!(validate_setting_value("frame_generator", "XeSS/DLSS/FSR by GPU").is_err());
+    }
+
+    #[test]
+    fn validate_setting_value_frame_rate_accepts_20_to_240_and_default_only() {
+        for fps in raw::FRAME_RATE_MIN..=raw::FRAME_RATE_MAX {
+            let text = fps.to_string();
+            assert_eq!(validate_setting_value("frame_rate", &text).unwrap(), text);
+        }
+        assert_eq!(validate_setting_value("frame_rate", "default").unwrap(), "default");
+        assert_eq!(validate_setting_value("frame_rate", " DEFAULT ").unwrap(), "default");
+        for bad in ["19", "241", "60.5", "60.0", "60.00001", "+60", "-60", "abc", "", "   ", "0", "off"] {
+            assert!(
+                validate_setting_value("frame_rate", bad).is_err(),
+                "frame_rate={bad:?} must be rejected"
+            );
+        }
     }
 
     #[test]
