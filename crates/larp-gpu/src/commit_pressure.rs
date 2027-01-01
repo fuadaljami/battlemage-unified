@@ -83,6 +83,15 @@ pub enum CommitPressure {
 }
 
 impl CommitPressure {
+    #[inline]
+    pub(crate) const fn as_u8(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Tight => 1,
+            Self::Critical => 2,
+        }
+    }
+
     fn from_stored(value: u8) -> Self {
         match value {
             1 => Self::Tight,
@@ -254,10 +263,11 @@ pub(crate) fn note(reading: Reading) {
             crate::scatter::trim_uploads_aggressive(finished, now_ms);
             let _ = crate::shadow::trim_snapshots();
         } else {
-            // `Tight`: enforce the 32 MiB upload-staging spare cap immediately.
-            crate::shadow::trim_uploads(finished, now_ms);
-            crate::heapfeed::trim_uploads(finished, now_ms);
-            crate::scatter::trim_uploads(finished, now_ms);
+            // `Tight`: enforce the shared 32 MiB upload-staging spare cap immediately.
+            let mut tight_budget = crate::staging::PRESSURE_SPARE_CAP_BYTES;
+            crate::shadow::trim_uploads_with_budget(finished, now_ms, &mut tight_budget);
+            crate::heapfeed::trim_uploads_with_budget(finished, now_ms, &mut tight_budget);
+            crate::scatter::trim_uploads_with_budget(finished, now_ms, &mut tight_budget);
         }
     }
 }

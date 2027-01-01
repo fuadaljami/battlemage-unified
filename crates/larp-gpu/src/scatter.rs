@@ -150,11 +150,12 @@ static SCATTER_STAGING: Mutex<crate::staging::Staging> = Mutex::new(
     ),
 );
 
-pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match SCATTER_STAGING.try_lock() {
-        Ok(mut staging) => staging.trim(finished, now),
+pub(crate) fn trim_uploads_with_budget(finished: u64, now: u64, tight_budget: &mut u64) {
+    let (released, kept) = match SCATTER_STAGING.try_lock() {
+        Ok(mut staging) => staging.trim_with_tight_budget(finished, now, *tight_budget),
         Err(_) => return,
     };
+    *tight_budget = tight_budget.saturating_sub(kept);
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "heap scatter: released idle upload arenas");
     }

@@ -202,6 +202,9 @@ static CEILING: AtomicU64 = AtomicU64::new(0);
 /// The count of looks at the card ([`crate::cardmem::room`]) that
 /// [`CEILING`] was last set at.
 static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
+/// The [`crate::commit_pressure::CommitPressure`] level (`as_u8()`) that
+/// [`CEILING`] was last computed under for [`CEILING_LOOK`].
+static CEILING_PRESSURE: AtomicU8 = AtomicU8::new(0);
 /// Loans made since the start ([`Locked::lend`]).
 static LOANS: AtomicU64 = AtomicU64::new(0);
 /// What was said in the streaming pause held now ([`SAID_LENT`],
@@ -646,17 +649,35 @@ impl Locked {
     /// deadlocking the streaming pause.
     fn pause_ceiling(&self, look: u64, room: u64) -> u64 {
         let pressure = crate::commit_pressure::current();
+        let p = pressure.as_u8();
         let prev_look = CEILING_LOOK.load(Acquire);
-        let ceiling = CEILING.load(Relaxed);
-        if ceiling != 0
-            && prev_look == look
-            && pressure == crate::commit_pressure::CommitPressure::Normal
-        {
-            return ceiling;
+        let prev_ceiling = CEILING.load(Relaxed);
+        if prev_ceiling != 0 && prev_look == look {
+            let prev_p = CEILING_PRESSURE.load(Acquire);
+            if p <= prev_p {
+                return prev_ceiling;
+            }
+            let fresh = pause_ceiling_for_pressure(
+                self.used(),
+                OWN.load(Relaxed),
+                room,
+                has_aside(),
+                pressure,
+            );
+            let clamped = prev_ceiling.min(fresh);
+            CEILING.store(clamped, Relaxed);
+            CEILING_PRESSURE.store(p, Release);
+            return clamped;
         }
-        let used = self.used();
-        let ceiling = pause_ceiling_for_pressure(used, OWN.load(Relaxed), room, has_aside(), pressure);
+        let ceiling = pause_ceiling_for_pressure(
+            self.used(),
+            OWN.load(Relaxed),
+            room,
+            has_aside(),
+            pressure,
+        );
         CEILING.store(ceiling, Relaxed);
+        CEILING_PRESSURE.store(p, Relaxed);
         CEILING_LOOK.store(look, Release);
         ceiling
     }
@@ -708,6 +729,7 @@ impl Locked {
                 return Pause::Off;
             }
             CEILING.store(0, Relaxed);
+            CEILING_PRESSURE.store(0, Relaxed);
             CEILING_LOOK.store(0, Release);
             if PAUSE_SAID.swap(0, Relaxed) != 0 {
                 tracing::info!(
@@ -2756,6 +2778,7 @@ mod tests {
         OWN.store(3977 * MIB, Relaxed);
         LOWERED.store(lowered, Relaxed);
         CEILING.store(0, Relaxed);
+        CEILING_PRESSURE.store(0, Relaxed);
         CEILING_LOOK.store(0, Release);
         T_HAS_ASIDE.store(false, Relaxed);
         LOANS.store(0, Relaxed);
@@ -4012,5 +4035,58 @@ mod tests {
         *state() = None;
         // SAFETY: releases the test reservation.
         unsafe { VirtualFree(arena as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn pause_ceiling_does_not_ratchet_under_tight_or_critical_within_same_look() {
+        use crate::commit_pressure::{CommitPressure, swap_level_for_test};
+
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        let prev = swap_level_for_test(CommitPressure::Tight);
+        struct ResetPressure(CommitPressure);
+        impl Drop for ResetPressure {
+            fn drop(&mut self) {
+                let _ = swap_level_for_test(self.0);
+            }
+        }
+        let _reset = ResetPressure(prev);
+
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        T_HAS_ASIDE.store(true, Relaxed);
+        let t = Locked::take();
+
+        // 1. Under Tight within the SAME look, growing `used` must keep ceiling pinned at
+        //    `used_at_look + room` (never ratcheting upward on repeated calls).
+        let look1 = 100;
+        let room = 96 * MIB;
+        assert_eq!(t.pause_ceiling(look1, room), 2096 * MIB);
+        TEST_USED.store(2048 * MIB, Relaxed);
+        assert_eq!(t.pause_ceiling(look1, room), 2096 * MIB);
+        TEST_USED.store(2096 * MIB, Relaxed);
+        assert_eq!(t.pause_ceiling(look1, room), 2096 * MIB);
+
+        // Escalating Tight -> Critical within the same look after `used` grew also stays clamped.
+        let _ = swap_level_for_test(CommitPressure::Critical);
+        assert_eq!(t.pause_ceiling(look1, room), 2096 * MIB);
+        TEST_USED.store(2150 * MIB, Relaxed);
+        assert_eq!(t.pause_ceiling(look1, room), 2096 * MIB);
+
+        // 2. Mid-look Normal -> Tight escalation with `room == 0` drops the 64 MiB ASIDE floor immediately.
+        let _ = swap_level_for_test(CommitPressure::Normal);
+        TEST_USED.store(2000 * MIB, Relaxed);
+        let look2 = 101;
+        assert_eq!(t.pause_ceiling(look2, 0), 2064 * MIB);
+        let _ = swap_level_for_test(CommitPressure::Tight);
+        assert_eq!(t.pause_ceiling(look2, 0), 2000 * MIB);
+
+        // 3. Mid-look Normal -> Tight escalation with `room > 0` after `used` grew monotonically
+        //    clamps `prev_ceiling.min(fresh)` instead of ratcheting upward.
+        let _ = swap_level_for_test(CommitPressure::Normal);
+        TEST_USED.store(2000 * MIB, Relaxed);
+        let look3 = 102;
+        assert_eq!(t.pause_ceiling(look3, 96 * MIB), 2096 * MIB);
+        TEST_USED.store(2080 * MIB, Relaxed);
+        let _ = swap_level_for_test(CommitPressure::Tight);
+        assert_eq!(t.pause_ceiling(look3, 96 * MIB), 2096 * MIB);
     }
 }

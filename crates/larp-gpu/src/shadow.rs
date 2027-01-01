@@ -4358,10 +4358,16 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
 });
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match OWNED_SENDS.try_lock() {
-        Ok(mut sends) => sends.staging.trim(finished, now),
+    let mut tight_budget = crate::staging::PRESSURE_SPARE_CAP_BYTES;
+    trim_uploads_with_budget(finished, now, &mut tight_budget);
+}
+
+pub(crate) fn trim_uploads_with_budget(finished: u64, now: u64, tight_budget: &mut u64) {
+    let (released, kept) = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim_with_tight_budget(finished, now, *tight_budget),
         Err(_) => return,
     };
+    *tight_budget = tight_budget.saturating_sub(kept);
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
     }

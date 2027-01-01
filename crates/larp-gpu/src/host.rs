@@ -2895,9 +2895,10 @@ fn sweep() {
         })
         .unwrap_or((None, None));
     sweep_finished_aux_lists(finished, copy_completed, back_copy_completed, MAX_IDLE_AUX_LISTS);
-    crate::shadow::trim_uploads(finished, now);
-    crate::heapfeed::trim_uploads(finished, now);
-    crate::scatter::trim_uploads(finished, now);
+    let mut tight_budget = crate::staging::PRESSURE_SPARE_CAP_BYTES;
+    crate::shadow::trim_uploads_with_budget(finished, now, &mut tight_budget);
+    crate::heapfeed::trim_uploads_with_budget(finished, now, &mut tight_budget);
+    crate::scatter::trim_uploads_with_budget(finished, now, &mut tight_budget);
     crate::pipeline::trim_second();
     crate::resource::demote_cold_textures();
 }
