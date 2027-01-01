@@ -1474,7 +1474,8 @@ fn read_late(late: &Late, mode: ReadMode) {
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
     let memory = footprints.and_then(|f| {
-        upload_then(
+        upload_then_with(
+            UploadAccess::WriteOnly,
             f.total,
             |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
             |q, cut| {
@@ -1757,12 +1758,32 @@ fn send_late(late: &Arc<Late>) {
     }
 }
 
-struct Arena {
-    buffer: ID3D12Resource,
+/// CPU access class for texture-event upload cuts.
+///
+/// - [`UploadAccess::WriteOnly`]: late/event detiles and video/object detiles
+///   write upload memory once sequentially on the CPU and never read back
+///   through the mapping, so native discrete Battlemage (`8086:e20b`) may
+///   place these allocations in `D3D12_HEAP_TYPE_GPU_UPLOAD`.
+/// - [`UploadAccess::HostReadable`] (the default for `upload_memory` ->
+///   `crate::mips` and any unclassified caller): may be read back by the CPU
+///   (`piece_hash`, `tight`), so it is strictly isolated in `Queue::host_arena`
+///   and always backed by system `HEAP_TYPE_UPLOAD`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UploadAccess {
+    WriteOnly,
+    #[default]
+    HostReadable,
+}
+
+#[derive(Debug)]
+struct UploadArena<B> {
+    buffer: B,
     data: *mut u8,
     used: u64,
     len: u64,
 }
+
+type Arena = UploadArena<ID3D12Resource>;
 
 #[derive(Default)]
 struct Queue {
@@ -1774,101 +1795,181 @@ struct Queue {
     unbind: Vec<(u64, Arc<Hosted>)>,
     /// Upload bytes waiting.
     bytes: u64,
+    /// Write-only upload arena (`UploadAccess::WriteOnly`: late/event and
+    /// video/object detiles). May use `GPU_UPLOAD` on native discrete B580.
     arena: Option<Arena>,
+    /// Host-readable upload arena (`UploadAccess::HostReadable`: `upload_memory`
+    /// -> `crate::mips`). Strictly system `HEAP_TYPE_UPLOAD`, never shared with
+    /// `arena`.
+    host_arena: Option<Arena>,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
 }
-// SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
+// SAFETY: D3D12 objects are free-threaded; each arena's mapping is written
 // only by the thread that cut the piece.
 unsafe impl Send for Queue {}
 
 /// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
-/// that many bytes, or a new arena.
+/// that many bytes, or a new arena, tagged with its [`UploadAccess`] class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Want {
-    Own(u64),
-    Arena,
+    Own { access: UploadAccess, len: u64 },
+    Arena { access: UploadAccess },
 }
 
 /// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
-enum Made {
-    Own(ID3D12Resource, *mut u8),
-    Arena(Arena),
+#[derive(Debug)]
+enum MadeUpload<B> {
+    Own { access: UploadAccess, buffer: B, data: *mut u8 },
+    Arena { access: UploadAccess, arena: UploadArena<B> },
 }
+
+type Made = MadeUpload<ID3D12Resource>;
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes.
 type Cut = (ID3D12Resource, u64, *mut u8);
+
+/// Chooses card-mapped (`D3D12_HEAP_TYPE_GPU_UPLOAD`) vs system `UPLOAD` memory
+/// for texture-event uploads.
+///
+/// - [`UploadAccess::WriteOnly`]: asks `native_card_allowed()` (strictly native
+///   discrete Battlemage `8086:e20b`, never Wine) and falls back cleanly to
+///   `try_upload` on `None` or gate failure.
+/// - [`UploadAccess::HostReadable`]: skips `native_card_allowed()` and
+///   `try_card` unconditionally so CPU-read paths (`crate::mips`) never touch
+///   write-combined `GPU_UPLOAD` memory.
+fn allocate_texevent_upload<T>(
+    access: UploadAccess,
+    native_card_allowed: impl FnOnce() -> bool,
+    try_card: impl FnOnce() -> Option<T>,
+    try_upload: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if access == UploadAccess::WriteOnly && native_card_allowed() {
+        try_card().or_else(try_upload)
+    } else {
+        try_upload()
+    }
+}
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
     Some(match want {
-        Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
-            Made::Own(buffer, data)
+        Want::Own { access, len } => {
+            let (buffer, data) = allocate_texevent_upload(
+                access,
+                || crate::cardmem::may_place_native_upload(host, len),
+                || host.card_mapped_buffer(crate::hostmem::Pool::Upload, len),
+                || host.upload_buffer(crate::hostmem::Pool::Upload, len),
+            )?;
+            MadeUpload::Own { access, buffer, data }
         }
-        Want::Arena => {
-            let (arena_len, _) = upload_sizes(crate::cardmem::small_card());
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena_len)?;
-            crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0, len: arena_len })
+        Want::Arena { access } => {
+            let (arena_len, _) = upload_sizes(crate::cardmem::small_card_for_host(host));
+            let (buffer, data) = allocate_texevent_upload(
+                access,
+                || crate::cardmem::may_place_native_upload(host, arena_len),
+                || host.card_mapped_buffer(crate::hostmem::Pool::Upload, arena_len),
+                || host.upload_buffer(crate::hostmem::Pool::Upload, arena_len),
+            )?;
+            let label = match access {
+                UploadAccess::WriteOnly => "texture events' write-only upload memory",
+                UploadAccess::HostReadable => "texture events' host-readable upload memory",
+            };
+            crate::host::name(&buffer, || label.into());
+            MadeUpload::Arena {
+                access,
+                arena: UploadArena { buffer, data, used: 0, len: arena_len },
+            }
         }
     })
 }
 
-impl Queue {
-    /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
-    /// what must be made first. `made`, memory made for an earlier `Want` of
-    /// the same `len`: a buffer of its own is taken; an arena replaces the
-    /// current one only if that still lacks room. What is not used any more
-    /// (the made arena, or the one it replaced) is handed back, to be let go
-    /// after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        let (_, own_upload) = upload_sizes(crate::cardmem::small_card());
-        if len > own_upload {
-            return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
-                _ => Err(Want::Own(len)),
-            };
-        }
-        let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > a.len) {
-            match made {
-                Some(Made::Arena(a)) if len <= a.len => self.arena.replace(a).map(Made::Arena),
-                _ => return Err(Want::Arena),
+/// Cuts `len` bytes on [`PLACEMENT`] from the arena matching `access` (`arena`
+/// for [`UploadAccess::WriteOnly`], `host_arena` for [`UploadAccess::HostReadable`]),
+/// or requests a matching [`Want`]. Rejects any [`MadeUpload`] whose access class
+/// does not match `access` so `HostReadable` callers can never receive a slice
+/// of a `WriteOnly` (`GPU_UPLOAD`) arena.
+fn cut_from_arenas<B: Clone>(
+    arena: &mut Option<UploadArena<B>>,
+    host_arena: &mut Option<UploadArena<B>>,
+    access: UploadAccess,
+    len: u64,
+    own_upload: u64,
+    made: Option<MadeUpload<B>>,
+) -> Result<((B, u64, *mut u8), Option<MadeUpload<B>>), Want> {
+    if len > own_upload {
+        return match made {
+            Some(MadeUpload::Own { access: made_access, buffer, data }) if made_access == access => {
+                Ok(((buffer, 0, data), None))
             }
-        } else {
-            made
+            _ => Err(Want::Own { access, len }),
         };
-        let a = self.arena.as_mut().ok_or(Want::Arena)?;
-        let at = a.used;
-        a.used += len;
-        // SAFETY: inside the arena's mapping (`a.len` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+    }
+    let slot = match access {
+        UploadAccess::WriteOnly => arena,
+        UploadAccess::HostReadable => host_arena,
+    };
+    let len = len.next_multiple_of(PLACEMENT);
+    let spare = if slot.as_ref().is_none_or(|a| a.used + len > a.len) {
+        match made {
+            Some(MadeUpload::Arena { access: made_access, arena: a })
+                if made_access == access && len <= a.len =>
+            {
+                slot.replace(a).map(|old| MadeUpload::Arena { access, arena: old })
+            }
+            _ => return Err(Want::Arena { access }),
+        }
+    } else {
+        made
+    };
+    let a = slot.as_mut().ok_or(Want::Arena { access })?;
+    let at = a.used;
+    a.used += len;
+    // SAFETY: inside the arena's mapping (`a.len` bytes).
+    Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+}
+
+impl Queue {
+    /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena for
+    /// `access`, or what must be made first. `made`, memory made for an earlier
+    /// `Want` of the same `access` and `len`: a buffer of its own is taken; an
+    /// arena replaces the current one for that access class only if it still
+    /// lacks room. What is not used any more (the made arena, or the one it
+    /// replaced) is handed back, to be let go after the lock.
+    fn cut(&mut self, access: UploadAccess, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
+        let (_, own_upload) = upload_sizes(crate::cardmem::small_card());
+        cut_from_arenas(&mut self.arena, &mut self.host_arena, access, len, own_upload, made)
     }
 }
 
-/// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
-/// queue with the cut in the same lock section. `may` decides under the
-/// lock whether to cut at all (`None` if not).
+/// `len` bytes of upload memory of class `access` cut under `QUEUE`, and `then`
+/// run on the queue with the cut in the same lock section. `may` decides under
+/// the lock whether to cut at all (`None` if not).
 ///
 /// `QUEUE` protects the queue only: memory to be made (a new arena, or a
 /// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
 /// ([`make_upload`]), so that the drains are not held up by a creation;
 /// then the lock is taken again, `may` decided again, and the cut made
-/// with the new memory, which replaces the arena only if it still lacks
-/// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
-fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+/// with the new memory, which replaces that access class's arena only if it
+/// still lacks room (another cut may have made one meanwhile; the spare is
+/// let go after the lock).
+fn upload_then_with<R>(
+    access: UploadAccess,
+    len: u64,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut) -> R,
+) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
             return None;
         }
-        match q.cut(len, None) {
+        match q.cut(access, len, None) {
             Ok((cut, _)) => return Some(then(q, cut)),
             Err(want) => want,
         }
@@ -1881,11 +1982,18 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare) = q.cut(access, len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
     drop(spare);
     Some(r)
+}
+
+/// Default [`upload_then_with`] entry point: uses [`UploadAccess::HostReadable`]
+/// (`UploadAccess::default()`) so any unclassified caller stays strictly on
+/// system `HEAP_TYPE_UPLOAD`.
+fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    upload_then_with(UploadAccess::default(), len, may, then)
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
@@ -3607,8 +3715,9 @@ pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
     with_registry(|r| collect_slots_showing(addresses, &r.by_address))
 }
 
-/// `len` bytes of the upload memory the registry's copies are cut from: the
-/// buffer, the offset in it, where the CPU writes them (`crate::mips`).
+/// `len` bytes of host-readable upload memory (`UploadAccess::HostReadable` ->
+/// `Queue::host_arena`, strictly system `HEAP_TYPE_UPLOAD`) for callers that
+/// may read back through the CPU mapping (`crate::mips` `piece_hash` / `tight`).
 pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
     upload_then(len, |_| true, |_, cut| cut)
 }
@@ -4337,7 +4446,9 @@ fn feed_made(
         for (resource, kind, host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+            let Some((buffer, offset, data)) =
+                upload_then_with(UploadAccess::WriteOnly, f.total, |_| true, |_, cut| cut)
+            else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
@@ -7136,5 +7247,246 @@ mod object_upload_tests {
         assert!(with_queue(|q| q.objects.is_empty()));
 
         with_queue(|q| q.objects = saved);
+    }
+
+    #[test]
+    fn write_only_and_host_readable_arenas_are_strictly_isolated() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum MockBuf {
+            GpuUpload(u32),
+            SystemUpload(u32),
+        }
+
+        assert_eq!(UploadAccess::default(), UploadAccess::HostReadable);
+
+        let mut backing_gpu = vec![0u8; 4096];
+        let mut backing_sys = vec![0u8; 4096];
+        let mut write_arena: Option<UploadArena<MockBuf>> = None;
+        let mut host_arena: Option<UploadArena<MockBuf>> = None;
+        let own_upload = 2048u64;
+        let mut next_id = 1u32;
+
+        let make_mock = |want: Want, next_id: &mut u32, gpu_ptr: *mut u8, sys_ptr: *mut u8| -> MadeUpload<MockBuf> {
+            let id = *next_id;
+            *next_id += 1;
+            match want {
+                Want::Own { access, len: _ } => {
+                    let (buffer, data) = allocate_texevent_upload(
+                        access,
+                        || true, // Simulated native discrete B580 gate pass
+                        || Some((MockBuf::GpuUpload(id), gpu_ptr)),
+                        || Some((MockBuf::SystemUpload(id), sys_ptr)),
+                    )
+                    .unwrap();
+                    MadeUpload::Own { access, buffer, data }
+                }
+                Want::Arena { access } => {
+                    let (buffer, data) = allocate_texevent_upload(
+                        access,
+                        || true, // Simulated native discrete B580 gate pass
+                        || Some((MockBuf::GpuUpload(id), gpu_ptr)),
+                        || Some((MockBuf::SystemUpload(id), sys_ptr)),
+                    )
+                    .unwrap();
+                    MadeUpload::Arena {
+                        access,
+                        arena: UploadArena { buffer, data, used: 0, len: 4096 },
+                    }
+                }
+            }
+        };
+
+        // 1. WriteOnly cut on native B580 installs a GpuUpload arena in `write_arena`.
+        let want_wo = cut_from_arenas(
+            &mut write_arena,
+            &mut host_arena,
+            UploadAccess::WriteOnly,
+            512,
+            own_upload,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(want_wo, Want::Arena { access: UploadAccess::WriteOnly });
+        let made_wo = make_mock(want_wo, &mut next_id, backing_gpu.as_mut_ptr(), backing_sys.as_mut_ptr());
+        let ((wo_buf, wo_off, _), spare) = cut_from_arenas(
+            &mut write_arena,
+            &mut host_arena,
+            UploadAccess::WriteOnly,
+            512,
+            own_upload,
+            Some(made_wo),
+        )
+        .unwrap();
+        assert!(spare.is_none());
+        assert_eq!(wo_buf, MockBuf::GpuUpload(1));
+        assert_eq!(wo_off, 0);
+        assert!(write_arena.is_some());
+        assert!(host_arena.is_none());
+
+        // 2. HostReadable cut (`upload_memory` / `mips.rs`) MUST NOT consume `write_arena`
+        //    even though `write_arena` has 3584 bytes free; it requests a HostReadable arena
+        //    and receives SystemUpload into `host_arena`.
+        let want_hr = cut_from_arenas(
+            &mut write_arena,
+            &mut host_arena,
+            UploadAccess::HostReadable,
+            512,
+            own_upload,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(want_hr, Want::Arena { access: UploadAccess::HostReadable });
+
+        // Mismatched WriteOnly arena passed to a HostReadable cut must be rejected.
+        let wrong_made = MadeUpload::Arena {
+            access: UploadAccess::WriteOnly,
+            arena: UploadArena {
+                buffer: MockBuf::GpuUpload(99),
+                data: backing_gpu.as_mut_ptr(),
+                used: 0,
+                len: 4096,
+            },
+        };
+        assert_eq!(
+            cut_from_arenas(
+                &mut write_arena,
+                &mut host_arena,
+                UploadAccess::HostReadable,
+                512,
+                own_upload,
+                Some(wrong_made),
+            )
+            .unwrap_err(),
+            Want::Arena { access: UploadAccess::HostReadable }
+        );
+
+        let made_hr = make_mock(want_hr, &mut next_id, backing_gpu.as_mut_ptr(), backing_sys.as_mut_ptr());
+        let ((hr_buf, hr_off, _), spare) = cut_from_arenas(
+            &mut write_arena,
+            &mut host_arena,
+            UploadAccess::HostReadable,
+            512,
+            own_upload,
+            Some(made_hr),
+        )
+        .unwrap();
+        assert!(spare.is_none());
+        assert_eq!(hr_buf, MockBuf::SystemUpload(2));
+        assert_eq!(hr_off, 0);
+
+        // 3. Subsequent cuts stay strictly within their respective arenas.
+        let ((wo_buf2, wo_off2, _), _) = cut_from_arenas(
+            &mut write_arena,
+            &mut host_arena,
+            UploadAccess::WriteOnly,
+            512,
+            own_upload,
+            None,
+        )
+        .unwrap();
+        assert_eq!((wo_buf2, wo_off2), (MockBuf::GpuUpload(1), 512));
+
+        let ((hr_buf2, hr_off2, _), _) = cut_from_arenas(
+            &mut write_arena,
+            &mut host_arena,
+            UploadAccess::HostReadable,
+            512,
+            own_upload,
+            None,
+        )
+        .unwrap();
+        assert_eq!((hr_buf2, hr_off2), (MockBuf::SystemUpload(2), 512));
+
+        // 4. Oversized HostReadable (`len > own_upload`) always uses SystemUpload, never GpuUpload.
+        let want_big_hr = cut_from_arenas(
+            &mut write_arena,
+            &mut host_arena,
+            UploadAccess::HostReadable,
+            own_upload + 512,
+            own_upload,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(want_big_hr, Want::Own { access: UploadAccess::HostReadable, len: own_upload + 512 });
+        let made_big_hr = make_mock(want_big_hr, &mut next_id, backing_gpu.as_mut_ptr(), backing_sys.as_mut_ptr());
+        let ((big_buf, big_off, _), _) = cut_from_arenas(
+            &mut write_arena,
+            &mut host_arena,
+            UploadAccess::HostReadable,
+            own_upload + 512,
+            own_upload,
+            Some(made_big_hr),
+        )
+        .unwrap();
+        assert_eq!((big_buf, big_off), (MockBuf::SystemUpload(3), 0));
+    }
+
+    #[test]
+    fn write_only_upload_policy_gates_strictly_on_native_b580_with_fallback() {
+        use crate::host::{AMD, INTEL, native_discrete_xe2_hpg_for};
+
+        // Native discrete B580 gate pass + card succeeds -> uses card_mapped without fallback.
+        let mut upload_called = false;
+        let got = allocate_texevent_upload(
+            UploadAccess::WriteOnly,
+            || true,
+            || Some("gpu_upload"),
+            || {
+                upload_called = true;
+                Some("upload")
+            },
+        );
+        assert_eq!(got, Some("gpu_upload"));
+        assert!(!upload_called);
+
+        // Native discrete B580 gate pass + card returns None -> clean fallback to upload_buffer.
+        let got = allocate_texevent_upload(UploadAccess::WriteOnly, || true, || None, || Some("upload"));
+        assert_eq!(got, Some("upload"));
+
+        // Gate fail (pressure/budget/small-card/Wine/NV/AMD/Alchemist/UMA) -> skips card_mapped.
+        let non_b580 = [
+            native_discrete_xe2_hpg_for(false, INTEL, 0xe20b, Some(false)), // Wine (never promoted)
+            native_discrete_xe2_hpg_for(false, 0x10de, 0x2805, Some(false)), // NVIDIA
+            native_discrete_xe2_hpg_for(false, AMD, 0x744c, Some(false)),    // AMD
+            native_discrete_xe2_hpg_for(true, INTEL, 0x56a0, Some(false)),   // Alchemist
+            native_discrete_xe2_hpg_for(true, INTEL, 0x7d55, Some(true)),    // Intel UMA
+            native_discrete_xe2_hpg_for(true, INTEL, 0x64a0, Some(true)),    // Lunar Lake 130V UMA
+            native_discrete_xe2_hpg_for(true, INTEL, 0xb080, Some(true)),    // Panther Lake B390 UMA
+            native_discrete_xe2_hpg_for(true, INTEL, 0xe20b, None),          // Pre-init unknown UMA
+        ];
+        for allowed in non_b580 {
+            assert!(!allowed);
+            let mut card_called = false;
+            let got = allocate_texevent_upload(
+                UploadAccess::WriteOnly,
+                || allowed,
+                || {
+                    card_called = true;
+                    Some("gpu_upload")
+                },
+                || Some("upload"),
+            );
+            assert_eq!(got, Some("upload"));
+            assert!(!card_called, "non-B580 / Wine / pressure-failed WriteOnly must skip GPU_UPLOAD");
+        }
+
+        // HostReadable NEVER queries native_card_allowed or try_card even on native B580.
+        let mut gate_called = false;
+        let mut card_called = false;
+        let got = allocate_texevent_upload(
+            UploadAccess::HostReadable,
+            || {
+                gate_called = true;
+                true
+            },
+            || {
+                card_called = true;
+                Some("gpu_upload")
+            },
+            || Some("upload"),
+        );
+        assert_eq!(got, Some("upload"));
+        assert!(!gate_called, "HostReadable must never query native card gate");
+        assert!(!card_called, "HostReadable must never allocate GPU_UPLOAD");
     }
 }
