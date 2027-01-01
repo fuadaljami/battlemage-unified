@@ -363,6 +363,7 @@ mod tests {
         assert_eq!(Intensity::parse(None), Intensity::Strong);
         assert_eq!(Intensity::parse(Some("strong ")), Intensity::Strong);
         assert_eq!(Intensity::parse(Some(" Medium ")), Intensity::Medium);
+        assert_eq!(Intensity::parse(Some(" mid ")), Intensity::Medium);
         assert_eq!(Intensity::parse(Some("weak")), Intensity::Weak);
         assert_eq!(Intensity::parse(Some(" LOW ")), Intensity::Weak);
         assert_eq!(Intensity::parse(Some("off ")), Intensity::Off);

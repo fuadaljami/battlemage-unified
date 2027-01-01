@@ -430,14 +430,17 @@ fn publish_hooked_triggers(
 static LIVE_TRIGGER_INTENSITY: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0xFF);
 
+const TRIGGER_STRENGTH_WORDS: &[&str] = &["strong", "medium", "mid", "weak", "low", "off"];
+
+fn parse_trigger_intensity_env(value: Option<&std::ffi::OsStr>) -> super::ps5_trigger::Intensity {
+    let word = larp_core::switch::word_in("LARP_DS_TRIGGER_STRENGTH", value, TRIGGER_STRENGTH_WORDS);
+    super::ps5_trigger::Intensity::parse(word)
+}
+
 fn configured_trigger_intensity() -> super::ps5_trigger::Intensity {
     static INTENSITY: std::sync::LazyLock<super::ps5_trigger::Intensity> =
         std::sync::LazyLock::new(|| {
-            let word = larp_core::switch::word(
-                "LARP_DS_TRIGGER_STRENGTH",
-                &["strong", "medium", "weak", "off"],
-            );
-            super::ps5_trigger::Intensity::parse(word)
+            parse_trigger_intensity_env(std::env::var_os("LARP_DS_TRIGGER_STRENGTH").as_deref())
         });
     *INTENSITY
 }
@@ -1122,10 +1125,10 @@ pub(super) fn rumble_report_with_lightbar(
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
-        48
-    } else {
-        32
+    let min_usb = match (pad, lightbar.is_some()) {
+        (Sony::DualSense, true) => 48,
+        (Sony::DualSense, false) => 33,
+        (Sony::DualShock4, _) => 32,
     };
     let mut r = vec![0u8; if bluetooth { 78 } else { length.max(min_usb) }];
     // Where the part both transports share (flags, then the motors) starts.
@@ -3297,12 +3300,24 @@ mod tests {
     }
 
     #[test]
-    fn dualsense_usb_report_does_not_panic_when_length_at_most_32() {
+    fn dualsense_usb_report_sizes_to_33_and_populates_both_triggers() {
         let triggers = Triggers {
-            left: [0x01; 11],
-            right: [0x02; 11],
+            right: [0x02, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19],
+            left: [0x01, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29],
         };
-        for len in [0usize, 16, 32] {
+        // Without lightbar: USB floor is 33 so both trigger blocks [11..22] and [22..33] fit.
+        for (len, expected) in [(0, 33), (32, 33), (33, 33), (48, 48), (64, 64)] {
+            let report = rumble_report(Sony::DualSense, false, len, 0x1234, 0x5678, triggers);
+            assert_eq!(report.len(), expected, "DualSense USB len={len}");
+            assert_eq!(report[0], 0x02);
+            assert_eq!(report[1], 0x03 | 0x04 | 0x08, "len={len}");
+            assert_eq!(report[3], 0x56);
+            assert_eq!(report[4], 0x12);
+            assert_eq!(&report[11..22], &triggers.right, "right trigger len={len}");
+            assert_eq!(&report[22..33], &triggers.left, "left trigger len={len}");
+        }
+        // With lightbar: USB floor stays 48.
+        for (len, expected) in [(0, 48), (32, 48), (33, 48), (48, 48), (64, 64)] {
             let report = rumble_report_with_lightbar(
                 Sony::DualSense,
                 false,
@@ -3312,12 +3327,79 @@ mod tests {
                 triggers,
                 Some([10, 20, 30]),
             );
-            assert!(report.len() >= 32);
+            assert_eq!(report.len(), expected, "DualSense USB lightbar len={len}");
+            assert_eq!(report[1], 0x03 | 0x04 | 0x08);
+            assert_eq!(&report[11..22], &triggers.right);
+            assert_eq!(&report[22..33], &triggers.left);
+            assert_eq!(&report[45..48], &[10, 20, 30]);
         }
-        // Without lightbar, min_usb is 32 so `common + 32 == 33` would panic without the guard.
-        let report = rumble_report(Sony::DualSense, false, 32, 0x1234, 0x5678, triggers);
-        assert_eq!(report.len(), 32);
-        assert_ne!(report[1] & 0x04, 0, "right trigger fits within 32 bytes");
-        assert_eq!(report[1] & 0x08, 0, "left trigger skipped when buffer is 32 bytes");
+        // DualShock 4 USB floor stays 32.
+        for (len, expected) in [(0, 32), (32, 32), (33, 33), (48, 48), (64, 64)] {
+            let report = rumble_report(Sony::DualShock4, false, len, 0x1234, 0x5678, triggers);
+            assert_eq!(report.len(), expected, "DS4 USB len={len}");
+            assert_eq!(report[0], 0x05);
+            assert_eq!(report[1], 0x01);
+            assert_eq!(report[4], 0x56);
+            assert_eq!(report[5], 0x12);
+        }
+    }
+
+    #[test]
+    fn bluetooth_78b_snapshot_sequence_and_crc_unchanged() {
+        let triggers = Triggers {
+            right: [0x06, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            left: [0x03, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+        };
+        let ds_bt = rumble_report(Sony::DualSense, true, 78, 0xAB00, 0xCD00, triggers);
+        let mut expected_ds = [0u8; 78];
+        expected_ds[0] = 0x31;
+        expected_ds[1] = 0x00; // sequence 0
+        expected_ds[2] = 0x10; // tag
+        expected_ds[3] = 0x03 | 0x04 | 0x08;
+        expected_ds[5] = 0xCD;
+        expected_ds[6] = 0xAB;
+        expected_ds[13..24].copy_from_slice(&triggers.right);
+        expected_ds[24..35].copy_from_slice(&triggers.left);
+        let ds_crc = crc32(&[&[0xA2], &expected_ds[..74]]);
+        expected_ds[74..78].copy_from_slice(&ds_crc.to_le_bytes());
+        assert_eq!(ds_bt.as_slice(), &expected_ds);
+
+        let ds4_bt = rumble_report(Sony::DualShock4, true, 78, 0x1200, 0x3400, triggers);
+        let mut expected_ds4 = [0u8; 78];
+        expected_ds4[0] = 0x11;
+        expected_ds4[1] = 0xC0;
+        expected_ds4[2] = 0x00;
+        expected_ds4[3] = 0x01;
+        expected_ds4[6] = 0x34;
+        expected_ds4[7] = 0x12;
+        let ds4_crc = crc32(&[&[0xA2], &expected_ds4[..74]]);
+        expected_ds4[74..78].copy_from_slice(&ds4_crc.to_le_bytes());
+        assert_eq!(ds4_bt.as_slice(), &expected_ds4);
+    }
+
+    #[test]
+    fn trigger_strength_env_accepts_canonical_names_and_aliases() {
+        use super::super::ps5_trigger::Intensity;
+        use std::ffi::OsStr;
+
+        for (raw, expected) in [
+            ("strong", Intensity::Strong),
+            ("STRONG", Intensity::Strong),
+            ("medium", Intensity::Medium),
+            (" mid ", Intensity::Medium),
+            ("weak", Intensity::Weak),
+            (" LOW ", Intensity::Weak),
+            ("off", Intensity::Off),
+            (" OFF ", Intensity::Off),
+            ("", Intensity::Strong),
+            ("unknown", Intensity::Strong),
+        ] {
+            assert_eq!(
+                parse_trigger_intensity_env(Some(OsStr::new(raw))),
+                expected,
+                "raw={raw:?}"
+            );
+        }
+        assert_eq!(parse_trigger_intensity_env(None), Intensity::Strong);
     }
 }
