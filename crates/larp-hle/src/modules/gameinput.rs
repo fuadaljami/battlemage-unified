@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -1054,6 +1054,8 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// Whether each host slot reported a connected pad on the last poll.
+    connected: [AtomicBool; PADS],
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1086,6 +1088,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            connected: [const { AtomicBool::new(false) }; PADS],
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -1124,23 +1127,116 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             let mut seen = [feedback::Feedback::default(); PADS];
+            let mut routes = [feedback::FallbackRouteState::default(); PADS];
+            let mut fallback_at: Option<Instant> = None;
+            let mut fallback_active = false;
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble(&mut seen);
+                hub.rumble(&mut seen, &mut routes, &mut fallback_at, &mut fallback_active);
             }
         });
         hub
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad, and sends a stop when in-game feedback is muted.
-    fn rumble(&self, seen: &mut [feedback::Feedback; PADS]) {
+    /// time, the newest per pad, routes `PadHaptics` fallback motors to a
+    /// single owner when DualSense USB audio haptics is inactive, and sends a
+    /// stop before any route change or when in-game feedback is muted.
+    fn rumble(
+        &self,
+        seen: &mut [feedback::Feedback; PADS],
+        routes: &mut [feedback::FallbackRouteState; PADS],
+        fallback_at: &mut Option<Instant>,
+        fallback_active: &mut bool,
+    ) {
+        const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_millis(80);
         let now = feedback::Feedback::current();
+        let usb_haptics_active = haptics::usb_endpoint_active();
+        let polled_fallback = haptics::take_fallback_motors();
+        let fallback_update: Option<(u16, u16)> = if usb_haptics_active || !now.enabled() {
+            *fallback_at = None;
+            *fallback_active = false;
+            Some((0, 0))
+        } else if polled_fallback.0 != 0 {
+            let speeds = polled_fallback.at(now);
+            if speeds != (0, 0) {
+                *fallback_at = Some(Instant::now());
+                *fallback_active = true;
+            } else {
+                *fallback_at = None;
+                *fallback_active = false;
+            }
+            Some(speeds)
+        } else if *fallback_active
+            && fallback_at.is_some_and(|t| t.elapsed() >= FALLBACK_IDLE_TIMEOUT)
+        {
+            *fallback_at = None;
+            *fallback_active = false;
+            Some((0, 0))
+        } else {
+            None
+        };
+
+        let mut primary_slot = None;
+        let mut connected = [false; PADS];
+        for (slot, flag) in self.connected.iter().enumerate() {
+            let is_connected = flag.load(Ordering::Acquire);
+            connected[slot] = is_connected;
+            if is_connected && primary_slot.is_none() {
+                primary_slot = Some(slot);
+            }
+        }
+        let use_sdl = SDL.is_some();
+
         for (slot, wanted) in self.rumble.iter().enumerate() {
             let motors = feedback::Motors(wanted.swap(0, Ordering::Relaxed));
+            let mut title_drove_nonzero = false;
             if motors.needs_send(&mut seen[slot], now) {
-                let (low, high) = motors.speeds();
+                let (low, high) = motors.at(now);
                 (lock(&self.rumbler))(slot, low, high);
+                title_drove_nonzero = (low, high) != (0, 0);
+            }
+            let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+            let inputs = feedback::PadRouteInputs {
+                feedback: now,
+                connected: connected[slot],
+                usb_haptics_active,
+                ps_hid_id: (ps_id != u64::MAX).then_some(ps_id),
+                xinput_slot: (!use_sdl && connected[slot]).then_some(slot),
+                gameinput_slot: (use_sdl && connected[slot]).then_some(slot),
+            };
+            let is_primary = primary_slot == Some(slot);
+            let slot_fallback = if is_primary {
+                fallback_update
+            } else {
+                Some((0, 0))
+            };
+            let apply_speeds = match slot_fallback {
+                Some(speeds) if !(title_drove_nonzero && speeds != (0, 0)) => Some(speeds),
+                None if routes[slot].needs_handoff(inputs) => Some((0, 0)),
+                _ => None,
+            };
+            if let Some(speeds) = apply_speeds {
+                routes[slot].apply(
+                    inputs,
+                    speeds,
+                    |old| match old {
+                        feedback::MotorRoute::PlayStationHid(id) => playstation::rumble(id, 0, 0),
+                        feedback::MotorRoute::XInput(s) | feedback::MotorRoute::GameInput(s) => {
+                            (lock(&self.rumbler))(s, 0, 0);
+                        }
+                        feedback::MotorRoute::None | feedback::MotorRoute::UsbHaptics => {}
+                    },
+                    |owner, low, high| match owner {
+                        feedback::MotorRoute::PlayStationHid(id) => {
+                            playstation::rumble(id, low, high)
+                        }
+                        feedback::MotorRoute::XInput(s) | feedback::MotorRoute::GameInput(s) => {
+                            (lock(&self.rumbler))(s, low, high);
+                        }
+                        feedback::MotorRoute::None | feedback::MotorRoute::UsbHaptics => {}
+                    },
+                );
             }
         }
     }
@@ -1157,6 +1253,9 @@ impl Hub {
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            for (slot, pad) in pads.iter().enumerate() {
+                self.connected[slot].store(pad.is_some(), Ordering::Release);
+            }
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -1914,7 +2013,13 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    let speed = |level: f32| {
+        if level.is_finite() {
+            (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16
+        } else {
+            0
+        }
+    };
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the

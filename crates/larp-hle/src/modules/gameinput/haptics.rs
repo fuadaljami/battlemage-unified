@@ -74,6 +74,9 @@ static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
+static USB_ENDPOINT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Latest synthesized fallback `(low, high)` motor request tagged with feedback generation.
+static FALLBACK_MOTORS: AtomicU64 = AtomicU64::new(0);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
@@ -244,9 +247,75 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
 
 pub(super) fn clear_pending() {
     let now = super::feedback::Feedback::current();
+    FALLBACK_MOTORS.store(0, Ordering::Release);
     if let Some(ring) = lock().as_mut() {
         ring.clear();
         ring.generation = now;
+    }
+}
+
+pub(super) fn usb_endpoint_active() -> bool {
+    USB_ENDPOINT_ACTIVE.load(Ordering::Acquire)
+}
+
+fn set_usb_endpoint_active(active: bool) {
+    USB_ENDPOINT_ACTIVE.store(active, Ordering::Release);
+    if active {
+        // USB audio actuators now own PadHaptics; drop any pending fallback motors immediately.
+        FALLBACK_MOTORS.store(0, Ordering::Release);
+    }
+}
+
+pub(super) fn take_fallback_motors() -> super::feedback::Motors {
+    super::feedback::Motors(FALLBACK_MOTORS.swap(0, Ordering::AcqRel))
+}
+
+/// Maps a quantized fallback motor level in `0.0..=16.0` to `0..=65520`.
+/// Rejects `NaN`/`+-Inf` as `0` and clamps BEFORE scaling so multiplying by
+/// `4095.0` can never exceed `u16::MAX`.
+pub(super) fn quantized_motor_speed(level: f32) -> u16 {
+    if !level.is_finite() {
+        return 0;
+    }
+    (level.clamp(0.0, 16.0) * 4095.0).round() as u16
+}
+
+/// Synthesizes fallback `(low, high)` motor speeds from a stereo `PadHaptics`
+/// frame. Non-finite samples are ignored (`0.0`); finite channel peaks are
+/// clamped to `[0.0, 1.0]` before scaling into the `[0.0, 16.0]` domain.
+pub(super) fn fallback_motors_from_haptics(left: &[f32], right: &[f32]) -> (u16, u16) {
+    let (mut peak_l, mut peak_r) = (0.0f32, 0.0f32);
+    for (&l, &r) in left.iter().zip(right) {
+        if l.is_finite() {
+            peak_l = peak_l.max(l.abs());
+        }
+        if r.is_finite() {
+            peak_r = peak_r.max(r.abs());
+        }
+    }
+    (
+        quantized_motor_speed(peak_l.clamp(0.0, 1.0) * 16.0),
+        quantized_motor_speed(peak_r.clamp(0.0, 1.0) * 16.0),
+    )
+}
+
+fn publish_fallback_for_generation(
+    captured: super::feedback::Feedback,
+    left: &[f32],
+    right: &[f32],
+) {
+    if !captured.enabled() || usb_endpoint_active() {
+        return;
+    }
+    let now = super::feedback::Feedback::current();
+    if !now.enabled() || now != captured {
+        return;
+    }
+    let (low, high) = fallback_motors_from_haptics(left, right);
+    let packed = captured.motors(low, high).0;
+    // Re-check after computing peaks so a mute or USB connect edge cannot store stale rumble.
+    if !usb_endpoint_active() && super::feedback::Feedback::current() == captured {
+        FALLBACK_MOTORS.store(packed, Ordering::Release);
     }
 }
 
@@ -262,6 +331,9 @@ fn push_capture_for_generation(captured: super::feedback::Feedback, left: &[f32]
     if !captured.enabled() {
         return;
     }
+    // Synthesize fallback motors even when `RING_STATE` is `None` or no DualSense
+    // USB audio endpoint is open. Suppressed whenever USB audio haptics is active.
+    publish_fallback_for_generation(captured, left, right);
     // Losing a haptic frame is preferable to stalling the audio mixer.
     let mut state = match RING_STATE.try_lock() {
         Ok(state) => state,
@@ -340,7 +412,9 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    if ACTIVE.load(Ordering::Relaxed) {
+    if ACTIVE.load(Ordering::Relaxed)
+        || (!LIVE_DISABLED.load(Ordering::Relaxed) && !STOPPING.load(Ordering::Relaxed))
+    {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
@@ -489,6 +563,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
         HapticsSetting::Off => {
             LIVE_DISABLED.store(true, Ordering::Release);
             ACTIVE.store(false, Ordering::Release);
+            FALLBACK_MOTORS.store(0, Ordering::Release);
             if let Some(ring) = lock().as_mut() {
                 ring.clear();
             }
@@ -526,6 +601,8 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    set_usb_endpoint_active(false);
+    FALLBACK_MOTORS.store(0, Ordering::Release);
     if let Some(ring) = lock().as_mut() {
         ring.clear();
     }
@@ -831,6 +908,14 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            struct UsbEndpointActiveGuard;
+            impl Drop for UsbEndpointActiveGuard {
+                fn drop(&mut self) {
+                    super::set_usb_endpoint_active(false);
+                }
+            }
+            super::set_usb_endpoint_active(true);
+            let _usb_guard = UsbEndpointActiveGuard;
             tracing::info!(
                 name,
                 channels,
@@ -1199,6 +1284,10 @@ mod tests {
     fn mute_during_capture_and_immediate_unmute_discard_stale_haptics_samples() {
         use super::super::feedback::{self, Feedback};
 
+        let _test_guard = feedback::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
         struct RestoreFeedback;
         impl Drop for RestoreFeedback {
             fn drop(&mut self) {
@@ -1267,6 +1356,9 @@ mod tests {
 
     #[test]
     fn capture_try_lock_counts_contended_drops_without_blocking() {
+        let _test_guard = super::super::feedback::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         CONTENDED_DROPS.store(0, Ordering::Relaxed);
         {
             let mut busy = lock();
@@ -1289,5 +1381,93 @@ mod tests {
         assert_eq!(out[..2], [[0.25, 0.75], [-0.5, -1.0]]);
         *guard = None;
         CONTENDED_DROPS.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn quantized_motor_speed_rejects_non_finite_and_clamps_before_scaling() {
+        assert_eq!(quantized_motor_speed(0.0), 0);
+        assert_eq!(quantized_motor_speed(-0.0), 0);
+        assert_eq!(quantized_motor_speed(-1.0), 0);
+        assert_eq!(quantized_motor_speed(-100.0), 0);
+        assert_eq!(quantized_motor_speed(f32::NAN), 0);
+        assert_eq!(quantized_motor_speed(f32::INFINITY), 0);
+        assert_eq!(quantized_motor_speed(f32::NEG_INFINITY), 0);
+        assert_eq!(quantized_motor_speed(1.0), 4095);
+        assert_eq!(quantized_motor_speed(16.0), 65520);
+        assert_eq!(quantized_motor_speed(16.01), 65520);
+        assert_eq!(quantized_motor_speed(32.0), 65520);
+        assert_eq!(quantized_motor_speed(f32::MAX), 65520);
+
+        // End-to-end synthesis from PadHaptics audio samples.
+        assert_eq!(fallback_motors_from_haptics(&[0.0, 0.0], &[0.0, 0.0]), (0, 0));
+        assert_eq!(
+            fallback_motors_from_haptics(&[f32::NAN, f32::INFINITY], &[f32::NEG_INFINITY, f32::NAN]),
+            (0, 0)
+        );
+        assert_eq!(
+            fallback_motors_from_haptics(&[1.0, 0.0], &[-1.0, 0.0]),
+            (65520, 65520)
+        );
+        assert_eq!(
+            fallback_motors_from_haptics(&[2.5, f32::MAX], &[-10.0, 0.25]),
+            (65520, 65520)
+        );
+        assert_eq!(
+            fallback_motors_from_haptics(&[0.5, f32::NAN], &[0.0, -0.25]),
+            (32760, 16380)
+        );
+    }
+
+    #[test]
+    fn fallback_motors_route_when_ring_is_none_and_suppress_when_usb_active_or_muted() {
+        use super::super::feedback::{self, Feedback};
+
+        let _test_guard = feedback::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_usb_endpoint_active(false);
+                FALLBACK_MOTORS.store(0, Ordering::Release);
+                feedback::set_feedback_strength(10);
+                *lock() = None;
+            }
+        }
+        let _restore = Restore;
+
+        feedback::set_feedback_strength(10);
+        *lock() = None;
+        set_usb_endpoint_active(false);
+        FALLBACK_MOTORS.store(0, Ordering::Release);
+
+        // No DualSense USB audio ring installed: fallback synthesis still publishes.
+        let gen0 = Feedback::current();
+        push_capture_for_generation(gen0, &[0.5, 0.25], &[1.0, 0.0]);
+        assert_eq!(take_fallback_motors().at(gen0), (32760, 65520));
+
+        // When USB audio endpoint becomes active, fallback is cleared and suppressed.
+        push_capture_for_generation(gen0, &[1.0], &[1.0]);
+        set_usb_endpoint_active(true);
+        assert_eq!(take_fallback_motors().0, 0);
+        push_capture_for_generation(gen0, &[1.0], &[1.0]);
+        assert_eq!(take_fallback_motors().0, 0);
+
+        // Endpoint loss restores fallback routing immediately.
+        set_usb_endpoint_active(false);
+        push_capture_for_generation(gen0, &[0.25], &[0.5]);
+        assert_eq!(take_fallback_motors().at(gen0), (16380, 32760));
+
+        // Mute clears fallback immediately; stale pre-mute capture cannot replay after unmute.
+        push_capture_for_generation(gen0, &[1.0], &[1.0]);
+        feedback::set_feedback_strength(0);
+        assert_eq!(take_fallback_motors().0, 0);
+        push_capture_for_generation(gen0, &[1.0], &[1.0]);
+        assert_eq!(take_fallback_motors().0, 0);
+        feedback::set_feedback_strength(10);
+        let gen2 = Feedback::current();
+        push_capture_for_generation(gen0, &[1.0], &[1.0]);
+        assert_eq!(take_fallback_motors().at(gen2), (0, 0));
     }
 }
