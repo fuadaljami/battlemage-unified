@@ -1465,13 +1465,48 @@ const fn small_part_barrier_chunk(battlemage: bool) -> usize {
     if battlemage { SMALL_PART_BARRIERS } else { usize::MAX }
 }
 
-/// Failed or unclosed auxiliary command lists quarantined so `Lease::Drop`
-/// never resets an open allocator and an unsubmitted open list is never
-/// COM-dropped (`#2246`). Never locked on the normal path.
+/// Failed, aborted, unkept, or unclosed auxiliary command lists quarantined
+/// so `Lease::Drop` never resets an in-use or open allocator and an
+/// unsubmitted or unkept list is never COM-dropped (`#2246`). Never locked on
+/// the normal path.
 static QUARANTINED_SMALL_LISTS: Mutex<Vec<Small>> = Mutex::new(Vec::new());
 
 fn quarantine_small(small: Small) {
     QUARANTINED_SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push(small);
+}
+
+/// Failed or aborted copy-queue auxiliary command lists quarantined without
+/// calling `Lease::closed()` or COM-dropping an open list (`#2246`). Never
+/// locked on the normal path.
+static QUARANTINED_COPY_LISTS: Mutex<Vec<CopySmall>> = Mutex::new(Vec::new());
+
+fn quarantine_copy(copy: CopySmall) {
+    QUARANTINED_COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push(copy);
+}
+
+/// Quarantines a `CopySmall` (or test double) if dropped without being taken
+/// (`#2246`).
+struct CopyQuarantineGuard<T, F: FnOnce(T)> {
+    item: Option<T>,
+    quarantine: Option<F>,
+}
+
+impl<T, F: FnOnce(T)> CopyQuarantineGuard<T, F> {
+    const fn new(quarantine: F) -> Self {
+        Self { item: None, quarantine: Some(quarantine) }
+    }
+
+    fn take(&mut self) -> Option<T> {
+        self.item.take()
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for CopyQuarantineGuard<T, F> {
+    fn drop(&mut self) {
+        if let (Some(item), Some(quarantine)) = (self.item.take(), self.quarantine.take()) {
+            quarantine(item);
+        }
+    }
 }
 
 /// Pure rolling/closing/aborting state machine for [`SmallParts`].
@@ -1593,6 +1628,24 @@ impl<S> SmallPartsCore<S> {
         }
         self.failed = true;
     }
+
+    fn drain_unkept(&mut self, mut quarantine: impl FnMut(S)) {
+        for sent in self.done.drain(..) {
+            quarantine(sent);
+        }
+        if let Some(now) = self.now.take() {
+            quarantine(now);
+        }
+    }
+
+    fn drop_with(&mut self, quarantine: impl FnMut(S)) {
+        if self.sent {
+            self.drain_unkept(quarantine);
+        } else {
+            self.drain_unkept(quarantine);
+            self.failed = true;
+        }
+    }
 }
 
 /// One send ahead of a submission as the lists it takes: on native discrete
@@ -1627,7 +1680,7 @@ impl<'h> SmallParts<'h> {
             |full| crate::submitzones::host(|| unsafe { full.1.Close() }),
             |full| full.0.closed(),
             |next| crate::cardzones::layer(&next.1, true, name),
-            retire,
+            quarantine_small,
             quarantine_small,
         )?;
         Ok(&small.1)
@@ -1688,7 +1741,7 @@ impl<'h> SmallParts<'h> {
                     Ok(())
                 })
             },
-            retire,
+            quarantine_small,
             quarantine_small,
         )
     }
@@ -1707,7 +1760,7 @@ impl<'h> SmallParts<'h> {
 
 impl Drop for SmallParts<'_> {
     fn drop(&mut self) {
-        self.core.abort(retire, quarantine_small);
+        self.core.drop_with(quarantine_small);
     }
 }
 
@@ -2031,6 +2084,215 @@ mod small_parts_tests {
         assert_eq!(err, "send-close-err");
         assert_eq!(retired, vec![(10, 1)]);
         assert_eq!(quarantined, vec![(11, 0)]);
+    }
+
+    #[test]
+    fn drain_unkept_quarantines_submitted_done_and_now_and_is_noop_once_drained() {
+        let mut core = SmallPartsCore::new(FakeList::new(0), true);
+        core.list_with(
+            136,
+            || "fail",
+            || "oom",
+            || None,
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_| {},
+            |_| panic!("must not retire"),
+            |_| panic!("must not quarantine"),
+        )
+        .unwrap();
+        core.list_with(
+            5,
+            || "fail",
+            || "oom",
+            || Some(FakeList::new(1)),
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_| {},
+            |_| panic!("must not retire"),
+            |_| panic!("must not quarantine"),
+        )
+        .unwrap();
+        core.send_with(
+            || "fail",
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_, _| Ok(()),
+            |_| panic!("must not retire"),
+            |_| panic!("must not quarantine"),
+        )
+        .unwrap();
+
+        // Double-send calls abort() while sent == true; lists must stay intact until keep()/drop.
+        let err = core
+            .send_with(
+                || "fail",
+                |_| panic!("must not close on double-send"),
+                |_| panic!("must not close on double-send"),
+                |_| panic!("must not mark closed on double-send"),
+                |_, _| panic!("must not execute on double-send"),
+                |_| panic!("must not retire submitted list"),
+                |_| panic!("must not quarantine inside abort after send"),
+            )
+            .unwrap_err();
+        assert_eq!(err, "fail");
+        assert_eq!(core.done.len(), 1);
+        assert!(core.now.is_some());
+
+        // Dropping after send_with without keep() quarantines both done and now.
+        let mut quarantined = Vec::new();
+        core.drop_with(|l| quarantined.push((l.id, l.closed_calls.get())));
+        assert_eq!(quarantined, vec![(0, 1), (1, 1)]);
+
+        // Calling drain_unkept / drop_with again after draining is a no-op.
+        core.drain_unkept(|_| panic!("must not quarantine twice"));
+        core.drop_with(|_| panic!("must not quarantine twice"));
+
+        // Simulating keep() draining done and taking now before drop is also a no-op.
+        let mut kept_core = SmallPartsCore::new(FakeList::new(2), true);
+        kept_core
+            .send_with(
+                || "fail",
+                |_| {},
+                |_| Ok(()),
+                |l| l.closed_calls.set(l.closed_calls.get() + 1),
+                |_, _| Ok(()),
+                |_| panic!("must not retire"),
+                |_| panic!("must not quarantine"),
+            )
+            .unwrap();
+        let _ = kept_core.done.drain(..);
+        let _ = kept_core.now.take();
+        kept_core.drop_with(|_| panic!("must not quarantine after keep"));
+    }
+
+    #[test]
+    fn unsent_closed_abort_routes_to_quarantine_not_retire() {
+        // Case A: drop_with on an unsent roll routes both closed `done` and open `now` to quarantine.
+        let mut core = SmallPartsCore::new(FakeList::new(0), true);
+        core.list_with(
+            136,
+            || "fail",
+            || "oom",
+            || None,
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_| {},
+            |_| panic!("must not retire"),
+            |_| panic!("must not quarantine"),
+        )
+        .unwrap();
+        core.list_with(
+            5,
+            || "fail",
+            || "oom",
+            || Some(FakeList::new(1)),
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_| {},
+            |_| panic!("must not retire"),
+            |_| panic!("must not quarantine"),
+        )
+        .unwrap();
+        let mut quarantined = Vec::new();
+        core.drop_with(|l| quarantined.push((l.id, l.closed_calls.get())));
+        assert_eq!(quarantined, vec![(0, 1), (1, 0)]);
+        assert!(core.failed);
+
+        // Case B: execute failure after closing `now` routes both closed parts to quarantine when wired like SmallParts::send.
+        let mut send_core = SmallPartsCore::new(FakeList::new(10), true);
+        send_core
+            .list_with(
+                136,
+                || "fail",
+                || "oom",
+                || None,
+                |_| {},
+                |_| Ok(()),
+                |l| l.closed_calls.set(l.closed_calls.get() + 1),
+                |_| {},
+                |_| panic!("must not retire"),
+                |_| panic!("must not quarantine"),
+            )
+            .unwrap();
+        send_core
+            .list_with(
+                5,
+                || "fail",
+                || "oom",
+                || Some(FakeList::new(11)),
+                |_| {},
+                |_| Ok(()),
+                |l| l.closed_calls.set(l.closed_calls.get() + 1),
+                |_| {},
+                |_| panic!("must not retire"),
+                |_| panic!("must not quarantine"),
+            )
+            .unwrap();
+        let send_quarantined = std::cell::RefCell::new(Vec::new());
+        let err = send_core
+            .send_with(
+                || "fail",
+                |_| {},
+                |_| Ok(()),
+                |l| l.closed_calls.set(l.closed_calls.get() + 1),
+                |_, _| Err("exec-fail"),
+                |l| send_quarantined.borrow_mut().push((l.id, l.closed_calls.get())),
+                |l| send_quarantined.borrow_mut().push((l.id, l.closed_calls.get())),
+            )
+            .unwrap_err();
+        assert_eq!(err, "exec-fail");
+        assert_eq!(*send_quarantined.borrow(), vec![(10, 1), (11, 1)]);
+        assert!(send_core.failed);
+    }
+
+    #[test]
+    fn copy_quarantine_guard_quarantines_on_err_drop_and_is_noop_after_take() {
+        let quarantined = std::cell::RefCell::new(Vec::new());
+
+        // Early Err before take() quarantines the open list without calling closed().
+        let early: Result<(), &str> = (|| {
+            let mut guard = CopyQuarantineGuard::new(|l: FakeList| {
+                quarantined.borrow_mut().push((l.id, l.closed_calls.get()));
+            });
+            guard.item = Some(FakeList::new(1));
+            Err("early")?;
+            let _ = guard.take();
+            Ok(())
+        })();
+        assert_eq!(early, Err("early"));
+        assert_eq!(*quarantined.borrow(), vec![(1, 0)]);
+
+        // Simulated Close()/cast() failure while borrowed leaves item in guard and quarantines it.
+        let close_fail: Result<(), &str> = (|| {
+            let mut guard = CopyQuarantineGuard::new(|l: FakeList| {
+                quarantined.borrow_mut().push((l.id, l.closed_calls.get()));
+            });
+            guard.item = Some(FakeList::new(2));
+            if let Some(_copy) = guard.item.as_ref() {
+                Err("close-fail")?;
+                let _ = guard.take();
+            }
+            Ok(())
+        })();
+        assert_eq!(close_fail, Err("close-fail"));
+        assert_eq!(*quarantined.borrow(), vec![(1, 0), (2, 0)]);
+
+        // Normal path after take() is a no-op on drop.
+        let taken = (|| {
+            let mut guard = CopyQuarantineGuard::new(|l: FakeList| {
+                quarantined.borrow_mut().push((l.id, l.closed_calls.get()));
+            });
+            guard.item = Some(FakeList::new(3));
+            guard.take().unwrap()
+        })();
+        assert_eq!(taken.id, 3);
+        assert_eq!(*quarantined.borrow(), vec![(1, 0), (2, 0)]);
     }
 }
 
@@ -15604,7 +15866,6 @@ impl Host {
         } else {
             Default::default()
         };
-        let mut on_copy: Option<CopySmall> = None;
         let mut no_copy_list = false;
         let mut engine_textures: std::collections::HashSet<usize> = Default::default();
         let mut engine_copies = 0usize;
@@ -15623,6 +15884,7 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
+                let mut on_copy = CopyQuarantineGuard::new(quarantine_copy);
                 let mut gfx_batch: MipsGfxBatch<
                     D3D12_RESOURCE_BARRIER,
                     (usize, &ID3D12Resource, &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]),
@@ -15689,18 +15951,18 @@ impl Host {
                             if (engine || (early_late && ahead == 0)) && !would {
                                 engine_kept += 1;
                             }
-                            if would && on_copy.is_none() && !no_copy_list {
-                                on_copy = self.copy_list();
-                                if on_copy.is_none() {
+                            if would && on_copy.item.is_none() && !no_copy_list {
+                                on_copy.item = self.copy_list();
+                                if on_copy.item.is_none() {
                                     no_copy_list = true;
                                     crate::copyengine::kept_old();
                                 }
                             }
-                            let to_copy = would && on_copy.is_some();
+                            let to_copy = would && on_copy.item.is_some();
                             if to_copy {
                                 engine_textures.insert(key);
                                 engine_copies += copies.len();
-                                let rec = &on_copy.as_ref().unwrap().1;
+                                let rec = &on_copy.item.as_ref().unwrap().1;
                                 for &(subresource, footprint) in copies {
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -15755,7 +16017,7 @@ impl Host {
                     }
                 }
                 flush_gfx(&mut gfx_batch, &seen, &mut parts)?;
-                if let Some((copy_lease, copy, copy_list7)) = on_copy.take() {
+                if let Some((_, copy, _)) = on_copy.item.as_ref() {
                     let hop = std::time::Instant::now();
                     copy.Close()?;
                     let copy_at = next_copy_fence(self.copy_sent.load(Ordering::Acquire));
@@ -15763,7 +16025,8 @@ impl Host {
                         self.copy_queue.ExecuteCommandLists(&[Some(copy.cast()?)]);
                         Ok(())
                     })?;
-                    keep_copy(copy_at, (copy_lease, copy, copy_list7));
+                    let copy_small = on_copy.take().expect("checked Some above");
+                    keep_copy(copy_at, copy_small);
                     COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                     // Order graphics queue behind the copy queue BEFORE executing `list`
                     // so `COMMON -> rest` barriers run after the copy decays to `COMMON`.
