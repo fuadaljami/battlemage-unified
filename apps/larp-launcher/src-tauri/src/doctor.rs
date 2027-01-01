@@ -160,29 +160,219 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
-/// Resolves the D3D12 Agility SDK directory containing `D3D12Core.dll` beside `larp.exe`
-/// (or beside the launcher executable as fallback).
+/// Resolves the D3D12 Agility SDK directory (`<runner_dir>\D3D12`) containing `D3D12Core.dll`
+/// strictly beside the selected runner (`larp_exe`). Never falls back to an unrelated nested
+/// directory or the launcher executable's own directory.
 pub fn resolve_agility_dir(larp_exe: Option<&Path>) -> Option<PathBuf> {
-    let candidates_for = |base: &Path| [base.join("D3D12"), base.join("bin").join("D3D12")];
-    if let Some(exe) = larp_exe
-        && let Some(parent) = exe.parent()
-    {
-        for dir in candidates_for(parent) {
-            if dir.join("D3D12Core.dll").is_file() {
-                return Some(dir);
-            }
+    let exe = larp_exe?;
+    let parent = exe.parent()?;
+    let dir = parent.join("D3D12");
+    dir.join("D3D12Core.dll").is_file().then_some(dir)
+}
+
+/// Validates and encodes a runner-staged Agility SDK directory as a strict ASCII/ANSI `CString`
+/// with a trailing path separator for `ID3D12SDKConfiguration1::CreateDeviceFactory` (`LPCSTR`).
+/// Never uses `to_string_lossy()`; rejects non-UTF-8, `U+FFFD`, non-ASCII, empty, and NUL paths.
+fn encode_agility_sdk_path(dir: &Path) -> Option<std::ffi::CString> {
+    let raw = dir.to_str()?;
+    if raw.is_empty() || raw.contains('\u{FFFD}') || !raw.is_ascii() || raw.contains('\0') {
+        return None;
+    }
+    let mut normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    if normalized.is_empty() {
+        return None;
+    }
+    if !normalized.ends_with('\\') && !normalized.ends_with('/') {
+        normalized.push('\\');
+    }
+    std::ffi::CString::new(normalized).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum D3d12ProbeRuntime {
+    Agility,
+    Inbox,
+    None,
+}
+
+impl D3d12ProbeRuntime {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agility => "agility",
+            Self::Inbox => "inbox",
+            Self::None => "none",
         }
     }
-    if let Ok(self_exe) = std::env::current_exe()
-        && let Some(parent) = self_exe.parent()
-    {
-        for dir in [parent.join("bin").join("D3D12"), parent.join("D3D12")] {
-            if dir.join("D3D12Core.dll").is_file() {
-                return Some(dir);
-            }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct D3d12CapsSample {
+    arch_hr: i32,
+    opt_hr: i32,
+    uma: bool,
+    gpu_upload_heap_supported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct D3d12ProbeOutcome {
+    rebar_status: String,
+    is_uma: bool,
+    options_runtime: D3d12ProbeRuntime,
+    arch_runtime: D3d12ProbeRuntime,
+    sdk_version: Option<u32>,
+}
+
+impl D3d12ProbeOutcome {
+    fn unknown() -> Self {
+        Self {
+            rebar_status: "Unknown".to_owned(),
+            is_uma: false,
+            options_runtime: D3d12ProbeRuntime::None,
+            arch_runtime: D3d12ProbeRuntime::None,
+            sdk_version: None,
         }
     }
-    None
+}
+
+trait D3d12ProbeBackend {
+    type SdkConfig;
+    type Factory;
+    type Device;
+
+    fn get_sdk_configuration(&mut self) -> (i32, Option<Self::SdkConfig>);
+    fn create_device_factory(
+        &mut self,
+        sdk_cfg: &Self::SdkConfig,
+        sdk_version: u32,
+        sdk_path: &std::ffi::CStr,
+    ) -> (i32, Option<Self::Factory>);
+    fn factory_create_device(
+        &mut self,
+        factory: &Self::Factory,
+        adapter_luid: u64,
+    ) -> (i32, Option<Self::Device>);
+    fn inbox_create_device(&mut self, adapter_luid: u64) -> (i32, Option<Self::Device>);
+    fn query_caps(&mut self, device: &Self::Device) -> D3d12CapsSample;
+    fn release_device(&mut self, device: Self::Device);
+    fn release_factory(&mut self, factory: Self::Factory);
+    fn release_sdk_config(&mut self, sdk_cfg: Self::SdkConfig);
+}
+
+/// Probes runner-staged Agility SDK FIRST (strictly paired with the DLL's own parsed SDK version,
+/// a valid ASCII/ANSI `LPCSTR` path, and the target adapter LUID), falling back to inbox
+/// `D3D12CreateDevice` when staging is absent, invalid, unrepresentable, or fails. Every non-null
+/// COM handle acquired from the backend is released in reverse order on every exit path.
+fn probe_d3d12_caps_with_backend<B: D3d12ProbeBackend>(
+    backend: &mut B,
+    adapter_luid: u64,
+    agility_dir: Option<&Path>,
+) -> D3d12ProbeOutcome {
+    let mut arch_hr = -1;
+    let mut opt_hr = -1;
+    let mut uma_flag = false;
+    let mut gpu_upload_flag = false;
+    let mut options_runtime = D3d12ProbeRuntime::None;
+    let mut arch_runtime = D3d12ProbeRuntime::None;
+    let mut used_sdk_version = None;
+
+    if let Some(dir) = agility_dir
+        && let Some(sdk_path_c) = encode_agility_sdk_path(dir)
+        && let Ok(dll_bytes) = fs::read(dir.join("D3D12Core.dll"))
+        && let Some(sdk_ver) = parse_d3d12_sdk_version(&dll_bytes)
+    {
+        let (cfg_hr, sdk_cfg_opt) = backend.get_sdk_configuration();
+        if let Some(sdk_cfg) = sdk_cfg_opt {
+            if cfg_hr >= 0 {
+                let (fac_hr, factory_opt) =
+                    backend.create_device_factory(&sdk_cfg, sdk_ver, &sdk_path_c);
+                if let Some(factory) = factory_opt {
+                    if fac_hr >= 0 {
+                        let (dev_hr, dev_opt) =
+                            backend.factory_create_device(&factory, adapter_luid);
+                        if let Some(device) = dev_opt {
+                            if dev_hr >= 0 {
+                                let sample = backend.query_caps(&device);
+                                if sample.opt_hr >= 0 {
+                                    opt_hr = sample.opt_hr;
+                                    gpu_upload_flag = sample.gpu_upload_heap_supported;
+                                    options_runtime = D3d12ProbeRuntime::Agility;
+                                    used_sdk_version = Some(sdk_ver);
+                                }
+                                if sample.arch_hr >= 0 {
+                                    arch_hr = sample.arch_hr;
+                                    uma_flag = sample.uma;
+                                    arch_runtime = D3d12ProbeRuntime::Agility;
+                                    used_sdk_version = Some(sdk_ver);
+                                }
+                            }
+                            backend.release_device(device);
+                        }
+                    }
+                    backend.release_factory(factory);
+                }
+            }
+            backend.release_sdk_config(sdk_cfg);
+        }
+    }
+
+    if opt_hr < 0 || arch_hr < 0 {
+        let (inbox_hr, inbox_opt) = backend.inbox_create_device(adapter_luid);
+        if let Some(device) = inbox_opt {
+            if inbox_hr >= 0 {
+                let sample = backend.query_caps(&device);
+                if opt_hr < 0 && sample.opt_hr >= 0 {
+                    opt_hr = sample.opt_hr;
+                    gpu_upload_flag = sample.gpu_upload_heap_supported;
+                    options_runtime = D3d12ProbeRuntime::Inbox;
+                }
+                if arch_hr < 0 && sample.arch_hr >= 0 {
+                    arch_hr = sample.arch_hr;
+                    uma_flag = sample.uma;
+                    arch_runtime = D3d12ProbeRuntime::Inbox;
+                }
+            }
+            backend.release_device(device);
+        }
+    }
+
+    let rebar_status = if opt_hr < 0 {
+        "Unknown".to_owned()
+    } else if gpu_upload_flag {
+        "Enabled".to_owned()
+    } else {
+        "Disabled".to_owned()
+    };
+    let is_uma = arch_hr >= 0 && uma_flag;
+    D3d12ProbeOutcome {
+        rebar_status,
+        is_uma,
+        options_runtime,
+        arch_runtime,
+        sdk_version: used_sdk_version,
+    }
+}
+
+fn format_probe_runtime(outcome: &D3d12ProbeOutcome) -> String {
+    let label = |rt: D3d12ProbeRuntime| match (rt, outcome.sdk_version) {
+        (D3d12ProbeRuntime::Agility, Some(v)) => format!("agility SDK {v}"),
+        _ => rt.as_str().to_owned(),
+    };
+    if outcome.options_runtime == outcome.arch_runtime {
+        format!("runtime: {}", label(outcome.options_runtime))
+    } else {
+        format!(
+            "runtime: {} (options), {} (architecture)",
+            label(outcome.options_runtime),
+            label(outcome.arch_runtime)
+        )
+    }
 }
 
 /// Parses the exported `D3D12SDKVersion` data symbol from a PE32+ `D3D12Core.dll`
@@ -258,12 +448,18 @@ fn exported_d3d12_sdk_version(dll: &[u8]) -> Option<u32> {
 
 #[cfg(windows)]
 pub fn detect_hardware() -> HardwareInfo {
-    let agility = resolve_agility_dir(None);
-    detect_hardware_with_agility(agility.as_deref())
+    detect_hardware_with_agility(None)
 }
 
 #[cfg(windows)]
 pub fn detect_hardware_with_agility(agility_dir: Option<&Path>) -> HardwareInfo {
+    detect_hardware_with_agility_and_runtime(agility_dir).0
+}
+
+#[cfg(windows)]
+fn detect_hardware_with_agility_and_runtime(
+    agility_dir: Option<&Path>,
+) -> (HardwareInfo, D3d12ProbeOutcome) {
     use windows::Wdk::System::SystemServices::RtlGetVersion;
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
@@ -315,10 +511,16 @@ pub fn detect_hardware_with_agility(agility_dir: Option<&Path>) -> HardwareInfo 
         None => (None, 0, 0, 0, 0),
     };
 
-    let (rebar_status, is_uma) = primary_adapter.as_ref().map_or_else(
-        || ("Unknown".to_owned(), false),
-        |(adapter, _)| probe_d3d12_adapter_caps(adapter, agility_dir),
+    let probe_outcome = primary_adapter.as_ref().map_or_else(
+        D3d12ProbeOutcome::unknown,
+        |(adapter, desc)| {
+            let adapter_luid = (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
+                | u64::from(desc.AdapterLuid.LowPart);
+            probe_d3d12_adapter_caps(adapter, adapter_luid, agility_dir)
+        },
     );
+    let rebar_status = probe_outcome.rebar_status.clone();
+    let is_uma = probe_outcome.is_uma;
 
     let local_budget_mb = primary_adapter
         .as_ref()
@@ -369,7 +571,7 @@ pub fn detect_hardware_with_agility(agility_dir: Option<&Path>) -> HardwareInfo 
         "Windows".to_owned()
     };
 
-    HardwareInfo {
+    let hw = HardwareInfo {
         gpu_name,
         vendor: GpuVendor::from_pci_id(vendor_id),
         vendor_id,
@@ -383,23 +585,25 @@ pub fn detect_hardware_with_agility(agility_dir: Option<&Path>) -> HardwareInfo 
         total_ram_mb,
         commit_limit_mb,
         os_version,
-    }
+    };
+    (hw, probe_outcome)
 }
 
 /// Probes GPU Upload Heap support (`D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported`) and UMA
-/// (`D3D12_FEATURE_ARCHITECTURE1::UMA`) on the given DXGI adapter using raw `D3D12CreateDevice`
-/// + COM vtable calls so no extra `windows` crate features are required.
+/// (`D3D12_FEATURE_ARCHITECTURE1::UMA`) on the given DXGI adapter using raw COM vtable calls so no
+/// extra `windows` crate features are required.
 ///
-/// On Windows 10, the inbox `d3d12.dll` does not support `D3D12_FEATURE_D3D12_OPTIONS16` (45).
-/// When `opt_hr < 0` (or device creation fails) and an Agility SDK directory containing
-/// `D3D12Core.dll` is provided, falls back to `D3D12GetInterface(CLSID_D3D12SDKConfiguration)` ->
-/// `ID3D12SDKConfiguration1::CreateDeviceFactory` -> `ID3D12DeviceFactory::CreateDevice`.
+/// Tries the selected runner's staged Agility SDK (`D3D12\D3D12Core.dll`) FIRST via
+/// `D3D12GetInterface(CLSID_D3D12SDKConfiguration)` -> `ID3D12SDKConfiguration1::CreateDeviceFactory`
+/// -> `ID3D12DeviceFactory::CreateDevice`, and falls back to inbox `D3D12CreateDevice` when staging
+/// is absent, corrupt, non-ASCII/unrepresentable as `LPCSTR`, missing the interface, or fails.
 #[cfg(windows)]
 fn probe_d3d12_adapter_caps(
     adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+    adapter_luid: u64,
     agility_dir: Option<&Path>,
-) -> (String, bool) {
-    use std::ffi::{CString, c_void};
+) -> D3d12ProbeOutcome {
+    use std::ffi::{CStr, c_void};
     use windows::core::{GUID, Interface};
 
     const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
@@ -504,145 +708,155 @@ fn probe_d3d12_adapter_caps(
         }
     }
 
-    unsafe fn query_device_caps_and_release(device: *mut c_void) -> (i32, i32, bool, bool) {
-        let mut arch = D3D12FeatureDataArchitecture1::default();
-        let mut options = D3D12FeatureDataOptions16::default();
-        let (arch_hr, opt_hr) = unsafe {
-            let vtable = *(device as *const *const *const c_void);
-            let check_fn: CheckFeatureSupportFn =
-                std::mem::transmute(*vtable.add(VTABLE_CHECK_FEATURE_SUPPORT));
-            let a_res = check_fn(
-                device,
-                D3D12_FEATURE_ARCHITECTURE1,
-                std::ptr::from_mut(&mut arch).cast::<c_void>(),
-                std::mem::size_of::<D3D12FeatureDataArchitecture1>() as u32,
-            );
-            let o_res = check_fn(
-                device,
-                D3D12_FEATURE_D3D12_OPTIONS16,
-                std::ptr::from_mut(&mut options).cast::<c_void>(),
-                std::mem::size_of::<D3D12FeatureDataOptions16>() as u32,
-            );
-            release_com(device);
-            (a_res, o_res)
-        };
-        (
-            arch_hr,
-            opt_hr,
-            arch.uma != 0,
-            options.gpu_upload_heap_supported != 0,
-        )
+    struct WindowsD3d12ProbeBackend {
+        adapter_raw: *mut c_void,
+        adapter_luid: u64,
     }
 
-    let mut device: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `adapter.as_raw()` is a live `IDXGIAdapter1` COM pointer for the call duration,
-    // `IID_ID3D12_DEVICE` points to a valid GUID, and `device` receives an owned COM interface
-    // pointer when `hr >= 0`.
-    let hr = unsafe {
-        D3D12CreateDevice(
-            adapter.as_raw(),
-            D3D_FEATURE_LEVEL_11_0,
-            &IID_ID3D12_DEVICE,
-            &mut device,
-        )
-    };
+    impl D3d12ProbeBackend for WindowsD3d12ProbeBackend {
+        type SdkConfig = *mut c_void;
+        type Factory = *mut c_void;
+        type Device = *mut c_void;
 
-    let (mut arch_hr, mut opt_hr, mut uma_flag, mut gpu_upload_flag) =
-        if hr >= 0 && !device.is_null() {
-            unsafe { query_device_caps_and_release(device) }
-        } else {
-            (-1, -1, false, false)
-        };
+        fn get_sdk_configuration(&mut self) -> (i32, Option<Self::SdkConfig>) {
+            let mut sdk_cfg: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `CLSID_D3D12_SDK_CONFIGURATION` and `IID_ID3D12_SDK_CONFIGURATION1`
+            // are verified against Windows SDK `d3d12.idl`; caller releases any non-null handle.
+            let hr = unsafe {
+                D3D12GetInterface(
+                    &CLSID_D3D12_SDK_CONFIGURATION,
+                    &IID_ID3D12_SDK_CONFIGURATION1,
+                    &mut sdk_cfg,
+                )
+            };
+            (hr, (!sdk_cfg.is_null()).then_some(sdk_cfg))
+        }
 
-    // Windows 10 inbox D3D12 fallback via Agility SDK `CreateDeviceFactory`.
-    if opt_hr < 0
-        && let Some(dir) = agility_dir
-    {
-        let core_dll = dir.join("D3D12Core.dll");
-        if let Ok(dll_bytes) = fs::read(&core_dll)
-            && let Some(sdk_ver) = parse_d3d12_sdk_version(&dll_bytes)
-        {
-            let mut path_str = dir.to_string_lossy().into_owned();
-            if let Some(stripped) = path_str.strip_prefix(r"\\?\") {
-                path_str = stripped.to_owned();
+        fn create_device_factory(
+            &mut self,
+            sdk_cfg: &Self::SdkConfig,
+            sdk_version: u32,
+            sdk_path: &CStr,
+        ) -> (i32, Option<Self::Factory>) {
+            let mut factory: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `sdk_cfg` is a live `ID3D12SDKConfiguration1` pointer, `sdk_path` is a
+            // strict ASCII/ANSI NUL-terminated string, and caller releases any non-null handle.
+            let hr = unsafe {
+                let vtable = *(*sdk_cfg as *const *const *const c_void);
+                let create_fac: CreateDeviceFactoryFn =
+                    std::mem::transmute(*vtable.add(VTABLE_CREATE_DEVICE_FACTORY));
+                create_fac(
+                    *sdk_cfg,
+                    sdk_version,
+                    sdk_path.as_ptr(),
+                    &IID_ID3D12_DEVICE_FACTORY,
+                    &mut factory,
+                )
+            };
+            (hr, (!factory.is_null()).then_some(factory))
+        }
+
+        fn factory_create_device(
+            &mut self,
+            factory: &Self::Factory,
+            adapter_luid: u64,
+        ) -> (i32, Option<Self::Device>) {
+            debug_assert_eq!(adapter_luid, self.adapter_luid);
+            let mut agility_device: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `factory` is a live `ID3D12DeviceFactory`, `self.adapter_raw` is the live
+            // `IDXGIAdapter1` matching `adapter_luid`, and caller releases any non-null handle.
+            let hr = unsafe {
+                let vtable = *(*factory as *const *const *const c_void);
+                let create_dev: FactoryCreateDeviceFn =
+                    std::mem::transmute(*vtable.add(VTABLE_FACTORY_CREATE_DEVICE));
+                create_dev(
+                    *factory,
+                    self.adapter_raw,
+                    D3D_FEATURE_LEVEL_11_0,
+                    &IID_ID3D12_DEVICE,
+                    &mut agility_device,
+                )
+            };
+            (hr, (!agility_device.is_null()).then_some(agility_device))
+        }
+
+        fn inbox_create_device(&mut self, adapter_luid: u64) -> (i32, Option<Self::Device>) {
+            debug_assert_eq!(adapter_luid, self.adapter_luid);
+            let mut device: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `self.adapter_raw` is the live `IDXGIAdapter1` matching `adapter_luid`,
+            // `IID_ID3D12_DEVICE` points to a valid GUID, and caller releases any non-null handle.
+            let hr = unsafe {
+                D3D12CreateDevice(
+                    self.adapter_raw,
+                    D3D_FEATURE_LEVEL_11_0,
+                    &IID_ID3D12_DEVICE,
+                    &mut device,
+                )
+            };
+            (hr, (!device.is_null()).then_some(device))
+        }
+
+        fn query_caps(&mut self, device: &Self::Device) -> D3d12CapsSample {
+            let mut arch = D3D12FeatureDataArchitecture1::default();
+            let mut options = D3D12FeatureDataOptions16::default();
+            // SAFETY: `device` is a live `ID3D12Device` pointer owned by the caller, who releases
+            // it immediately after this call.
+            let (arch_hr, opt_hr) = unsafe {
+                let vtable = *(*device as *const *const *const c_void);
+                let check_fn: CheckFeatureSupportFn =
+                    std::mem::transmute(*vtable.add(VTABLE_CHECK_FEATURE_SUPPORT));
+                let a_res = check_fn(
+                    *device,
+                    D3D12_FEATURE_ARCHITECTURE1,
+                    std::ptr::from_mut(&mut arch).cast::<c_void>(),
+                    std::mem::size_of::<D3D12FeatureDataArchitecture1>() as u32,
+                );
+                let o_res = check_fn(
+                    *device,
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    std::ptr::from_mut(&mut options).cast::<c_void>(),
+                    std::mem::size_of::<D3D12FeatureDataOptions16>() as u32,
+                );
+                (a_res, o_res)
+            };
+            D3d12CapsSample {
+                arch_hr,
+                opt_hr,
+                uma: arch.uma != 0,
+                gpu_upload_heap_supported: options.gpu_upload_heap_supported != 0,
             }
-            if !path_str.ends_with('\\') && !path_str.ends_with('/') {
-                path_str.push('\\');
-            }
-            if let Ok(sdk_path_c) = CString::new(path_str) {
-                let mut sdk_cfg: *mut c_void = std::ptr::null_mut();
-                // SAFETY: `CLSID_D3D12_SDK_CONFIGURATION` and `IID_ID3D12_SDK_CONFIGURATION1`
-                // are verified against Windows SDK `d3d12.idl`; all acquired COM pointers are
-                // released on every exit path.
-                let cfg_hr = unsafe {
-                    D3D12GetInterface(
-                        &CLSID_D3D12_SDK_CONFIGURATION,
-                        &IID_ID3D12_SDK_CONFIGURATION1,
-                        &mut sdk_cfg,
-                    )
-                };
-                if cfg_hr >= 0 && !sdk_cfg.is_null() {
-                    let mut factory: *mut c_void = std::ptr::null_mut();
-                    let fac_hr = unsafe {
-                        let vtable = *(sdk_cfg as *const *const *const c_void);
-                        let create_fac: CreateDeviceFactoryFn =
-                            std::mem::transmute(*vtable.add(VTABLE_CREATE_DEVICE_FACTORY));
-                        create_fac(
-                            sdk_cfg,
-                            sdk_ver,
-                            sdk_path_c.as_ptr(),
-                            &IID_ID3D12_DEVICE_FACTORY,
-                            &mut factory,
-                        )
-                    };
-                    if fac_hr >= 0 && !factory.is_null() {
-                        let mut agility_device: *mut c_void = std::ptr::null_mut();
-                        let dev_hr = unsafe {
-                            let vtable = *(factory as *const *const *const c_void);
-                            let create_dev: FactoryCreateDeviceFn =
-                                std::mem::transmute(*vtable.add(VTABLE_FACTORY_CREATE_DEVICE));
-                            create_dev(
-                                factory,
-                                adapter.as_raw(),
-                                D3D_FEATURE_LEVEL_11_0,
-                                &IID_ID3D12_DEVICE,
-                                &mut agility_device,
-                            )
-                        };
-                        if dev_hr >= 0 && !agility_device.is_null() {
-                            let (a_hr, o_hr, a_uma, o_upload) =
-                                unsafe { query_device_caps_and_release(agility_device) };
-                            if o_hr >= 0 {
-                                opt_hr = o_hr;
-                                gpu_upload_flag = o_upload;
-                            }
-                            if arch_hr < 0 && a_hr >= 0 {
-                                arch_hr = a_hr;
-                                uma_flag = a_uma;
-                            }
-                        }
-                        unsafe { release_com(factory) };
-                    }
-                    unsafe { release_com(sdk_cfg) };
-                }
-            }
+        }
+
+        fn release_device(&mut self, device: Self::Device) {
+            unsafe { release_com(device) };
+        }
+
+        fn release_factory(&mut self, factory: Self::Factory) {
+            unsafe { release_com(factory) };
+        }
+
+        fn release_sdk_config(&mut self, sdk_cfg: Self::SdkConfig) {
+            unsafe { release_com(sdk_cfg) };
         }
     }
 
-    let rebar = if opt_hr < 0 {
-        "Unknown".to_owned()
-    } else if gpu_upload_flag {
-        "Enabled".to_owned()
-    } else {
-        "Disabled".to_owned()
+    let mut backend = WindowsD3d12ProbeBackend {
+        adapter_raw: adapter.as_raw(),
+        adapter_luid,
     };
-    let is_uma = arch_hr >= 0 && uma_flag;
-    (rebar, is_uma)
+    probe_d3d12_caps_with_backend(&mut backend, adapter_luid, agility_dir)
 }
 
 #[cfg(not(windows))]
 pub fn detect_hardware_with_agility(_agility_dir: Option<&Path>) -> HardwareInfo {
     detect_hardware()
+}
+
+#[cfg(not(windows))]
+fn detect_hardware_with_agility_and_runtime(
+    _agility_dir: Option<&Path>,
+) -> (HardwareInfo, D3d12ProbeOutcome) {
+    (detect_hardware(), D3d12ProbeOutcome::unknown())
 }
 
 #[cfg(not(windows))]
@@ -1334,6 +1548,24 @@ pub fn rebar_check(rebar_status: &str, vendor: GpuVendor) -> DoctorCheck {
     }
 }
 
+fn rebar_check_with_runtime(
+    rebar_status: &str,
+    vendor: GpuVendor,
+    outcome: &D3d12ProbeOutcome,
+) -> DoctorCheck {
+    let mut check = rebar_check(rebar_status, vendor);
+    let runtime = format_probe_runtime(outcome);
+    if rebar_status == "Unknown" && outcome.options_runtime != D3d12ProbeRuntime::Agility {
+        check.detail = format!(
+            "{} [{runtime}; an inbox-only limitation does not disqualify a runner-staged Agility run]",
+            check.detail
+        );
+    } else {
+        check.detail = format!("{} [{runtime}]", check.detail);
+    }
+    check
+}
+
 pub fn d3d12_agility_check(larp_exe: Option<&str>) -> DoctorCheck {
     let Some(exe) = larp_exe.filter(|s| !s.trim().is_empty()) else {
         return DoctorCheck {
@@ -1382,7 +1614,7 @@ pub fn d3d12_agility_check(larp_exe: Option<&str>) -> DoctorCheck {
 
 pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
     let agility_dir = resolve_agility_dir(resolved.larp_exe.as_deref().map(Path::new));
-    let hw = detect_hardware_with_agility(agility_dir.as_deref());
+    let (hw, probe_outcome) = detect_hardware_with_agility_and_runtime(agility_dir.as_deref());
     let dev_mode = read_windows_dev_mode();
     let (power_plan_name, power_plan_guid) = query_power_plan();
     let proxy_dlls = detect_proxy_dlls(resolved.larp_exe.as_deref());
@@ -1413,8 +1645,12 @@ pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
         action: None,
     });
 
-    // 2. Resizable BAR check
-    checks.push(rebar_check(&hw.rebar_status, hw.vendor));
+    // 2. Resizable BAR check (with runtime attribution: agility vs inbox)
+    checks.push(rebar_check_with_runtime(
+        &hw.rebar_status,
+        hw.vendor,
+        &probe_outcome,
+    ));
 
     // 2b. D3D12 Agility SDK beside larp.exe
     checks.push(d3d12_agility_check(resolved.larp_exe.as_deref()));
@@ -5706,6 +5942,409 @@ mod tests {
 
         // Garbage bytes -> None
         assert_eq!(parse_d3d12_sdk_version(b"MZ"), None);
+    }
+
+    fn build_fake_agility_dll(sdk_version: u32) -> Vec<u8> {
+        let (pe, raw, va, size) = (0x80usize, 0x200usize, 0x1000u32, 0x100u32);
+        let optional = pe + 24;
+        let table = optional + 120;
+        let at = |rva: u32| raw + (rva - va) as usize;
+        let mut dll = vec![0u8; raw + size as usize];
+        dll[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        dll[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        dll[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
+        dll[pe + 20..pe + 22].copy_from_slice(&120u16.to_le_bytes());
+        dll[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        dll[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
+        dll[optional + 112..optional + 116].copy_from_slice(&va.to_le_bytes());
+        dll[optional + 116..optional + 120].copy_from_slice(&0x28u32.to_le_bytes());
+        dll[at(va + 20)..at(va + 24)].copy_from_slice(&1u32.to_le_bytes());
+        dll[at(va + 24)..at(va + 28)].copy_from_slice(&1u32.to_le_bytes());
+        dll[at(va + 28)..at(va + 32)].copy_from_slice(&(va + 0x28).to_le_bytes());
+        dll[at(va + 32)..at(va + 36)].copy_from_slice(&(va + 0x2c).to_le_bytes());
+        dll[at(va + 36)..at(va + 40)].copy_from_slice(&(va + 0x30).to_le_bytes());
+        dll[at(va + 0x28)..at(va + 0x2c)].copy_from_slice(&(va + 0x42).to_le_bytes());
+        dll[at(va + 0x2c)..at(va + 0x30)].copy_from_slice(&(va + 0x32).to_le_bytes());
+        dll[at(va + 0x30)..at(va + 0x32)].copy_from_slice(&0u16.to_le_bytes());
+        dll[at(va + 0x32)..at(va + 0x42)].copy_from_slice(b"D3D12SDKVersion\0");
+        dll[at(va + 0x42)..at(va + 0x46)].copy_from_slice(&sdk_version.to_le_bytes());
+        dll[table + 8..table + 12].copy_from_slice(&size.to_le_bytes());
+        dll[table + 12..table + 16].copy_from_slice(&va.to_le_bytes());
+        dll[table + 16..table + 20].copy_from_slice(&size.to_le_bytes());
+        dll[table + 20..table + 24].copy_from_slice(&(raw as u32).to_le_bytes());
+        dll
+    }
+
+    #[derive(Default)]
+    struct MockD3d12ProbeBackend {
+        sdk_cfg_res: (i32, Option<u32>),
+        factory_res: (i32, Option<u32>),
+        agility_dev_res: (i32, Option<u32>),
+        inbox_dev_res: (i32, Option<u32>),
+        agility_caps: Option<D3d12CapsSample>,
+        inbox_caps: Option<D3d12CapsSample>,
+        acquired_cfg: usize,
+        released_cfg: usize,
+        acquired_factory: usize,
+        released_factory: usize,
+        acquired_devices: usize,
+        released_devices: usize,
+        factory_calls: Vec<(u32, String)>,
+        agility_luids: Vec<u64>,
+        inbox_luids: Vec<u64>,
+        call_order: Vec<&'static str>,
+        queried_devices: usize,
+    }
+
+    impl MockD3d12ProbeBackend {
+        fn assert_com_balanced(&self) {
+            assert_eq!(
+                self.acquired_cfg, self.released_cfg,
+                "sdk_cfg COM acquire/release mismatch"
+            );
+            assert_eq!(
+                self.acquired_factory, self.released_factory,
+                "factory COM acquire/release mismatch"
+            );
+            assert_eq!(
+                self.acquired_devices, self.released_devices,
+                "device COM acquire/release mismatch"
+            );
+        }
+    }
+
+    impl D3d12ProbeBackend for MockD3d12ProbeBackend {
+        type SdkConfig = u32;
+        type Factory = u32;
+        type Device = u32;
+
+        fn get_sdk_configuration(&mut self) -> (i32, Option<Self::SdkConfig>) {
+            self.call_order.push("get_sdk_configuration");
+            if self.sdk_cfg_res.1.is_some() {
+                self.acquired_cfg += 1;
+            }
+            self.sdk_cfg_res
+        }
+
+        fn create_device_factory(
+            &mut self,
+            _sdk_cfg: &Self::SdkConfig,
+            sdk_version: u32,
+            sdk_path: &std::ffi::CStr,
+        ) -> (i32, Option<Self::Factory>) {
+            self.call_order.push("create_device_factory");
+            self.factory_calls
+                .push((sdk_version, sdk_path.to_string_lossy().into_owned()));
+            if self.factory_res.1.is_some() {
+                self.acquired_factory += 1;
+            }
+            self.factory_res
+        }
+
+        fn factory_create_device(
+            &mut self,
+            _factory: &Self::Factory,
+            adapter_luid: u64,
+        ) -> (i32, Option<Self::Device>) {
+            self.call_order.push("factory_create_device");
+            self.agility_luids.push(adapter_luid);
+            if self.agility_dev_res.1.is_some() {
+                self.acquired_devices += 1;
+            }
+            self.agility_dev_res
+        }
+
+        fn inbox_create_device(&mut self, adapter_luid: u64) -> (i32, Option<Self::Device>) {
+            self.call_order.push("inbox_create_device");
+            self.inbox_luids.push(adapter_luid);
+            if self.inbox_dev_res.1.is_some() {
+                self.acquired_devices += 1;
+            }
+            self.inbox_dev_res
+        }
+
+        fn query_caps(&mut self, device: &Self::Device) -> D3d12CapsSample {
+            self.queried_devices += 1;
+            if *device == 100 {
+                self.agility_caps.expect("agility_caps configured")
+            } else {
+                self.inbox_caps.expect("inbox_caps configured")
+            }
+        }
+
+        fn release_device(&mut self, _device: Self::Device) {
+            self.released_devices += 1;
+        }
+
+        fn release_factory(&mut self, _factory: Self::Factory) {
+            self.released_factory += 1;
+        }
+
+        fn release_sdk_config(&mut self, _sdk_cfg: Self::SdkConfig) {
+            self.released_cfg += 1;
+        }
+    }
+
+    #[test]
+    fn resolve_agility_dir_is_strictly_scoped_to_selected_runner() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-doctor-agility-scope-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let runner_dir = base.join("runner");
+        let runner_exe = runner_dir.join("larp.exe");
+        fs::create_dir_all(&runner_dir).unwrap();
+        fs::write(&runner_exe, b"MZ").unwrap();
+
+        // None runner never falls back to launcher executable directory.
+        assert_eq!(resolve_agility_dir(None), None);
+        // Missing D3D12\ beside selected runner returns None even when nested bin\D3D12\ exists.
+        let nested_d3d12 = runner_dir.join("bin").join("D3D12");
+        fs::create_dir_all(&nested_d3d12).unwrap();
+        fs::write(nested_d3d12.join("D3D12Core.dll"), b"MZ").unwrap();
+        assert_eq!(resolve_agility_dir(Some(&runner_exe)), None);
+
+        // Runner's own D3D12\D3D12Core.dll is accepted.
+        let direct_d3d12 = runner_dir.join("D3D12");
+        fs::create_dir_all(&direct_d3d12).unwrap();
+        fs::write(direct_d3d12.join("D3D12Core.dll"), b"MZ").unwrap();
+        assert_eq!(resolve_agility_dir(Some(&runner_exe)), Some(direct_d3d12));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn encode_agility_sdk_path_validates_strict_ascii_lpcstr() {
+        let ok = encode_agility_sdk_path(Path::new(r"\\?\D:\Runners\bin\D3D12")).unwrap();
+        assert_eq!(ok.to_str().unwrap(), r"D:\Runners\bin\D3D12\");
+        let unc = encode_agility_sdk_path(Path::new(r"\\?\UNC\server\share\D3D12\")).unwrap();
+        assert_eq!(unc.to_str().unwrap(), r"\\server\share\D3D12\");
+        assert!(encode_agility_sdk_path(Path::new("")).is_none());
+        assert!(encode_agility_sdk_path(Path::new(r"\\?\")).is_none());
+        assert!(encode_agility_sdk_path(Path::new("C:\\Spiele\\M\u{00fc}nchen\\D3D12")).is_none());
+        assert!(encode_agility_sdk_path(Path::new("C:\\bad\\\u{FFFD}\\D3D12")).is_none());
+        assert!(encode_agility_sdk_path(Path::new("C:\\bad\0path\\D3D12")).is_none());
+        #[cfg(windows)]
+        {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            let invalid_utf16 = OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xD800]);
+            assert!(encode_agility_sdk_path(Path::new(&invalid_utf16)).is_none());
+        }
+    }
+
+    #[test]
+    fn probe_d3d12_caps_agility_first_fallbacks_luid_and_com_balance() {
+        const LUID: u64 = 0x0000_0001_0000_ABCD;
+        let base = std::env::temp_dir().join(format!(
+            "larp-doctor-agility-probe-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let stage620 = base.join("stage620").join("D3D12");
+        let stage618 = base.join("stage618").join("D3D12");
+        let corrupt = base.join("corrupt").join("D3D12");
+        let non_ascii = base.join("M\u{00fc}nchen").join("D3D12");
+        for dir in [&stage620, &stage618, &corrupt, &non_ascii] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(stage620.join("D3D12Core.dll"), build_fake_agility_dll(620)).unwrap();
+        fs::write(stage618.join("D3D12Core.dll"), build_fake_agility_dll(618)).unwrap();
+        fs::write(corrupt.join("D3D12Core.dll"), b"MZ-not-a-valid-agility-dll").unwrap();
+        fs::write(non_ascii.join("D3D12Core.dll"), build_fake_agility_dll(620)).unwrap();
+
+        let agility_ok = D3d12CapsSample {
+            arch_hr: 0,
+            opt_hr: 0,
+            uma: false,
+            gpu_upload_heap_supported: true,
+        };
+        let inbox_disabled = D3d12CapsSample {
+            arch_hr: 0,
+            opt_hr: 0,
+            uma: true,
+            gpu_upload_heap_supported: false,
+        };
+
+        // 1. Valid staged Agility 620 runs FIRST; inbox is never called.
+        let mut b = MockD3d12ProbeBackend {
+            sdk_cfg_res: (0, Some(1)),
+            factory_res: (0, Some(2)),
+            agility_dev_res: (0, Some(100)),
+            inbox_dev_res: (0, Some(200)),
+            agility_caps: Some(agility_ok),
+            inbox_caps: Some(inbox_disabled),
+            ..Default::default()
+        };
+        let out = probe_d3d12_caps_with_backend(&mut b, LUID, Some(&stage620));
+        assert_eq!(out.rebar_status, "Enabled");
+        assert!(!out.is_uma);
+        assert_eq!(out.options_runtime, D3d12ProbeRuntime::Agility);
+        assert_eq!(out.arch_runtime, D3d12ProbeRuntime::Agility);
+        assert_eq!(out.sdk_version, Some(620));
+        assert_eq!(b.agility_luids, vec![LUID]);
+        assert!(b.inbox_luids.is_empty());
+        assert_eq!(b.factory_calls.len(), 1);
+        assert_eq!(b.factory_calls[0].0, 620);
+        assert!(b.factory_calls[0].1.ends_with('\\'));
+        assert_eq!(
+            b.call_order,
+            vec!["get_sdk_configuration", "create_device_factory", "factory_create_device"]
+        );
+        b.assert_com_balanced();
+        assert!(
+            rebar_check_with_runtime(&out.rebar_status, GpuVendor::Intel, &out)
+                .detail
+                .contains("runtime: agility SDK 620")
+        );
+
+        // 2. Staged 618 passes 618, never mismatched 620.
+        let mut b618 = MockD3d12ProbeBackend {
+            sdk_cfg_res: (0, Some(1)),
+            factory_res: (0, Some(2)),
+            agility_dev_res: (0, Some(100)),
+            agility_caps: Some(agility_ok),
+            ..Default::default()
+        };
+        let out618 = probe_d3d12_caps_with_backend(&mut b618, LUID, Some(&stage618));
+        assert_eq!(out618.sdk_version, Some(618));
+        assert_eq!(b618.factory_calls[0].0, 618);
+        b618.assert_com_balanced();
+
+        // 3. Missing stage falls back directly to inbox with exact LUID.
+        let mut b_missing = MockD3d12ProbeBackend {
+            inbox_dev_res: (0, Some(200)),
+            inbox_caps: Some(inbox_disabled),
+            ..Default::default()
+        };
+        let out_missing = probe_d3d12_caps_with_backend(&mut b_missing, LUID, None);
+        assert_eq!(out_missing.rebar_status, "Disabled");
+        assert!(out_missing.is_uma);
+        assert_eq!(out_missing.options_runtime, D3d12ProbeRuntime::Inbox);
+        assert_eq!(out_missing.arch_runtime, D3d12ProbeRuntime::Inbox);
+        assert_eq!(out_missing.sdk_version, None);
+        assert_eq!(b_missing.inbox_luids, vec![LUID]);
+        assert_eq!(b_missing.call_order, vec!["inbox_create_device"]);
+        b_missing.assert_com_balanced();
+
+        // 4. Corrupt D3D12Core.dll skips Agility factory and falls back to inbox.
+        let mut b_corrupt = MockD3d12ProbeBackend {
+            inbox_dev_res: (0, Some(200)),
+            inbox_caps: Some(inbox_disabled),
+            ..Default::default()
+        };
+        let out_corrupt = probe_d3d12_caps_with_backend(&mut b_corrupt, LUID, Some(&corrupt));
+        assert_eq!(out_corrupt.options_runtime, D3d12ProbeRuntime::Inbox);
+        assert_eq!(b_corrupt.call_order, vec!["inbox_create_device"]);
+        b_corrupt.assert_com_balanced();
+
+        // 5. Non-ASCII path skips Agility factory (no lossy LPCSTR) and falls back to inbox.
+        let mut b_non_ascii = MockD3d12ProbeBackend {
+            inbox_dev_res: (0, Some(200)),
+            inbox_caps: Some(inbox_disabled),
+            ..Default::default()
+        };
+        let out_non_ascii = probe_d3d12_caps_with_backend(&mut b_non_ascii, LUID, Some(&non_ascii));
+        assert_eq!(out_non_ascii.options_runtime, D3d12ProbeRuntime::Inbox);
+        assert!(b_non_ascii.factory_calls.is_empty());
+        assert_eq!(b_non_ascii.call_order, vec!["inbox_create_device"]);
+        b_non_ascii.assert_com_balanced();
+
+        // 6. Factory error (with non-null factory handle) releases factory + sdk_cfg and falls back.
+        let mut b_fac_err = MockD3d12ProbeBackend {
+            sdk_cfg_res: (0, Some(1)),
+            factory_res: (-2005008381, Some(2)),
+            inbox_dev_res: (0, Some(200)),
+            inbox_caps: Some(inbox_disabled),
+            ..Default::default()
+        };
+        let out_fac_err = probe_d3d12_caps_with_backend(&mut b_fac_err, LUID, Some(&stage620));
+        assert_eq!(out_fac_err.options_runtime, D3d12ProbeRuntime::Inbox);
+        assert_eq!(b_fac_err.acquired_factory, 1);
+        assert_eq!(b_fac_err.released_factory, 1);
+        assert_eq!(b_fac_err.acquired_cfg, 1);
+        assert_eq!(b_fac_err.released_cfg, 1);
+        b_fac_err.assert_com_balanced();
+
+        // 7. Null device return from Agility factory (hr == 0, device == None) skips query and falls back.
+        let mut b_null_dev = MockD3d12ProbeBackend {
+            sdk_cfg_res: (0, Some(1)),
+            factory_res: (0, Some(2)),
+            agility_dev_res: (0, None),
+            inbox_dev_res: (0, Some(200)),
+            inbox_caps: Some(inbox_disabled),
+            ..Default::default()
+        };
+        let out_null_dev = probe_d3d12_caps_with_backend(&mut b_null_dev, LUID, Some(&stage620));
+        assert_eq!(out_null_dev.options_runtime, D3d12ProbeRuntime::Inbox);
+        assert_eq!(b_null_dev.queried_devices, 1);
+        assert_eq!(b_null_dev.agility_luids, vec![LUID]);
+        assert_eq!(b_null_dev.inbox_luids, vec![LUID]);
+        b_null_dev.assert_com_balanced();
+
+        // 8. Error HRESULT with non-null Agility device releases all 3 COM handles without querying.
+        let mut b_dev_err = MockD3d12ProbeBackend {
+            sdk_cfg_res: (0, Some(1)),
+            factory_res: (0, Some(2)),
+            agility_dev_res: (-1, Some(100)),
+            inbox_dev_res: (0, Some(200)),
+            inbox_caps: Some(inbox_disabled),
+            ..Default::default()
+        };
+        let out_dev_err = probe_d3d12_caps_with_backend(&mut b_dev_err, LUID, Some(&stage620));
+        assert_eq!(out_dev_err.options_runtime, D3d12ProbeRuntime::Inbox);
+        assert_eq!(b_dev_err.queried_devices, 1);
+        assert_eq!(b_dev_err.acquired_devices, 2);
+        assert_eq!(b_dev_err.released_devices, 2);
+        b_dev_err.assert_com_balanced();
+
+        // 9. Both Agility and inbox fail -> Unknown / none, non-disqualifying message, COM balanced.
+        let mut b_both_fail = MockD3d12ProbeBackend {
+            sdk_cfg_res: (-1, Some(1)),
+            inbox_dev_res: (-1, Some(200)),
+            ..Default::default()
+        };
+        let out_both_fail = probe_d3d12_caps_with_backend(&mut b_both_fail, LUID, Some(&stage620));
+        assert_eq!(out_both_fail.rebar_status, "Unknown");
+        assert!(!out_both_fail.is_uma);
+        assert_eq!(out_both_fail.options_runtime, D3d12ProbeRuntime::None);
+        assert_eq!(out_both_fail.arch_runtime, D3d12ProbeRuntime::None);
+        assert_eq!(b_both_fail.queried_devices, 0);
+        b_both_fail.assert_com_balanced();
+        let chk = rebar_check_with_runtime(&out_both_fail.rebar_status, GpuVendor::Intel, &out_both_fail);
+        assert!(chk.detail.contains("runtime: none"));
+        assert!(chk.detail.contains("does not disqualify a runner-staged Agility run"));
+
+        // 10. Partial Agility OPTIONS16 is never overwritten by inbox fallback supplying ARCHITECTURE1.
+        let mut b_partial = MockD3d12ProbeBackend {
+            sdk_cfg_res: (0, Some(1)),
+            factory_res: (0, Some(2)),
+            agility_dev_res: (0, Some(100)),
+            inbox_dev_res: (0, Some(200)),
+            agility_caps: Some(D3d12CapsSample {
+                arch_hr: -1,
+                opt_hr: 0,
+                uma: false,
+                gpu_upload_heap_supported: true,
+            }),
+            inbox_caps: Some(inbox_disabled),
+            ..Default::default()
+        };
+        let out_partial = probe_d3d12_caps_with_backend(&mut b_partial, LUID, Some(&stage620));
+        assert_eq!(out_partial.rebar_status, "Enabled");
+        assert!(out_partial.is_uma);
+        assert_eq!(out_partial.options_runtime, D3d12ProbeRuntime::Agility);
+        assert_eq!(out_partial.arch_runtime, D3d12ProbeRuntime::Inbox);
+        assert_eq!(out_partial.sdk_version, Some(620));
+        assert!(
+            rebar_check_with_runtime(&out_partial.rebar_status, GpuVendor::Intel, &out_partial)
+                .detail
+                .contains("runtime: agility SDK 620 (options), inbox (architecture)")
+        );
+        b_partial.assert_com_balanced();
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
