@@ -176,7 +176,7 @@ export function IncidentDialog() {
               .then(() => setMessage("Summary copied.")).catch(e => setMessage(errText(e)))}>Copy Support Summary</button>
           </div>
         </>}
-        <p>Saved on your PC. Nothing is uploaded automatically.</p>
+        <p>Saved locally on your PC with personal paths and sensitive keys redacted. Only allowlisted diagnostic files are included, and nothing is uploaded automatically.</p>
         {saved && <p className="break-all">Saved {saved}</p>}
         {message && <p role="status" className="break-all">{message}</p>}
       </div>
