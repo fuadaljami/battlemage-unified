@@ -322,6 +322,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let Some(copy) = before.clone().or_else(|| crate::resource::host_copy(this)) else {
         return Err("no host copy of the texture");
     };
+    if !copy.touch_residency() {
+        return Err("host copy of the texture is not resident");
+    }
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
@@ -467,7 +470,31 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         add(FIRST_COPIES, first.len() as u64);
         work.extend(first);
     }
-    work
+    let (resident, deferred) = partition_resident_work(work, |(_, copy)| copy.touch_residency());
+    if !deferred.is_empty() {
+        let mut kepts = kept_mut();
+        for (k, copy) in deferred {
+            if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, &k))
+                && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, &k))
+            {
+                kepts.first.push((k, copy));
+            }
+        }
+    }
+    resident
+}
+
+fn partition_resident_work<T>(work: Vec<T>, mut is_resident: impl FnMut(&T) -> bool) -> (Vec<T>, Vec<T>) {
+    let mut resident = Vec::with_capacity(work.len());
+    let mut deferred = Vec::new();
+    for item in work {
+        if is_resident(&item) {
+            resident.push(item);
+        } else {
+            deferred.push(item);
+        }
+    }
+    (resident, deferred)
 }
 
 /// Records the copies of `work` ([`written`]) into `list`: each host
@@ -773,4 +800,22 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::partition_resident_work;
+
+    #[test]
+    fn partition_resident_work_defers_nonresident_entries_for_retry() {
+        let work = vec![(1u32, true), (2u32, false), (3u32, true), (4u32, false)];
+        let (resident, deferred) = partition_resident_work(work, |(_, ok)| *ok);
+        assert_eq!(resident, vec![(1, true), (3, true)]);
+        assert_eq!(deferred, vec![(2, false), (4, false)]);
+
+        // Retrying deferred items once MakeResident returns Applied admits them.
+        let (retried, still_deferred) = partition_resident_work(deferred, |(id, _)| *id == 2);
+        assert_eq!(retried, vec![(2, false)]);
+        assert_eq!(still_deferred, vec![(4, false)]);
+    }
 }

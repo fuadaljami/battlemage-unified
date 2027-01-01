@@ -4036,7 +4036,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
             resource,
             placed: false,
             desc,
-            host: crate::resource::host_copy_made(resource),
+            host: crate::resource::host_copy_made(resource).filter(|h| h.touch_residency()),
         }])
     };
     if count == 0 {
@@ -4090,7 +4090,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         p.fill = Fill::Unmap;
         p.told = true;
     });
-    let host = crate::resource::host_copy_made(resource);
+    let host = crate::resource::host_copy_made(resource).filter(|h| h.touch_residency());
     if wrote {
         add(LOCK_OF_HOST_WROTE, 1);
     }
@@ -4253,6 +4253,10 @@ fn feed_made(
             unmade.push(t.resource);
             continue;
         };
+        if !host.touch_residency() {
+            add(counts.left + kind, 1);
+            continue;
+        }
         if !counts.host_wrote && crate::texture::host_wrote(t.resource as usize)
             || t.placed && !crate::resource::evented(t.resource)
         {
@@ -4582,7 +4586,27 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    let pending = with_queue(|q| std::mem::take(&mut q.objects));
+    if pending.is_empty() {
+        return pending;
+    }
+    let mut ready = Vec::with_capacity(pending.len());
+    let mut deferred: Vec<ObjectUpload> = Vec::new();
+    for upload in pending {
+        let already_deferred = deferred.iter().any(|d| Arc::ptr_eq(&d.host, &upload.host));
+        if !already_deferred && upload.host.touch_residency() {
+            ready.push(upload);
+        } else {
+            deferred.push(upload);
+        }
+    }
+    if !deferred.is_empty() {
+        with_queue(|q| {
+            deferred.append(&mut q.objects);
+            q.objects = deferred;
+        });
+    }
+    ready
 }
 
 /// An upload a drain records.

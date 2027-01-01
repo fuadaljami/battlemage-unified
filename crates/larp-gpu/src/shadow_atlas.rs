@@ -328,6 +328,9 @@ fn bound_atlas(state: &State, role: Role) -> Option<(Arc<HostTexture>, D3D12_RES
         _ => return None,
     };
     let atlas = crate::resource::host_copy_made(title as This)?;
+    if !atlas.touch_residency() {
+        return None;
+    }
     // SAFETY: the Arc keeps the resource live.
     let desc = unsafe { atlas.texture.GetDesc() };
     (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D

@@ -1424,9 +1424,82 @@ pub(crate) fn note_shader_view(this: This) {
         return;
     }
     if let Some((host, _)) = hosted_fast_raw(this) {
-        host.has_shader_view.store(true, std::sync::atomic::Ordering::Release);
+        host.has_shader_view.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = host.touch();
     }
+}
+
+/// Attempts to cold-evict a texture under `COLD_DEMOTE_OP` using a `SeqCst`
+/// Dekker check against concurrent `touch` / `note_shader_view` calls.
+#[allow(clippy::too_many_arguments)]
+fn evict_cold_state(
+    simultaneous: bool,
+    has_rest: bool,
+    has_shader_view: &std::sync::atomic::AtomicBool,
+    last_used: &std::sync::atomic::AtomicU64,
+    cold_evicted: &std::sync::atomic::AtomicBool,
+    evicted_bytes: &std::sync::atomic::AtomicU64,
+    bytes: u64,
+    frame: u64,
+    evict: impl FnOnce() -> crate::residency::ApplyStatus,
+) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+    if cold_evicted.load(Acquire)
+        || !can_evict_cold(
+            simultaneous,
+            has_rest,
+            has_shader_view.load(Acquire),
+            true,
+            last_used.load(Acquire),
+            frame,
+        )
+    {
+        return false;
+    }
+    // Publish `cold_evicted = true` with SeqCst before re-checking view/use
+    // state so any concurrent touch/view either prevents eviction here or
+    // observes `cold_evicted == true` and waits on `COLD_DEMOTE_OP`.
+    cold_evicted.store(true, SeqCst);
+    if !can_evict_cold(
+        simultaneous,
+        has_rest,
+        has_shader_view.load(SeqCst),
+        true,
+        last_used.load(SeqCst),
+        frame,
+    ) {
+        cold_evicted.store(false, Release);
+        return false;
+    }
+    if evict() != crate::residency::ApplyStatus::Applied {
+        cold_evicted.store(false, Release);
+        return false;
+    }
+    evicted_bytes.fetch_add(bytes, Relaxed);
+    true
+}
+
+/// Records a texture use and restores residency under `op` if cold-evicted.
+/// Returns `true` only when the texture is resident (never evicted, aborted
+/// concurrent eviction, or `make_resident` returned `ApplyStatus::Applied`).
+fn touch_cold_state(
+    op: &std::sync::Mutex<()>,
+    last_used: &std::sync::atomic::AtomicU64,
+    cold_evicted: &std::sync::atomic::AtomicBool,
+    evicted_bytes: &std::sync::atomic::AtomicU64,
+    bytes: u64,
+    frame: u64,
+    make_resident: impl FnOnce() -> crate::residency::ApplyStatus,
+) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, SeqCst};
+    if last_used.load(Acquire) != frame {
+        last_used.store(frame, SeqCst);
+    }
+    if !cold_evicted.load(SeqCst) {
+        return true;
+    }
+    let _op = op.lock().unwrap_or_else(|e| e.into_inner());
+    restore_cold_evicted(cold_evicted, evicted_bytes, bytes, make_resident)
 }
 
 /// Once a second: on small-card Alchemist (`LARP_OPT_VRAM_EVICT`), evicts cold
@@ -1434,7 +1507,7 @@ pub(crate) fn note_shader_view(this: This) {
 /// while within 256 MiB of the VRAM target. Reuses synchronously call
 /// `MakeResident` via [`HostTexture::touch`].
 pub(crate) fn demote_cold_textures() -> usize {
-    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     if !vram_evict_enabled() {
         return 0;
     }
@@ -1480,19 +1553,17 @@ pub(crate) fn demote_cold_textures() -> usize {
             continue;
         };
         let _op = COLD_DEMOTE_OP.lock().unwrap_or_else(|e| e.into_inner());
-        if !t.cold_evicted.load(Acquire)
-            && can_evict_cold(
-                t.simultaneous(),
-                t.rest.is_some(),
-                t.has_shader_view.load(Acquire),
-                true,
-                t.last_used.load(Acquire),
-                frame,
-            )
-            && crate::residency::evict_pageable(&host.device, pageable) == crate::residency::ApplyStatus::Applied
-        {
-            t.cold_evicted.store(true, Release);
-            COLD_EVICTED_BYTES.fetch_add(t.bytes, Relaxed);
+        if evict_cold_state(
+            t.simultaneous(),
+            t.rest.is_some(),
+            &t.has_shader_view,
+            &t.last_used,
+            &t.cold_evicted,
+            &COLD_EVICTED_BYTES,
+            t.bytes,
+            frame,
+            || crate::residency::evict_pageable(&host.device, pageable),
+        ) {
             evicted += 1;
         }
     }
@@ -2379,28 +2450,30 @@ impl HostTexture {
         }
     }
 
+    /// Ensures an existing `HostTexture` handle is resident before GPU use
+    /// (e.g. copyback, shadow atlas unpack, or texture event upload).
+    #[inline]
+    pub(crate) fn touch_residency(&self) -> bool {
+        self.touch()
+    }
+
     /// Ensures a cold-evicted texture is resident before GPU submission.
     /// Returns `true` when resident (not evicted, or `MakeResident` returned
     /// `ApplyStatus::Applied`), or `false` when still evicted so callers keep
     /// nonresident objects out of submissions and can retry.
     #[inline]
     fn touch(&self) -> bool {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         if self.cold_pageable.is_none() {
             return true;
         }
         let frame = crate::frame::current();
-        if self.last_used.load(Relaxed) != frame {
-            self.last_used.store(frame, Release);
-        }
-        if !self.cold_evicted.load(Acquire) {
-            return true;
-        }
-        let _op = COLD_DEMOTE_OP.lock().unwrap_or_else(|e| e.into_inner());
-        let restored = restore_cold_evicted(
+        let restored = touch_cold_state(
+            &COLD_DEMOTE_OP,
+            &self.last_used,
             &self.cold_evicted,
             &COLD_EVICTED_BYTES,
             self.bytes,
+            frame,
             || {
                 let (Some(host), Some(pageable)) =
                     (crate::host::host_if_initialized(), self.cold_pageable.as_ref())
@@ -5560,6 +5633,171 @@ mod resource_desc1_tests {
         }));
         assert!(!evicted.load(Ordering::Acquire));
         assert_eq!(evicted_bytes.load(Ordering::Relaxed), 8 << 20);
+    }
+
+    #[test]
+    fn view_and_lookup_race_with_eviction_never_exposes_nonresident_texture() {
+        use crate::residency::ApplyStatus;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Barrier, Mutex};
+        use super::{COLD_EVICT_FRAMES, evict_cold_state, touch_cold_state};
+
+        let bytes = 4 << 20;
+        let frame = 100 + COLD_EVICT_FRAMES;
+        for mark_view in [false, true] {
+            for _ in 0..512 {
+                let op = Mutex::new(());
+                let has_shader_view = AtomicBool::new(false);
+                let last_used = AtomicU64::new(100);
+                let cold_evicted = AtomicBool::new(false);
+                let evicted_bytes = AtomicU64::new(0);
+                let gpu_resident = AtomicBool::new(true);
+                let start = Barrier::new(2);
+
+                std::thread::scope(|s| {
+                    let evictor = s.spawn(|| {
+                        start.wait();
+                        let _g = op.lock().unwrap();
+                        evict_cold_state(
+                            false,
+                            false,
+                            &has_shader_view,
+                            &last_used,
+                            &cold_evicted,
+                            &evicted_bytes,
+                            bytes,
+                            frame,
+                            || {
+                                gpu_resident.store(false, Ordering::Release);
+                                ApplyStatus::Applied
+                            },
+                        )
+                    });
+                    let user = s.spawn(|| {
+                        start.wait();
+                        if mark_view {
+                            has_shader_view.store(true, Ordering::SeqCst);
+                        }
+                        let ok = touch_cold_state(
+                            &op,
+                            &last_used,
+                            &cold_evicted,
+                            &evicted_bytes,
+                            bytes,
+                            frame,
+                            || {
+                                gpu_resident.store(true, Ordering::Release);
+                                ApplyStatus::Applied
+                            },
+                        );
+                        assert!(ok, "Applied restore must succeed");
+                        assert!(
+                            gpu_resident.load(Ordering::Acquire),
+                            "user returned resident while GPU object was still evicted"
+                        );
+                    });
+                    let _ = evictor.join().unwrap();
+                    user.join().unwrap();
+                });
+
+                assert!(!cold_evicted.load(Ordering::Acquire));
+                assert!(gpu_resident.load(Ordering::Acquire));
+                assert_eq!(evicted_bytes.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_restore_blocks_existing_handle_use_and_preserves_permanent_view_exemption() {
+        use crate::residency::ApplyStatus;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Mutex;
+        use super::{COLD_EVICT_FRAMES, evict_cold_state, touch_cold_state};
+
+        let op = Mutex::new(());
+        let has_shader_view = AtomicBool::new(false);
+        let last_used = AtomicU64::new(10);
+        let cold_evicted = AtomicBool::new(false);
+        let evicted_bytes = AtomicU64::new(0);
+        let bytes = 8 << 20;
+        let frame = 10 + COLD_EVICT_FRAMES;
+
+        // Cold eviction succeeds.
+        {
+            let _g = op.lock().unwrap();
+            assert!(evict_cold_state(
+                false,
+                false,
+                &has_shader_view,
+                &last_used,
+                &cold_evicted,
+                &evicted_bytes,
+                bytes,
+                frame,
+                || ApplyStatus::Applied,
+            ));
+        }
+        assert!(cold_evicted.load(Ordering::Acquire));
+        assert_eq!(evicted_bytes.load(Ordering::Relaxed), bytes);
+
+        // Existing-handle lookup fails MakeResident -> blocked from submission, accounting intact.
+        assert!(!touch_cold_state(
+            &op,
+            &last_used,
+            &cold_evicted,
+            &evicted_bytes,
+            bytes,
+            frame,
+            || ApplyStatus::Failed,
+        ));
+        assert!(cold_evicted.load(Ordering::Acquire));
+        assert_eq!(evicted_bytes.load(Ordering::Relaxed), bytes);
+
+        // View creation marks permanent exemption even if MakeResident returns Unsupported.
+        has_shader_view.store(true, Ordering::SeqCst);
+        assert!(!touch_cold_state(
+            &op,
+            &last_used,
+            &cold_evicted,
+            &evicted_bytes,
+            bytes,
+            frame,
+            || ApplyStatus::Unsupported,
+        ));
+        assert!(has_shader_view.load(Ordering::Acquire));
+        assert!(cold_evicted.load(Ordering::Acquire));
+        assert_eq!(evicted_bytes.load(Ordering::Relaxed), bytes);
+
+        // Retry succeeds with Applied -> resident and accounting decremented once.
+        assert!(touch_cold_state(
+            &op,
+            &last_used,
+            &cold_evicted,
+            &evicted_bytes,
+            bytes,
+            frame,
+            || ApplyStatus::Applied,
+        ));
+        assert!(!cold_evicted.load(Ordering::Acquire));
+        assert_eq!(evicted_bytes.load(Ordering::Relaxed), 0);
+
+        // Permanent view exemption prevents re-eviction even after another COLD_EVICT_FRAMES idle window.
+        {
+            let _g = op.lock().unwrap();
+            assert!(!evict_cold_state(
+                false,
+                false,
+                &has_shader_view,
+                &last_used,
+                &cold_evicted,
+                &evicted_bytes,
+                bytes,
+                frame + COLD_EVICT_FRAMES * 2,
+                || panic!("marked shader-view texture must remain permanently exempt from eviction"),
+            ));
+        }
+        assert!(!cold_evicted.load(Ordering::Acquire));
+        assert_eq!(evicted_bytes.load(Ordering::Relaxed), 0);
     }
 }
 
