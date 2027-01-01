@@ -549,7 +549,7 @@ fn release_during_repair_cannot_revive_slot() {
     // Drain any queued ops before landing the stale buffer.
     let _ = take();
     landed(d1, true);
-    let ops_after_stale = take();
+    let (ops_after_stale, _) = take();
     assert!(
         !ops_after_stale.iter().any(|op| matches!(op, Op::Shows { handle, .. } if *handle == h1)),
         "late landing after release must never emit phantom Shows for stale handle"

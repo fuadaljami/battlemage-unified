@@ -2933,16 +2933,6 @@ impl QueueFences {
             && self.early >= target.early
             && self.back >= target.back
     }
-
-    /// Snapshot representing the next submission flight (`submission + 1`)
-    /// plus the latest copy-queue fences already signalled.
-    #[inline]
-    pub(crate) fn next_submission(self) -> Self {
-        Self {
-            submission: self.submission.saturating_add(1),
-            ..self
-        }
-    }
 }
 
 /// Highest fences started/signalled across all host queues (lock-free).
@@ -14832,14 +14822,23 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
+    fn submitted_fences(&self, number: u64) -> QueueFences {
+        QueueFences {
+            submission: number.max(started()),
+            copy: self.copy_sent.load(Ordering::Acquire),
+            early: self.early_sent.load(Ordering::Acquire),
+            back: self.back_sent.load(Ordering::Acquire),
+        }
+    }
+
     fn mips_send(&self, number: u64, mips_drops: &mut crate::mips::SubmissionDrops) {
         let mut stage = StageClock::start();
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         // Defer trim victims and stale compaction placements until after `self.submitted` unlocks (A3).
-        mips_drops.extend(crate::mips::submission());
-        let ops = crate::mips::take();
+        mips_drops.extend(crate::mips::submission(self.submitted_fences(number)));
+        let (ops, watermark) = crate::mips::take();
         if ops.is_empty() {
             stage.record(SubmitStage::TextureMips);
             return;
@@ -15169,6 +15168,7 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
+        crate::mips::stamp_submitted_fences(watermark, self.submitted_fences(number));
         for s in &seen {
             s.hosted.drained();
         }

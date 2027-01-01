@@ -581,6 +581,8 @@ pub(crate) struct Hosted {
     /// (`crate::texheap::heap_of`), once made; 0: none of them (a heap of
     /// its own, or not made yet). (LarpCity PR #5691.)
     heap: AtomicU64,
+    /// Whether the texture currently resides in L0 `ASIDE` memory rather than Card VRAM.
+    aside: AtomicBool,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -648,6 +650,7 @@ impl Hosted {
             initial_common: kind == MIP_HANDLE && crate::perf_flags::copy_engine_mips(),
             rest: SHADER_READ,
             heap: AtomicU64::new(0),
+            aside: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -695,6 +698,7 @@ impl Hosted {
             initial_common: false,
             rest: SHADER_READ,
             heap: AtomicU64::new(0),
+            aside: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         }
@@ -733,7 +737,7 @@ impl Hosted {
     /// drained. `crate::mips` copies every level into it and shows it in
     /// this one's place.
     /// (LarpCity PR #5691: heap compaction.)
-    pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
+    pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64, aside: bool) -> Arc<Hosted> {
         let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
         ALIVE[0].fetch_add(1, Relaxed);
         ALIVE[1].fetch_add(bytes, Relaxed);
@@ -757,6 +761,7 @@ impl Hosted {
             initial_common: false,
             rest: self.rest,
             heap: AtomicU64::new(heap),
+            aside: AtomicBool::new(aside),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
         })
@@ -766,6 +771,16 @@ impl Hosted {
     /// (LarpCity PR #5691: heap compaction.)
     pub(crate) fn heap(&self) -> u64 {
         self.heap.load(Relaxed)
+    }
+
+    /// Whether the texture currently resides in L0 `ASIDE` overflow memory.
+    pub(crate) fn on_aside(&self) -> bool {
+        self.aside.load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_aside(&self, aside: bool) {
+        self.aside.store(aside, Relaxed);
     }
 
     /// Its first drain's copy is behind every list: what is in it now is
@@ -794,7 +809,7 @@ impl Hosted {
 
     fn make_texture(&self, host: &crate::host::Host) -> Option<(ID3D12Resource, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-        let texture = crate::resource::placed_host_texture_in_state(
+        let (texture, aside) = crate::resource::placed_host_texture_in_state(
             &self.title,
             if self.initial_common { 0 } else { 0x400 },
         )?;
@@ -825,6 +840,7 @@ impl Hosted {
         // For the heaps' compaction (`crate::mips` `compact`).
         // (LarpCity PR #5691.)
         self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
+        self.aside.store(aside, Relaxed);
         Some((texture, bytes))
     }
 

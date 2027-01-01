@@ -139,6 +139,12 @@ pub(crate) fn is_card_committed(how: u32) -> bool {
     (how & 3) == 2 && (how & 8) == 0
 }
 
+/// Whether `how` represents an allocation placed or committed in L0 `ASIDE`.
+#[inline]
+pub(crate) fn is_aside_how(how: u32) -> bool {
+    (how & 8) != 0
+}
+
 /// Default heap block size on >= 10 GiB GPUs (e.g. 12 GB Arc B580).
 pub(crate) const BLOCK_LARGE: u64 = 64 << 20;
 /// Default heap block size on < 10 GiB GPUs (e.g. 8 GB cards).
@@ -284,7 +290,7 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, bool)> {
     let allocator = allocator(host)?;
     let block = block_bytes();
     let may_grow = crate::cardmem::may_grow(block);
@@ -363,7 +369,7 @@ pub(crate) fn texture(
         );
     }
     crate::made::at("texture placed in a heap", bytes);
-    Some(tex)
+    Some((tex, is_aside_how(how)))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -440,6 +446,7 @@ pub(crate) fn move_to(
             bytes,
         );
     }
+    debug_assert_eq!(is_aside_how(how), to == MoveTo::Aside);
     crate::made::at("texture moved between card and aside", bytes);
     MoveResult::Moved(tex, bytes)
 }
@@ -573,18 +580,16 @@ fn empty_ceiling(most: u64, block: u64, pressure: crate::commit_pressure::Commit
 }
 
 /// Computes safe Card VRAM headroom for promotions/returns strictly AFTER
-/// subtracting `pending_promotions` and `in_flight_drains`. Only fence-retired
-/// eviction bytes (`retired_evictions`, strictly `0` until the last GPU fence
-/// across all queues retires) may offset reported `used`.
+/// subtracting `pending_promotions` and `in_flight_drains`. Never credits
+/// `retired_evictions` or compaction drains (DXGI `used` already reflects freed
+/// memory once heaps actually return to the OS).
 pub(crate) fn effective_headroom(
     target: u64,
     used: u64,
     pending_promotions: u64,
     in_flight_drains: u64,
-    retired_evictions: u64,
 ) -> u64 {
     let committed = used
-        .saturating_sub(retired_evictions)
         .saturating_add(pending_promotions)
         .saturating_add(in_flight_drains);
     target.saturating_sub(committed)
@@ -664,13 +669,12 @@ mod tests {
         let target = 7000 * MIB;
         let used = 6800 * MIB;
         // Raw room is 200 MiB; pending promotions (70) + in-flight drains (80) leave 50 MiB.
-        assert_eq!(super::effective_headroom(target, used, 70 * MIB, 80 * MIB, 0), 50 * MIB);
+        assert_eq!(super::effective_headroom(target, used, 70 * MIB, 80 * MIB), 50 * MIB);
         // Saturates cleanly to 0 when pending work exceeds raw room.
-        assert_eq!(super::effective_headroom(target, used, 150 * MIB, 100 * MIB, 0), 0);
-        // Retired eviction credit (only after last GPU fence retires) restores headroom safely.
-        assert_eq!(super::effective_headroom(target, used, 70 * MIB, 80 * MIB, 120 * MIB), 170 * MIB);
+        assert_eq!(super::effective_headroom(target, used, 150 * MIB, 100 * MIB), 0);
         // Overflow safety.
-        assert_eq!(super::effective_headroom(target, u64::MAX, 10 * MIB, 10 * MIB, 0), 0);
+        assert_eq!(super::effective_headroom(target, u64::MAX, 10 * MIB, 10 * MIB), 0);
+        assert_eq!(super::effective_headroom(target, used, u64::MAX, 10 * MIB), 0);
     }
 
     /// Serializes tests that exercise the process-global `fail_growths` hook or `growth()`.

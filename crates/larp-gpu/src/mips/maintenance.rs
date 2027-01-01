@@ -105,8 +105,8 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
 }
 
 fn still_movable(m: &mut Mips, g: &Group) -> bool {
-    !m.reclaim
-        .is_texture_draining(Arc::as_ptr(&g.hosted) as usize, g.hosted.heap())
+    !m.reclaim.is_heap_draining(g.hosted.heap())
+        && !m.reclaim.is_texture_draining(Arc::as_ptr(&g.hosted) as usize)
         && users_all_shown(&m.store, g)
         && g.handles.iter().all(|member| {
             record(m, member.handle).is_ok_and(|r| {
@@ -160,13 +160,13 @@ fn publish_group(
     {
         entry.hosted = new.clone();
     }
-    m.reclaim.note_drain(
+    let batch_id = m.reclaim.note_drain(
         Arc::as_ptr(&g.hosted) as usize,
         Arc::as_ptr(new) as usize,
         g.hosted.heap(),
         p.bytes,
-        crate::host::started_fences().next_submission(),
     );
+    publish_pending_fence_watermark(batch_id);
 }
 
 /// Submission-thread entry point (`Host::mips_send` -> `mips::submission()`).
@@ -519,7 +519,7 @@ fn prepare_on_worker(frame: u64, card_over: bool) {
             COMPACTED[3].fetch_add(1, Relaxed);
             continue;
         };
-        let destination = g.hosted.moved(texture, size);
+        let destination = g.hosted.moved(texture, size, false);
         bytes = bytes.saturating_add(size);
         placed.push(Placement {
             source: g,
@@ -591,7 +591,8 @@ fn snapshot_candidates(
         let key = Arc::as_ptr(hosted);
         if !movable(r, hosted)
             || single_plane_subresources(hosted.desc()).is_none()
-            || m.reclaim.is_texture_draining(key as usize, heap)
+            || m.reclaim.is_heap_draining(heap)
+            || m.reclaim.is_texture_draining(key as usize)
         {
             blocked.insert(key);
             blocked_heaps.insert(heap);
@@ -715,8 +716,6 @@ mod tests {
 
     #[test]
     fn compact_snapshot_enforces_six_plus_one_drop_cap_and_excludes_draining_pinned_alias_heaps() {
-        use crate::host::QueueFences;
-
         let shape = test_shape();
         let mut m = Mips::default();
         let mut evicted = Vec::new();
@@ -745,14 +744,8 @@ mod tests {
             kept_names.push((heap, name));
         }
 
-        // Mark heap 100 as draining with an unretired fence.
-        m.reclaim.note_drain(
-            1,
-            2,
-            100,
-            4096,
-            QueueFences { submission: u64::MAX, copy: 0, early: 0, back: 0 },
-        );
+        // Mark heap 100 as draining (unstamped / in-flight).
+        m.reclaim.note_drain(1, 2, 100, 4096);
 
         // Pin heap 101 with a `cpu_read` record.
         let mut pinned_rec = make_record(Hosted::for_compaction_test(101), shape.clone(), None, false);

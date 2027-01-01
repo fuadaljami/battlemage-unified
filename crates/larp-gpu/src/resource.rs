@@ -2048,7 +2048,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         // The placement the object is of, not the one there is by now.
         let placement = if at != 0 { crate::poolheap::placement_of(this as usize) } else { None };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, placement) else {
+        let Some((texture, casts, _)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, placement) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2962,7 +2962,7 @@ fn host_texture(
     title: Option<&[u32]>,
     at: usize,
     placement: Option<u64>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, bool)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -3012,10 +3012,10 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let (texture, aside) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), aside));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -3173,7 +3173,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), false))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -3933,10 +3933,10 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 pub(crate) fn placed_host_texture_in_state(
     desc: &[u32; 14],
     initial_state: u32,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, initial_state, std::ptr::null(), None, 0, None).map(|(t, _)| t)
+    host_texture(&d, initial_state, std::ptr::null(), None, 0, None).map(|(t, _, aside)| (t, aside))
 }
 
 /// Textures the title placed in its own memory and views without a
