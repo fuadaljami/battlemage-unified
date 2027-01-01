@@ -16,8 +16,7 @@ use std::{
 use tauri::State;
 
 const MAX_RUNNER_DIAGNOSTIC_BYTES: u64 = 512 * 1024;
-const MAX_TOTAL_REPORT_BYTES: usize = 2 * 1024 * 1024;
-const REPORT_OVERHEAD_RESERVE: usize = 16 * 1024;
+const MAX_RUNNER_DIAGNOSTICS_TOTAL_BYTES: usize = 1024 * 1024;
 
 /// Strict 7-file flat allowlist directly under the resolved runner directory.
 /// Never uses wildcards, directory discovery, or nested paths.
@@ -186,25 +185,38 @@ fn redact_report_text_with_env(
     extra_usernames: &[&str],
     extra_homes: &[&str],
 ) -> String {
-    let mut out = redact_home_paths(&sanitize_privacy(input));
-    for home in extra_homes {
-        if home.is_empty() {
-            continue;
-        }
+    let mut out = input.to_owned();
+    let mut homes: Vec<&str> = extra_homes
+        .iter()
+        .filter_map(|h| {
+            let mut s = *h;
+            while s.len() > 3 && s.ends_with(['/', '\\']) {
+                s = &s[..s.len() - 1];
+            }
+            (!s.is_empty()).then_some(s)
+        })
+        .collect();
+    homes.sort_by(|a, b| b.len().cmp(&a.len()));
+    for home in homes {
         out = replace_ascii_ci(&out, home, "<REDACTED>");
         let forward = home.replace('\\', "/");
-        if forward != *home {
+        if forward != home {
             out = replace_ascii_ci(&out, &forward, "<REDACTED>");
         }
         let escaped = home.replace('\\', "\\\\");
-        if escaped != *home {
+        if escaped != home {
             out = replace_ascii_ci(&out, &escaped, "<REDACTED>");
         }
     }
-    for user in extra_usernames {
-        if user.len() >= 3 {
-            out = replace_ascii_ci_bounded(&out, user, "<REDACTED>");
-        }
+    out = redact_home_paths(&sanitize_privacy(&out));
+    let mut users: Vec<&str> = extra_usernames
+        .iter()
+        .copied()
+        .filter(|u| u.len() >= 3)
+        .collect();
+    users.sort_by(|a, b| b.len().cmp(&a.len()));
+    for user in users {
+        out = replace_ascii_ci_bounded(&out, user, "<REDACTED>");
     }
     out.split_inclusive('\n')
         .map(|line| {
@@ -216,28 +228,31 @@ fn redact_report_text_with_env(
                 ""
             };
             let body = &line[..line.len() - nl.len()];
-            let trimmed = body.trim_start();
-            if !trimmed.starts_with([';', '#'])
-                && let Some(eq) = body.find('=')
-            {
-                let key_part = &body[..eq];
-                let key_token = key_part
+            let mut best_cut: Option<(usize, &'static str)> = None;
+            let consider = |best: &mut Option<(usize, &'static str)>, cut: usize, repl: &'static str| {
+                if best.is_none_or(|(prev, _)| cut < prev) {
+                    *best = Some((cut, repl));
+                }
+            };
+            for (eq, _) in body.match_indices('=') {
+                let key_token = body[..eq]
                     .trim_end()
                     .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
                     .next()
                     .unwrap_or("");
                 if is_sensitive_ini_key(key_token) {
-                    return format!("{key_part}=<REDACTED>{nl}");
+                    consider(&mut best_cut, eq + 1, "<REDACTED>");
                 }
             }
             let body_low = body.to_ascii_lowercase();
             if let Some(pos) = body_low.find("authorization:") {
-                let keep = &body[..pos + "authorization:".len()];
-                return format!("{keep} <REDACTED>{nl}");
+                consider(&mut best_cut, pos + "authorization:".len(), " <REDACTED>");
             }
             if let Some(pos) = body_low.find("bearer ") {
-                let keep = &body[..pos + "bearer ".len()];
-                return format!("{keep}<REDACTED>{nl}");
+                consider(&mut best_cut, pos + "bearer ".len(), "<REDACTED>");
+            }
+            if let Some((cut, repl)) = best_cut {
+                return format!("{}{repl}{nl}", &body[..cut]);
             }
             line.to_owned()
         })
@@ -247,6 +262,7 @@ fn redact_report_text_with_env(
 fn redact_report_text(input: &str) -> String {
     let env_user = std::env::var("USER").ok();
     let env_logname = std::env::var("LOGNAME").ok();
+    let env_userprofile = std::env::var("USERPROFILE").ok();
     let env_home = std::env::var("HOME").ok();
     let env_homepath = match (std::env::var("HOMEDRIVE").ok(), std::env::var("HOMEPATH").ok()) {
         (Some(d), Some(p)) if !d.is_empty() && !p.is_empty() => Some(format!("{d}{p}")),
@@ -260,6 +276,9 @@ fn redact_report_text(input: &str) -> String {
         users.push(u);
     }
     let mut homes = Vec::new();
+    if let Some(h) = env_userprofile.as_deref() {
+        homes.push(h);
+    }
     if let Some(h) = env_home.as_deref() {
         homes.push(h);
     }
@@ -400,8 +419,71 @@ fn read_bounded_tail_from_file(file: &mut fs::File, max_bytes: u64) -> std::io::
     Ok(buf)
 }
 
+fn verify_runner_dir_clean(runner_dir: &Path) -> Option<PathBuf> {
+    if runner_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let mut acc = PathBuf::new();
+    for comp in runner_dir.components() {
+        match comp {
+            Component::ParentDir => return None,
+            Component::Prefix(p) => acc.push(p.as_os_str()),
+            Component::RootDir | Component::CurDir => acc.push(comp.as_os_str()),
+            Component::Normal(seg) => {
+                acc.push(seg);
+                let m = fs::symlink_metadata(&acc).ok()?;
+                if !m.is_dir() || is_reparse_point(&m) || m.file_type().is_symlink() {
+                    return None;
+                }
+            }
+        }
+    }
+    let dir_meta = fs::symlink_metadata(runner_dir).ok()?;
+    if !dir_meta.is_dir() || is_reparse_point(&dir_meta) || dir_meta.file_type().is_symlink() {
+        return None;
+    }
+    fs::canonicalize(runner_dir).ok()
+}
+
 #[cfg(windows)]
-fn open_regular_no_reparse(path: &Path) -> std::io::Result<fs::File> {
+fn final_path_for_file(file: &fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut std::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    // FILE_NAME_NORMALIZED (0x0) | VOLUME_NAME_DOS (0x0)
+    const FLAGS: u32 = 0x0;
+    let handle = file.as_raw_handle();
+    let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, FLAGS) };
+    if needed == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe {
+        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, FLAGS)
+    };
+    if written == 0 || (written as usize) >= buf.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    buf.truncate(written as usize);
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf)))
+}
+
+#[cfg(windows)]
+fn open_regular_no_reparse(
+    path: &Path,
+    canon_runner_dir: &Path,
+    expected_canonical: &'static str,
+) -> std::io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let file = fs::OpenOptions::new()
@@ -415,31 +497,168 @@ fn open_regular_no_reparse(path: &Path) -> std::io::Result<fs::File> {
             "reparse point or non-regular file rejected",
         ));
     }
+    let final_path = final_path_for_file(&file)?;
+    let Some(parent) = final_path.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "opened file has no parent directory",
+        ));
+    };
+    if !parent
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&canon_runner_dir.to_string_lossy())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "opened file escaped canonical runner directory",
+        ));
+    }
+    let Some(fname) = final_path.file_name().and_then(|n| n.to_str()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "opened file has non-UTF-8 filename",
+        ));
+    };
+    let Some((actual_canonical, _)) = validate_runner_diagnostic_name(fname) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "opened file name not in allowlist",
+        ));
+    };
+    if actual_canonical != expected_canonical {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "opened file name does not match expected allowlist entry",
+        ));
+    }
     Ok(file)
 }
 
 #[cfg(not(windows))]
-fn open_regular_no_reparse(path: &Path) -> std::io::Result<fs::File> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || is_reparse_point(&meta) || meta.file_type().is_symlink() {
+fn open_regular_no_reparse(
+    path: &Path,
+    _canon_runner_dir: &Path,
+    _expected_canonical: &'static str,
+) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0x0001_0000;
+        #[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+        const O_NOFOLLOW: i32 = 0x0002_0000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )))]
+        const O_NOFOLLOW: i32 = 0;
+
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0x0800;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )))]
+        const O_NONBLOCK: i32 = 0;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || is_reparse_point(&meta) || meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "symlink or non-regular file rejected",
+            ));
+        }
+        fs::File::open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "symlink or non-regular file rejected",
         ));
     }
-    fs::File::open(path)
+    Ok(file)
 }
 
-fn read_allowlisted_runner_file(
+#[cfg(any(not(windows), test))]
+fn select_allowlisted_runner_names<I, S>(entries: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut matched: BTreeMap<&'static str, String> = BTreeMap::new();
+    for entry in entries {
+        let name = entry.as_ref();
+        if let Some((canonical, _)) = validate_runner_diagnostic_name(name) {
+            match matched.get(canonical) {
+                None => {
+                    matched.insert(canonical, name.to_owned());
+                }
+                Some(existing)
+                    if existing != canonical
+                        && (name == canonical || name < existing.as_str()) =>
+                {
+                    matched.insert(canonical, name.to_owned());
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    RUNNER_DIAGNOSTIC_ALLOWLIST
+        .iter()
+        .filter_map(|&(canonical, _)| matched.remove(canonical))
+        .collect()
+}
+
+#[cfg(any(not(windows), test))]
+fn discover_allowlisted_runner_names(runner_dir: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(runner_dir) else {
+        return Vec::new();
+    };
+    let names = rd
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok());
+    select_allowlisted_runner_names(names)
+}
+
+fn read_allowlisted_runner_file_in_dir(
     runner_dir: &Path,
+    canon_runner_dir: &Path,
     candidate: &str,
     max_bytes: u64,
 ) -> Option<(&'static str, Vec<u8>)> {
-    let (_canonical, archive_key) = validate_runner_diagnostic_name(candidate)?;
-    let dir_meta = fs::symlink_metadata(runner_dir).ok()?;
-    if !dir_meta.is_dir() || is_reparse_point(&dir_meta) || dir_meta.file_type().is_symlink() {
-        return None;
-    }
+    let (canonical, archive_key) = validate_runner_diagnostic_name(candidate)?;
     let path = runner_dir.join(candidate);
     if path.parent() != Some(runner_dir) {
         return None;
@@ -448,12 +667,21 @@ fn read_allowlisted_runner_file(
     if !meta.is_file() || is_reparse_point(&meta) || meta.file_type().is_symlink() {
         return None;
     }
-    let mut file = open_regular_no_reparse(&path).ok()?;
+    let mut file = open_regular_no_reparse(&path, canon_runner_dir, canonical).ok()?;
     let cap = max_bytes.min(MAX_RUNNER_DIAGNOSTIC_BYTES);
     let raw = read_bounded_tail_from_file(&mut file, cap).ok()?;
     let redacted = redact_report_text(&doctor::decode_log_bytes(&raw));
     let bounded = truncate_utf8_tail_to_cap(&redacted, cap as usize);
     Some((archive_key, bounded.into_bytes()))
+}
+
+fn read_allowlisted_runner_file(
+    runner_dir: &Path,
+    candidate: &str,
+    max_bytes: u64,
+) -> Option<(&'static str, Vec<u8>)> {
+    let canon_runner_dir = verify_runner_dir_clean(runner_dir)?;
+    read_allowlisted_runner_file_in_dir(runner_dir, &canon_runner_dir, candidate, max_bytes)
 }
 
 fn resolved_runner_dir(r: &ResolvedPaths) -> Option<&Path> {
@@ -471,22 +699,34 @@ fn resolved_runner_dir(r: &ResolvedPaths) -> Option<&Path> {
         })
 }
 
-fn collect_runner_diagnostics(runner_dir: &Path, files: &mut Files, max_total_bytes: usize) {
-    let Ok(dir_meta) = fs::symlink_metadata(runner_dir) else {
+fn collect_runner_diagnostics(runner_dir: &Path, files: &mut Files, max_runner_bytes: usize) {
+    let Some(canon_runner_dir) = verify_runner_dir_clean(runner_dir) else {
         return;
     };
-    if !dir_meta.is_dir() || is_reparse_point(&dir_meta) || dir_meta.file_type().is_symlink() {
-        return;
-    }
-    let mut used: usize = files.values().map(Vec::len).sum();
-    for &(canonical_name, _archive_key) in RUNNER_DIAGNOSTIC_ALLOWLIST {
-        let remaining = max_total_bytes.saturating_sub(used);
+    let mut runner_used: usize = 0;
+
+    #[cfg(windows)]
+    let candidates: Vec<&str> = RUNNER_DIAGNOSTIC_ALLOWLIST
+        .iter()
+        .map(|&(name, _)| name)
+        .collect();
+    #[cfg(not(windows))]
+    let candidates: Vec<String> = discover_allowlisted_runner_names(runner_dir);
+
+    for candidate in candidates {
+        let remaining = max_runner_bytes.saturating_sub(runner_used);
         if remaining == 0 {
             break;
         }
         let cap = (remaining as u64).min(MAX_RUNNER_DIAGNOSTIC_BYTES);
-        if let Some((key, data)) = read_allowlisted_runner_file(runner_dir, canonical_name, cap) {
-            used = used.saturating_add(data.len());
+        #[cfg(windows)]
+        let name: &str = candidate;
+        #[cfg(not(windows))]
+        let name: &str = candidate.as_str();
+        if let Some((key, data)) =
+            read_allowlisted_runner_file_in_dir(runner_dir, &canon_runner_dir, name, cap)
+        {
+            runner_used = runner_used.saturating_add(data.len());
             files.insert(key, data);
         }
     }
@@ -878,8 +1118,7 @@ fn prepare(r: &ResolvedPaths, data: &Path, symptom: &str, mut check: Value) -> I
         history.to_string().into_bytes(),
     );
     if let Some(runner_dir) = resolved_runner_dir(r) {
-        let budget = MAX_TOTAL_REPORT_BYTES.saturating_sub(REPORT_OVERHEAD_RESERVE);
-        collect_runner_diagnostics(runner_dir, &mut files, budget);
+        collect_runner_diagnostics(runner_dir, &mut files, MAX_RUNNER_DIAGNOSTICS_TOTAL_BYTES);
     }
     let warm_bad_note = if files.contains_key("logs/warm-bad.txt") {
         "\nQuarantined shaders: logs/warm-bad.txt included\n"
@@ -1535,7 +1774,7 @@ fn runner_allowlist_rejects_escapes_nested_ntfs_streams_and_reparse_points() {
             .unwrap();
         assert!(st.status.success(), "mklink /J failed: {:?}", st);
         let mut files_j = Files::new();
-        collect_runner_diagnostics(&link_dir, &mut files_j, MAX_TOTAL_REPORT_BYTES);
+        collect_runner_diagnostics(&link_dir, &mut files_j, MAX_RUNNER_DIAGNOSTICS_TOTAL_BYTES);
         assert!(
             files_j.is_empty(),
             "junction runner_dir must yield zero collected files"
@@ -1664,10 +1903,15 @@ fn runner_allowlist_caps_oversized_growing_utf8_split_and_total_budget() {
         ..Default::default()
     };
     let rep = prepare(&r, &base, "Low FPS / stutter", json!({}));
-    let total_bytes: usize = rep.files.values().map(Vec::len).sum();
+    let runner_total_bytes: usize = rep
+        .files
+        .iter()
+        .filter(|(k, _)| k.starts_with("logs/runner/"))
+        .map(|(_, v)| v.len())
+        .sum();
     assert!(
-        total_bytes <= MAX_TOTAL_REPORT_BYTES,
-        "total report bytes {total_bytes} exceeded budget {MAX_TOTAL_REPORT_BYTES}"
+        runner_total_bytes <= MAX_RUNNER_DIAGNOSTICS_TOTAL_BYTES,
+        "runner diagnostic bytes {runner_total_bytes} exceeded budget {MAX_RUNNER_DIAGNOSTICS_TOTAL_BYTES}"
     );
     for (k, v) in &rep.files {
         if k.starts_with("logs/runner/") {
@@ -1842,4 +2086,233 @@ fn crash_summary_states_diagnosis_and_cause_only_when_evidence_present() {
     assert!(s_ev.contains("Cause: Driver reset after TDR"));
     assert!(s_ev.contains("Reason 0x887A0006"));
     assert!(s_ev.contains("DXGI_ERROR_DEVICE_HUNG at frame 42"));
+}
+
+#[test]
+fn redaction_scans_all_assignments_comments_and_multiword_homes() {
+    let input = concat!(
+        "; ApiKey = secret\n",
+        "# webhook_url=https://hooks.example/abc\n",
+        "frame=42 ApiKey=super-secret mode=xess\n",
+        "url=https://host?license_key=XYZ&v=1\n",
+        "Authorization: Bearer secret ApiKey=other\n",
+        "RenderScale=0.75 Upscaler=XeSS\n",
+        "unix=/home/John Doe/logs/play.log\n",
+        "win=C:\\Users\\John Doe\\logs\\play.log\n",
+        "win_fwd=C:/Users/John Doe/logs/play.log\n",
+        "win_json=C:\\\\Users\\\\John Doe\\\\logs\\\\play.log\n",
+    );
+    let redacted = redact_report_text_with_env(
+        input,
+        &[],
+        &["/home/John Doe/", r"C:\Users\John Doe\"],
+    );
+    assert!(redacted.contains("; ApiKey =<REDACTED>\n"), "{redacted}");
+    assert!(redacted.contains("# webhook_url=<REDACTED>\n"), "{redacted}");
+    assert!(redacted.contains("frame=42 ApiKey=<REDACTED>\n"), "{redacted}");
+    assert!(
+        redacted.contains("url=https://host?license_key=<REDACTED>\n"),
+        "{redacted}"
+    );
+    assert!(
+        redacted.contains("Authorization: <REDACTED>\n"),
+        "{redacted}"
+    );
+    assert!(
+        redacted.contains("RenderScale=0.75 Upscaler=XeSS\n"),
+        "{redacted}"
+    );
+    assert!(redacted.contains("unix=<REDACTED>/logs/play.log\n"), "{redacted}");
+    assert!(redacted.contains("win=<REDACTED>\\logs\\play.log\n"), "{redacted}");
+    assert!(redacted.contains("win_fwd=<REDACTED>/logs/play.log\n"), "{redacted}");
+    assert!(
+        redacted.contains("win_json=<REDACTED>\\\\logs\\\\play.log\n"),
+        "{redacted}"
+    );
+    for leak in [
+        "secret",
+        "hooks.example",
+        "super-secret",
+        "XYZ",
+        "other",
+        "John",
+        "Doe",
+    ] {
+        assert!(!redacted.contains(leak), "leaked {leak:?} in:\n{redacted}");
+    }
+}
+
+#[test]
+fn runner_diagnostics_reject_ancestor_reparse_and_discover_case_insensitively() {
+    let base = std::env::temp_dir().join(format!("report-ancestor-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let real_parent = base.join("real_parent");
+    let real_runner = real_parent.join("runner");
+    fs::create_dir_all(&real_runner).unwrap();
+    fs::write(real_runner.join("OptiScaler.log"), "case-mixed-ok\n").unwrap();
+
+    // ParentDir traversal in runner_dir must be rejected.
+    let traversal = real_runner.join("..").join("runner");
+    assert!(verify_runner_dir_clean(&traversal).is_none());
+
+    // Non-Windows case-insensitive discovery helper: prefers exact lowercase on collision
+    // and yields deterministic RUNNER_DIAGNOSTIC_ALLOWLIST order.
+    let selected = select_allowlisted_runner_names([
+        "Streamline.LOG",
+        "OptiScaler.log",
+        "optiscaler.log",
+        "NVNGX.Log",
+        "forbidden.log",
+    ]);
+    assert_eq!(
+        selected,
+        vec![
+            "optiscaler.log".to_owned(),
+            "NVNGX.Log".to_owned(),
+            "Streamline.LOG".to_owned(),
+        ]
+    );
+    let discovered = discover_allowlisted_runner_names(&real_runner);
+    assert_eq!(discovered, vec!["OptiScaler.log".to_owned()]);
+
+    #[cfg(windows)]
+    {
+        let link_dir = base.join("link_dir");
+        let st = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_dir.display().to_string(),
+                &real_parent.display().to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "mklink /J failed: {:?}", st);
+        let ancestor_via_link = link_dir.join("runner");
+        assert!(
+            verify_runner_dir_clean(&ancestor_via_link).is_none(),
+            "ancestor junction in runner_dir must be rejected"
+        );
+        assert!(
+            read_allowlisted_runner_file(
+                &ancestor_via_link,
+                "optiscaler.log",
+                MAX_RUNNER_DIAGNOSTIC_BYTES
+            )
+            .is_none(),
+            "file under ancestor junction must be rejected"
+        );
+        let mut files = Files::new();
+        collect_runner_diagnostics(
+            &ancestor_via_link,
+            &mut files,
+            MAX_RUNNER_DIAGNOSTICS_TOTAL_BYTES,
+        );
+        assert!(files.is_empty());
+        let _ = fs::remove_dir(&link_dir);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link_dir = base.join("link_dir");
+        symlink(&real_parent, &link_dir).unwrap();
+        let ancestor_via_link = link_dir.join("runner");
+        assert!(verify_runner_dir_clean(&ancestor_via_link).is_none());
+        let mut files = Files::new();
+        collect_runner_diagnostics(
+            &ancestor_via_link,
+            &mut files,
+            MAX_RUNNER_DIAGNOSTICS_TOTAL_BYTES,
+        );
+        assert!(files.is_empty());
+
+        let outside = base.join("outside.log");
+        fs::write(&outside, "secret-outside\n").unwrap();
+        let sym_file = real_runner.join("nvngx.log");
+        symlink(&outside, &sym_file).unwrap();
+        assert!(
+            read_allowlisted_runner_file(
+                &real_runner,
+                "nvngx.log",
+                MAX_RUNNER_DIAGNOSTIC_BYTES
+            )
+            .is_none()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn large_play_log_does_not_starve_runner_diagnostics_sub_budget() {
+    let base = std::env::temp_dir().join(format!("report-subbudget-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let logs = base.join("logs");
+    let runner = base.join("bin");
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir_all(&runner).unwrap();
+    let larp_exe = runner.join("larp.exe");
+    fs::write(&larp_exe, b"stub").unwrap();
+
+    // > 2.5 MiB play.log must NOT starve runner diagnostics.
+    let huge_play = "frame 1234 normal gameplay log line\n".repeat(80_000);
+    assert!(huge_play.len() > 2_500_000);
+    fs::write(logs.join("play.log"), &huge_play).unwrap();
+
+    fs::write(runner.join("optiscaler.log"), "optiscaler-present\n").unwrap();
+    fs::write(
+        runner.join("optiscaler.ini"),
+        "[Upscalers]\nSharpness=0.5\n",
+    )
+    .unwrap();
+    // Oversized additional runner logs to verify the isolated 1 MiB / 512 KiB caps still hold.
+    let big_runner = "0123456789abcdef\n".repeat(40_000); // ~680 KiB each
+    for name in [
+        "dlssg_to_xefg.log",
+        "dlssg_to_fsr3.log",
+        "nvngx.log",
+        "sl.log",
+        "streamline.log",
+    ] {
+        fs::write(runner.join(name), &big_runner).unwrap();
+    }
+
+    let r = ResolvedPaths {
+        logs_dir: Some(logs.display().to_string()),
+        larp_exe: Some(larp_exe.display().to_string()),
+        ..Default::default()
+    };
+    let rep = prepare(&r, &base, "Low FPS / stutter", json!({}));
+    assert!(
+        rep.files.contains_key("logs/runner/optiscaler.log"),
+        "play.log starved optiscaler.log"
+    );
+    assert!(
+        rep.files.contains_key("logs/runner/optiscaler.ini"),
+        "play.log starved optiscaler.ini"
+    );
+    let runner_total: usize = rep
+        .files
+        .iter()
+        .filter(|(k, _)| k.starts_with("logs/runner/"))
+        .map(|(_, v)| v.len())
+        .sum();
+    assert!(runner_total > 0);
+    assert!(
+        runner_total <= MAX_RUNNER_DIAGNOSTICS_TOTAL_BYTES,
+        "runner total {runner_total} exceeded {MAX_RUNNER_DIAGNOSTICS_TOTAL_BYTES}"
+    );
+    for (k, v) in &rep.files {
+        if k.starts_with("logs/runner/") {
+            assert!(
+                v.len() <= MAX_RUNNER_DIAGNOSTIC_BYTES as usize,
+                "{k} exceeded 512 KiB: {}",
+                v.len()
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&base);
 }
