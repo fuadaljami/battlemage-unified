@@ -3949,6 +3949,18 @@ fn os_is_foreground(hwnd: usize) -> bool {
 }
 
 #[cfg(windows)]
+fn window_is_foreground_for_key(target: usize) -> bool {
+    if !owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(fg) = with_mock_os(|mock| mock.foreground) {
+        return fg == 0 || fg == target;
+    }
+    super::host_focused()
+}
+
+#[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
@@ -4166,6 +4178,9 @@ pub fn handle_window_message(
             if target != 0 {
                 let _ = register_raw_mouse_for(target);
             }
+            if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                crate::settings::menu::on_f10_focus_gained(super::f10_physically_down());
+            }
             arm_drop_pause();
             if owns_capture(target) {
                 os_clip_center(hwnd);
@@ -4178,6 +4193,7 @@ pub fn handle_window_message(
                 note_focus_release(target);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                crate::settings::menu::on_f10_focus_lost(super::f10_physically_down());
                 KEYBOARD_TRACKER
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -4198,6 +4214,7 @@ pub fn handle_window_message(
                     note_focus_release(target);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                    crate::settings::menu::on_f10_focus_lost(super::f10_physically_down());
                     KEYBOARD_TRACKER
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -4213,6 +4230,9 @@ pub fn handle_window_message(
             } else {
                 if target != 0 {
                     let _ = register_raw_mouse_for(target);
+                }
+                if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                    crate::settings::menu::on_f10_focus_gained(super::f10_physically_down());
                 }
                 arm_drop_pause();
                 if owns_capture(target) {
@@ -4346,6 +4366,9 @@ pub fn handle_window_message(
         }
         wm::WM_SYSKEYUP | wm::WM_KEYUP => {
             let (vk, scan, _) = decode_win32_key(wparam, lparam);
+            if wparam == 0x79 /* VK_F10 */ {
+                crate::settings::menu::on_f10_key_up();
+            }
             let released = KEYBOARD_TRACKER
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4371,10 +4394,17 @@ pub fn handle_window_message(
                     .note_fresh_key_down(vk, scan);
             }
             // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
-            // Release capture when opening the menu and mark it to re-capture on close.
-            if wparam == 0x79 /* VK_F10 */ && owns_capture(target) && !menu_open {
-                set_capture(hwnd, false);
-                MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+            // Share one foreground up->down edge latch across WM_SYSKEYDOWN,
+            // WM_KEYDOWN, and the 8 ms poll; ignore repeats and duplicates.
+            if wparam == 0x79 /* VK_F10 */ {
+                let fg = window_is_foreground_for_key(target);
+                if crate::settings::menu::on_f10_key_down(fg, is_repeat)
+                    && owns_capture(target)
+                    && !menu_open
+                {
+                    set_capture(hwnd, false);
+                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                }
             }
             false
         }
@@ -4402,7 +4432,11 @@ pub fn handle_window_message(
                 return false;
             }
             if wparam == 0x79 /* VK_F10 */ {
-                if owns_capture(target) && !menu_open {
+                let fg = window_is_foreground_for_key(target);
+                if crate::settings::menu::on_f10_key_down(fg, is_repeat)
+                    && owns_capture(target)
+                    && !menu_open
+                {
                     set_capture(hwnd, false);
                     MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
                 }
@@ -6868,6 +6902,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .note_unclipped();
             crate::mapmouse::set_map_active_for_test(false);
+            crate::settings::menu::reset_f10_latch();
             saved
         }
     }
@@ -6911,6 +6946,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .note_unclipped();
             crate::mapmouse::set_map_active_for_test(false);
+            crate::settings::menu::reset_f10_latch();
         }
     }
 
@@ -7036,6 +7072,7 @@ mod tests {
 
         // Closing the menu by any route restores mouse capture on the next mouse event.
         crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYUP, 0x79, 0));
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(mouse_captured());
         assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
@@ -7043,6 +7080,7 @@ mod tests {
         // If capture was already off before F10 (e.g. F6), opening/closing does not hijack it.
         assert!(!set_capture(hwnd, false));
         assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KEYUP, 0x79, 0));
         crate::settings::set_menu_open_for_test(true);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         crate::settings::set_menu_open_for_test(false);
@@ -7052,6 +7090,7 @@ mod tests {
         // Losing focus while the menu is open cancels pending re-capture.
         assert!(set_capture(hwnd, true));
         assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYUP, 0x79, 0));
         crate::settings::set_menu_open_for_test(true);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
@@ -8795,5 +8834,88 @@ mod tests {
         );
         assert_eq!(keep_clip_with(1_900_000, false), KeepClipAction::None);
         assert!(MockOsGuard::take_ops().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f10_single_latch_cross_test_with_3c30_capture_priority_and_zero_quit() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _settings_lock = crate::settings::test_globals();
+        let _guard = test_lock();
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        let tmp = std::env::temp_dir().join(format!("larp-wc10-f10-cross-{}.ini", std::process::id()));
+        let _ = std::fs::write(&tmp, "");
+        crate::settings::load(tmp.clone());
+
+        const TEST_RAW: usize = 0x5101;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+        keep_clip_note_clipped(1_000_000);
+        let _ = MockOsGuard::take_ops();
+
+        // 1. Auto-repeat WM_SYSKEYDOWN/WM_KEYDOWN for F10 must NOT drop capture or open menu.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 1 << 30));
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 1 << 30));
+        assert!(owns_capture(TEST_RAW));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+        assert!(!crate::settings::is_open());
+        // Release the synthetic repeat state before testing genuine up->down.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYUP, 0x79, 0));
+
+        // 2. Genuine foreground WM_SYSKEYDOWN + duplicate WM_KEYDOWN + auto-repeat:
+        //    releases capture ONCE, arms MENU_CAP_F10_PENDING, and poll opens menu ONCE.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 1 << 30));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+
+        let f10_and_w = [ks(0x79), ks(b'W')];
+        assert!(super::super::menu_input_with(&[None; super::super::PADS], &f10_and_w, true, true));
+        assert!(crate::settings::is_open(), "single F10 press opens menu once");
+        // Held poll frames do NOT double-toggle the menu closed.
+        assert!(super::super::menu_input_with(&[None; super::super::PADS], &f10_and_w, true, true));
+        assert!(crate::settings::is_open());
+
+        // 3. Overlay/menu capture priority: clicking while menu is open does NOT re-acquire
+        //    gameplay capture, and keep_clip yields immediately to F10 menu.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+        let _ = handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 1, 0);
+        assert!(!mouse_captured(), "menu owns clicks while open; must not recapture gameplay");
+        assert_eq!(keep_clip_with(1_300_000, false), KeepClipAction::None);
+
+        // 4. Held F10 across focus loss + focus regain must NOT rearm or close menu.
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(super::super::menu_input_with(&[None; super::super::PADS], &[], false, true));
+        assert!(!handle_window_message(hwnd, wm::WM_SETFOCUS, 0, 0));
+        assert!(super::super::menu_input_with(&[None; super::super::PADS], &f10_and_w, true, true));
+        assert!(crate::settings::is_open(), "held F10 across focus regain must not rearm");
+
+        // 5. Release F10, then press F10 once more -> closes menu, keeps quit withheld.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYUP, 0x79, 0));
+        assert!(super::super::menu_input_with(&[None; super::super::PADS], &[], true, false));
+        assert!(crate::settings::is_open());
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(super::super::menu_input_with(&[None; super::super::PADS], &[ks(0x79)], true, true));
+        assert!(!crate::settings::is_open(), "second distinct F10 press closes menu");
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYUP, 0x79, 0));
+
+        // 6. Zero quit while captured (withheld 3C-32 / lifecycle::end_title never wired).
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x73 /* Alt+F4 */, 0));
+        assert!(!crate::modules::lifecycle::title_ending(), "quit must remain withheld while captured");
+
+        // 7. Re-acquire capture with W held -> 3C-30 DropPause suppresses W until released.
+        assert_eq!(filter_drop_pause_keys(vec![ks(b'W')]).len(), 0);
+        assert_eq!(filter_drop_pause_keys(vec![]).len(), 0);
+        assert_eq!(filter_drop_pause_keys(vec![ks(b'W')]).len(), 1);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

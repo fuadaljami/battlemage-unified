@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -13,6 +14,158 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 use crate::modules::gameinput::mouse;
 
 use super::{Pick, QUEUED, State, file, save, share, state};
+
+/// Single foreground physical-down edge latch for `VK_F10` (`0x79`) shared
+/// across `WM_SYSKEYDOWN`, `WM_KEYDOWN`, `WM_SYSKEYUP`, `WM_KEYUP`, and
+/// polling high-bit reads (`GetAsyncKeyState(VK_F10) < 0`).
+///
+/// Guarantees:
+/// - Exactly ONE foreground `up -> down` transition consumes an edge.
+/// - Auto-repeats (`lparam & (1 << 30)`), duplicate `WM_KEYDOWN` + `WM_SYSKEYDOWN`,
+///   and held poll frames never double-fire.
+/// - Missed `WM_KEYUP` / `WM_SYSKEYUP` self-heals when a poll sees F10 up.
+/// - Focus loss + focus regain while F10 remains physically held does NOT rearm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct F10Latch {
+    physically_down: bool,
+    pending_edge: bool,
+    wait_release_on_focus: bool,
+}
+
+impl F10Latch {
+    /// Records a `WM_SYSKEYDOWN` or `WM_KEYDOWN` for `VK_F10`.
+    /// Returns `true` iff this message latched a new foreground `up -> down` edge.
+    pub(crate) fn on_key_down(&mut self, foreground: bool, is_repeat: bool) -> bool {
+        if !foreground {
+            return false;
+        }
+        if is_repeat {
+            self.physically_down = true;
+            return false;
+        }
+        if self.physically_down || self.wait_release_on_focus {
+            self.physically_down = true;
+            return false;
+        }
+        self.physically_down = true;
+        self.pending_edge = true;
+        true
+    }
+
+    /// Records a `WM_SYSKEYUP` or `WM_KEYUP` for `VK_F10`.
+    /// Preserves any unconsumed `pending_edge` from a quick tap before the next poll.
+    pub(crate) fn on_key_up(&mut self) {
+        self.physically_down = false;
+        self.wait_release_on_focus = false;
+    }
+
+    /// Window lost focus: if F10 is physically down, prevent rearming on focus regain
+    /// until F10 is observed physically released.
+    pub(crate) fn on_focus_lost(&mut self, physically_down_now: bool) {
+        self.pending_edge = false;
+        if self.physically_down || physically_down_now {
+            self.physically_down = true;
+            self.wait_release_on_focus = true;
+        }
+    }
+
+    /// Window regained focus: if F10 is physically down at focus regain, require
+    /// a release before arming the next edge.
+    pub(crate) fn on_focus_gained(&mut self, physically_down_now: bool) {
+        if physically_down_now {
+            self.physically_down = true;
+            self.wait_release_on_focus = true;
+        }
+    }
+
+    /// Polls the latch with foreground status and physical high-bit state
+    /// (`GetAsyncKeyState(0x79) < 0`). Returns `true` at most once per physical press.
+    pub(crate) fn poll(&mut self, foreground: bool, physical_high_bit_down: bool) -> bool {
+        if !foreground {
+            self.pending_edge = false;
+            if physical_high_bit_down {
+                self.physically_down = true;
+                self.wait_release_on_focus = true;
+            } else {
+                self.physically_down = false;
+                self.wait_release_on_focus = false;
+            }
+            return false;
+        }
+        if self.pending_edge {
+            self.pending_edge = false;
+            if !physical_high_bit_down {
+                // Quick tap released before poll (or missed keyup): ready for next press.
+                self.physically_down = false;
+                self.wait_release_on_focus = false;
+            }
+            return true;
+        }
+        if !physical_high_bit_down {
+            // Physical key up: self-heals missed WM_KEYUP / WM_SYSKEYUP.
+            self.physically_down = false;
+            self.wait_release_on_focus = false;
+            return false;
+        }
+        if self.physically_down || self.wait_release_on_focus {
+            return false;
+        }
+        self.physically_down = true;
+        true
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+static F10_LATCH: Mutex<F10Latch> = Mutex::new(F10Latch {
+    physically_down: false,
+    pending_edge: false,
+    wait_release_on_focus: false,
+});
+
+pub(crate) fn on_f10_key_down(foreground: bool, is_repeat: bool) -> bool {
+    F10_LATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_key_down(foreground, is_repeat)
+}
+
+pub(crate) fn on_f10_key_up() {
+    F10_LATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_key_up();
+}
+
+pub(crate) fn on_f10_focus_lost(physically_down_now: bool) {
+    F10_LATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_focus_lost(physically_down_now);
+}
+
+pub(crate) fn on_f10_focus_gained(physically_down_now: bool) {
+    F10_LATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_focus_gained(physically_down_now);
+}
+
+pub(crate) fn poll_f10_latch(foreground: bool, physical_high_bit_down: bool) -> bool {
+    F10_LATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .poll(foreground, physical_high_bit_down)
+}
+
+pub(crate) fn reset_f10_latch() {
+    F10_LATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset();
+}
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -230,6 +383,8 @@ fn suspend_menu(s: &mut State) {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    /// Configuration lifetime generation stamped by `settings::load`.
+    pub(super) config_gen: u64,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -446,6 +601,17 @@ fn post_close_step(
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+    input_with_f10_edge(held, pad_buttons, raw_vks, false)
+}
+
+/// Like [`input_with_state`], plus a pre-latched foreground `VK_F10` rising edge
+/// from [`F10Latch`].
+pub(crate) fn input_with_f10_edge(
+    held: u32,
+    pad_buttons: u32,
+    raw_vks: &[u8],
+    f10_toggle_edge: bool,
+) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -579,7 +745,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
 
-    let pressed = held & !s.menu.held;
+    let mut pressed = held & !s.menu.held;
+    if f10_toggle_edge {
+        pressed |= TOGGLE;
+    }
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
@@ -1901,5 +2070,198 @@ mod dialog_cap_tests {
         // AltGr (synthetic LCtrl 0xA2 + RAlt 0xA5) released binds RAlt (0xA5), not LCtrl (0xA2).
         assert_eq!(rb.next_key(&[0xA2, 0xA5]), None);
         assert_eq!(rb.next_key(&[]), Some(0xA5));
+    }
+
+    #[test]
+    fn f10_latch_all_orderings_repeats_missed_keyup_and_focus_regain_no_rearm() {
+        // 1. WM_SYSKEYDOWN before poll + duplicate WM_KEYDOWN + auto-repeat frames -> exactly 1 edge.
+        let mut latch = F10Latch::default();
+        assert!(latch.on_key_down(true, false));
+        assert!(!latch.on_key_down(true, false), "duplicate WM_KEYDOWN must not re-latch");
+        assert!(!latch.on_key_down(true, true), "auto-repeat must not re-latch");
+        assert!(latch.poll(true, true), "first poll consumes the single latched edge");
+        assert!(!latch.poll(true, true), "held poll frame must not double-fire");
+        assert!(!latch.on_key_down(true, true), "auto-repeat while held must not re-latch");
+        latch.on_key_up();
+        assert!(!latch.poll(true, false));
+
+        // 2. Poll before WM_SYSKEYDOWN -> poll consumes the single edge; late WM_SYSKEYDOWN ignored.
+        assert!(latch.poll(true, true));
+        assert!(!latch.on_key_down(true, false), "WM_SYSKEYDOWN after poll must not double-fire");
+        assert!(!latch.poll(true, true));
+        latch.on_key_up();
+        assert!(!latch.poll(true, false));
+
+        // 3. Quick tap (WM_SYSKEYDOWN + WM_SYSKEYUP before poll) -> still fires once on next poll.
+        assert!(latch.on_key_down(true, false));
+        latch.on_key_up();
+        assert!(latch.poll(true, false));
+        assert!(!latch.poll(true, false));
+
+        // 4. Missed WM_KEYUP self-heals on poll with high-bit up, then rearms for next press.
+        assert!(latch.on_key_down(true, false));
+        assert!(latch.poll(true, true));
+        // No on_key_up(); poll observes key physically up.
+        assert!(!latch.poll(true, false));
+        assert!(latch.on_key_down(true, false), "self-healed latch rearms after physical release");
+        assert!(latch.poll(true, true));
+        latch.on_key_up();
+
+        // 5. Held F10 across focus loss + focus regain must NOT rearm until physically released.
+        assert!(latch.on_key_down(true, false));
+        assert!(latch.poll(true, true));
+        latch.on_focus_lost(true);
+        assert!(!latch.poll(false, true));
+        latch.on_focus_gained(true);
+        assert!(!latch.poll(true, true), "focus regain while F10 held must not rearm");
+        assert!(!latch.on_key_down(true, false), "message on focus regain while held must not rearm");
+        assert!(!latch.on_key_down(true, true));
+        // Release while focused -> rearms cleanly.
+        assert!(!latch.poll(true, false));
+        assert!(latch.poll(true, true), "fresh press after release fires once");
+    }
+
+    #[test]
+    fn back_button_nesting_unwinds_modals_before_closing_menu_and_diagonal_repeats() {
+        let _held = super::super::test_globals();
+        reset_f10_latch();
+
+        // Classic edit mode: BACK exits edit mode without closing menu, second BACK closes menu.
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.edit = Some(0);
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("style".to_owned(), "classic".to_owned());
+        menu.values = Some(values);
+        let opt = super::super::Opt {
+            def: &larp_game::settings::SETTINGS[0],
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: None,
+        };
+        *super::super::state() = Some(super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![opt],
+            menu,
+            manager: None,
+            live: false,
+            applied: false,
+        });
+        super::super::set_menu_open(true);
+
+        // First BACK exits edit mode only (menu stays open).
+        assert!(input_with_state(BACK, 0, &[0x1B]));
+        assert!(input_with_state(0, 0, &[]));
+        {
+            let guard = super::super::state();
+            let s = guard.as_ref().unwrap();
+            assert!(s.menu.open, "first BACK must exit edit modal without closing menu");
+            assert!(s.menu.edit.is_none());
+        }
+        // Second BACK closes the menu.
+        assert!(input_with_state(BACK, 0, &[0x1B]));
+        let s = take_state();
+        assert!(!s.menu.open, "top-level BACK must close menu");
+
+        // Modern look nested modals: RESET_ALL arms tab-reset modal -> BACK cancels it without
+        // closing menu; choosing picker modal -> BACK cancels picker without closing menu;
+        // top-level BACK closes menu cleanly.
+        let mut look_menu = Menu::default();
+        look_menu.open = true;
+        *super::super::state() = Some(super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![super::super::Opt {
+                def: &larp_game::settings::SETTINGS[0],
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: look_menu,
+            manager: None,
+            live: false,
+            applied: false,
+        });
+        super::super::set_menu_open(true);
+        // Open tab-reset confirmation modal via RESET_ALL, then BACK #1 unwinds it without closing.
+        assert!(input_with_state(RESET_ALL, 0, &[b'R']));
+        assert!(input_with_state(0, 0, &[]));
+        assert!(input_with_state(BACK, 0, &[0x1B]));
+        assert!(input_with_state(0, 0, &[]));
+        assert!(is_open(), "BACK from tab-reset modal must keep menu open");
+
+        // Open choosing picker modal, then BACK #2 unwinds picker without closing menu.
+        super::super::state().as_mut().unwrap().menu.look.choosing = Some(0);
+        assert!(input_with_state(BACK, 0, &[0x1B]));
+        assert!(input_with_state(0, 0, &[]));
+        {
+            let guard = super::super::state();
+            let s = guard.as_ref().unwrap();
+            assert!(s.menu.open, "BACK from picker modal must keep menu open");
+            assert_eq!(s.menu.look.choosing, None);
+        }
+        // BACK #3 at top level closes menu cleanly.
+        assert!(input_with_state(BACK, 0, &[0x1B]));
+        let s = take_state();
+        assert!(!s.menu.open);
+        assert!(!crate::modules::lifecycle::title_ending(), "quit must stay withheld");
+
+        // Diagonal repeat verified alongside menu repeat cadence.
+        let t0 = Instant::now();
+        let mut rep = None;
+        assert_eq!(advance_direction_repeat(&mut rep, DOWN | LEFT, DOWN | LEFT, t0), 0);
+        assert_eq!(
+            advance_direction_repeat(&mut rep, 0, LEFT, t0 + Duration::from_millis(50)),
+            0
+        );
+        assert_eq!(
+            advance_direction_repeat(&mut rep, 0, LEFT, t0 + REPEAT_AFTER),
+            LEFT
+        );
+    }
+
+    #[test]
+    fn config_reload_resets_lazy_menu_state_and_f10_latch_without_stale_state() {
+        let _held = super::super::test_globals();
+        let tmp = std::env::temp_dir().join(format!("larp-wc10-reload-{}.ini", std::process::id()));
+        let _ = std::fs::write(&tmp, "");
+
+        // Seed dirty menu & latch state.
+        let mut dirty = Menu::default();
+        dirty.open = true;
+        dirty.page = 2;
+        dirty.note = Some("stale".to_owned());
+        let mut vals = std::collections::BTreeMap::new();
+        vals.insert("style".to_owned(), "classic".to_owned());
+        dirty.values = Some(vals);
+        install(dirty);
+        super::super::set_menu_open(true);
+        super::super::QUEUED.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(on_f10_key_down(true, false));
+
+        // Reloading configuration resets MENU_OPEN, QUEUED, F10Latch, and lazy Menu::values.
+        super::super::load(tmp.clone());
+        assert!(!is_open());
+        assert!(!super::super::QUEUED.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!poll_f10_latch(true, false), "stale F10 pending edge must be cleared on reload");
+        let gen1 = {
+            let guard = super::super::state();
+            let s = guard.as_ref().unwrap();
+            assert!(!s.menu.open);
+            assert_eq!(s.menu.page, 0);
+            assert!(s.menu.note.is_none());
+            assert!(s.menu.values.is_none());
+            s.menu.config_gen
+        };
+        super::super::load(tmp.clone());
+        let gen2 = super::super::state().as_ref().unwrap().menu.config_gen;
+        assert!(gen2 > gen1, "config_gen must advance across reloads");
+        let _ = take_state();
+        let _ = std::fs::remove_file(&tmp);
     }
 }

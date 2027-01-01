@@ -256,6 +256,8 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Monotonic configuration reload generation counter.
+static CONFIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A menu change waits for the manager's update.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -416,6 +418,21 @@ pub(super) fn menu_open() -> bool {
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+}
+
+/// Resets runtime menu/latch/overlay globals whenever configuration is loaded
+/// or re-initialized so lazy menu state never carries stale state across
+/// configuration lifetimes.
+fn reset_menu_runtime_state() -> u64 {
+    let generation = CONFIG_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    set_menu_open(false);
+    QUEUED.store(false, Ordering::Relaxed);
+    *RESET_PICKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    menu::reset_f10_latch();
+    crate::modules::gameinput::mouse::set_capturing_rebind(false);
+    crate::modules::gameinput::mouse::clear_menu_events();
+    larp_gpu::overlay::hide();
+    generation
 }
 
 #[cfg(test)]
@@ -959,6 +976,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
+    FRESH.store(false, Ordering::Relaxed);
     let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1099,11 +1117,14 @@ pub fn load(path: PathBuf) {
     crate::modules::gameinput::set_touchpad_click_enabled(
         menu_value(&path, "ds_touchpad_click").as_deref() != Some("0"),
     );
+    let config_gen = reset_menu_runtime_state();
+    let mut menu = menu::Menu::default();
+    menu.config_gen = config_gen;
     *state() = Some(State {
         path,
         file,
         opts,
-        menu: menu::Menu::default(),
+        menu,
         manager: None,
         live: false,
         applied: false,

@@ -659,10 +659,10 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
+    // Virtual keys: F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Q and E (the sidebar categories of the F10 look), and Space and F/R (reset row / tab).
-    const KEYS: [(u8, u32); 17] = [
-        (0x79, menu::TOGGLE),
+    // F10 (0x79) is unified through `settings::menu::F10Latch` rather than polled raw here.
+    const KEYS: [(u8, u32); 16] = [
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
@@ -723,13 +723,45 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+    let fg = host_focused();
+    let f10_down = keys.iter().any(|k| k.virtual_key == 0x79) || f10_physically_down();
+    menu_input_with(pads, keys, fg, f10_down)
+}
+
+fn menu_input_with(
+    pads: &[Option<PadState>; PADS],
+    keys: &[KeyState],
+    foreground: bool,
+    f10_down: bool,
+) -> bool {
     use crate::settings as menu;
     let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
+    let f10_edge = menu::menu::poll_f10_latch(foreground, f10_down);
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
-    menu::input_with_state(held, pad_buttons, &raw_vks)
+    menu::menu::input_with_f10_edge(held, pad_buttons, &raw_vks, f10_edge)
+}
+
+#[cfg(windows)]
+pub(super) fn host_focused() -> bool {
+    host::focused()
+}
+
+#[cfg(not(windows))]
+pub(super) fn host_focused() -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub(super) fn f10_physically_down() -> bool {
+    host::f10_physically_down()
+}
+
+#[cfg(not(windows))]
+pub(super) fn f10_physically_down() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -2566,6 +2598,8 @@ mod host {
             assert!(hb.update(false, 2_300_000));
 
             // Verify end-to-end in State::poll_at: multi-pad vs last-real-pad disconnect.
+            // Hold `mouse::test_lock()` because `State::poll_at` interacts with mouse globals.
+            let _mouse_guard = mouse::test_lock();
             let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
             let mut state = State {
                 mapped: true,
@@ -2627,13 +2661,19 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
             process == GetCurrentProcessId()
         }
+    }
+
+    /// Physical high-bit read for `VK_F10` (`0x79`) used by the unified F10 latch.
+    pub(super) fn f10_physically_down() -> bool {
+        // SAFETY: plain query.
+        unsafe { GetAsyncKeyState(0x79) < 0 }
     }
 
 }
