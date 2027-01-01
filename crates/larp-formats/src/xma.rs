@@ -52,15 +52,59 @@ pub struct Packet {
     pub skip: u32,
 }
 
-pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
+fn raw_packet_header(data: &[u8], index: usize) -> Option<u32> {
     let start = index.checked_mul(PACKET_BYTES)?;
     let b = data.get(start..)?.get(..4)?;
-    let h = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-    Some(Packet {
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn parse_packet_header(h: u32) -> Packet {
+    Packet {
         frames: h >> 26,
         first_frame_bit: (h >> 11) & 0x7fff,
         skip: h & 0xff,
-    })
+    }
+}
+
+pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
+    raw_packet_header(data, index).map(parse_packet_header)
+}
+
+/// Identity key for a [`PacketCursor`]: binds cached packet/frame position to
+/// one buffer generation, input slot, buffer address, and buffer length so any
+/// refill, slot rotation, or buffer replacement invalidates the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketCursorKey {
+    pub generation: u64,
+    pub slot: u32,
+    pub address: u32,
+    pub len: usize,
+}
+
+/// Cached per-voice packet/frame position for sequential
+/// [`read_frame_into_with_cursor`] calls, avoiding O(N) per-frame packet-header
+/// rescans.
+///
+/// Kept strictly separate from [`Decoder`] codec/`Carry` state: callers must
+/// reset the cursor on any discontinuity (slot switch, refill, loop jump, seek,
+/// format change, or hand-back) while leaving valid codec `Carry` intact.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PacketCursor {
+    key: Option<PacketCursorKey>,
+    packet_index: usize,
+    packet_header_raw: u32,
+    expected_start: usize,
+    frame_number: u32,
+}
+
+impl PacketCursor {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_positioned(&self) -> bool {
+        self.key.is_some()
+    }
 }
 
 /// Metadata returned by [`read_frame_into`].
@@ -149,9 +193,9 @@ impl Cursor<'_> {
     }
 }
 
-/// Reads the frame starting at bit `start` into `out` (cleared and reused),
-/// returning its length and next-frame offset.
-pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+/// Reads the payload of the frame starting at bit `start` into `out` (cleared
+/// and reused), returning `(bits, end_bit_pos)`.
+fn read_frame_payload(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<(usize, usize)> {
     out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
@@ -196,8 +240,32 @@ pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<F
     if tail != 0 {
         out.push((cursor.bits(tail)? << (8 - tail)) as u8);
     }
-    let end = cursor.pos;
+    Some((bits, cursor.pos))
+}
+
+/// Reads the frame starting at bit `start` into `out` (cleared and reused),
+/// returning its length and next-frame offset.
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    let (bits, end) = read_frame_payload(data, start, out)?;
     let next = next_frame(data, start, end);
+    Some(FrameMeta { bits, start, next })
+}
+
+/// Reads the frame starting at bit `start` into `out` using a per-voice
+/// [`PacketCursor`] keyed by `key`, falling back to full packet-header scan on
+/// any cursor miss and updating the cursor for the next sequential frame.
+pub fn read_frame_into_with_cursor(
+    data: &[u8],
+    start: usize,
+    key: PacketCursorKey,
+    cursor: &mut PacketCursor,
+    out: &mut Vec<u8>,
+) -> Option<FrameMeta> {
+    let Some((bits, end)) = read_frame_payload(data, start, out) else {
+        cursor.reset();
+        return None;
+    };
+    let next = next_frame_with_cursor(data, start, end, key, cursor);
     Some(FrameMeta { bits, start, next })
 }
 
@@ -214,14 +282,12 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     })
 }
 
-/// Where the frame after the one at `start`..`end` begins: right after it,
-/// unless it was the last frame to begin in its packet and the rest of that
-/// packet is padding.
-fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
-    let index = start / PACKET_BITS;
-    let header = packet(data, index)?;
+/// Walks packet `index`'s frames from `first_frame_bit` while `at < start`,
+/// returning `(frame_number, exact_chain)` where `exact_chain` is `true` iff
+/// `at == start` upon termination.
+fn scan_frame_number(data: &[u8], index: usize, header: Packet, start: usize) -> Option<(u32, bool)> {
     let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
-    let mut number = 0;
+    let mut number = 0u32;
     let packet_end = (index + 1) * PACKET_BITS;
     while at < start {
         let bits = if at + LENGTH_BITS as usize <= packet_end
@@ -243,6 +309,16 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         at += bits;
         number += 1;
     }
+    Some((number, at == start))
+}
+
+fn next_frame_from_number(
+    data: &[u8],
+    index: usize,
+    header: Packet,
+    number: u32,
+    end: usize,
+) -> Option<usize> {
     let last = number + 1 >= header.frames;
     let mut end = end;
     let end_packet = end / PACKET_BITS;
@@ -269,6 +345,73 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     }
     (end / 8 < data.len()).then_some(end)
+}
+
+/// Where the frame after the one at `start`..`end` begins: right after it,
+/// unless it was the last frame to begin in its packet and the rest of that
+/// packet is padding.
+fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+    let index = start / PACKET_BITS;
+    let header = packet(data, index)?;
+    let (number, _) = scan_frame_number(data, index, header, start)?;
+    next_frame_from_number(data, index, header, number, end)
+}
+
+fn next_frame_with_cursor(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    key: PacketCursorKey,
+    cursor: &mut PacketCursor,
+) -> Option<usize> {
+    let index = start / PACKET_BITS;
+    let Some(raw_header) = raw_packet_header(data, index) else {
+        cursor.reset();
+        return None;
+    };
+    let header = parse_packet_header(raw_header);
+    let (number, exact_chain) = if cursor.key == Some(key)
+        && cursor.expected_start == start
+        && cursor.packet_index == index
+        && cursor.packet_header_raw == raw_header
+    {
+        (cursor.frame_number, true)
+    } else {
+        let Some(scanned) = scan_frame_number(data, index, header, start) else {
+            cursor.reset();
+            return None;
+        };
+        scanned
+    };
+    let next = next_frame_from_number(data, index, header, number, end);
+    match next {
+        Some(next_start) => {
+            let next_packet = next_start / PACKET_BITS;
+            if next_packet == index && exact_chain {
+                cursor.key = Some(key);
+                cursor.packet_index = index;
+                cursor.packet_header_raw = raw_header;
+                cursor.expected_start = next_start;
+                cursor.frame_number = number + 1;
+            } else if next_packet != index
+                && let Some(next_raw) = raw_packet_header(data, next_packet)
+                && next_start
+                    == next_packet * PACKET_BITS
+                        + HEADER_BITS
+                        + parse_packet_header(next_raw).first_frame_bit as usize
+            {
+                cursor.key = Some(key);
+                cursor.packet_index = next_packet;
+                cursor.packet_header_raw = next_raw;
+                cursor.expected_start = next_start;
+                cursor.frame_number = 0;
+            } else {
+                cursor.reset();
+            }
+        }
+        None => cursor.reset(),
+    }
+    next
 }
 
 // Bitstream reading inside a frame.
@@ -485,14 +628,42 @@ fn log2(v: usize) -> u32 {
 
 // The inverse transform.
 
+/// Reusable FFT scratch buffers for [`imdct_half_with_scratch`], attached to
+/// [`Decoder`] so transforms avoid per-subframe stack zeroing or heap
+/// allocation. Every used entry `0..m` is overwritten during pre-rotation.
+#[derive(Clone)]
+struct ImdctScratch {
+    re: [f64; FRAME_SAMPLES / 2],
+    im: [f64; FRAME_SAMPLES / 2],
+    heap_re: Vec<f64>,
+    heap_im: Vec<f64>,
+}
+
+impl Default for ImdctScratch {
+    fn default() -> Self {
+        Self {
+            re: [0.0; FRAME_SAMPLES / 2],
+            im: [0.0; FRAME_SAMPLES / 2],
+            heap_re: Vec::new(),
+            heap_im: Vec::new(),
+        }
+    }
+}
+
 /// Half-length inverse MDCT as FFmpeg defines it (`av_tx` MDCT, inverse):
 /// `n` coefficients to the middle `n` samples of the 2n-sample window,
 /// negated and scaled by `scale`. Computed as a DCT-IV through an
 /// n/2-point complex FFT.
 ///
-/// The rotations come from [`Rotations`], built once per subframe size, so
-/// a subframe costs no sines or cosines and no allocation.
-fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+/// The rotations come from [`Rotations`], built once per subframe size, and
+/// the FFT working buffers come from `scratch`, so a subframe costs no sines,
+/// no cosines, and no allocation.
+fn imdct_half_with_scratch(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    scratch: &mut ImdctScratch,
+) {
     let n = input.len();
     if n < 2 {
         return;
@@ -506,35 +677,48 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
             &built
         }
     };
-    match m {
-        64 => {
-            let (mut re, mut im) = ([0f64; 64], [0f64; 64]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
-        }
-        128 => {
-            let (mut re, mut im) = ([0f64; 128], [0f64; 128]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
-        }
-        256 => {
-            let (mut re, mut im) = ([0f64; 256], [0f64; 256]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
-        }
-        _ => imdct_half_heap(input, out, scale, rotations, m),
+    if m <= scratch.re.len() {
+        imdct_half_inner(
+            input,
+            out,
+            scale,
+            rotations,
+            &mut scratch.re[..m],
+            &mut scratch.im[..m],
+        );
+    } else {
+        imdct_half_heap_scratch(input, out, scale, rotations, scratch, m);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn imdct_half_heap(
+fn imdct_half_heap_scratch(
     input: &[f32],
     out: &mut [f32],
     scale: f32,
     rotations: &Rotations,
+    scratch: &mut ImdctScratch,
     m: usize,
 ) {
-    let mut re = vec![0f64; m];
-    let mut im = vec![0f64; m];
-    imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+    if scratch.heap_re.len() < m {
+        scratch.heap_re.resize(m, 0.0);
+        scratch.heap_im.resize(m, 0.0);
+    }
+    imdct_half_inner(
+        input,
+        out,
+        scale,
+        rotations,
+        &mut scratch.heap_re[..m],
+        &mut scratch.heap_im[..m],
+    );
+}
+
+#[cfg(test)]
+fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
+    let mut scratch = ImdctScratch::default();
+    imdct_half_with_scratch(input, out, scale, &mut scratch);
 }
 
 #[inline(always)]
@@ -879,6 +1063,8 @@ pub struct Decoder {
     transform: bool,
     transform_band: [bool; MAX_BANDS],
     parsed_all_subframes: bool,
+    dequant_tmp: [f32; FRAME_SAMPLES],
+    imdct_scratch: ImdctScratch,
 }
 
 /// What the decoder needs from the stream format: the channel count and
@@ -943,6 +1129,8 @@ impl Decoder {
             transform: false,
             transform_band: [false; MAX_BANDS],
             parsed_all_subframes: false,
+            dequant_tmp: [0.0; FRAME_SAMPLES],
+            imdct_scratch: ImdctScratch::default(),
         }
     }
 
@@ -1445,7 +1633,6 @@ impl Decoder {
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
             let sfb = self.sfb_offsets[self.table_idx];
-            let mut tmp = [0f32; FRAME_SAMPLES];
             let quants = quant_table();
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
@@ -1457,11 +1644,19 @@ impl Decoder {
                         .get((exp - QUANT_MIN) as usize)
                         .copied()
                         .unwrap_or_else(|| 10f32.powf(exp as f32 / 20.0));
-                    for (t, &c) in tmp[sfb[band]..end].iter_mut().zip(&ch.coeffs[sfb[band]..end]) {
+                    for (t, &c) in self.dequant_tmp[sfb[band]..end]
+                        .iter_mut()
+                        .zip(&ch.coeffs[sfb[band]..end])
+                    {
                         *t = c * quant;
                     }
                 }
-                imdct_half(&tmp[..subframe_len], &mut ch.out[at..at + subframe_len], scale);
+                imdct_half_with_scratch(
+                    &self.dequant_tmp[..subframe_len],
+                    &mut ch.out[at..at + subframe_len],
+                    scale,
+                    &mut self.imdct_scratch,
+                );
             }
         } else {
             for i in 0..self.channels_for_cur_subframe {
@@ -1527,21 +1722,32 @@ fn windows() -> &'static [Vec<f32>; 3] {
 /// FFmpeg's `vector_fmul_window` in place: the first half of `block` holds
 /// the previous block's tail, the second half the current block's head.
 fn window_overlap(block: &mut [f32], window: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    window_overlap_with_isa(block, window, use_avx2, cfg!(target_arch = "x86_64"));
+}
+
+#[inline]
+fn window_overlap_with_isa(block: &mut [f32], window: &[f32], use_avx2: bool, use_sse2: bool) {
     let len = block.len() / 2;
     let (b0, b1) = block[..len * 2].split_at_mut(len);
     let (w0, w1) = window[..len * 2].split_at(len);
     #[cfg(target_arch = "x86_64")]
-    if len >= 8 && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: CPU feature check verified AVX2; `b0`, `b1`, `w0`, `w1` all have length `len`.
+    if use_avx2 && len >= 8 {
+        // SAFETY: caller verified AVX2 availability; `b0`, `b1`, `w0`, `w1` all have length `len`.
         unsafe { window_overlap_avx2(b0, b1, w0, w1) };
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if len >= 4 {
+    if use_sse2 && len >= 4 {
         // SAFETY: SSE2 is baseline on x86_64; all four slices have length `len`.
         unsafe { window_overlap_sse2(b0, b1, w0, w1) };
         return;
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (use_avx2, use_sse2);
     window_overlap_scalar(b0, b1, w0, w1);
 }
 
@@ -2803,5 +3009,296 @@ mod tests {
 
         assert_eq!(next_frame(&data, HEADER_BITS + 64, HEADER_BITS + 104), None);
         assert_eq!(read_frame(&data, HEADER_BITS + 64).unwrap().next, None);
+    }
+
+    #[test]
+    fn imdct_scratch_reuses_buffers_and_matches_scalar_bits() {
+        let mut scratch = ImdctScratch::default();
+        for n in [128usize, 256, 512, 128, 512, 256, 1024, 2048, 1024, 16, 64] {
+            for seed in 0..8 {
+                let input = noise(n, seed * 7919 + n as u64);
+                let scale = 2.0 / n as f32 / 32768.0;
+                let mut got = vec![0f32; n];
+                let mut scalar = vec![0f32; n];
+                let mut local = vec![0f32; n];
+                imdct_half_with_scratch(&input, &mut got, scale, &mut scratch);
+                imdct_half_untabled(&input, &mut scalar, scale);
+                imdct_half(&input, &mut local, scale);
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "scalar mismatch n={n} seed={seed}"
+                );
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    local.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "local mismatch n={n} seed={seed}"
+                );
+            }
+        }
+        assert!(scratch.heap_re.capacity() >= 1024);
+        let heap_ptr = scratch.heap_re.as_ptr();
+        let mut out = vec![0f32; 2048];
+        imdct_half_with_scratch(&noise(2048, 99), &mut out, 1.0, &mut scratch);
+        assert_eq!(scratch.heap_re.as_ptr(), heap_ptr, "heap scratch reused without realloc");
+    }
+
+    #[test]
+    fn window_overlap_unsupported_isa_fallback_matches_scalar_and_simd_bits() {
+        for n in (0..25).chain([64, 128, 256]) {
+            let window = (0..n * 2)
+                .map(|i| ((i as f32 + 0.5) * 0.013).sin())
+                .collect::<Vec<_>>();
+            let init = (0..n * 2)
+                .map(|i| ((i as f32) * 0.037).cos() * 0.9)
+                .collect::<Vec<_>>();
+            let mut scalar = init.clone();
+            window_overlap_with_isa(&mut scalar, &window, false, false);
+            let mut sse_only = init.clone();
+            window_overlap_with_isa(&mut sse_only, &window, false, true);
+            let mut local = init.clone();
+            window_overlap(&mut local, &window);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&scalar), bits(&sse_only), "sse fallback n={n}");
+            assert_eq!(bits(&scalar), bits(&local), "local dispatch n={n}");
+        }
+    }
+
+    /// Packs encoded XMA frames `(bytes, bits)` into consecutive 2048-byte
+    /// packets (with optional `skip` dummy packets of other streams between them).
+    fn pack_frames_into_packets(frames: &[(Vec<u8>, usize)], skip_between: u32) -> Vec<u8> {
+        const PAYLOAD: usize = PACKET_BITS - HEADER_BITS;
+        let total_bits: usize = frames.iter().map(|(_, b)| *b).sum();
+        let stream_packets = total_bits.div_ceil(PAYLOAD).max(1);
+        let stride = 1 + skip_between as usize;
+        let mut data = vec![0u8; stream_packets * stride * PACKET_BYTES];
+        let mut headers = vec![(0u32, 0u32); stream_packets];
+        let mut q = 0usize;
+        let at = |bit: usize| {
+            let sp = bit / PAYLOAD;
+            sp * stride * PACKET_BITS + HEADER_BITS + (bit % PAYLOAD)
+        };
+        for (bytes, bits) in frames {
+            let sp = q / PAYLOAD;
+            if headers[sp].0 == 0 {
+                headers[sp].1 = (q % PAYLOAD) as u32;
+            }
+            headers[sp].0 += 1;
+            for i in 0..*bits {
+                let bit = ((bytes[i / 8] >> (7 - (i % 8))) & 1) as u32;
+                set_bits(&mut data, at(q + i), 1, bit);
+            }
+            q += *bits;
+        }
+        for padding in q..stream_packets * PAYLOAD {
+            set_bits(&mut data, at(padding), 1, 1);
+        }
+        for (sp, &(count, first)) in headers.iter().enumerate() {
+            let skip = if sp + 1 < stream_packets { skip_between } else { 0 };
+            set_bits(
+                &mut data,
+                sp * stride * PACKET_BITS,
+                32,
+                (count << 26) | (first << 11) | skip,
+            );
+        }
+        data
+    }
+
+    #[test]
+    fn packet_cursor_matches_read_frame_across_splits_seek_loop_and_mutations() {
+        let mut noise = Noise(0x736f_6d65_7073_6575);
+        for skip_between in [0u32, 2] {
+            let (mut data, written) = if skip_between == 0 {
+                noise_stream(&mut noise, 6, 0)
+            } else {
+                // Build synthetic frames crossing packets with inter-stream skips.
+                let mut raw_frames = Vec::new();
+                for _ in 0..24 {
+                    let bits = 350 + noise.below(2400);
+                    let mut buf = vec![0u8; bits.div_ceil(8)];
+                    for b in &mut buf {
+                        *b = noise.next() as u8;
+                    }
+                    set_bits(&mut buf, 0, LENGTH_BITS, bits as u32);
+                    raw_frames.push((buf, bits));
+                }
+                let n = raw_frames.len();
+                (pack_frames_into_packets(&raw_frames, skip_between), n)
+            };
+
+            let key = PacketCursorKey {
+                generation: 1,
+                slot: 0,
+                address: 0x1000,
+                len: data.len(),
+            };
+            let mut cursor = PacketCursor::default();
+            let mut buf_cursor = Vec::new();
+            let mut buf_local = Vec::new();
+            let first = HEADER_BITS + packet(&data, 0).unwrap().first_frame_bit as usize;
+            let mut starts = Vec::new();
+            let mut at = Some(first);
+            while let Some(pos) = at {
+                starts.push(pos);
+                let ref_frame = read_frame(&data, pos).unwrap();
+                let local_meta = read_frame_into(&data, pos, &mut buf_local).unwrap();
+                let cur_meta =
+                    read_frame_into_with_cursor(&data, pos, key, &mut cursor, &mut buf_cursor)
+                        .unwrap();
+                assert_eq!(
+                    (cur_meta.bits, cur_meta.start, cur_meta.next),
+                    (ref_frame.bits, ref_frame.start, ref_frame.next)
+                );
+                assert_eq!(
+                    (cur_meta.bits, cur_meta.start, cur_meta.next),
+                    (local_meta.bits, local_meta.start, local_meta.next)
+                );
+                assert_eq!(buf_cursor, ref_frame.data);
+                assert_eq!(buf_cursor.len(), ref_frame.bits.div_ceil(8));
+                assert_eq!(cursor.is_positioned(), cur_meta.next.is_some());
+                at = cur_meta.next;
+            }
+            assert_eq!(starts.len(), written);
+            assert!(!cursor.is_positioned(), "exhaustion clears cursor");
+
+            // Seek backwards (loop jump) and mid-stream: cursor misses and recovers cleanly.
+            let mid = starts[starts.len() / 2];
+            let m_mid = read_frame_into_with_cursor(&data, mid, key, &mut cursor, &mut buf_cursor)
+                .unwrap();
+            let r_mid = read_frame(&data, mid).unwrap();
+            assert_eq!((m_mid.bits, m_mid.start, m_mid.next), (r_mid.bits, r_mid.start, r_mid.next));
+            assert_eq!(buf_cursor, r_mid.data);
+
+            // Generation / slot key mismatch forces rescan and matches bit-for-bit.
+            let key2 = PacketCursorKey { generation: 2, slot: 1, ..key };
+            let next_pos = m_mid.next.unwrap();
+            let m_gen = read_frame_into_with_cursor(&data, next_pos, key2, &mut cursor, &mut buf_cursor)
+                .unwrap();
+            let r_gen = read_frame(&data, next_pos).unwrap();
+            assert_eq!((m_gen.bits, m_gen.start, m_gen.next), (r_gen.bits, r_gen.start, r_gen.next));
+            assert_eq!(buf_cursor, r_gen.data);
+
+            // In-place packet header mutation invalidates cached header and still matches `read_frame`.
+            let p0 = next_pos / PACKET_BITS;
+            let mut mutated = data.clone();
+            let orig_hdr = u32::from_be_bytes(mutated[p0 * PACKET_BYTES..p0 * PACKET_BYTES + 4].try_into().unwrap());
+            let new_hdr = (orig_hdr & !(0x3f << 26)) | (1u32 << 26); // claim only 1 frame in packet
+            mutated[p0 * PACKET_BYTES..p0 * PACKET_BYTES + 4].copy_from_slice(&new_hdr.to_be_bytes());
+            let probe = m_gen.next.unwrap_or(first);
+            let m_mut = read_frame_into_with_cursor(&mutated, probe, key2, &mut cursor, &mut buf_cursor);
+            let r_mut = read_frame(&mutated, probe);
+            assert_eq!(m_mut.map(|m| (m.bits, m.start, m.next)), r_mut.as_ref().map(|f| (f.bits, f.start, f.next)));
+            if let Some(f) = r_mut {
+                assert_eq!(buf_cursor, f.data);
+            }
+            data[0] ^= 0; // keep `data` live
+        }
+    }
+
+    #[test]
+    fn cursor_and_scratch_decode_matches_local_and_carry_across_modes() {
+        let blocks = 8;
+        let signal: Vec<f32> = (0..(blocks + 1) * FRAME_SAMPLES)
+            .map(|i| (i as f32 * 2.0 * std::f32::consts::PI / 733.0).sin() * 0.75)
+            .collect();
+        let frames = mono_frames(&signal, blocks);
+        let packed = pack_frames_into_packets(&frames, 1);
+
+        // Compare `read_frame` + `Decoder` against `read_frame_into_with_cursor` + `Decoder`,
+        // including clone, loop jump, resume via `Carry`, and sample-rate transitions.
+        for rate in [24_000u32, 32_000, 44_100, 48_000] {
+            let mut dec_local = Decoder::new(1, rate);
+            let mut dec_cand = dec_local.clone();
+            let mut cursor = PacketCursor::default();
+            let mut scratch_buf = Vec::new();
+            let key = PacketCursorKey {
+                generation: u64::from(rate),
+                slot: 0,
+                address: 0x2000,
+                len: packed.len(),
+            };
+            let first = HEADER_BITS + packet(&packed, 0).unwrap().first_frame_bit as usize;
+            let (mut at_l, mut at_c) = (Some(first), Some(first));
+            let (mut pcm_l, mut pcm_c) = (Vec::new(), Vec::new());
+            let mut loop_start = first;
+            let mut idx = 0usize;
+            while let (Some(pl), Some(pc)) = (at_l, at_c) {
+                assert_eq!(pl, pc, "bit position rate={rate} idx={idx}");
+                let fl = read_frame(&packed, pl).unwrap();
+                let mc = read_frame_into_with_cursor(&packed, pc, key, &mut cursor, &mut scratch_buf).unwrap();
+                assert_eq!((fl.bits, fl.start, fl.next), (mc.bits, mc.start, mc.next));
+                assert_eq!(fl.data, scratch_buf);
+                dec_local.decode(&fl.data, fl.bits, &mut pcm_l).unwrap();
+                dec_cand.decode(&scratch_buf, mc.bits, &mut pcm_c).unwrap();
+                assert_eq!(pcm_l, pcm_c, "samples rate={rate} idx={idx}");
+                assert_eq!(dec_local.carry(), dec_cand.carry(), "carry rate={rate} idx={idx}");
+                if idx == 1 {
+                    loop_start = pl;
+                }
+                if idx == 3 {
+                    // Exercise carry -> resume into a new decoder on both sides, plus loop jump.
+                    let carry_l = dec_local.carry();
+                    let carry_c = dec_cand.carry();
+                    assert_eq!(carry_l, carry_c);
+                    let mut resumed_l = Decoder::new(1, rate);
+                    let mut resumed_c = Decoder::new(1, rate);
+                    assert!(resumed_l.resume(&carry_l));
+                    assert!(resumed_c.resume(&carry_c));
+                    dec_local = resumed_l;
+                    dec_cand = resumed_c;
+                    cursor.reset();
+                    at_l = Some(loop_start);
+                    at_c = Some(loop_start);
+                } else {
+                    at_l = fl.next;
+                    at_c = mc.next;
+                }
+                idx += 1;
+                if idx >= 12 {
+                    break;
+                }
+            }
+            let (mut tail_l, mut tail_c) = (Vec::new(), Vec::new());
+            dec_local.flush(&mut tail_l);
+            dec_cand.flush(&mut tail_c);
+            assert_eq!(tail_l, tail_c, "flush tail rate={rate}");
+        }
+
+        // Also check stereo + mixed subframe sizes (128/256/512) via noise_stream:
+        // every output sample, Carry, bit position, and consumed byte count match.
+        let mut rng = Noise(0x1122_3344_5566_7788);
+        let (stream, _) = noise_stream(&mut rng, 4, 1);
+        for channels in [1usize, 2] {
+            let mut dec_local = Decoder::new(channels, 48_000);
+            let mut dec_cand = Decoder::new(channels, 48_000);
+            let mut cursor = PacketCursor::default();
+            let mut scratch_buf = Vec::new();
+            let key = PacketCursorKey {
+                generation: 99,
+                slot: channels as u32,
+                address: 0x4000,
+                len: stream.len(),
+            };
+            let first = HEADER_BITS + packet(&stream, 0).unwrap().first_frame_bit as usize;
+            let (mut at_l, mut at_c) = (Some(first), Some(first));
+            let (mut pcm_l, mut pcm_c) = (Vec::new(), Vec::new());
+            while let (Some(pl), Some(pc)) = (at_l, at_c) {
+                assert_eq!(pl, pc);
+                let fl = read_frame(&stream, pl);
+                let mc = read_frame_into_with_cursor(&stream, pc, key, &mut cursor, &mut scratch_buf);
+                assert_eq!(fl.is_some(), mc.is_some());
+                let (Some(fl), Some(mc)) = (fl, mc) else { break };
+                assert_eq!((fl.bits, fl.start, fl.next), (mc.bits, mc.start, mc.next));
+                assert_eq!(fl.data, scratch_buf);
+                let rl = dec_local.decode(&fl.data, fl.bits, &mut pcm_l);
+                let rc = dec_cand.decode(&scratch_buf, mc.bits, &mut pcm_c);
+                assert_eq!(rl, rc);
+                assert_eq!(pcm_l, pcm_c);
+                assert_eq!(dec_local.carry(), dec_cand.carry());
+                at_l = fl.next;
+                at_c = mc.next;
+            }
+        }
     }
 }

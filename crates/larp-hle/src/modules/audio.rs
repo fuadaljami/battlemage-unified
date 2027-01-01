@@ -651,10 +651,22 @@ struct Voice {
     /// Persistent scratch buffers reused across decoded frames and flushes.
     scratch: Vec<i16>,
     frame_buf: Vec<u8>,
+    /// Per-voice packet/frame cursor, kept strictly separate from `decoder`
+    /// codec/`Carry` history and invalidated on any stream discontinuity.
+    packet_cursor: xma::PacketCursor,
+    cursor_generation: u64,
+    cursor_format: Option<(usize, u32)>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
     trace: Trace,
+}
+
+impl Voice {
+    fn reset_cursor(&mut self) {
+        self.packet_cursor.reset();
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
+    }
 }
 
 const SLOT_INACTIVE: u8 = 0;
@@ -860,6 +872,9 @@ impl Xma {
             pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
             scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            packet_cursor: xma::PacketCursor::default(),
+            cursor_generation: 0,
+            cursor_format: None,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -1056,14 +1071,21 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             return false;
         }
         voice.ended = false;
+        voice.reset_cursor();
         if context.field(2, 26, 5) == INPUT_INVALID {
             context.set_field(2, 26, 6, 0);
         }
     }
     let channels = context.channels();
+    let rate = context.rate();
+    if voice.cursor_format != Some((channels, rate)) {
+        voice.reset_cursor();
+        voice.cursor_format = Some((channels, rate));
+    }
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
+            voice.reset_cursor();
             // Out of input: what the decoder carries goes to the overlap
             // buffer for the context after this one (the decoder keeps it
             // too, should the title refill this one); without a buffer, the
@@ -1081,6 +1103,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             context.set_field(2, 31, 1, 1);
             return !voice.pcm.is_empty();
         }
+        voice.reset_cursor();
         current = 1 - current;
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
@@ -1089,7 +1112,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let aligned_address = address & !0x7ff;
+    let Some(data) = heap_bytes(aligned_address, packets as usize * xma::PACKET_BYTES) else {
+        voice.reset_cursor();
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -1097,12 +1122,25 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
+    let cursor_key = xma::PacketCursorKey {
+        generation: voice.cursor_generation,
+        slot: current,
+        address: aligned_address,
+        len: data.len(),
+    };
+    let Some(frame) = xma::read_frame_into_with_cursor(
+        data,
+        at,
+        cursor_key,
+        &mut voice.packet_cursor,
+        &mut voice.frame_buf,
+    ) else {
         // This input is used up.
+        voice.reset_cursor();
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate));
     voice.scratch.clear();
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
@@ -1128,6 +1166,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
         voice.scratch.truncate(keep);
         next = context.field(3, 0, 26) as usize;
+        voice.reset_cursor();
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
         }
@@ -1143,6 +1182,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
     }
     if next == 0 {
+        voice.reset_cursor();
         context.set_field(0, 20 + current, 1, 0);
     }
     context.set_field(2, 0, 26, next as u32);
@@ -1894,6 +1934,9 @@ mod tests {
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            packet_cursor: xma::PacketCursor::default(),
+            cursor_generation: 0,
+            cursor_format: None,
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2246,6 +2289,9 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            packet_cursor: xma::PacketCursor::default(),
+            cursor_generation: 0,
+            cursor_format: None,
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2405,6 +2451,9 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            packet_cursor: xma::PacketCursor::default(),
+            cursor_generation: 0,
+            cursor_format: None,
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2570,6 +2619,9 @@ mod tests {
             pcm,
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            packet_cursor: xma::PacketCursor::default(),
+            cursor_generation: 0,
+            cursor_format: None,
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2606,6 +2658,54 @@ mod tests {
         let started = decoder_thread(Ok(handle)).expect("a started thread is the decoder");
         assert_eq!(started.id(), id);
         assert_ne!(started.id(), std::thread::current().id());
+    }
+    #[test]
+    fn voice_packet_cursor_invalidates_on_discontinuities_while_keeping_carry() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // Both slots valid, 2 packets each, 48 kHz mono.
+        context.set(0, 2 | 1 << 20 | 1 << 21 | 4 << 22);
+        context.set(1, 2 | 1 << 31 | 3 << 27);
+        context.set(2, 32);
+        context.set(5, input_apu);
+        context.set(6, input_apu);
+        let mut voice = queued_voice(0);
+        voice.ended = false;
+        let ring = Mutex::new(Taken::default());
+        let mut decoding = DecoderContext::new(context, &ring);
+
+        // First frame positions the cursor; second frame advances sequentially.
+        assert!(decode(&mut decoding, &mut voice));
+        assert!(voice.packet_cursor.is_positioned());
+        let gen0 = voice.cursor_generation;
+        assert!(decode(&mut decoding, &mut voice));
+        assert!(voice.packet_cursor.is_positioned());
+        assert_eq!(voice.cursor_generation, gen0, "sequential decode keeps generation");
+        let carry_before = voice.decoder.as_ref().unwrap().carry();
+
+        // Rate change invalidates cursor generation without wiping codec Carry.
+        decoding.set_field(1, 27, 2, 2); // 44.1 kHz
+        assert!(decode(&mut decoding, &mut voice));
+        assert_ne!(voice.cursor_generation, gen0, "rate change bumps cursor generation");
+        assert!(voice.decoder.is_some());
+        assert_eq!(voice.decoder.as_ref().unwrap().carry().block_len, carry_before.block_len);
+
+        // Slot switch bumps generation and keeps valid Decoder/Carry intact.
+        let gen1 = voice.cursor_generation;
+        decoding.set_field(0, 20, 1, 0); // invalidate slot 0 so decode switches to slot 1
+        assert!(decode(&mut decoding, &mut voice));
+        assert_ne!(voice.cursor_generation, gen1, "slot switch bumps cursor generation");
+        assert_eq!(context.field(4, 31, 1), 1);
+        assert!(voice.decoder.is_some());
+
+        ApuFree(input);
     }
 }
 
