@@ -333,7 +333,7 @@ impl DirectHysteresis {
             self.active.store(false, Ordering::Relaxed);
             return false;
         };
-        let was = self.active.load(Ordering::Relaxed);
+        let was = self.active.load(Ordering::SeqCst);
         let next = if free < DIRECT_ENTER_FREE_BYTES {
             true
         } else if free > DIRECT_EXIT_FREE_BYTES {
@@ -342,13 +342,13 @@ impl DirectHysteresis {
             was
         };
         if next != was {
-            self.active.store(next, Ordering::Relaxed);
+            self.active.store(next, Ordering::SeqCst);
         }
         next
     }
 
     fn is_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
+        self.active.load(Ordering::SeqCst)
     }
 }
 
@@ -497,7 +497,15 @@ impl DirectScratchPool {
     }
 
     fn acquire(&self, len: usize) -> Result<ScratchLease<'_>, HRESULT> {
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.acquire_with_mode(len, &DIRECT_READ_MODE)
+    }
+
+    fn acquire_with_mode<'a>(
+        &'a self,
+        len: usize,
+        mode: &'a DirectHysteresis,
+    ) -> Result<ScratchLease<'a>, HRESULT> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
         let reused = {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             idle.iter()
@@ -509,13 +517,17 @@ impl DirectScratchPool {
             None => match AlignedScratch::new(len) {
                 Ok(buf) => buf,
                 Err(hr) => {
-                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    let remaining = self.in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
+                    if remaining == 0 && !mode.is_active() {
+                        self.release_idle_if_quiescent();
+                    }
                     return Err(hr);
                 }
             },
         };
         Ok(ScratchLease {
             pool: self,
+            mode,
             buf: Some(buf),
             keep_on_drop: true,
         })
@@ -524,21 +536,26 @@ impl DirectScratchPool {
     /// Frees idle scratch buffers ONLY when no direct I/O is outstanding.
     /// Returns `true` if quiescent (idle pool drained), `false` if I/O is still in flight.
     fn release_idle_if_quiescent(&self) -> bool {
-        if self.in_flight.load(Ordering::Acquire) != 0 {
+        if self.in_flight.load(Ordering::SeqCst) != 0 {
             return false;
         }
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        if self.in_flight.load(Ordering::Acquire) != 0 {
-            return false;
-        }
-        idle.clear();
-        idle.shrink_to_fit();
+        let drained = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_flight.load(Ordering::SeqCst) != 0 {
+                return false;
+            }
+            let drained = std::mem::take(&mut *idle);
+            idle.shrink_to_fit();
+            drained
+        };
+        drop(drained);
         true
     }
 }
 
 struct ScratchLease<'a> {
     pool: &'a DirectScratchPool,
+    mode: &'a DirectHysteresis,
     buf: Option<AlignedScratch>,
     keep_on_drop: bool,
 }
@@ -554,15 +571,15 @@ impl Drop for ScratchLease<'_> {
         let buf = self.buf.take();
         if let Some(buf) = buf
             && self.keep_on_drop
-            && DIRECT_READ_MODE.is_active()
+            && self.mode.is_active()
         {
             let mut idle = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
             if idle.len() < DIRECT_SCRATCH_POOL_MAX {
                 idle.push(buf);
             }
         }
-        let remaining = self.pool.in_flight.fetch_sub(1, Ordering::AcqRel) - 1;
-        if remaining == 0 && !DIRECT_READ_MODE.is_active() {
+        let remaining = self.pool.in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
+        if remaining == 0 && !self.mode.is_active() {
             self.pool.release_idle_if_quiescent();
         }
     }
@@ -625,19 +642,31 @@ impl File {
         }
     }
 
+    fn drain_direct_readers(&self) {
+        let drained = {
+            let mut pool = self.direct_readers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pool)
+        };
+        drop(drained);
+    }
+
+    #[allow(dead_code)]
     fn note_direct_error(&self) -> u32 {
         let count = self.direct_errors.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         if count >= DIRECT_MAX_ERRORS {
             self.direct_disabled.store(true, Ordering::Release);
-            // Drop any pooled unbuffered handles now that this handle is permanently cached.
-            self.direct_readers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            // Drop any pooled unbuffered handles outside the lock now that this handle is permanently cached.
+            self.drain_direct_readers();
         }
         count
     }
 
     #[cfg(windows)]
     fn direct_reader(&self) -> Option<std::fs::File> {
-        if self.direct_align.is_none() || self.direct_disabled.load(Ordering::Acquire) {
+        if self.direct_align.is_none()
+            || self.direct_disabled.load(Ordering::Acquire)
+            || self.no_readers.load(Ordering::Relaxed)
+        {
             return None;
         }
         if let Some(reader) = self.direct_readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
@@ -663,6 +692,7 @@ impl File {
                     error = %std::io::Error::last_os_error(),
                     "dstorage: reopening an unbuffered file handle failed; staying cached"
                 );
+                self.drain_direct_readers();
             }
             return None;
         }
@@ -676,12 +706,19 @@ impl File {
     }
 
     fn return_direct_reader(&self, reader: std::fs::File) {
-        if !self.direct_disabled.load(Ordering::Acquire) {
-            self.direct_readers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(reader);
+        let mut rejected = None;
+        if self.direct_disabled.load(Ordering::Acquire) {
+            rejected = Some(reader);
+        } else {
+            let mut pool = self.direct_readers.lock().unwrap_or_else(|e| e.into_inner());
+            if self.direct_disabled.load(Ordering::Acquire) {
+                rejected = Some(reader);
+            } else {
+                pool.push(reader);
+            }
         }
+        // Never call `CloseHandle` while holding `self.direct_readers`.
+        drop(rejected);
     }
 
     fn check_range_with(
@@ -2435,10 +2472,17 @@ where
             Ok(()) => return Ok(()),
             Err(DirectReadError::Eof) | Err(DirectReadError::Overflow) => return Err(END_OF_FILE),
             Err(DirectReadError::Cancelled) => return Err(OPERATION_ABORTED),
-            Err(DirectReadError::Io(_)) => {
+            Err(DirectReadError::Io(error)) => {
                 let count = direct_errors.fetch_add(1, Ordering::Relaxed).saturating_add(1);
                 if count >= DIRECT_MAX_ERRORS {
                     direct_disabled.store(true, Ordering::Release);
+                    if count == DIRECT_MAX_ERRORS {
+                        tracing::debug!(
+                            %error,
+                            errors = count,
+                            "dstorage: direct unbuffered reads reached error limit; permanently falling back to cached"
+                        );
+                    }
                 }
                 // Retry the exact requested range via the cached handle.
                 return read_cached(out, base_offset);
@@ -2463,6 +2507,49 @@ fn read_cached_from_state(state: &File, offset: u64, out: &mut [u8]) -> Result<(
     read
 }
 
+#[cfg(windows)]
+fn read_from_state_with<FD>(
+    state: &File,
+    offset: u64,
+    out: &mut [u8],
+    try_direct_mode: bool,
+    mut read_direct: FD,
+) -> Result<(), HRESULT>
+where
+    FD: FnMut(&std::fs::File, &mut [u8], u64) -> std::io::Result<usize>,
+{
+    if try_direct_mode
+        && let Some(align) = state.direct_align
+        && let Some(direct_file) = state.direct_reader()
+    {
+        if let Ok(mut lease) = DIRECT_SCRATCH_POOL.acquire(DIRECT_SCRATCH_CAP) {
+            let result = read_with_direct_fallback(
+                offset,
+                out,
+                align,
+                lease.as_mut_slice(),
+                true,
+                &state.direct_errors,
+                &state.direct_disabled,
+                |buf, at| read_direct(&direct_file, buf, at),
+                |dst, at| read_cached_from_state(state, at, dst),
+                || false,
+            );
+            drop(lease);
+            if state.direct_disabled.load(Ordering::Acquire) {
+                state.drain_direct_readers();
+                drop(direct_file);
+            } else {
+                state.return_direct_reader(direct_file);
+            }
+            return result;
+        } else {
+            state.return_direct_reader(direct_file);
+        }
+    }
+    read_cached_from_state(state, offset, out)
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -2476,53 +2563,15 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     #[cfg(windows)]
-    if should_use_direct_reads()
-        && let Some(align) = state.direct_align
-        && let Some(direct_file) = state.direct_reader()
     {
-        if let Ok(mut lease) = DIRECT_SCRATCH_POOL.acquire(DIRECT_SCRATCH_CAP) {
-            let result = read_direct_range(
-                request.offset,
-                out,
-                align,
-                lease.as_mut_slice(),
-                |buf, at| direct_file.seek_read(buf, at),
-                || false,
-            );
-            drop(lease);
-            match result {
-                Ok(()) => {
-                    state.return_direct_reader(direct_file);
-                    return Ok(());
-                }
-                Err(DirectReadError::Eof) | Err(DirectReadError::Overflow) => {
-                    state.return_direct_reader(direct_file);
-                    return Err(END_OF_FILE);
-                }
-                Err(DirectReadError::Cancelled) => {
-                    state.return_direct_reader(direct_file);
-                    return Err(OPERATION_ABORTED);
-                }
-                Err(DirectReadError::Io(error)) => {
-                    let count = state.note_direct_error();
-                    if count < DIRECT_MAX_ERRORS {
-                        state.return_direct_reader(direct_file);
-                    } else if count == DIRECT_MAX_ERRORS {
-                        tracing::debug!(
-                            %error,
-                            errors = count,
-                            "dstorage: direct unbuffered reads reached error limit; permanently falling back to cached"
-                        );
-                    }
-                    // Retry the exact requested range via the cached handle.
-                    return read_cached_from_state(state, request.offset, out);
-                }
-            }
-        } else {
-            state.return_direct_reader(direct_file);
-        }
+        read_from_state_with(state, request.offset, out, should_use_direct_reads(), |f, buf, at| {
+            f.seek_read(buf, at)
+        })
     }
-    read_cached_from_state(state, request.offset, out)
+    #[cfg(not(windows))]
+    {
+        read_cached_from_state(state, request.offset, out)
+    }
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -4728,6 +4777,133 @@ mod queue_tests {
             }
             state.return_direct_reader(direct_file);
         }
+        drop(state);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn scratch_pool_drains_idle_after_transition_to_inactive_when_last_lease_drops() {
+        let mode = DirectHysteresis::new();
+        let pool = DirectScratchPool::new();
+
+        // Enter active direct mode and acquire two leases.
+        assert!(mode.update(Some(DIRECT_ENTER_FREE_BYTES - 1)));
+        let lease1 = pool.acquire_with_mode(DIRECT_ALIGN, &mode).expect("lease 1");
+        let lease2 = pool.acquire_with_mode(DIRECT_ALIGN, &mode).expect("lease 2");
+
+        // Dropping lease1 while active parks its scratch buffer in `idle`.
+        drop(lease1);
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+        assert_eq!(pool.in_flight.load(Ordering::SeqCst), 1);
+
+        // Transition to inactive while lease2 is still in flight: release_idle_if_quiescent
+        // cannot drain yet because in_flight == 1.
+        assert!(!mode.update(Some(DIRECT_EXIT_FREE_BYTES + 1)));
+        assert!(!pool.release_idle_if_quiescent());
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+
+        // Dropping the last lease sees remaining == 0 && !mode.is_active() and drains `idle`
+        // so zero 1 MiB scratch buffers can strand across deactivation.
+        drop(lease2);
+        assert_eq!(pool.in_flight.load(Ordering::SeqCst), 0);
+        assert!(pool.idle.lock().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn return_direct_reader_drops_handle_when_disabled_concurrently() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-disable-toctou-{}.bin", std::process::id()));
+        std::fs::write(&path, &[0x5Au8; 4096]).unwrap();
+
+        let raw = std::fs::File::open(&path).unwrap();
+        let state = File::new(raw, Some(false), None);
+        // Simulate a pooled reader plus a second reader currently checked out by a worker.
+        let r1 = std::fs::File::open(&path).unwrap();
+        let r2 = std::fs::File::open(&path).unwrap();
+        state.direct_readers.lock().unwrap().push(r1);
+
+        // Drive `note_direct_error` to the disable threshold: marks disabled BEFORE draining `r1`.
+        for _ in 0..DIRECT_MAX_ERRORS {
+            state.note_direct_error();
+        }
+        assert!(state.direct_disabled.load(Ordering::Acquire));
+        assert!(state.direct_readers.lock().unwrap().is_empty());
+
+        // Returning the concurrently checked-out handle `r2` must recheck `direct_disabled`
+        // and drop `r2` outside the lock without re-inserting it into `direct_readers`.
+        state.return_direct_reader(r2);
+        assert!(state.direct_readers.lock().unwrap().is_empty());
+
+        drop(state);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_reader_honors_no_readers_on_seeking_drives() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-seeking-{}.bin", std::process::id()));
+        std::fs::write(&path, &[0x3Cu8; 4096]).unwrap();
+
+        let raw = std::fs::File::open(&path).unwrap();
+        // `seeks = Some(true)` sets `no_readers = true`; `direct_reader()` must return `None`
+        // so seek-penalty drives stay on the single cached handle (matching `reader()`).
+        let seeking = File::new(raw, Some(true), None);
+        assert!(seeking.no_readers.load(Ordering::Relaxed));
+        assert!(seeking.direct_reader().is_none());
+        assert!(seeking.reader().is_none());
+
+        drop(seeking);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_from_uses_read_with_direct_fallback_and_disables_after_8_errors() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-read-from-fallback-{}.bin", std::process::id()));
+        let payload: Vec<u8> = (0..8192usize).map(|i| ((i * 73 + 11) & 0xFF) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let raw = std::fs::File::open(&path).unwrap();
+        let mut state = File::new(raw, Some(false), None);
+        // Ensure direct path is testable regardless of host volume alignment quirks.
+        state.direct_align = Some(DIRECT_ALIGN);
+        state.direct_disabled.store(false, Ordering::Release);
+        // Seed an extra pooled direct handle to verify drain-outside-lock on disable.
+        let extra = std::fs::File::open(&path).unwrap();
+        state.direct_readers.lock().unwrap().push(extra);
+
+        let mut direct_attempts = 0usize;
+        for i in 1..=DIRECT_MAX_ERRORS {
+            let mut out = vec![0u8; 256];
+            let res = read_from_state_with(&state, 123, &mut out, true, |_, _, _| {
+                direct_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            });
+            assert_eq!(res, Ok(()));
+            assert_eq!(out.as_slice(), &payload[123..123 + 256]);
+            assert_eq!(state.direct_errors.load(Ordering::Relaxed), i);
+            if i < DIRECT_MAX_ERRORS {
+                assert!(!state.direct_disabled.load(Ordering::Acquire));
+            } else {
+                assert!(state.direct_disabled.load(Ordering::Acquire));
+                assert!(
+                    state.direct_readers.lock().unwrap().is_empty(),
+                    "pooled direct readers must be drained on transition to disabled"
+                );
+            }
+        }
+        assert_eq!(direct_attempts, DIRECT_MAX_ERRORS as usize);
+
+        // 9th read goes straight to cached with ZERO direct attempts.
+        let mut out9 = vec![0u8; 256];
+        let res9 = read_from_state_with(&state, 512, &mut out9, true, |_, _, _| {
+            direct_attempts += 1;
+            Ok(4096)
+        });
+        assert_eq!(res9, Ok(()));
+        assert_eq!(out9.as_slice(), &payload[512..512 + 256]);
+        assert_eq!(direct_attempts, DIRECT_MAX_ERRORS as usize);
+
         drop(state);
         std::fs::remove_file(&path).unwrap();
     }
