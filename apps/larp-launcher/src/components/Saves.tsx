@@ -15,6 +15,8 @@ import {
 import { useLauncher } from "../context";
 import { ipc, type SaveSlotInfo, type SnapshotInfo } from "../ipc-contract";
 import { errText, fmtBytes, fmtEpoch, fmtKb } from "../lib/format";
+import { ESCAPE_PRIORITY } from "../lib/escapeLayer";
+import { useEscapeLayer } from "../lib/useEscapeLayer";
 import type { UiKey, UiTranslateFn } from "../lib/i18n";
 import { Card, Modal } from "./ui";
 
@@ -373,17 +375,18 @@ export function SnapshotsPanel() {
     setModalPage(0);
   }, [filterKind, search]);
 
-  useEffect(() => {
-    if (!browserOpen || restoreTarget) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setBrowserOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [browserOpen, restoreTarget]);
+  useEscapeLayer(
+    "saves-browser-modal",
+    browserOpen,
+    () => setBrowserOpen(false),
+    ESCAPE_PRIORITY.MODAL,
+  );
+  useEscapeLayer(
+    "saves-restore-modal",
+    Boolean(restoreTarget),
+    () => setRestoreTarget(null),
+    ESCAPE_PRIORITY.DIALOG,
+  );
 
   const autoCount = ctx.snapshots.filter((s) => isAutoSnapshotTrigger(s.trigger)).length;
   const excessAutoCount = Math.max(0, autoCount - AUTO_SNAPSHOT_KEEP_LIMIT);

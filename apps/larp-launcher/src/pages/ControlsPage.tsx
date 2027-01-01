@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, MousePointerClick } from "lucide-react";
 import { useLauncher } from "../context";
 import { errText, humanizeKey } from "../lib/format";
+import { ESCAPE_PRIORITY } from "../lib/escapeLayer";
+import { useEscapeLayer } from "../lib/useEscapeLayer";
 import type { UiKey } from "../lib/i18n";
 import { Card, Modal, RowShell, SegmentedControl, StartControl } from "../components/ui";
 
@@ -424,6 +426,22 @@ export default function ControlsPage() {
   const uiTRef = useRef(uiT);
   uiTRef.current = uiT;
 
+  useEscapeLayer(
+    "controls-capture",
+    Boolean(capturing),
+    () => {
+      setCapturing(null);
+      setCaptureError(null);
+    },
+    ESCAPE_PRIORITY.CAPTURE,
+  );
+  useEscapeLayer(
+    "controls-preset-modal",
+    Boolean(pendingPreset),
+    () => setPendingPreset(null),
+    ESCAPE_PRIORITY.DIALOG,
+  );
+
   useEffect(() => {
     if (!capturing) {
       setCaptureError(null);
@@ -433,6 +451,7 @@ export default function ControlsPage() {
     const writeKey = targetBinding ? targetBinding.key : capturing;
 
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       e.preventDefault();
       e.stopPropagation();
       const key = captureRef.current;

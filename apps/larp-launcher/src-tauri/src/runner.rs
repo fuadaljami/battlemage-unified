@@ -3,10 +3,10 @@
 //! Carbon C3 `WM_SYSCOMMAND` + `SC_CLOSE` clean stop, PresentMon capture,
 //! and `larp recommend`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -897,7 +897,7 @@ impl GameRunner {
             let _ = fs::remove_dir_all(logs_dir.join("incidents/active"));
         }
         let log_file = open_shared_log(&play_log_path)?;
-        let shared_log = Arc::new(Mutex::new(log_file));
+        let shared_log = Arc::new(Mutex::new(RollingPlayLog::new(log_file)));
 
         #[cfg(windows)]
         let job = JobHandle::create_kill_on_close().ok();
@@ -1039,6 +1039,7 @@ impl GameRunner {
 
         // 8. Monitor child exit
         let runner_wait = self.clone();
+        let shared_log_wait = shared_log.clone();
         thread::spawn(move || {
             wait_for_session_end(
                 child,
@@ -1048,6 +1049,7 @@ impl GameRunner {
                 resolved,
                 launcher_data_dir,
                 pumps,
+                shared_log_wait,
                 play_log_path,
                 started_epoch,
                 started_instant,
@@ -2378,6 +2380,248 @@ fn scrub_larp_env(cmd: &mut Command) {
     }
 }
 
+const DEFAULT_PLAY_LOG_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PLAY_LOG_MARKER_RESERVE: usize = 128;
+const PLAY_LOG_RETAINED_ERRORS_HEADER: &str = "\n...[retained error lines]...\n";
+const PLAY_LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const PLAY_LOG_FLUSH_CHURN_BYTES: usize = 256 * 1024;
+
+fn truncate_utf8_line(line: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if line.len() + 1 <= max_bytes {
+        let mut s = String::with_capacity(line.len() + 1);
+        s.push_str(line);
+        s.push('\n');
+        return s;
+    }
+    let content_cap = max_bytes - 1;
+    let mut end = content_cap.min(line.len());
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut s = String::with_capacity(end + 1);
+    s.push_str(&line[..end]);
+    s.push('\n');
+    s
+}
+
+fn is_error_or_crash_line(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("error")
+        || low.contains("fatal")
+        || low.contains("panic")
+        || low.contains("crash")
+        || low.contains("dred")
+        || low.contains("0x887a")
+        || low.contains("device_hung")
+        || low.contains("device_removed")
+        || low.contains("page fault")
+        || low.contains("exception")
+        || low.contains("access violation")
+        || low.contains("assert")
+}
+
+/// Rolling single-writer `play.log` cap with hard byte ceiling, preserved head,
+/// reserved complete error/crash tail, explicit omission marker, and UTF-8 boundary safety.
+/// Never touches `crashes.log`.
+struct RollingPlayLog {
+    file: fs::File,
+    max_bytes: usize,
+    head_budget: usize,
+    error_budget: usize,
+    tail_budget: usize,
+    direct_bytes: usize,
+    head: Vec<u8>,
+    head_sealed: bool,
+    evicted_errors: VecDeque<String>,
+    evicted_error_bytes: usize,
+    tail: VecDeque<String>,
+    tail_bytes: usize,
+    omitted_bytes: u64,
+    omitted_lines: u64,
+    overflowed: bool,
+    dirty_since_flush: bool,
+    churn_since_flush: usize,
+    last_flush: Instant,
+}
+
+impl RollingPlayLog {
+    fn new(file: fs::File) -> Self {
+        Self::with_budget(file, DEFAULT_PLAY_LOG_MAX_BYTES)
+    }
+
+    fn with_budget(file: fs::File, max_bytes: usize) -> Self {
+        let max_bytes = max_bytes.max(512);
+        let payload = max_bytes.saturating_sub(PLAY_LOG_MARKER_RESERVE);
+        let head_budget = (payload / 4).min(128 * 1024);
+        let error_budget = (payload / 4).min(512 * 1024);
+        let tail_budget = payload.saturating_sub(head_budget + error_budget);
+        Self {
+            file,
+            max_bytes,
+            head_budget,
+            error_budget,
+            tail_budget,
+            direct_bytes: 0,
+            head: Vec::new(),
+            head_sealed: false,
+            evicted_errors: VecDeque::new(),
+            evicted_error_bytes: 0,
+            tail: VecDeque::new(),
+            tail_bytes: 0,
+            omitted_bytes: 0,
+            omitted_lines: 0,
+            overflowed: false,
+            dirty_since_flush: false,
+            churn_since_flush: 0,
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn push_evicted_error(&mut self, line: String) {
+        let usable = self
+            .error_budget
+            .saturating_sub(PLAY_LOG_RETAINED_ERRORS_HEADER.len());
+        if usable == 0 {
+            return;
+        }
+        let capped = if line.len() <= usable {
+            line
+        } else {
+            truncate_utf8_line(line.trim_end_matches('\n'), usable)
+        };
+        while self.evicted_error_bytes + capped.len() > usable {
+            if let Some(old) = self.evicted_errors.pop_front() {
+                self.evicted_error_bytes = self.evicted_error_bytes.saturating_sub(old.len());
+            } else {
+                break;
+            }
+        }
+        if self.evicted_error_bytes + capped.len() <= usable {
+            self.evicted_error_bytes += capped.len();
+            self.evicted_errors.push_back(capped);
+        }
+    }
+
+    fn push_tail_line(&mut self, raw_line: &str) {
+        let entry = truncate_utf8_line(raw_line, self.tail_budget);
+        if entry.is_empty() {
+            return;
+        }
+        while self.tail_bytes + entry.len() > self.tail_budget {
+            if let Some(evicted) = self.tail.pop_front() {
+                self.tail_bytes = self.tail_bytes.saturating_sub(evicted.len());
+                self.omitted_bytes = self.omitted_bytes.saturating_add(evicted.len() as u64);
+                self.omitted_lines = self.omitted_lines.saturating_add(1);
+                if is_error_or_crash_line(&evicted) {
+                    self.push_evicted_error(evicted);
+                }
+            } else {
+                break;
+            }
+        }
+        self.tail_bytes += entry.len();
+        self.tail.push_back(entry);
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let full_len = line.len().saturating_add(1);
+        if !self.head_sealed {
+            if self.head.len() + full_len <= self.head_budget {
+                self.head.extend_from_slice(line.as_bytes());
+                self.head.push(b'\n');
+            } else if self.head.is_empty() && self.head_budget > 0 {
+                let first = truncate_utf8_line(line, self.head_budget);
+                self.head.extend_from_slice(first.as_bytes());
+                self.head_sealed = true;
+            } else {
+                self.head_sealed = true;
+                self.push_tail_line(line);
+            }
+        } else {
+            self.push_tail_line(line);
+        }
+
+        if !self.overflowed {
+            if self.direct_bytes + full_len <= self.max_bytes {
+                let _ = self.file.write_all(line.as_bytes());
+                let _ = self.file.write_all(b"\n");
+                self.direct_bytes += full_len;
+                return;
+            }
+            self.overflowed = true;
+            self.dirty_since_flush = true;
+            self.flush_rolling();
+            return;
+        }
+
+        self.dirty_since_flush = true;
+        self.churn_since_flush = self.churn_since_flush.saturating_add(full_len);
+        if self.churn_since_flush >= PLAY_LOG_FLUSH_CHURN_BYTES
+            || self.last_flush.elapsed() >= PLAY_LOG_FLUSH_INTERVAL
+        {
+            self.flush_rolling();
+        }
+    }
+
+    fn flush_rolling(&mut self) {
+        if !self.overflowed {
+            let _ = self.file.flush();
+            self.dirty_since_flush = false;
+            return;
+        }
+        let mut out = Vec::with_capacity(self.max_bytes.min(self.head.len() + self.tail_bytes + self.evicted_error_bytes + PLAY_LOG_MARKER_RESERVE));
+        out.extend_from_slice(&self.head);
+        let marker = format!(
+            "\n...[play.log capped: omitted {} bytes ({} lines)]...\n",
+            self.omitted_bytes, self.omitted_lines
+        );
+        if marker.len() <= PLAY_LOG_MARKER_RESERVE {
+            out.extend_from_slice(marker.as_bytes());
+        } else {
+            out.extend_from_slice(b"\n...[play.log capped]...\n");
+        }
+        if !self.evicted_errors.is_empty() {
+            out.extend_from_slice(PLAY_LOG_RETAINED_ERRORS_HEADER.as_bytes());
+            for err_line in &self.evicted_errors {
+                out.extend_from_slice(err_line.as_bytes());
+            }
+        }
+        for tail_line in &self.tail {
+            out.extend_from_slice(tail_line.as_bytes());
+        }
+        debug_assert!(out.len() <= self.max_bytes);
+        if self.file.seek(SeekFrom::Start(0)).is_ok() {
+            let _ = self.file.write_all(&out);
+            let _ = self.file.set_len(out.len() as u64);
+            let _ = self.file.flush();
+        }
+        self.dirty_since_flush = false;
+        self.churn_since_flush = 0;
+        self.last_flush = Instant::now();
+    }
+
+    fn finalize(&mut self) {
+        if self.overflowed {
+            if self.dirty_since_flush {
+                self.flush_rolling();
+            } else {
+                let _ = self.file.flush();
+            }
+        } else {
+            let _ = self.file.flush();
+        }
+    }
+}
+
+impl Drop for RollingPlayLog {
+    fn drop(&mut self) {
+        self.finalize();
+    }
+}
+
 fn open_shared_log(path: &Path) -> Result<fs::File, String> {
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).truncate(true);
@@ -2395,7 +2639,7 @@ fn spawn_log_pump<R: std::io::Read + Send + 'static>(
     logs_dir: PathBuf,
     reader: R,
     stream_name: &'static str,
-    log_file: Arc<Mutex<fs::File>>,
+    log_file: Arc<Mutex<RollingPlayLog>>,
     app: AppHandle,
     bench_hook: Option<(Arc<Mutex<BenchProgressPayload>>, Instant)>,
 ) -> thread::JoinHandle<()> {
@@ -2409,7 +2653,7 @@ fn spawn_log_pump<R: std::io::Read + Send + 'static>(
             let trimmed = strip_ansi(line.trim_end_matches(&['\r', '\n'][..]));
             let redacted = redact_launcher_log_line(&trimmed);
             if let Ok(mut f) = log_file.lock() {
-                let _ = writeln!(f, "{redacted}");
+                f.write_line(&redacted);
                 if trimmed.contains(", commit ") {
                     crate::incidents::record_header(&logs_dir, &redacted);
                 }
@@ -2527,6 +2771,7 @@ fn wait_for_session_end(
     resolved: ResolvedPaths,
     launcher_data_dir: PathBuf,
     pumps: Vec<thread::JoinHandle<()>>,
+    shared_log: Arc<Mutex<RollingPlayLog>>,
     play_log_path: PathBuf,
     started_epoch: u64,
     started_instant: Instant,
@@ -2543,6 +2788,9 @@ fn wait_for_session_end(
     };
 
     for pump in pumps { let _ = pump.join(); }
+    if let Ok(mut log) = shared_log.lock() {
+        log.finalize();
+    }
     if let Err(e) = crate::incidents::finish(&launcher_data_dir, play_log_path.parent().unwrap(), &resolved, exit_code) {
         eprintln!("Incident finalization failed: {e}");
     }
@@ -2908,6 +3156,63 @@ mod tests {
 2026-12-08T12:05:21Z INFO larp_gpu::host: 30.0 fps, 33.3 ms/frame (0.0 ms preparing)\n\
 2026-12-08T12:05:29Z INFO larp_gpu::host: 48.6 fps, 20.5 ms/frame (4.2 ms preparing)\n";
         assert_eq!(parse_last_fps_from_text(log), Some(48.6));
+    }
+
+    #[test]
+    fn rolling_play_log_enforces_byte_budget_utf8_safety_error_tail_and_leaves_crashes_log_intact() {
+        let base = std::env::temp_dir().join(format!("rolling-play-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let play_path = base.join("play.log");
+        let crashes_path = base.join("crashes.log");
+        let original_crashes = "2026-01-01T00:00:00Z prior crash record preserved\n";
+        fs::write(&crashes_path, original_crashes).unwrap();
+
+        let budget = 4096usize;
+        {
+            let file = open_shared_log(&play_path).unwrap();
+            let mut log = RollingPlayLog::with_budget(file, budget);
+            log.write_line("larp 0.9.0 build 20261208, commit deadbeef");
+            log.write_line("adapter: Intel Arc B580 (8086:e20b)");
+            // Early error line that will be evicted from rolling tail during spam flood.
+            log.write_line("ERROR: mid-session shader fault 0x887A0006 🔥");
+            // Flood far past the 4096-byte budget with multibyte UTF-8 lines (3-byte + 4-byte).
+            for i in 0..400 {
+                if i == 50 {
+                    // Mid-flood error line well past head_budget, later evicted from rolling tail.
+                    log.write_line("ERROR: mid-flood evicted shader fault 0x887A0005 🔥");
+                }
+                log.write_line(&format!(
+                    "INFO frame={i:04} 描画ログ🔥€ status=ok payload=0123456789abcdef"
+                ));
+            }
+            // Oversized single multibyte UTF-8 line (> tail_budget) to exercise UTF-8 truncation.
+            let huge_utf8 = format!("WARN {}", "🔥日本語€".repeat(600));
+            log.write_line(&huge_utf8);
+            // Complete trailing error/crash tail.
+            log.write_line("FATAL: DXGI_ERROR_DEVICE_HUNG at frame 9999");
+            log.write_line("DRED: hanging shader hash=a53a7977974f1282 complete-tail-marker");
+            log.finalize();
+        }
+
+        let raw = fs::read(&play_path).unwrap();
+        assert!(
+            raw.len() <= budget,
+            "play.log size {} exceeded budget {budget}",
+            raw.len()
+        );
+        let text = std::str::from_utf8(&raw).expect("play.log must remain valid UTF-8");
+        assert!(text.contains("larp 0.9.0 build 20261208, commit deadbeef"));
+        assert!(text.contains("...[play.log capped: omitted "));
+        assert!(text.contains("ERROR: mid-session shader fault 0x887A0006 🔥"));
+        assert!(text.contains("ERROR: mid-flood evicted shader fault 0x887A0005 🔥"));
+        assert!(text.contains("FATAL: DXGI_ERROR_DEVICE_HUNG at frame 9999"));
+        assert!(text.contains("DRED: hanging shader hash=a53a7977974f1282 complete-tail-marker"));
+
+        // crashes.log must be completely unaffected.
+        assert_eq!(fs::read_to_string(&crashes_path).unwrap(), original_crashes);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeft,
@@ -15,6 +15,8 @@ import brandWordmark from "../assets/brand-wordmark.png";
 import { useLauncher } from "../context";
 import { ipc, type PresetId, type SdkOfficialLink, type SdkVendor } from "../ipc-contract";
 import { errText, fmtMib } from "../lib/format";
+import { ESCAPE_PRIORITY } from "../lib/escapeLayer";
+import { useEscapeLayer } from "../lib/useEscapeLayer";
 
 type StarterChoice = "b580Smooth" | "medium" | "high" | "keep";
 
@@ -34,10 +36,20 @@ export function SetupWizard() {
       : "b580Smooth",
   );
   const [busy, setBusy] = useState(false);
+  const nativeDialogOpenRef = useRef(false);
+
+  useEscapeLayer(
+    "setup-wizard",
+    ctx.wizardOpen,
+    () => ctx.setWizardOpen(false),
+    ESCAPE_PRIORITY.MODAL,
+    () => !nativeDialogOpenRef.current && !busy,
+  );
 
   if (!ctx.wizardOpen) return null;
 
   const pickGameDir = async () => {
+    nativeDialogOpenRef.current = true;
     try {
       const picked = await openDialog({ directory: true, multiple: false });
       if (!picked || Array.isArray(picked)) return;
@@ -52,10 +64,13 @@ export function SetupWizard() {
       ctx.notify("Game folder updated.");
     } catch (e) {
       ctx.notify(errText(e));
+    } finally {
+      nativeDialogOpenRef.current = false;
     }
   };
 
   const pickLarpExe = async () => {
+    nativeDialogOpenRef.current = true;
     try {
       const picked = await openDialog({
         directory: false,
@@ -79,6 +94,8 @@ export function SetupWizard() {
       ctx.notify("larp.exe runtime updated.");
     } catch (e) {
       ctx.notify(errText(e));
+    } finally {
+      nativeDialogOpenRef.current = false;
     }
   };
 
@@ -93,6 +110,7 @@ export function SetupWizard() {
 
   const importSdk = async (vendor: SdkVendor) => {
     setBusy(true);
+    nativeDialogOpenRef.current = true;
     try {
       const picked = await openDialog({ directory: true, multiple: false });
       if (!picked || Array.isArray(picked)) return;
@@ -102,6 +120,7 @@ export function SetupWizard() {
     } catch (e) {
       ctx.notify(errText(e));
     } finally {
+      nativeDialogOpenRef.current = false;
       setBusy(false);
     }
   };

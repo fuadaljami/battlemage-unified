@@ -2,6 +2,8 @@ import { useLauncher } from "../context";
 import { useEffect, useRef, useState } from "react";
 import { ipc } from "../ipc-contract";
 import { errText, fmtBytes } from "../lib/format";
+import { ESCAPE_PRIORITY } from "../lib/escapeLayer";
+import { useEscapeLayer } from "../lib/useEscapeLayer";
 
 const symptoms = ["Crashed or froze", "Graphics look wrong", "Low FPS / stutter", "Won't start", "Other problem"];
 const event = "launcher:incident";
@@ -22,9 +24,19 @@ export function IncidentDialog() {
   const [message, setMessage] = useState("");
   const [saved, setSaved] = useState("");
   const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false);
+
+  useEscapeLayer(
+    "incident-dialog",
+    open,
+    () => {
+      dialog.current?.close();
+    },
+    ESCAPE_PRIORITY.DIALOG,
+  );
 
   useEffect(() => {
-    const open = (e: Event) => {
+    const onOpen = (e: Event) => {
       genRef.current += 1;
       setNote("");
       setMessage("");
@@ -33,9 +45,10 @@ export function IncidentDialog() {
       if (dialog.current && !dialog.current.open) {
         dialog.current.showModal();
       }
+      setOpen(true);
     };
-    window.addEventListener(event, open);
-    return () => window.removeEventListener(event, open);
+    window.addEventListener(event, onOpen);
+    return () => window.removeEventListener(event, onOpen);
   }, []);
 
   useEffect(() => {
@@ -115,8 +128,13 @@ export function IncidentDialog() {
     <dialog
       ref={dialog}
       aria-labelledby="incident-heading"
+      onCancel={(e) => {
+        e.preventDefault();
+        dialog.current?.close();
+      }}
       onClose={() => {
         genRef.current += 1;
+        setOpen(false);
         select("");
         setPreview(undefined);
         setBusy(false);

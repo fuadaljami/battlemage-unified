@@ -18,6 +18,8 @@ import {
 import { useLauncher, type PageId } from "../context";
 import { ipc } from "../ipc-contract";
 import { errText, humanizeKey } from "../lib/format";
+import { ESCAPE_PRIORITY } from "../lib/escapeLayer";
+import { useEscapeLayer } from "../lib/useEscapeLayer";
 
 interface PaletteItem {
   id: string;
@@ -35,6 +37,13 @@ export function CommandPalette() {
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEscapeLayer(
+    "command-palette",
+    ctx.commandPaletteOpen,
+    () => ctx.setCommandPaletteOpen(false),
+    ESCAPE_PRIORITY.PALETTE,
+  );
 
   useEffect(() => {
     if (ctx.commandPaletteOpen) {
@@ -203,8 +212,8 @@ export function CommandPalette() {
             className="flex-1 bg-transparent border-0 outline-none text-[13.5px]"
             style={{ color: "var(--text-primary)" }}
             onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                ctx.setCommandPaletteOpen(false);
+              if (e.defaultPrevented || e.key === "Escape") {
+                return;
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
                 setActiveIdx((i) => Math.min(filtered.length - 1, i + 1));

@@ -1,4 +1,6 @@
 import { IncidentDialog } from "./components/IncidentDialog";
+import { ESCAPE_PRIORITY, escapeCoordinator } from "./lib/escapeLayer";
+import { useEscapeLayer } from "./lib/useEscapeLayer";
 import {
   useCallback,
   useEffect,
@@ -608,6 +610,13 @@ export default function App() {
     document.documentElement.setAttribute("data-font", font);
   }, [font]);
 
+  useEscapeLayer(
+    "app-appearance-popover",
+    appearanceOpen,
+    () => setAppearanceOpen(false),
+    ESCAPE_PRIORITY.POPOVER,
+  );
+
   useEffect(() => {
     if (!appearanceOpen) return;
     const onPointerDown = (e: PointerEvent) => {
@@ -615,14 +624,9 @@ export default function App() {
         setAppearanceOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setAppearanceOpen(false);
-    };
     window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
     };
   }, [appearanceOpen]);
 
@@ -1198,7 +1202,21 @@ export default function App() {
     return () => window.cancelAnimationFrame(raf);
   }, [jumpRequest, page]);
 
+  useEscapeLayer(
+    "app-preset-modal",
+    Boolean(presetModal),
+    () => setPresetModal(null),
+    ESCAPE_PRIORITY.DIALOG,
+  );
+  useEscapeLayer(
+    "app-close-modal",
+    closeModalOpen,
+    () => setCloseModalOpen(false),
+    ESCAPE_PRIORITY.DIALOG,
+  );
+
   const closeTopModal = useCallback(() => {
+    if (escapeCoordinator.dismissTop()) return;
     if (commandPaletteOpen) setCommandPaletteOpen(false);
     else if (presetModal) setPresetModal(null);
     else if (closeModalOpen) setCloseModalOpen(false);
@@ -1224,14 +1242,10 @@ export default function App() {
     onBack: closeTopModal,
   });
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (Escape dismissal is handled centrally by escapeCoordinator)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (commandPaletteOpen || presetModal || closeModalOpen || appearanceOpen) {
-          if (appearanceOpen) setAppearanceOpen(false);
-          else closeTopModal();
-        }
+      if (e.defaultPrevented || e.key === "Escape") {
         return;
       }
       const modalOpen = Boolean(

@@ -17,6 +17,8 @@ import { useLauncher } from "../context";
 import { ipc, type PresetId, type SettingDto, type StartDto } from "../ipc-contract";
 import { detectActivePreset, resolveConsoleProfile } from "../lib/presets";
 import { errText, humanizeKey } from "../lib/format";
+import { ESCAPE_PRIORITY } from "../lib/escapeLayer";
+import { useEscapeLayer } from "../lib/useEscapeLayer";
 import {
   computeVramEstimate,
   estimateSettingVramMb,
@@ -501,19 +503,19 @@ export default function GraphicsPage() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Close inspector drawer on Escape
-  useEffect(() => {
-    if (!drawerOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setDrawerOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [drawerOpen]);
+  // Close inspector drawer & pending-changes modal via unified single-layer Escape coordinator
+  useEscapeLayer(
+    "graphics-inspector-drawer",
+    drawerOpen,
+    () => setDrawerOpen(false),
+    ESCAPE_PRIORITY.POPOVER,
+  );
+  useEscapeLayer(
+    "graphics-diff-modal",
+    diffModalOpen,
+    () => setDiffModalOpen(false),
+    ESCAPE_PRIORITY.DIALOG,
+  );
 
   // Live merged VRAM estimation (reflects unsaved drafts immediately!)
   const liveSettings = useMemo(() => ({ ...(ctx.snap?.settings ?? {}), ...draftSettings }), [ctx.snap, draftSettings]);

@@ -25,6 +25,8 @@ import {
 } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type ConfiguredPaths, type PathValidationKind, type PresetId } from "../ipc-contract";
+import { ESCAPE_PRIORITY } from "../lib/escapeLayer";
+import { useEscapeLayer } from "../lib/useEscapeLayer";
 import {
   detectActivePreset,
   formatConsoleProfileLabel,
@@ -424,6 +426,19 @@ export default function PlayPage() {
     }
   };
 
+  useEscapeLayer(
+    "play-menu",
+    playMenuOpen,
+    () => setPlayMenuOpen(false),
+    ESCAPE_PRIORITY.POPOVER,
+  );
+  useEscapeLayer(
+    "warm-menu",
+    warmMenuOpen,
+    () => setWarmMenuOpen(false),
+    ESCAPE_PRIORITY.POPOVER,
+  );
+
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
       if (playMenuOpen && playMenuRef.current && !playMenuRef.current.contains(e.target as Node)) {
@@ -433,19 +448,11 @@ export default function PlayPage() {
         setWarmMenuOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (playMenuOpen) setPlayMenuOpen(false);
-        if (warmMenuOpen) setWarmMenuOpen(false);
-      }
-    };
     if (playMenuOpen || warmMenuOpen) {
       window.addEventListener("pointerdown", onPointerDown);
-      window.addEventListener("keydown", onKeyDown);
     }
     return () => {
       window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
     };
   }, [playMenuOpen, warmMenuOpen]);
 
