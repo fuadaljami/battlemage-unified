@@ -543,13 +543,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // Also the switch's old numbers, which the documented variable
-        // takes: 0 off, 1 on.
-        Target::AntiLag2 => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -582,7 +575,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::DepthOfField
         | Target::HeatHaze
         | Target::FullReflections
-        | Target::WeatherFix => switch_value(&text),
+        | Target::WeatherFix
+        | Target::AntiLag2 => switch_value(&text),
         Target::SunShadowSharpness => None,
         Target::UnlockBrokenSettings => None,
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
@@ -649,7 +643,6 @@ fn env_values(s: &Setting) -> String {
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
-        Target::AntiLag2 => format!("{}, or 0 or 1", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -664,7 +657,8 @@ fn env_values(s: &Setting) -> String {
         | Target::DepthOfField
         | Target::HeatHaze
         | Target::FullReflections
-        | Target::WeatherFix => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        | Target::WeatherFix
+        | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::SunShadowSharpness | Target::UnlockBrokenSettings => names(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
@@ -2069,6 +2063,22 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn antilag2_env_uses_shared_switch_words_with_case_and_whitespace() {
+        const VAR: &str = "TEST_3C34_ANTILAG2";
+        let s = SETTINGS.iter().find(|s| s.key == "antilag2").expect("the anti-lag option");
+        assert_eq!(env_values(s), "on, off, 1, 0, true, false, yes, no");
+        for truthy in ["1", " 1 ", "on", "ON", " On\t", "true", "TRUE", " True ", "yes", "YES", " Yes "] {
+            assert_eq!(from_env("antilag2", VAR, truthy), Some(1.0), "value {truthy:?}");
+        }
+        for falsy in ["0", " 0 ", "off", "OFF", " Off\t", "false", "FALSE", " False ", "no", "NO", " No "] {
+            assert_eq!(from_env("antilag2", VAR, falsy), Some(0.0), "value {falsy:?}");
+        }
+        for invalid in ["boost", "maybe", "2", "   ", ""] {
+            assert_eq!(from_env("antilag2", VAR, invalid), None, "invalid value {invalid:?}");
+        }
     }
 
     /// `upscaler_mode` read from a variable of its own, so no other test

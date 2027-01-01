@@ -144,6 +144,14 @@ impl ImageInfo {
         }
 
         let size_of_image = opt.size_of_image();
+        // 0 means "no entry point" (the loader clears it for patched images);
+        // any non-zero entry RVA must lie strictly inside the image.
+        let entry_rva = opt.address_of_entry_point();
+        if entry_rva != 0 && entry_rva >= size_of_image {
+            return Err(PeError::Malformed(format!(
+                "entry point RVA {entry_rva:#x} is outside the image (SizeOfImage {size_of_image:#x})"
+            )));
+        }
 
         let sections: Vec<SectionInfo> = file
             .section_table()
@@ -157,7 +165,7 @@ impl ImageInfo {
                 characteristics: s.characteristics.get(LE).0,
             })
             .collect();
-        validate_section_ranges(&sections, size_of_image)?;
+        validate_section_ranges(&sections, size_of_image, data.len())?;
 
         let dir_present = |index: usize| {
             file.data_directory(index)
@@ -185,7 +193,7 @@ impl ImageInfo {
             dll_characteristics: opt.dll_characteristics().0,
             image_base: opt.image_base(),
             size_of_image,
-            entry_rva: opt.address_of_entry_point(),
+            entry_rva,
             stack_reserve: opt.size_of_stack_reserve(),
             stack_commit: opt.size_of_stack_commit(),
             sections,
@@ -253,7 +261,11 @@ fn data_at<'a>(sections: &[SectionInfo], data: &'a [u8], rva: u32) -> Option<&'a
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
 }
 
-fn validate_section_ranges(sections: &[SectionInfo], size_of_image: u32) -> Result<(), PeError> {
+fn validate_section_ranges(
+    sections: &[SectionInfo],
+    size_of_image: u32,
+    data_len: usize,
+) -> Result<(), PeError> {
     for section in sections {
         // Match rva_to_file_offset: raw padding beyond a nonzero VirtualSize is
         // not mapped, while a zero VirtualSize falls back to SizeOfRawData.
@@ -273,6 +285,26 @@ fn validate_section_ranges(sections: &[SectionInfo], size_of_image: u32) -> Resu
                 "section {} RVA range {:#x}..{end:#x} exceeds SizeOfImage {size_of_image:#x}",
                 section.name, section.rva
             )));
+        }
+        // Only bytes backed by the file (`file_size != 0`) must fit in `data_len`;
+        // a zero-fill tail (`virtual_size > file_size`) is never treated as file bytes.
+        if section.file_size != 0 {
+            let raw_end = section
+                .file_offset
+                .checked_add(section.file_size)
+                .and_then(|end| usize::try_from(end).ok())
+                .ok_or_else(|| {
+                    PeError::Malformed(format!(
+                        "section {} raw range at {:#x} with size {:#x} overflows",
+                        section.name, section.file_offset, section.file_size
+                    ))
+                })?;
+            if raw_end > data_len {
+                return Err(PeError::Malformed(format!(
+                    "section {} raw range {:#x}..{raw_end:#x} exceeds file size {data_len:#x}",
+                    section.name, section.file_offset
+                )));
+            }
         }
     }
     Ok(())
@@ -697,5 +729,79 @@ mod tests {
         assert_eq!(info.exports[0].name.as_deref(), Some("f"));
         assert_eq!(info.exports[0].rva, Some(0x1100));
         assert!(info.exports[0].forward.is_none());
+    }
+
+    #[test]
+    fn entry_rva_bounds_allow_zero_and_last_byte_and_reject_end_and_overflow() {
+        const OPTIONAL_HEADER: usize = 0x98;
+        const ENTRY_RVA_OFF: usize = OPTIONAL_HEADER + 16;
+
+        // entry_rva == 0 (loader clears entry point for patched images).
+        let mut zero = build_pe_with_export(0x1100);
+        zero[ENTRY_RVA_OFF..ENTRY_RVA_OFF + 4].copy_from_slice(&0u32.to_le_bytes());
+        let info = ImageInfo::parse(&zero).expect("entry_rva == 0 must be allowed");
+        assert_eq!(info.entry_rva, 0);
+
+        // entry_rva == SizeOfImage - 1 (last byte inside image).
+        let mut last = build_pe_with_export(0x1100);
+        last[ENTRY_RVA_OFF..ENTRY_RVA_OFF + 4]
+            .copy_from_slice(&(SIZE_OF_IMAGE - 1).to_le_bytes());
+        let info = ImageInfo::parse(&last).expect("entry_rva == SizeOfImage - 1 must parse");
+        assert_eq!(info.entry_rva, SIZE_OF_IMAGE - 1);
+
+        // entry_rva == SizeOfImage and past end (including u32::MAX).
+        for bad_entry in [SIZE_OF_IMAGE, SIZE_OF_IMAGE + 1, u32::MAX] {
+            let mut bad = build_pe_with_export(0x1100);
+            bad[ENTRY_RVA_OFF..ENTRY_RVA_OFF + 4].copy_from_slice(&bad_entry.to_le_bytes());
+            let err = ImageInfo::parse(&bad)
+                .expect_err("entry_rva >= SizeOfImage must be rejected");
+            assert!(
+                matches!(err, PeError::Malformed(_)),
+                "entry_rva {bad_entry:#x}: expected Malformed, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn section_raw_bounds_reject_overflow_and_eof_while_allowing_zero_fill_tail() {
+        const SECTION_HEADER: usize = 0x188;
+
+        // Valid zero-fill tail: VirtualSize (0x1000) > SizeOfRawData (0x200) in a 0x400-byte file.
+        let zero_fill = build_pe_with_export(0x1100);
+        let info = ImageInfo::parse(&zero_fill)
+            .expect("section with VirtualSize > SizeOfRawData (zero-fill tail) must parse");
+        assert_eq!(info.sections[0].virtual_size, 0x1000);
+        assert_eq!(info.sections[0].file_size, 0x200);
+
+        // Pure zero-fill (.bss) section: file_size == 0, virtual_size > 0, no export dir needed.
+        let mut bss = build_pe_with_tls_callback(0);
+        const OPTIONAL_HEADER: usize = 0x98;
+        const TLS_DIRECTORY: usize = OPTIONAL_HEADER + 112 + 9 * 8;
+        bss[TLS_DIRECTORY..TLS_DIRECTORY + 8].fill(0);
+        bss[SECTION_HEADER + 8..SECTION_HEADER + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        bss[SECTION_HEADER + 16..SECTION_HEADER + 20].copy_from_slice(&0u32.to_le_bytes());
+        bss[SECTION_HEADER + 20..SECTION_HEADER + 24].copy_from_slice(&0u32.to_le_bytes());
+        let info = ImageInfo::parse(&bss).expect("pure zero-fill .bss section must parse");
+        assert_eq!(info.sections[0].virtual_size, 0x1000);
+        assert_eq!(info.sections[0].file_size, 0);
+
+        // Raw range extending past EOF is rejected.
+        let mut past_eof = build_pe_with_tls_callback(0);
+        past_eof[TLS_DIRECTORY..TLS_DIRECTORY + 8].fill(0);
+        past_eof[SECTION_HEADER + 16..SECTION_HEADER + 20].copy_from_slice(&0x201u32.to_le_bytes());
+        past_eof[SECTION_HEADER + 20..SECTION_HEADER + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        let err = ImageInfo::parse(&past_eof).expect_err("raw range past EOF must be rejected");
+        assert!(matches!(err, PeError::Malformed(_)), "got {err:?}");
+
+        // Raw range u32 overflow is rejected.
+        let mut raw_overflow = build_pe_with_tls_callback(0);
+        raw_overflow[TLS_DIRECTORY..TLS_DIRECTORY + 8].fill(0);
+        raw_overflow[SECTION_HEADER + 16..SECTION_HEADER + 20]
+            .copy_from_slice(&0x20u32.to_le_bytes());
+        raw_overflow[SECTION_HEADER + 20..SECTION_HEADER + 24]
+            .copy_from_slice(&(u32::MAX - 0x0fu32).to_le_bytes());
+        let err =
+            ImageInfo::parse(&raw_overflow).expect_err("raw range overflow must be rejected");
+        assert!(matches!(err, PeError::Malformed(_)), "got {err:?}");
     }
 }

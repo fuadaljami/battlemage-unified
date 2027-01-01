@@ -68,14 +68,22 @@ pub mod subsystem {
 
 /// Offset of the optional header from the start of the file.
 pub fn optional_header_offset(data: &[u8]) -> Option<usize> {
-    let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
-    lfanew.checked_add(NT_SIGNATURE_SIZE + FILE_HEADER_SIZE)
+    let file = file_header_offset(data)?;
+    let size = read_u16(data, file.checked_add(FILE_HEADER_SIZE_OF_OPTIONAL_HEADER)?)? as usize;
+    let optional = file.checked_add(FILE_HEADER_SIZE)?;
+    data.get(optional..optional.checked_add(size)?)?;
+    Some(optional)
 }
 
 /// Offset of the file header from the start of the file.
 pub fn file_header_offset(data: &[u8]) -> Option<usize> {
     let lfanew = read_u32(data, DOS_E_LFANEW)? as usize;
-    lfanew.checked_add(NT_SIGNATURE_SIZE)
+    if read_u32(data, lfanew)? != u32::from_le_bytes(*b"PE\0\0") {
+        return None;
+    }
+    let file = lfanew.checked_add(NT_SIGNATURE_SIZE)?;
+    data.get(lfanew..file.checked_add(FILE_HEADER_SIZE)?)?;
+    Some(file)
 }
 
 /// Offset of data directory `index` from the start of the file.
@@ -84,6 +92,9 @@ pub fn data_directory_offset(data: &[u8], index: usize) -> Option<usize> {
     let size_of_opt =
         read_u16(data, file.checked_add(FILE_HEADER_SIZE_OF_OPTIONAL_HEADER)?)? as usize;
     let opt = optional_header_offset(data)?;
+    if OPT_DATA_DIRECTORY > size_of_opt {
+        return None;
+    }
     let count = read_u32(data, opt.checked_add(OPT_NUMBER_OF_RVA_AND_SIZES)?)? as usize;
     if index >= count {
         return None;
@@ -122,11 +133,14 @@ mod tests {
         let mut buf = vec![0u8; total_len];
         let lfanew: u32 = 0x40;
         buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&lfanew.to_le_bytes());
+        buf[lfanew as usize..lfanew as usize + NT_SIGNATURE_SIZE].copy_from_slice(b"PE\0\0");
         let file = lfanew as usize + NT_SIGNATURE_SIZE;
         buf[file + 16..file + 18].copy_from_slice(&size_of_opt.to_le_bytes());
         let opt = file + FILE_HEADER_SIZE;
-        buf[opt + OPT_NUMBER_OF_RVA_AND_SIZES..opt + OPT_NUMBER_OF_RVA_AND_SIZES + 4]
-            .copy_from_slice(&num_rva_and_sizes.to_le_bytes());
+        if opt + OPT_NUMBER_OF_RVA_AND_SIZES + 4 <= buf.len() {
+            buf[opt + OPT_NUMBER_OF_RVA_AND_SIZES..opt + OPT_NUMBER_OF_RVA_AND_SIZES + 4]
+                .copy_from_slice(&num_rva_and_sizes.to_le_bytes());
+        }
         buf
     }
 
@@ -156,7 +170,32 @@ mod tests {
         // Buffer ends immediately after NumberOfRvaAndSizes (0x40 + 4 + 20 + 112 = 0xC8).
         let size_of_opt = (OPT_DATA_DIRECTORY + 16 * DATA_DIRECTORY_SIZE) as u16;
         let buf = minimal_pe_header(size_of_opt, 16, 0xC8);
+        assert_eq!(optional_header_offset(&buf), None);
         assert_eq!(data_directory_offset(&buf, dir::IMPORT), None);
         assert_eq!(data_directory_offset(&buf, dir::BOUND_IMPORT), None);
+    }
+
+    #[test]
+    fn rejects_short_optional_header_absent_directory_and_bad_signature() {
+        // Short optional header (smaller than OPT_DATA_DIRECTORY) must not read NumberOfRvaAndSizes
+        // out of following section-table bytes.
+        let short_opt = minimal_pe_header(64, 16, 0x200);
+        assert!(optional_header_offset(&short_opt).is_some());
+        assert_eq!(data_directory_offset(&short_opt, dir::IMPORT), None);
+
+        // Absent directory (index >= NumberOfRvaAndSizes, including count == 0).
+        let size_of_opt = (OPT_DATA_DIRECTORY + 16 * DATA_DIRECTORY_SIZE) as u16;
+        let no_dirs = minimal_pe_header(size_of_opt, 0, 0x200);
+        assert_eq!(data_directory_offset(&no_dirs, 0), None);
+        let one_dir = minimal_pe_header(size_of_opt, 1, 0x200);
+        assert!(data_directory_offset(&one_dir, 0).is_some());
+        assert_eq!(data_directory_offset(&one_dir, dir::IMPORT), None);
+
+        // Bad PE signature rejected.
+        let mut bad_sig = minimal_pe_header(size_of_opt, 16, 0x200);
+        bad_sig[0x40..0x44].copy_from_slice(b"NE\0\0");
+        assert_eq!(file_header_offset(&bad_sig), None);
+        assert_eq!(optional_header_offset(&bad_sig), None);
+        assert_eq!(data_directory_offset(&bad_sig, dir::IMPORT), None);
     }
 }

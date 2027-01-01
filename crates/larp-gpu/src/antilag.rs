@@ -157,6 +157,14 @@ pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
     wanted && !fg_enabled
 }
 
+fn adapter_supported(is_amd: bool) -> Result<(), String> {
+    if is_amd {
+        Ok(())
+    } else {
+        Err("not an AMD GPU".to_owned())
+    }
+}
+
 fn wanted() -> bool {
     WANTED.load(Relaxed)
 }
@@ -193,9 +201,11 @@ fn api(make: bool) -> Option<&'static Api> {
     let loaded = if make {
         API.get_or_init(|| {
             let made = crate::host::host()
-                .map(|h| h.device.clone())
                 .ok_or_else(|| "no host device".to_owned())
-                .and_then(|device| create(&device));
+                .and_then(|h| {
+                    adapter_supported(h.is_amd())?;
+                    create(&h.device)
+                });
             match &made {
                 Ok(_) => tracing::info!("Anti-Lag 2 active"),
                 Err(why) => tracing::info!("Anti-Lag 2 requested but unavailable: {why}"),
@@ -287,10 +297,14 @@ pub fn tick_start() {
 
 #[cfg(test)]
 mod tests {
-    use super::{fg_enabled_for, set, should_run, wanted};
+    use std::sync::Mutex;
+    use super::{adapter_supported, fg_enabled_for, hud_active, set, should_run, tick_start, wanted};
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn antilag2_starts_off_is_asked_and_yields_to_framegen() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Off until the settings ask; asking loads nothing.
         assert!(!wanted());
         set(true);
@@ -309,5 +323,19 @@ mod tests {
         assert!(fg_enabled_for(0, true, false));
         assert!(fg_enabled_for(0, false, true));
         assert!(!should_run(true, fg_enabled_for(0, false, true)));
+    }
+
+    #[test]
+    fn antilag2_is_noop_on_non_amd_adapters() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(adapter_supported(false).is_err());
+        assert!(adapter_supported(true).is_ok());
+
+        // With no AMD host device initialized, requesting Anti-Lag 2 and ticking
+        // remains a safe no-op and never reports active on the HUD.
+        set(true);
+        tick_start();
+        assert!(!hud_active());
+        set(false);
     }
 }
