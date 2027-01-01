@@ -654,19 +654,14 @@ impl Stream {
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
         let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
-        if deinterleaved {
-            let mut out = converter.output.drain(..give * 2);
-            for i in 0..give {
-                if let (Some(l), Some(r)) = (out.next(), out.next()) {
-                    write(i, l);
-                    write(chunk + i, r);
-                }
-            }
-        } else {
-            for (i, sample) in converter.output.drain(..give * channels).enumerate() {
-                write(i, sample);
-            }
-        }
+        drain_converter_output(
+            &mut converter.output,
+            give,
+            channels,
+            chunk,
+            deinterleaved,
+            write,
+        );
         let left = converter.output.len() / channels;
         result.frames = give as u32;
         result.output_length = match (give, deinterleaved) {
@@ -682,6 +677,68 @@ impl Stream {
         let kept = converter.input_frames() as u64;
         result.state_data = (left as u64).min(0xffff) | (used_here as u64).min(0xffff) << 16 | kept.min(0xffff) << 48;
     }
+}
+
+/// Writes the checked `give * channels` prefix of `output_queue` over its
+/// contiguous `(front, back)` slices — preserving planar stereo (`write(i, l);
+/// write(chunk + i, r)`), including an odd-length `front` straddling pair, as
+/// well as packed mono/interleaved output — and drains the prefix once after
+/// all writes succeed.
+fn drain_converter_output<F>(
+    output_queue: &mut VecDeque<f32>,
+    give: usize,
+    channels: usize,
+    chunk: usize,
+    deinterleaved: bool,
+    mut write: F,
+) where
+    F: FnMut(usize, f32),
+{
+    let total = give
+        .checked_mul(channels)
+        .unwrap_or(0)
+        .min(output_queue.len());
+    if total == 0 {
+        return;
+    }
+    let (front, back) = output_queue.as_slices();
+    let n0 = total.min(front.len());
+    let n1 = total - n0;
+    let front = &front[..n0];
+    let back = &back[..n1];
+    if deinterleaved {
+        let pairs0 = front.len() / 2;
+        for (i, pair) in front[..pairs0 * 2].chunks_exact(2).enumerate() {
+            write(i, pair[0]);
+            write(chunk + i, pair[1]);
+        }
+        let mut frame = pairs0;
+        let back_tail = if !front.len().is_multiple_of(2) {
+            if let Some(&r) = back.first() {
+                write(frame, front[pairs0 * 2]);
+                write(chunk + frame, r);
+                frame += 1;
+                &back[1..]
+            } else {
+                &[][..]
+            }
+        } else {
+            back
+        };
+        for pair in back_tail.chunks_exact(2) {
+            write(frame, pair[0]);
+            write(chunk + frame, pair[1]);
+            frame += 1;
+        }
+    } else {
+        for (i, &sample) in front.iter().enumerate() {
+            write(i, sample);
+        }
+        for (i, &sample) in back.iter().enumerate() {
+            write(n0 + i, sample);
+        }
+    }
+    output_queue.drain(..total);
 }
 
 /// `XApuStateOptions`.
@@ -1726,6 +1783,108 @@ mod tests {
         assert!(r.frames as usize > chunk, "flush should drain more than one chunk (got {})", { r.frames });
         assert_eq!(r.state & MORE_OUTPUT_AVAILABLE, 0);
         let _ = XApuDisconnect(handle);
+    }
+
+    fn drain_converter_output_old(
+        output_queue: &mut VecDeque<f32>,
+        give: usize,
+        channels: usize,
+        chunk: usize,
+        deinterleaved: bool,
+        mut write: impl FnMut(usize, f32),
+    ) {
+        if deinterleaved {
+            let mut out = output_queue.drain(..give * 2);
+            for i in 0..give {
+                if let (Some(l), Some(r)) = (out.next(), out.next()) {
+                    write(i, l);
+                    write(chunk + i, r);
+                }
+            }
+        } else {
+            for (i, sample) in output_queue.drain(..give * channels).enumerate() {
+                write(i, sample);
+            }
+        }
+    }
+
+    /// Builds a wrapped `VecDeque<f32>` holding `samples` with exact `front.len() == front_len`.
+    fn make_wrapped_deque(samples: &[f32], front_len: usize) -> VecDeque<f32> {
+        let cap = (samples.len() + 8).next_power_of_two();
+        let mut q = VecDeque::with_capacity(cap);
+        let real_cap = q.capacity();
+        assert!(front_len > 0 && front_len < samples.len() && front_len <= real_cap);
+        let filler = real_cap - front_len;
+        for _ in 0..filler {
+            q.push_back(-999.0);
+        }
+        for &s in &samples[..front_len] {
+            q.push_back(s);
+        }
+        for _ in 0..filler {
+            q.pop_front();
+        }
+        for &s in &samples[front_len..] {
+            q.push_back(s);
+        }
+        let (f, b) = q.as_slices();
+        assert_eq!(f.len(), front_len);
+        assert_eq!(b.len(), samples.len() - front_len);
+        q
+    }
+
+    #[test]
+    fn batch_drain_matches_old_across_even_odd_wrapped_planar_mono_short_and_zero() {
+        let cases = [
+            // (label, total_samples, front_len, give, channels, chunk, deinterleaved)
+            ("wrapped_planar_even_front", 32, 6, 12, 2, 16, true),
+            ("wrapped_planar_odd_front_straddle", 32, 5, 12, 2, 16, true),
+            ("wrapped_planar_odd_front_single_straddle", 20, 1, 6, 2, 8, true),
+            ("wrapped_planar_short_give_lt_chunk", 24, 7, 5, 2, 16, true),
+            ("wrapped_interleaved_odd_front", 32, 5, 10, 2, 16, false),
+            ("wrapped_packed_mono", 30, 9, 17, 1, 24, false),
+            ("wrapped_mono_short_give_lt_chunk", 20, 7, 4, 1, 16, false),
+            ("zero_give_planar", 20, 5, 0, 2, 16, true),
+            ("zero_give_mono", 20, 5, 0, 1, 16, false),
+        ];
+
+        for (label, total_samples, front_len, give, channels, chunk, deinterleaved) in cases {
+            let samples: Vec<f32> = (0..total_samples)
+                .map(|i| (i as f32 + 1.0) * if i % 2 == 0 { 1.0 } else { -0.5 })
+                .collect();
+            let mut q_old = make_wrapped_deque(&samples, front_len);
+            let mut q_new = make_wrapped_deque(&samples, front_len);
+            let buf_len = chunk * 2 + 16;
+            let mut out_old = vec![-777.0f32; buf_len];
+            let mut out_new = vec![-777.0f32; buf_len];
+
+            drain_converter_output_old(&mut q_old, give, channels, chunk, deinterleaved, |at, v| {
+                out_old[at] = v;
+            });
+            drain_converter_output(&mut q_new, give, channels, chunk, deinterleaved, |at, v| {
+                out_new[at] = v;
+            });
+
+            assert_eq!(out_new, out_old, "output mismatch in {label}");
+            assert_eq!(
+                q_new.iter().copied().collect::<Vec<_>>(),
+                q_old.iter().copied().collect::<Vec<_>>(),
+                "remaining samples mismatch in {label}"
+            );
+            if give == 0 {
+                assert!(out_new.iter().all(|&v| v == -777.0), "zero give wrote in {label}");
+                assert_eq!(q_new.len(), total_samples, "zero give drained in {label}");
+            }
+        }
+
+        // Checked multiplication overflow does not panic or modify queue.
+        let mut q = make_wrapped_deque(&[1.0, 2.0, 3.0, 4.0], 1);
+        let mut writes = 0usize;
+        drain_converter_output(&mut q, usize::MAX, 2, 16, true, |_, _| {
+            writes += 1;
+        });
+        assert_eq!(writes, 0);
+        assert_eq!(q.len(), 4);
     }
 }
 
