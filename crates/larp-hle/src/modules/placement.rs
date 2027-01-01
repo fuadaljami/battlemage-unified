@@ -536,8 +536,71 @@ fn report() {
 
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
-const ERROR_OPERATION_ABORTED: u32 = 995;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_OUTOFMEMORY: u32 = 14;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_OPERATION_ABORTED: u32 = 995;
+const ERROR_NO_SYSTEM_RESOURCES: u32 = 1450;
+const ERROR_COMMITMENT_LIMIT: u32 = 1455;
+const CREATE_THREAD_MAX_ATTEMPTS: u32 = 4;
+const CREATE_THREAD_BACKOFF_MS: [u64; 3] = [1, 2, 4];
+
+fn is_transient_create_thread_error(error: u32) -> bool {
+    matches!(
+        error,
+        ERROR_NOT_ENOUGH_MEMORY
+            | ERROR_OUTOFMEMORY
+            | ERROR_NO_SYSTEM_RESOURCES
+            | ERROR_COMMITMENT_LIMIT
+    )
+}
+
+fn create_thread_with_retry(
+    mut create: impl FnMut() -> *mut c_void,
+    mut get_last_error: impl FnMut() -> u32,
+    mut set_last_error: impl FnMut(u32),
+    mut sleep: impl FnMut(std::time::Duration),
+) -> *mut c_void {
+    let mut last_error = 0;
+    for attempt in 0..CREATE_THREAD_MAX_ATTEMPTS {
+        let handle = create();
+        if !handle.is_null() {
+            // Never retry on a non-null handle (zero duplicate thread start).
+            return handle;
+        }
+        // Capture immediately so logging/sleep cannot clobber TLS LastError.
+        last_error = get_last_error();
+        if !is_transient_create_thread_error(last_error) {
+            set_last_error(last_error);
+            return std::ptr::null_mut();
+        }
+        if let Some(&backoff_ms) = CREATE_THREAD_BACKOFF_MS.get(attempt as usize) {
+            tracing::warn!(
+                attempt = attempt + 1,
+                max_attempts = CREATE_THREAD_MAX_ATTEMPTS,
+                error = last_error,
+                backoff_ms,
+                "thread placement: transient CreateThread failure; retrying"
+            );
+            sleep(std::time::Duration::from_millis(backoff_ms));
+        }
+    }
+    tracing::warn!(
+        attempts = CREATE_THREAD_MAX_ATTEMPTS,
+        error = last_error,
+        "thread placement: CreateThread failed after bounded transient retries"
+    );
+    set_last_error(last_error);
+    std::ptr::null_mut()
+}
+
+fn create_thread_flags(flags: u32, need_bind: bool, need_float: bool) -> u32 {
+    if !need_bind && !need_float {
+        flags
+    } else {
+        flags | CREATE_SUSPENDED
+    }
+}
 
 fn resume_created_thread(
     thread: *mut c_void,
@@ -570,13 +633,18 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let get_last_error = host!("kernel32.dll", "GetLastError": extern "system" fn() -> u32);
+    let set_last_error = host!("kernel32.dll", "SetLastError": extern "system" fn(u32));
     let need_bind = bound_to().is_some();
     let need_float = !start.is_null() && flush_denormals();
-    if !need_bind && !need_float {
-        return create(attributes, stack, start, parameter, flags, id);
-    }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
-    if thread.is_null() {
+    let create_flags = create_thread_flags(flags, need_bind, need_float);
+    let thread = create_thread_with_retry(
+        || create(attributes, stack, start, parameter, create_flags, id),
+        || get_last_error(),
+        |error| set_last_error(error),
+        std::thread::sleep,
+    );
+    if thread.is_null() || (!need_bind && !need_float) {
         return thread;
     }
     if need_bind {
@@ -989,6 +1057,137 @@ mod tests {
             |_| panic!("a caller-suspended thread must stay suspended"),
             |_| panic!("a caller-suspended thread must not be terminated"),
             |_| panic!("a caller-suspended thread must stay open"),
+        ));
+    }
+
+    #[test]
+    fn create_thread_retry_exhaustion_restores_final_last_error() {
+        use std::cell::Cell;
+        use super::{
+            CREATE_THREAD_BACKOFF_MS, CREATE_THREAD_MAX_ATTEMPTS, ERROR_COMMITMENT_LIMIT,
+            ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_SYSTEM_RESOURCES, ERROR_OUTOFMEMORY,
+            create_thread_with_retry,
+        };
+
+        for err_code in [
+            ERROR_NOT_ENOUGH_MEMORY,
+            ERROR_OUTOFMEMORY,
+            ERROR_NO_SYSTEM_RESOURCES,
+            ERROR_COMMITMENT_LIMIT,
+        ] {
+            let tls_last_error = Cell::new(0u32);
+            let mut attempts = 0u32;
+            let mut sleeps = Vec::new();
+            let handle = create_thread_with_retry(
+                || {
+                    attempts += 1;
+                    tls_last_error.set(err_code);
+                    std::ptr::null_mut()
+                },
+                || tls_last_error.get(),
+                |e| tls_last_error.set(e),
+                |d| {
+                    // Simulate sleep/logging clobbering TLS LastError.
+                    tls_last_error.set(0);
+                    sleeps.push(d.as_millis() as u64);
+                },
+            );
+            assert!(handle.is_null());
+            assert_eq!(attempts, CREATE_THREAD_MAX_ATTEMPTS);
+            assert_eq!(sleeps, CREATE_THREAD_BACKOFF_MS);
+            assert_eq!(
+                tls_last_error.get(),
+                err_code,
+                "exhaustion must restore exact Win32 error {err_code}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_thread_non_transient_error_aborts_immediately() {
+        use std::cell::Cell;
+        use super::{ERROR_INVALID_PARAMETER, create_thread_with_retry};
+
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        for err_code in [ERROR_INVALID_PARAMETER, ERROR_ACCESS_DENIED, 0] {
+            let tls_last_error = Cell::new(0u32);
+            let mut attempts = 0u32;
+            let handle = create_thread_with_retry(
+                || {
+                    attempts += 1;
+                    tls_last_error.set(err_code);
+                    std::ptr::null_mut()
+                },
+                || tls_last_error.get(),
+                |e| tls_last_error.set(e),
+                |_| panic!("non-transient error {err_code} must never sleep or retry"),
+            );
+            assert!(handle.is_null());
+            assert_eq!(attempts, 1);
+            assert_eq!(tls_last_error.get(), err_code);
+        }
+    }
+
+    #[test]
+    fn create_thread_transient_then_success_preserves_tid_flags_and_no_duplicate_start() {
+        use std::cell::Cell;
+        use super::{
+            ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, create_thread_flags,
+            create_thread_with_retry,
+        };
+
+        // Fast path keeps exact caller flags; bound/float path adds CREATE_SUSPENDED.
+        assert_eq!(create_thread_flags(0, false, false), 0);
+        assert_eq!(create_thread_flags(CREATE_SUSPENDED, false, false), CREATE_SUSPENDED);
+        assert_eq!(create_thread_flags(0, true, false), CREATE_SUSPENDED);
+        assert_eq!(create_thread_flags(0, false, true), CREATE_SUSPENDED);
+        assert_eq!(create_thread_flags(CREATE_SUSPENDED, true, true), CREATE_SUSPENDED);
+
+        let fake_handle = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        let tls_last_error = Cell::new(0u32);
+        let mut attempts = 0u32;
+        let mut tid = 0u32;
+        let mut sleeps = Vec::new();
+        let caller_flags = CREATE_SUSPENDED;
+        let create_flags = create_thread_flags(caller_flags, true, false);
+        assert_eq!(create_flags, CREATE_SUSPENDED);
+
+        let handle = create_thread_with_retry(
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => {
+                        tls_last_error.set(ERROR_NOT_ENOUGH_MEMORY);
+                        std::ptr::null_mut()
+                    }
+                    2 => {
+                        tls_last_error.set(ERROR_COMMITMENT_LIMIT);
+                        std::ptr::null_mut()
+                    }
+                    3 => {
+                        tid = 0x1234;
+                        fake_handle
+                    }
+                    _ => panic!("must never retry after returning a non-null handle"),
+                }
+            },
+            || tls_last_error.get(),
+            |e| tls_last_error.set(e),
+            |d| {
+                tls_last_error.set(0);
+                sleeps.push(d.as_millis() as u64);
+            },
+        );
+        assert_eq!(handle, fake_handle);
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, [1, 2]);
+        assert_eq!(tid, 0x1234);
+        assert!(resume_created_thread(
+            handle,
+            caller_flags,
+            |_| panic!("caller-suspended thread must remain suspended"),
+            |_| panic!("succeeded thread must not be terminated"),
+            |_| panic!("succeeded thread must not be closed"),
         ));
     }
 
