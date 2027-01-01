@@ -172,6 +172,12 @@ pub(crate) fn is_xe2_hpg_device(vendor: u32, device_id: u32) -> bool {
     vendor == INTEL && device_id == 0xe20b
 }
 
+/// Whether `(vendor, device_id)` is an Intel Arc Battlemage (`0xe2xx`) GPU
+/// (B580 `0xe20b`, B570 `0xe20c`, Pro B50/B60 `0xe211`/`0xe212`, etc.).
+pub(crate) fn is_battlemage_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && (device_id & 0xff00) == 0xe200
+}
+
 /// Whether `(vendor, device_id)` is a discrete AMD RDNA 2 GPU (RX 6000:
 /// Navi 21 `0x73A0..=0x73BF`, Navi 22 `0x73C0..=0x73DF`, Navi 23
 /// `0x73E0..=0x73FF` excluding Navi 33 RX 7600M XT `0x73F0`, and
@@ -210,6 +216,21 @@ pub(crate) fn native_discrete_xe2_hpg_for(
 /// GPU under native Windows (`UMA == FALSE`). Never initializes D3D12.
 pub fn is_native_discrete_xe2_hpg() -> bool {
     native_discrete_xe2_hpg_for(is_intel(), host_vendor(), host_device_id(), uma_known())
+}
+
+pub(crate) fn native_discrete_battlemage_for(
+    is_intel_native: bool,
+    vendor: u32,
+    device_id: u32,
+    uma: Option<bool>,
+) -> bool {
+    is_intel_native && is_battlemage_device(vendor, device_id) && uma == Some(false)
+}
+
+/// Whether the host is a discrete Intel Arc Battlemage (`0xe2xx`) GPU under
+/// native Windows (`UMA == FALSE`). Never initializes D3D12.
+pub(crate) fn is_native_discrete_battlemage() -> bool {
+    native_discrete_battlemage_for(is_intel(), host_vendor(), host_device_id(), uma_known())
 }
 
 /// Outcome of disabling D3D12 runtime background shader work on native Windows Intel.
@@ -394,6 +415,31 @@ fn native_discrete_xe2_hpg_requires_native_intel_b580_and_confirmed_discrete() {
     assert!(!native_discrete_xe2_hpg_for(false, AMD, 0xe20b, Some(false)));
     assert!(!native_discrete_xe2_hpg_for(true, AMD, 0xe20b, Some(false)));
     assert!(!native_discrete_xe2_hpg_for(false, 0, 0, None));
+}
+
+#[cfg(test)]
+#[test]
+fn native_discrete_battlemage_requires_native_intel_0xe2xx_and_confirmed_discrete() {
+    assert!(native_discrete_battlemage_for(true, INTEL, 0xe20b, Some(false)));
+    assert!(native_discrete_battlemage_for(true, INTEL, 0xe20c, Some(false)));
+    assert!(native_discrete_battlemage_for(true, INTEL, 0xe211, Some(false)));
+    assert!(native_discrete_battlemage_for(true, INTEL, 0xe212, Some(false)));
+    assert!(!native_discrete_battlemage_for(true, INTEL, 0xe20b, Some(true)));
+    assert!(!native_discrete_battlemage_for(true, INTEL, 0xe20b, None));
+    assert!(!native_discrete_battlemage_for(true, INTEL, 0x56a0, Some(false)));
+    assert!(!native_discrete_battlemage_for(true, INTEL, 0x7d55, Some(true)));
+    assert!(!native_discrete_battlemage_for(true, INTEL, 0x7d55, Some(false)));
+    assert!(!native_discrete_battlemage_for(true, INTEL, 0x64a0, Some(true)));
+    assert!(!native_discrete_battlemage_for(true, INTEL, 0x64a0, Some(false)));
+    assert!(!native_discrete_battlemage_for(true, INTEL, 0xb080, Some(true)));
+    assert!(!native_discrete_battlemage_for(true, INTEL, 0xb080, Some(false)));
+    assert!(!native_discrete_battlemage_for(false, INTEL, 0xe20b, Some(false)));
+    assert!(!native_discrete_battlemage_for(false, INTEL, 0xe20c, Some(false)));
+    assert!(!native_discrete_battlemage_for(true, 0x10de, 0xe20b, Some(false)));
+    assert!(!native_discrete_battlemage_for(false, 0x10de, 0xe20b, Some(false)));
+    assert!(!native_discrete_battlemage_for(true, AMD, 0xe20b, Some(false)));
+    assert!(!native_discrete_battlemage_for(false, AMD, 0xe20b, Some(false)));
+    assert!(!native_discrete_battlemage_for(false, 0, 0, None));
 }
 
 /// Resource states without the console's own bits (compression hints from
@@ -1401,6 +1447,590 @@ mod aux_list_trim_tests {
         assert_eq!(c_excess.len(), 3);
         assert_eq!(copies.len(), MAX_IDLE_AUX_LISTS + 3);
         assert_eq!(copies.iter().filter(|e| e.0 > 5).count(), 3);
+    }
+}
+
+/// Maximum charged units in one [`SmallParts`] command list (the title-list cut is 168).
+const SMALL_PART_UNITS: u32 = 136;
+
+/// Maximum barriers in one [`SmallParts::barriers`] / [`SmallParts::textures`] call (1 unit each).
+const SMALL_PART_BARRIERS: usize = 64;
+
+/// Whether a list holding `used` units must close and roll before recording `units` more.
+const fn small_part_full(used: u32, units: u32, battlemage: bool) -> bool {
+    battlemage && used != 0 && used.saturating_add(units) > SMALL_PART_UNITS
+}
+
+const fn small_part_barrier_chunk(battlemage: bool) -> usize {
+    if battlemage { SMALL_PART_BARRIERS } else { usize::MAX }
+}
+
+/// Failed or unclosed auxiliary command lists quarantined so `Lease::Drop`
+/// never resets an open allocator and an unsubmitted open list is never
+/// COM-dropped (`#2246`). Never locked on the normal path.
+static QUARANTINED_SMALL_LISTS: Mutex<Vec<Small>> = Mutex::new(Vec::new());
+
+fn quarantine_small(small: Small) {
+    QUARANTINED_SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push(small);
+}
+
+/// Pure rolling/closing/aborting state machine for [`SmallParts`].
+/// `done` stays empty (zero heap allocation) unless a roll actually happens.
+struct SmallPartsCore<S> {
+    done: Vec<S>,
+    now: Option<S>,
+    now_closed: bool,
+    used: u32,
+    split: bool,
+    failed: bool,
+    sent: bool,
+}
+
+impl<S> SmallPartsCore<S> {
+    const fn new(now: S, split: bool) -> Self {
+        Self {
+            done: Vec::new(),
+            now: Some(now),
+            now_closed: false,
+            used: 0,
+            split,
+            failed: false,
+            sent: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_with<E>(
+        &mut self,
+        units: u32,
+        fail_err: impl FnOnce() -> E,
+        no_list_err: impl FnOnce() -> E,
+        next_list: impl FnOnce() -> Option<S>,
+        before_close: impl FnOnce(&S),
+        close_list: impl FnOnce(&S) -> Result<(), E>,
+        mark_closed: impl FnOnce(&S),
+        after_open: impl FnOnce(&S),
+        retire_closed: impl FnMut(S),
+        mut quarantine_open: impl FnMut(S),
+    ) -> Result<&S, E> {
+        if self.failed || self.sent || self.now_closed || self.now.is_none() {
+            return Err(fail_err());
+        }
+        if small_part_full(self.used, units, self.split) {
+            // Reserve the next list BEFORE closing `now` so `small_list() -> None`
+            // fails closed without prematurely closing the current list.
+            let Some(next) = next_list() else {
+                self.abort(retire_closed, quarantine_open);
+                return Err(no_list_err());
+            };
+            let full = self.now.take().expect("checked Some above");
+            before_close(&full);
+            if let Err(e) = close_list(&full) {
+                // Never call `mark_closed` after a failed `Close()`.
+                quarantine_open(full);
+                quarantine_open(next);
+                self.abort(retire_closed, quarantine_open);
+                return Err(e);
+            }
+            mark_closed(&full);
+            after_open(&next);
+            self.done.push(full);
+            self.now = Some(next);
+            self.used = 0;
+        }
+        self.used = self.used.saturating_add(units);
+        Ok(self.now.as_ref().expect("checked Some above"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_with<E>(
+        &mut self,
+        fail_err: impl FnOnce() -> E,
+        before_close: impl FnOnce(&S),
+        close_list: impl FnOnce(&S) -> Result<(), E>,
+        mark_closed: impl FnOnce(&S),
+        execute: impl FnOnce(&[S], &S) -> Result<(), E>,
+        retire_closed: impl FnMut(S),
+        quarantine_open: impl FnMut(S),
+    ) -> Result<(), E> {
+        if self.failed || self.sent || self.now.is_none() {
+            self.abort(retire_closed, quarantine_open);
+            return Err(fail_err());
+        }
+        if !self.now_closed {
+            let now = self.now.as_ref().expect("checked Some above");
+            before_close(now);
+            if let Err(e) = close_list(now) {
+                // Never call `mark_closed` after a failed `Close()`.
+                self.abort(retire_closed, quarantine_open);
+                return Err(e);
+            }
+            mark_closed(now);
+            self.now_closed = true;
+        }
+        let now = self.now.as_ref().expect("checked Some above");
+        if let Err(e) = execute(&self.done, now) {
+            self.abort(retire_closed, quarantine_open);
+            return Err(e);
+        }
+        self.sent = true;
+        Ok(())
+    }
+
+    fn abort(&mut self, mut retire_closed: impl FnMut(S), mut quarantine_open: impl FnMut(S)) {
+        if self.sent {
+            return;
+        }
+        for closed in self.done.drain(..) {
+            retire_closed(closed);
+        }
+        if let Some(now) = self.now.take() {
+            if self.now_closed {
+                retire_closed(now);
+            } else {
+                quarantine_open(now);
+            }
+        }
+        self.failed = true;
+    }
+}
+
+/// One send ahead of a submission as the lists it takes: on native discrete
+/// Intel Arc Battlemage (`0xe2xx`) a list that would pass [`SMALL_PART_UNITS`]
+/// is closed and rolled onto a fresh list, and all parts are submitted in
+/// order in a single `ExecuteCommandLists` call. Off-gate (NVIDIA, AMD,
+/// Alchemist, Intel UMA, Wine) no split or extra `Vec` allocation occurs.
+struct SmallParts<'h> {
+    host: &'h Host,
+    core: SmallPartsCore<Small>,
+    name: &'static str,
+}
+
+impl<'h> SmallParts<'h> {
+    fn new(host: &'h Host, now: Small, name: &'static str) -> Self {
+        crate::cardzones::layer(&now.1, true, name);
+        let split = is_native_discrete_battlemage();
+        Self { host, core: SmallPartsCore::new(now, split), name }
+    }
+
+    /// The list to record commands costing `units` into.
+    fn list(&mut self, units: u32) -> windows::core::Result<&ID3D12GraphicsCommandList7> {
+        let host = self.host;
+        let name = self.name;
+        let small = self.core.list_with(
+            units,
+            || windows::core::Error::from(windows::Win32::Foundation::E_FAIL),
+            || windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY),
+            || host.small_list(),
+            |full| crate::cardzones::layer_close(&full.1),
+            // SAFETY: an open list of ours.
+            |full| crate::submitzones::host(|| unsafe { full.1.Close() }),
+            |full| full.0.closed(),
+            |next| crate::cardzones::layer(&next.1, true, name),
+            retire,
+            quarantine_small,
+        )?;
+        Ok(&small.1)
+    }
+
+    /// The list for one more copy.
+    fn copy(&mut self) -> windows::core::Result<&ID3D12GraphicsCommandList7> {
+        self.list(crate::list::copy_units(self.core.split))
+    }
+
+    fn barriers(&mut self, barriers: &[D3D12_RESOURCE_BARRIER]) -> windows::core::Result<()> {
+        for some in barriers.chunks(small_part_barrier_chunk(self.core.split)) {
+            let units = u32::try_from(some.len()).unwrap_or(u32::MAX);
+            // SAFETY: an open list; the caller's barriers name live resources.
+            unsafe { self.list(units)?.ResourceBarrier(some) };
+        }
+        Ok(())
+    }
+
+    fn textures(&mut self, barriers: &[crate::barriers::Texture]) -> windows::core::Result<()> {
+        for some in barriers.chunks(small_part_barrier_chunk(self.core.split)) {
+            let units = u32::try_from(some.len()).unwrap_or(u32::MAX);
+            crate::barriers::record_textures(self.list(units)?, some);
+        }
+        Ok(())
+    }
+
+    /// Closes the last list and sends all parts, in order, in one call.
+    fn send(&mut self) -> windows::core::Result<()> {
+        let host = self.host;
+        self.core.send_with(
+            || windows::core::Error::from(windows::Win32::Foundation::E_FAIL),
+            |now| crate::cardzones::layer_close(&now.1),
+            // SAFETY: an open list of ours; prior parts in `done` are closed.
+            |now| crate::submitzones::host(|| unsafe { now.1.Close() }),
+            |now| now.0.closed(),
+            |done, now| {
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    if done.is_empty() {
+                        // Fast path: zero Vec allocation for single-list / non-Battlemage sends.
+                        let cmd = now.1.cast::<ID3D12CommandList>()?;
+                        // SAFETY: closed list, not currently on the card.
+                        unsafe {
+                            host.queues[crate::queues::GRAPHICS]
+                                .ExecuteCommandLists(&[Some(cmd)]);
+                        }
+                    } else {
+                        let mut lists = Vec::with_capacity(done.len() + 1);
+                        for (_, list) in done {
+                            lists.push(Some(list.cast::<ID3D12CommandList>()?));
+                        }
+                        lists.push(Some(now.1.cast::<ID3D12CommandList>()?));
+                        // SAFETY: closed lists in recording order, none currently on the card.
+                        unsafe {
+                            host.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&lists);
+                        }
+                    }
+                    Ok(())
+                })
+            },
+            retire,
+            quarantine_small,
+        )
+    }
+
+    /// Keeps the sent lists until submission `number` has finished ([`keep_small`]).
+    fn keep(mut self, number: u64, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+        debug_assert!(self.core.sent, "keep called before send succeeded");
+        for small in self.core.done.drain(..) {
+            keep_small(number, small, Vec::new());
+        }
+        if let Some(now) = self.core.now.take() {
+            keep_small(number, now, held);
+        }
+    }
+}
+
+impl Drop for SmallParts<'_> {
+    fn drop(&mut self) {
+        self.core.abort(retire, quarantine_small);
+    }
+}
+
+#[cfg(test)]
+mod small_parts_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct FakeList {
+        id: u32,
+        closed_calls: std::cell::Cell<u32>,
+    }
+
+    impl FakeList {
+        fn new(id: u32) -> Self {
+            Self { id, closed_calls: std::cell::Cell::new(0) }
+        }
+    }
+
+    #[test]
+    fn small_part_full_boundaries_and_off_gate() {
+        assert!(!small_part_full(0, 1, true));
+        assert!(!small_part_full(0, 136, true));
+        assert!(!small_part_full(0, 137, true));
+        assert!(!small_part_full(0, u32::MAX, true));
+        assert!(!small_part_full(135, 1, true));
+        assert!(small_part_full(136, 1, true));
+        assert!(!small_part_full(131, 5, true));
+        assert!(small_part_full(132, 5, true));
+        assert!(small_part_full(1, u32::MAX, true));
+        assert!(!small_part_full(136, 1, false));
+        assert!(!small_part_full(10_000, u32::MAX, false));
+        assert_eq!(small_part_barrier_chunk(true), 64);
+        assert_eq!(small_part_barrier_chunk(false), usize::MAX);
+    }
+
+    #[test]
+    fn single_part_and_off_gate_never_roll_or_allocate_done() {
+        let mut core = SmallPartsCore::new(FakeList::new(0), false);
+        let mut next_calls = 0u32;
+        for _ in 0..1_000 {
+            let cur = core
+                .list_with(
+                    5,
+                    || "fail",
+                    || "oom",
+                    || {
+                        next_calls += 1;
+                        Some(FakeList::new(99))
+                    },
+                    |_| {},
+                    |_| Ok(()),
+                    |l| l.closed_calls.set(l.closed_calls.get() + 1),
+                    |_| {},
+                    |_| panic!("must not retire"),
+                    |_| panic!("must not quarantine"),
+                )
+                .unwrap();
+            assert_eq!(cur.id, 0);
+        }
+        assert_eq!(next_calls, 0);
+        assert!(core.done.is_empty());
+        assert_eq!(core.done.capacity(), 0);
+
+        let mut executed = Vec::new();
+        core.send_with(
+            || "fail",
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |done, now| {
+                assert!(done.is_empty());
+                executed.push(now.id);
+                Ok(())
+            },
+            |_| panic!("must not retire"),
+            |_| panic!("must not quarantine"),
+        )
+        .unwrap();
+        assert_eq!(executed, vec![0]);
+        assert_eq!(core.now.as_ref().unwrap().closed_calls.get(), 1);
+    }
+
+    #[test]
+    fn battlemage_rolls_and_chunks_barriers_at_64() {
+        let mut core = SmallPartsCore::new(FakeList::new(0), true);
+        let mut next_id = 1u32;
+        let mut chunks_seen = Vec::new();
+        let barriers = vec![0u8; 130];
+        for chunk in barriers.chunks(small_part_barrier_chunk(true)) {
+            chunks_seen.push(chunk.len());
+            core.list_with(
+                chunk.len() as u32,
+                || "fail",
+                || "oom",
+                || {
+                    let id = next_id;
+                    next_id += 1;
+                    Some(FakeList::new(id))
+                },
+                |_| {},
+                |_| Ok(()),
+                |l| l.closed_calls.set(l.closed_calls.get() + 1),
+                |_| {},
+                |_| panic!("must not retire"),
+                |_| panic!("must not quarantine"),
+            )
+            .unwrap();
+        }
+        assert_eq!(chunks_seen, vec![64, 64, 2]);
+        assert_eq!(core.done.len(), 0);
+        assert_eq!(core.used, 130);
+
+        // Next 64-barrier chunk exceeds 136 (130 + 64 = 194) and rolls to list 1.
+        let cur = core
+            .list_with(
+                64,
+                || "fail",
+                || "oom",
+                || {
+                    let id = next_id;
+                    next_id += 1;
+                    Some(FakeList::new(id))
+                },
+                |_| {},
+                |_| Ok(()),
+                |l| l.closed_calls.set(l.closed_calls.get() + 1),
+                |_| {},
+                |_| panic!("must not retire"),
+                |_| panic!("must not quarantine"),
+            )
+            .unwrap();
+        assert_eq!(cur.id, 1);
+        assert_eq!(core.done.len(), 1);
+        assert_eq!(core.done[0].closed_calls.get(), 1);
+        assert_eq!(core.used, 64);
+
+        let mut executed = Vec::new();
+        core.send_with(
+            || "fail",
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |done, now| {
+                executed.extend(done.iter().map(|l| l.id));
+                executed.push(now.id);
+                Ok(())
+            },
+            |_| panic!("must not retire"),
+            |_| panic!("must not quarantine"),
+        )
+        .unwrap();
+        assert_eq!(executed, vec![0, 1]);
+    }
+
+    #[test]
+    fn roll_none_fails_closed_retires_done_quarantines_open_without_execute() {
+        let mut core = SmallPartsCore::new(FakeList::new(0), true);
+        let mut retired = Vec::new();
+        let mut quarantined = Vec::new();
+
+        // Fill list 0 and roll once into list 1.
+        core.list_with(
+            136,
+            || "fail",
+            || "oom",
+            || Some(FakeList::new(99)),
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_| {},
+            |l| retired.push((l.id, l.closed_calls.get())),
+            |l| quarantined.push((l.id, l.closed_calls.get())),
+        )
+        .unwrap();
+        core.list_with(
+            5,
+            || "fail",
+            || "oom",
+            || Some(FakeList::new(1)),
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_| {},
+            |l| retired.push((l.id, l.closed_calls.get())),
+            |l| quarantined.push((l.id, l.closed_calls.get())),
+        )
+        .unwrap();
+
+        // Simulate small_list() -> None on next roll: list 0 retired (closed=1),
+        // list 1 quarantined (closed=0), never executed.
+        let err = core
+            .list_with(
+                136,
+                || "fail",
+                || "oom",
+                || None,
+                |_| panic!("must not close current list when next allocation fails"),
+                |_| panic!("must not close current list when next allocation fails"),
+                |_| panic!("must not mark lease closed"),
+                |_| {},
+                |l| retired.push((l.id, l.closed_calls.get())),
+                |l| quarantined.push((l.id, l.closed_calls.get())),
+            )
+            .unwrap_err();
+        assert_eq!(err, "oom");
+        assert_eq!(retired, vec![(0, 1)]);
+        assert_eq!(quarantined, vec![(1, 0)]);
+
+        let send_err = core
+            .send_with(
+                || "fail",
+                |_| panic!("must not close after abort"),
+                |_| panic!("must not close after abort"),
+                |_| panic!("must not mark closed after abort"),
+                |_, _| panic!("must never execute partial vector"),
+                |_| panic!("must not double-retire"),
+                |_| panic!("must not double-quarantine"),
+            )
+            .unwrap_err();
+        assert_eq!(send_err, "fail");
+    }
+
+    #[test]
+    fn close_error_on_roll_and_send_skips_lease_closed_and_aborts_before_execute() {
+        // Case A: Close() fails during roll.
+        let mut core = SmallPartsCore::new(FakeList::new(0), true);
+        let mut retired = Vec::new();
+        let mut quarantined = Vec::new();
+        core.list_with(
+            136,
+            || "fail",
+            || "oom",
+            || None,
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_| {},
+            |l| retired.push((l.id, l.closed_calls.get())),
+            |l| quarantined.push((l.id, l.closed_calls.get())),
+        )
+        .unwrap();
+        core.list_with(
+            136,
+            || "fail",
+            || "oom",
+            || Some(FakeList::new(1)),
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_| {},
+            |l| retired.push((l.id, l.closed_calls.get())),
+            |l| quarantined.push((l.id, l.closed_calls.get())),
+        )
+        .unwrap();
+        let err = core
+            .list_with(
+                1,
+                || "fail",
+                || "oom",
+                || Some(FakeList::new(2)),
+                |_| {},
+                |l| {
+                    assert_eq!(l.id, 1);
+                    Err("close-err")
+                },
+                |_| panic!("lease.closed() must NOT run after failed Close()"),
+                |_| {},
+                |l| retired.push((l.id, l.closed_calls.get())),
+                |l| quarantined.push((l.id, l.closed_calls.get())),
+            )
+            .unwrap_err();
+        assert_eq!(err, "close-err");
+        assert_eq!(retired, vec![(0, 1)]);
+        assert_eq!(quarantined, vec![(1, 0), (2, 0)]);
+
+        // Case B: Close() fails during send().
+        let mut core = SmallPartsCore::new(FakeList::new(10), true);
+        let mut retired = Vec::new();
+        let mut quarantined = Vec::new();
+        core.list_with(
+            136,
+            || "fail",
+            || "oom",
+            || None,
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_| {},
+            |l| retired.push((l.id, l.closed_calls.get())),
+            |l| quarantined.push((l.id, l.closed_calls.get())),
+        )
+        .unwrap();
+        core.list_with(
+            5,
+            || "fail",
+            || "oom",
+            || Some(FakeList::new(11)),
+            |_| {},
+            |_| Ok(()),
+            |l| l.closed_calls.set(l.closed_calls.get() + 1),
+            |_| {},
+            |l| retired.push((l.id, l.closed_calls.get())),
+            |l| quarantined.push((l.id, l.closed_calls.get())),
+        )
+        .unwrap();
+        let err = core
+            .send_with(
+                || "fail",
+                |_| {},
+                |l| {
+                    assert_eq!(l.id, 11);
+                    Err("send-close-err")
+                },
+                |_| panic!("lease.closed() must NOT run after failed Close()"),
+                |_, _| panic!("ExecuteCommandLists must NOT run after failed Close()"),
+                |l| retired.push((l.id, l.closed_calls.get())),
+                |l| quarantined.push((l.id, l.closed_calls.get())),
+            )
+            .unwrap_err();
+        assert_eq!(err, "send-close-err");
+        assert_eq!(retired, vec![(10, 1)]);
+        assert_eq!(quarantined, vec![(11, 0)]);
     }
 }
 
@@ -14220,28 +14850,22 @@ impl Host {
                 .iter()
                 .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
         });
-        let Some((lease, list)) = self.small_list() else {
+        let Some(small) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
-        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        let mut parts = SmallParts::new(self, small, "layer: readback objects' bytes up");
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                parts.list(1)?.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     ..Default::default()
                 }]);
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, send.dst_offset, &send.upload, send.offset, send.len);
+                    parts.copy()?.CopyBufferRegion(&send.copy.buffer, send.dst_offset, &send.upload, send.offset, send.len);
                 }
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
+                parts.send()
             })()
         };
         if let Err(e) = sent {
@@ -14261,7 +14885,7 @@ impl Host {
         if !retired_up.is_empty() {
             retire_release(retired_bytes, retired_up);
         }
-        keep_small(number, (lease, list), held);
+        parts.keep(number, held);
     }
 
     fn small_send(&self, number: u64) {
@@ -14288,27 +14912,21 @@ impl Host {
             return;
         }
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
-        let Some((lease, list)) = self.small_list() else {
+        let Some(small) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
-        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        let mut parts = SmallParts::new(self, small, "layer: readback objects' bytes up");
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                parts.list(1)?.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, send.dst_offset, &send.upload, send.offset, send.len);
+                    parts.copy()?.CopyBufferRegion(&send.copy.buffer, send.dst_offset, &send.upload, send.offset, send.len);
                 }
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
+                parts.send()
             })()
         };
         if let Err(e) = sent {
@@ -14324,7 +14942,7 @@ impl Host {
             }
             held.push(send.copy);
         }
-        keep_small(number, (lease, list), held);
+        parts.keep(number, held);
     }
 
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
@@ -14758,7 +15376,7 @@ impl Host {
         }
         if !drained.uploads.is_empty() {
             let read = crate::texevents::shader_read();
-            let Some((lease, list)) = self.small_list() else {
+            let Some(small) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
             // Each texture moves once to the copy state and once out of it,
@@ -14782,7 +15400,7 @@ impl Host {
             } else {
                 self.sends_made.store(true, Ordering::Relaxed);
             }
-            crate::cardzones::layer(&list, true, "layer: texture uploads");
+            let mut parts = SmallParts::new(self, small, "layer: texture uploads");
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
@@ -14795,9 +15413,7 @@ impl Host {
             // footprints inside them.
             let sent = unsafe {
                 (|| -> windows::core::Result<()> {
-                    if !to_copy.is_empty() {
-                        list.ResourceBarrier(&to_copy);
-                    }
+                    parts.barriers(&to_copy)?;
                     for upload in &drained.uploads {
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
@@ -14812,19 +15428,11 @@ impl Host {
                                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                             };
-                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            parts.copy()?.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                         }
                     }
-                    if !to_read.is_empty() {
-                        list.ResourceBarrier(&to_read);
-                    }
-                    crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
-                    Ok(())
+                    parts.barriers(&to_read)?;
+                    parts.send()
                 })()
             };
             if let Err(e) = sent {
@@ -14833,7 +15441,7 @@ impl Host {
             for (h, _) in &textures {
                 h.set_sent(number);
             }
-            keep_small(number, (lease, list), Vec::new());
+            parts.keep(number, Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
@@ -14924,26 +15532,28 @@ impl Host {
                 (usize, &'a ID3D12Resource, &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]),
             >,
             seen: &[Seen],
-            list: &ID3D12GraphicsCommandList,
-        ) {
-            batch.flush(
-                |barriers| unsafe { list.ResourceBarrier(barriers) },
-                |(idx, buffer, copies)| {
-                    for &(subresource, footprint) in copies {
-                        let to = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: unsafe { std::mem::transmute_copy(&seen[idx].texture) },
-                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                        };
-                        let from = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: unsafe { std::mem::transmute_copy(buffer) },
-                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                        };
-                        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-                    }
-                },
-            );
+            parts: &mut SmallParts<'_>,
+        ) -> windows::core::Result<()> {
+            batch.try_flush_barriers(|barriers| parts.barriers(barriers))?;
+            for (idx, buffer, copies) in batch.pending_gfx.drain(..) {
+                for &(subresource, footprint) in copies {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { std::mem::transmute_copy(&seen[idx].texture) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { std::mem::transmute_copy(buffer) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    };
+                    let list = parts.copy()?;
+                    unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+                }
+            }
+            batch.batch_seen.clear();
+            batch.batch_raw.clear();
+            Ok(())
         }
         let needs_wait = ops.iter().any(|op| match op {
             Op::Upload { into, .. } => into.ready(),
@@ -14954,10 +15564,10 @@ impl Host {
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
-        let Some((lease, list)) = self.small_list() else {
+        let Some(small) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
-        crate::cardzones::layer(&list, true, "layer: mip handles' copies");
+        let mut parts = SmallParts::new(self, small, "layer: mip handles' copies");
         let early_mode = crate::perf_flags::copy_engine_early();
         let engine = crate::perf_flags::copy_engine_mips() && !early_mode;
         let early_late = early_late_copy_allowed(
@@ -15106,14 +15716,14 @@ impl Host {
                                 }
                             } else {
                                 if gfx_batch.needs_flush_for(i, raw, raw_alias) {
-                                    flush_gfx(&mut gfx_batch, &seen, &list);
+                                    flush_gfx(&mut gfx_batch, &seen, &mut parts)?;
                                 }
                                 move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut gfx_batch.barriers);
                                 gfx_batch.queue_upload(i, raw, (i, buffer, copies.as_slice()));
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            flush_gfx(&mut gfx_batch, &seen, &list);
+                            flush_gfx(&mut gfx_batch, &seen, &mut parts)?;
                             let (Some(f), Some(i)) = (
                                 find(&mut seen, &mut seen_index, &mut raw_to_seen, from),
                                 find(&mut seen, &mut seen_index, &mut raw_to_seen, into),
@@ -15122,7 +15732,7 @@ impl Host {
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut gfx_batch.barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut gfx_batch.barriers);
-                            gfx_batch.flush_barriers(|barriers| list.ResourceBarrier(barriers));
+                            gfx_batch.try_flush_barriers(|barriers| parts.barriers(barriers))?;
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -15134,17 +15744,17 @@ impl Host {
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
                                 };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                parts.copy()?.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            flush_gfx(&mut gfx_batch, &seen, &list);
+                            flush_gfx(&mut gfx_batch, &seen, &mut parts)?;
                             let _ = find(&mut seen, &mut seen_index, &mut raw_to_seen, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
                 }
-                flush_gfx(&mut gfx_batch, &seen, &list);
+                flush_gfx(&mut gfx_batch, &seen, &mut parts)?;
                 if let Some((copy_lease, copy, copy_list7)) = on_copy.take() {
                     let hop = std::time::Instant::now();
                     copy.Close()?;
@@ -15192,14 +15802,8 @@ impl Host {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut gfx_batch.barriers);
                 }
-                gfx_batch.flush_barriers(|barriers| list.ResourceBarrier(barriers));
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
+                gfx_batch.try_flush_barriers(|barriers| parts.barriers(barriers))?;
+                parts.send()
             })()
         };
         if let Err(e) = sent {
@@ -15219,7 +15823,7 @@ impl Host {
             // sent from here on (`crate::mips::level_image`).
             crate::mips::sent(*handle);
         }
-        keep_small(number, (lease, list), Vec::new());
+        parts.keep(number, Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
@@ -15483,16 +16087,16 @@ impl Host {
                 crate::barriers::bracket_into(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
             }
         }
-        let Some((lease, list)) = self.small_list() else {
+        let Some(small) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
-        crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
+        let mut parts = SmallParts::new(self, small, "layer: uploads into texture objects");
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
         // inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                crate::barriers::record_textures(&list, &to_copy);
+                parts.textures(&to_copy)?;
                 for (ui, u) in uploads.iter().enumerate() {
                     if !keep.upload_has_kept(ui) {
                         continue;
@@ -15511,23 +16115,17 @@ impl Host {
                             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                         };
-                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        parts.copy()?.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                     }
                 }
-                crate::barriers::record_textures(&list, &back);
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
+                parts.textures(&back)?;
+                parts.send()
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
-        keep_small(number, (lease, list), Vec::new());
+        parts.keep(number, Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         if let Some(stats) = diag_stats {
             struct ObjectSendDiag {
@@ -15682,16 +16280,16 @@ impl Host {
             }
             crate::barriers::bracket_into(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
         }
-        let Some((lease, list)) = self.small_list() else {
+        let Some(small) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
-        crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
+        let mut parts = SmallParts::new(self, small, "layer: uploads into texture objects");
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
         // inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                crate::barriers::record_textures(&list, &to_copy);
+                parts.textures(&to_copy)?;
                 for u in &uploads {
                     for &(subresource, footprint) in &u.copies {
                         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -15704,23 +16302,17 @@ impl Host {
                             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                         };
-                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        parts.copy()?.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                     }
                 }
-                crate::barriers::record_textures(&list, &back);
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
+                parts.textures(&back)?;
+                parts.send()
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
-        keep_small(number, (lease, list), Vec::new());
+        parts.keep(number, Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for u in uploads {
@@ -29119,6 +29711,7 @@ impl<B, U> MipsGfxBatch<B, U> {
         self.pending_gfx.push(upload);
     }
 
+    #[cfg(test)]
     fn flush(
         &mut self,
         mut emit_barriers: impl FnMut(&[B]),
@@ -29135,11 +29728,23 @@ impl<B, U> MipsGfxBatch<B, U> {
         self.batch_raw.clear();
     }
 
+    #[cfg(test)]
     fn flush_barriers(&mut self, mut emit_barriers: impl FnMut(&[B])) {
         if !self.barriers.is_empty() {
             emit_barriers(&self.barriers);
             self.barriers.clear();
         }
+    }
+
+    fn try_flush_barriers<E>(
+        &mut self,
+        mut emit_barriers: impl FnMut(&[B]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if !self.barriers.is_empty() {
+            emit_barriers(&self.barriers)?;
+            self.barriers.clear();
+        }
+        Ok(())
     }
 }
 
