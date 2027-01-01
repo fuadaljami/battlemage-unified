@@ -1172,6 +1172,115 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    /// Conservative check for immediately undefined or poison integer operands
+    /// (`Const::Undef`, out-of-range constant shift, or division/remainder by zero).
+    fn is_undef_or_poison_int(&self, v: V) -> bool {
+        if self.is_undef(v) {
+            return true;
+        }
+        let V::Inst(id) = v else {
+            return false;
+        };
+        let inst = &self.insts[id as usize];
+        let Some(bits) = self.int_bits(inst.ty) else {
+            return false;
+        };
+        match inst.op {
+            Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, sh) => {
+                self.int_k(sh).is_some_and(|(_, k)| k >= u64::from(bits))
+            }
+            Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, d) => {
+                self.int_k(d).is_some_and(|(_, k)| k == 0)
+            }
+            _ => false,
+        }
+    }
+
+    /// Matches `Shl(v, 16)` on 32-bit integers, returning `v` when defined.
+    fn match_shl16(&self, v: V) -> Option<V> {
+        let V::Inst(id) = v else { return None };
+        let inst = &self.insts[id as usize];
+        if self.int_bits(inst.ty) != Some(32) {
+            return None;
+        }
+        let Op::Bin(Bin::Shl, x, sh) = inst.op else {
+            return None;
+        };
+        (self.int_k(sh) == Some((32, 16)) && !self.is_undef_or_poison_int(x)).then_some(x)
+    }
+
+    /// One exact peeling step for `Trunc i32 -> i16` on defined packed-16 operands:
+    /// - `And(a, k)` / `And(k, a)` with `(k & 0xFFFF) == 0xFFFF` -> `a`
+    /// - `Or(a, Shl(b, 16))` / `Or(Shl(b, 16), a)` -> `a`
+    /// - `LShr(Shl(b, 16), 16)` -> `b`
+    /// - `LShr(Or(a, Shl(b, 16)), 16)` / `LShr(Or(Shl(b, 16), a), 16)` -> `b`
+    ///   ONLY when `known_u32_max(a, 4)` proves `a <= 0xFFFF` (high 16 bits zero).
+    fn peel_trunc_i16(&self, x: V) -> Option<V> {
+        let V::Inst(id) = x else { return None };
+        let inst = &self.insts[id as usize];
+        if self.int_bits(inst.ty) != Some(32) {
+            return None;
+        }
+        match inst.op {
+            Op::Bin(Bin::And, a, b) => {
+                if self
+                    .int_k(b)
+                    .is_some_and(|(w, k)| w == 32 && (k & 0xFFFF) == 0xFFFF)
+                    && !self.is_undef_or_poison_int(a)
+                {
+                    return Some(a);
+                }
+                if self
+                    .int_k(a)
+                    .is_some_and(|(w, k)| w == 32 && (k & 0xFFFF) == 0xFFFF)
+                    && !self.is_undef_or_poison_int(b)
+                {
+                    return Some(b);
+                }
+                None
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                if self.match_shl16(b).is_some() && !self.is_undef_or_poison_int(a) {
+                    return Some(a);
+                }
+                if self.match_shl16(a).is_some() && !self.is_undef_or_poison_int(b) {
+                    return Some(b);
+                }
+                None
+            }
+            Op::Bin(Bin::LShr, inner, sh) => {
+                if self.int_k(sh) != Some((32, 16)) {
+                    return None;
+                }
+                if let Some(b) = self.match_shl16(inner) {
+                    return Some(b);
+                }
+                let V::Inst(oid) = inner else { return None };
+                let oinst = &self.insts[oid as usize];
+                if self.int_bits(oinst.ty) != Some(32) {
+                    return None;
+                }
+                let Op::Bin(Bin::Or, a, b) = oinst.op else {
+                    return None;
+                };
+                if let Some(hi) = self.match_shl16(b)
+                    && !self.is_undef_or_poison_int(a)
+                    && self.known_u32_max(a, 4).is_some_and(|m| m <= 0xFFFF)
+                {
+                    return Some(hi);
+                }
+                if let Some(hi) = self.match_shl16(a)
+                    && !self.is_undef_or_poison_int(b)
+                    && self.known_u32_max(b, 4).is_some_and(|m| m <= 0xFFFF)
+                {
+                    return Some(hi);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -1365,12 +1474,39 @@ impl Module {
                             };
                             return Some(self.k(ty, to, k));
                         }
-                        // Widened and narrowed again.
-                        if op == Cast::Trunc
-                            && let Some((Cast::ZExt | Cast::SExt, z)) = through
-                            && self.type_of(z) == ty
-                        {
-                            return Some(z);
+                        if op == Cast::Trunc {
+                            // Exact packed 32 -> 16 extractions on defined operands.
+                            let mut cur = x;
+                            if to == 16 && self.int_bits(from) == Some(32) {
+                                for _ in 0..8 {
+                                    let Some(next) = self.peel_trunc_i16(cur) else {
+                                        break;
+                                    };
+                                    cur = next;
+                                }
+                            }
+                            if cur != x {
+                                if let Some((_, k)) = self.int_k(cur) {
+                                    return Some(self.k(ty, to, k));
+                                }
+                                if let V::Inst(y) = cur
+                                    && let Op::Cast(Cast::ZExt | Cast::SExt, z) =
+                                        self.insts[y as usize].op
+                                    && self.type_of(z) == ty
+                                    && !self.is_undef_or_poison_int(z)
+                                {
+                                    return Some(z);
+                                }
+                                self.insts[i as usize].op = Op::Cast(Cast::Trunc, cur);
+                                *changed = true;
+                                return None;
+                            }
+                            // Widened and narrowed again.
+                            if let Some((Cast::ZExt | Cast::SExt, z)) = through
+                                && self.type_of(z) == ty
+                            {
+                                return Some(z);
+                            }
                         }
                         None
                     }
@@ -3774,6 +3910,9 @@ impl Module {
         }
         match &inst.op {
             Op::Bin(Bin::And, a, b) => {
+                if self.is_undef_or_poison_int(*a) || self.is_undef_or_poison_int(*b) {
+                    return None;
+                }
                 match (
                     self.known_u32_max(*a, depth - 1),
                     self.known_u32_max(*b, depth - 1),
@@ -3784,6 +3923,9 @@ impl Module {
                 }
             }
             Op::Bin(Bin::LShr, a, b) => {
+                if self.is_undef_or_poison_int(*a) {
+                    return None;
+                }
                 let (32, k) = self.int_k(*b)? else { return None };
                 let k = k as u32;
                 if k == 0 {
@@ -3795,6 +3937,9 @@ impl Module {
                 }
             }
             Op::Bin(Bin::Shl, a, b) => {
+                if self.is_undef_or_poison_int(*a) {
+                    return None;
+                }
                 let (32, k) = self.int_k(*b)? else { return None };
                 let k = k as u32;
                 if k == 0 {
@@ -3817,6 +3962,9 @@ impl Module {
                 ma.checked_add(mb)
             }
             Op::Bin(Bin::Or, a, b) => {
+                if self.is_undef_or_poison_int(*a) || self.is_undef_or_poison_int(*b) {
+                    return None;
+                }
                 let sum_bound = self
                     .known_u32_max(*a, depth - 1)
                     .zip(self.known_u32_max(*b, depth - 1))
@@ -3831,24 +3979,38 @@ impl Module {
                 }
             }
             Op::Bin(Bin::UDiv, a, b) => {
+                if self.is_undef_or_poison_int(*a) {
+                    return None;
+                }
                 let (32, d) = self.int_k(*b)? else { return None };
                 let d = d as u32;
                 (d != 0).then(|| self.known_u32_max(*a, depth - 1).unwrap_or(u32::MAX) / d)
             }
             Op::Bin(Bin::URem, a, b) => {
+                if self.is_undef_or_poison_int(*a) {
+                    return None;
+                }
                 let (32, d) = self.int_k(*b)? else { return None };
                 let d = d as u32;
                 (d != 0).then(|| (d - 1).min(self.known_u32_max(*a, depth - 1).unwrap_or(u32::MAX)))
             }
-            Op::Select(_, a, b) => {
+            Op::Select(cond, a, b) => {
+                if self.is_undef_or_poison_int(*cond) {
+                    return None;
+                }
                 Some(self.known_u32_max(*a, depth - 1)?.max(self.known_u32_max(*b, depth - 1)?))
             }
             Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
-                Some(w) if w < 32 => Some((1u32 << w) - 1),
+                Some(w) if (1..32).contains(&w) && !self.is_undef_or_poison_int(*x) => {
+                    Some((1u32 << w) - 1)
+                }
                 _ => None,
             },
             Op::Call(f, args) => {
                 if let Some((a, b)) = self.match_umin_args(*f, args) {
+                    if self.is_undef_or_poison_int(a) || self.is_undef_or_poison_int(b) {
+                        return None;
+                    }
                     match (
                         self.known_u32_max(a, depth - 1),
                         self.known_u32_max(b, depth - 1),
@@ -11954,6 +12116,365 @@ mod tests {
             m.terminate(b, Term::Ret);
             assert!(!m.clean_idle_fences(), "{kind} must refuse 11->9");
             assert_eq!(barrier_modes(&m), vec![11], "{kind}");
+        }
+    }
+
+    #[test]
+    fn trunc_i16_packed_folds() {
+        // 1. Exhaustive 16-bit edge halves and contamination counterexample against u32 oracle.
+        let edges: &[u16] = &[0x0000, 0x0001, 0x0002, 0x00FF, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF];
+        for &lo in edges {
+            for &hi in edges {
+                let a = u32::from(lo);
+                let b = u32::from(hi);
+                let packed = a | (b << 16);
+                assert_eq!((packed & 0xFFFF) as u16, lo);
+                assert_eq!(packed as u16, lo);
+                assert_eq!((packed >> 16) as u16, hi);
+                // Reversed Or order and arbitrary contaminated upper bits of b:
+                let b_dirty = (u32::from(lo) << 16) | b;
+                let packed_rev = (b_dirty << 16) | a;
+                assert_eq!(packed_rev as u16, lo);
+                assert_eq!((packed_rev >> 16) as u16, b_dirty as u16);
+            }
+        }
+        // Counterexample: a = 65536 (high bit set), b = 0 => upper half is 1, NOT 0.
+        assert_eq!(((65536u32 | (0u32 << 16)) >> 16) as u16, 1);
+
+        // 2. `known_u32_max` bounds: ZExt widths, masks, shifts, overflowing add, cyclic PHI.
+        {
+            let mut k = kit();
+            let (i1t, i8t, i16t, i24t, i32t) =
+                (k.m.int(1), k.m.int(8), k.m.int(16), k.m.int(24), k.m.int(32));
+            let k0 = k.m.i32(0);
+            let k1 = k.m.i32(1);
+            let k15 = k.m.i32(15);
+            let k16 = k.m.i32(16);
+            let k31 = k.m.i32(31);
+            let k32 = k.m.i32(32);
+            let m16 = k.m.i32(0xFFFF);
+            let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let y = k.m.call(k.b, k.reads, vec![k1, k0]);
+
+            let x1 = k.m.cast(k.b, Cast::Trunc, x, i1t);
+            let x8 = k.m.cast(k.b, Cast::Trunc, x, i8t);
+            let x16 = k.m.cast(k.b, Cast::Trunc, x, i16t);
+            let x24 = k.m.cast(k.b, Cast::Trunc, x, i24t);
+            let z1 = k.m.cast(k.b, Cast::ZExt, x1, i32t);
+            let z8 = k.m.cast(k.b, Cast::ZExt, x8, i32t);
+            let z16 = k.m.cast(k.b, Cast::ZExt, x16, i32t);
+            let z24 = k.m.cast(k.b, Cast::ZExt, x24, i32t);
+            let s16 = k.m.cast(k.b, Cast::SExt, x16, i32t);
+            let undef16 = k.m.undef(i16t);
+            let z_undef = k.m.cast(k.b, Cast::ZExt, undef16, i32t);
+
+            assert_eq!(k.m.known_u32_max(z1, 4), Some(1));
+            assert_eq!(k.m.known_u32_max(z8, 4), Some(0xFF));
+            assert_eq!(k.m.known_u32_max(z16, 4), Some(0xFFFF));
+            assert_eq!(k.m.known_u32_max(z24, 4), Some(0xFF_FFFF));
+            assert_eq!(k.m.known_u32_max(s16, 4), None);
+            assert_eq!(k.m.known_u32_max(z_undef, 4), None);
+
+            let masked = k.m.bin(k.b, Bin::And, x, m16);
+            let lshr16 = k.m.bin(k.b, Bin::LShr, x, k16);
+            let lshr15 = k.m.bin(k.b, Bin::LShr, x, k15);
+            let lshr31 = k.m.bin(k.b, Bin::LShr, x, k31);
+            let lshr32 = k.m.bin(k.b, Bin::LShr, x, k32);
+            let lshr_dyn = k.m.bin(k.b, Bin::LShr, x, y);
+            let add_65536 = k.m.bin(k.b, Bin::Add, masked, k1);
+            let big = k.m.i32(0x8000_0001);
+            let half_max = k.m.bin(k.b, Bin::LShr, x, k1);
+            let add_ovf = k.m.bin(k.b, Bin::Add, half_max, big);
+
+            assert_eq!(k.m.known_u32_max(masked, 4), Some(0xFFFF));
+            assert_eq!(k.m.known_u32_max(lshr16, 4), Some(0xFFFF));
+            assert_eq!(k.m.known_u32_max(lshr15, 4), Some(0x1_FFFF));
+            assert_eq!(k.m.known_u32_max(lshr31, 4), Some(1));
+            assert_eq!(k.m.known_u32_max(lshr32, 4), None);
+            assert_eq!(k.m.known_u32_max(lshr_dyn, 4), None);
+            assert_eq!(k.m.known_u32_max(add_65536, 4), Some(65536));
+            assert_eq!(k.m.known_u32_max(add_ovf, 4), None);
+
+            // Cyclic PHI: unbounded alone, bounded when wrapped in an outer mask.
+            let loop_b = k.m.new_block();
+            let exit_b = k.m.new_block();
+            k.m.terminate(k.b, Term::Br(loop_b));
+            let phi = k.m.phi(loop_b, i32t);
+            let phi_next = k.m.bin(loop_b, Bin::Add, phi, k1);
+            let phi_masked = k.m.bin(loop_b, Bin::And, phi, m16);
+            k.m.set_phi(phi, vec![(k0, k.b), (phi_next, loop_b)]);
+            let cond = k.m.cmp(loop_b, pred::EQ, x, k0);
+            k.m.terminate(loop_b, Term::CondBr(cond, loop_b, exit_b));
+            k.m.terminate(exit_b, Term::Ret);
+            assert_eq!(k.m.known_u32_max(phi, 4), None);
+            assert_eq!(k.m.known_u32_max(phi_masked, 4), Some(0xFFFF));
+        }
+
+        // 3. Valid packed-16 low & upper folds across Wave32 (NVIDIA/Intel) and Wave64 (AMD).
+        let verify_valid_on_host = |amd: bool, intel: bool, wave32: bool| {
+            let prev_amd = crate::emit::lower::TEST_HOST_AMD.replace(Some(amd));
+            let prev_intel = crate::emit::lower::TEST_HOST_INTEL_WINDOWS.replace(Some(intel));
+            let prev_w32 = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+
+            // 3a. ZExt(u16) | (ZExt(v16) << 16): low -> u16, upper -> v16 (both Or orders).
+            for rev in [false, true] {
+                let mut k = kit();
+                let (i16t, i32t) = (k.m.int(16), k.m.int(32));
+                let (k0, k1, k16) = (k.m.i32(0), k.m.i32(1), k.m.i32(16));
+                let raw_a = k.m.call(k.b, k.reads, vec![k0, k0]);
+                let raw_b = k.m.call(k.b, k.reads, vec![k1, k0]);
+                let u16v = k.m.cast(k.b, Cast::Trunc, raw_a, i16t);
+                let v16v = k.m.cast(k.b, Cast::Trunc, raw_b, i16t);
+                let za = k.m.cast(k.b, Cast::ZExt, u16v, i32t);
+                let zb = k.m.cast(k.b, Cast::ZExt, v16v, i32t);
+                let sh = k.m.bin(k.b, Bin::Shl, zb, k16);
+                let packed = if rev {
+                    k.m.bin(k.b, Bin::Or, sh, za)
+                } else {
+                    k.m.bin(k.b, Bin::Or, za, sh)
+                };
+                let lo_tr = k.m.cast(k.b, Cast::Trunc, packed, i16t);
+                let hi_sh = k.m.bin(k.b, Bin::LShr, packed, k16);
+                let hi_tr = k.m.cast(k.b, Cast::Trunc, hi_sh, i16t);
+                let lo_out = k.m.cast(k.b, Cast::ZExt, lo_tr, i32t);
+                let hi_out = k.m.cast(k.b, Cast::ZExt, hi_tr, i32t);
+                k.m.call(k.b, k.writes, vec![k0, lo_out]);
+                k.m.call(k.b, k.writes, vec![k1, hi_out]);
+                k.m.terminate(k.b, Term::Ret);
+
+                let V::Inst(lo_id) = lo_tr else { unreachable!() };
+                let V::Inst(hi_id) = hi_tr else { unreachable!() };
+                let mut ch = false;
+                assert_eq!(k.m.simplify(lo_id, &mut ch), Some(u16v), "rev={rev}");
+                assert_eq!(k.m.simplify(hi_id, &mut ch), Some(v16v), "rev={rev}");
+                k.m.optimise(FOLD | DEAD);
+                // Pack Or/Shl/LShr must be eliminated after folding directly to u16v/v16v.
+                assert!(
+                    !k.m.blocks[k.b].body.iter().any(|&id| matches!(
+                        k.m.insts[id as usize].op,
+                        Op::Bin(Bin::Or | Bin::Shl | Bin::LShr, _, _)
+                    )),
+                    "rev={rev}: packed ops should be dead"
+                );
+                assert!(!k.m.write().is_empty());
+            }
+
+            // 3b. And(a, 0xFFFF) | (b << 16): low -> Trunc(a), upper -> Trunc(b) (both orders).
+            for rev in [false, true] {
+                let mut k = kit();
+                let (i16t, i32t) = (k.m.int(16), k.m.int(32));
+                let (k0, k1, k16, m16) = (k.m.i32(0), k.m.i32(1), k.m.i32(16), k.m.i32(0xFFFF));
+                let a = k.m.call(k.b, k.reads, vec![k0, k0]);
+                let b = k.m.call(k.b, k.reads, vec![k1, k0]);
+                let a_lo = if rev {
+                    k.m.bin(k.b, Bin::And, m16, a)
+                } else {
+                    k.m.bin(k.b, Bin::And, a, m16)
+                };
+                let b_hi = k.m.bin(k.b, Bin::Shl, b, k16);
+                let packed = if rev {
+                    k.m.bin(k.b, Bin::Or, b_hi, a_lo)
+                } else {
+                    k.m.bin(k.b, Bin::Or, a_lo, b_hi)
+                };
+                let lo_tr = k.m.cast(k.b, Cast::Trunc, packed, i16t);
+                let hi_sh = k.m.bin(k.b, Bin::LShr, packed, k16);
+                let hi_tr = k.m.cast(k.b, Cast::Trunc, hi_sh, i16t);
+                let lo_out = k.m.cast(k.b, Cast::ZExt, lo_tr, i32t);
+                let hi_out = k.m.cast(k.b, Cast::ZExt, hi_tr, i32t);
+                k.m.call(k.b, k.writes, vec![k0, lo_out]);
+                k.m.call(k.b, k.writes, vec![k1, hi_out]);
+                k.m.terminate(k.b, Term::Ret);
+
+                let V::Inst(lo_id) = lo_tr else { unreachable!() };
+                let V::Inst(hi_id) = hi_tr else { unreachable!() };
+                let mut ch = false;
+                assert_eq!(k.m.simplify(lo_id, &mut ch), None);
+                assert!(ch);
+                assert!(matches!(k.m.insts[lo_id as usize].op, Op::Cast(Cast::Trunc, v) if v == a));
+                ch = false;
+                assert_eq!(k.m.simplify(hi_id, &mut ch), None);
+                assert!(ch);
+                assert!(matches!(k.m.insts[hi_id as usize].op, Op::Cast(Cast::Trunc, v) if v == b));
+                k.m.optimise(FOLD | DEAD);
+                assert!(!k.m.write().is_empty());
+            }
+
+            // 3c. Trunc(LShr(Shl(b, 16), 16)) -> Trunc(b) (zero low-half case).
+            {
+                let mut k = kit();
+                let (i16t, i32t) = (k.m.int(16), k.m.int(32));
+                let (k0, k16) = (k.m.i32(0), k.m.i32(16));
+                let b = k.m.call(k.b, k.reads, vec![k0, k0]);
+                let sh = k.m.bin(k.b, Bin::Shl, b, k16);
+                let hi = k.m.bin(k.b, Bin::LShr, sh, k16);
+                let tr = k.m.cast(k.b, Cast::Trunc, hi, i16t);
+                let out = k.m.cast(k.b, Cast::ZExt, tr, i32t);
+                k.m.call(k.b, k.writes, vec![k0, out]);
+                k.m.terminate(k.b, Term::Ret);
+                let V::Inst(tr_id) = tr else { unreachable!() };
+                let mut ch = false;
+                assert_eq!(k.m.simplify(tr_id, &mut ch), None);
+                assert!(ch);
+                assert!(matches!(k.m.insts[tr_id as usize].op, Op::Cast(Cast::Trunc, v) if v == b));
+            }
+
+            // 3d. Cyclic PHI with outer mask proves clean low half and folds upper extraction.
+            {
+                let mut k = kit();
+                let (i16t, i32t) = (k.m.int(16), k.m.int(32));
+                let (k0, k1, k16, m16) = (k.m.i32(0), k.m.i32(1), k.m.i32(16), k.m.i32(0xFFFF));
+                let b = k.m.call(k.b, k.reads, vec![k0, k0]);
+                let loop_b = k.m.new_block();
+                let exit_b = k.m.new_block();
+                k.m.terminate(k.b, Term::Br(loop_b));
+                let phi = k.m.phi(loop_b, i32t);
+                let phi_next = k.m.bin(loop_b, Bin::Add, phi, k1);
+                k.m.set_phi(phi, vec![(k0, k.b), (phi_next, loop_b)]);
+                let lo_ok = k.m.bin(loop_b, Bin::And, phi, m16);
+                let sh = k.m.bin(loop_b, Bin::Shl, b, k16);
+                let packed_ok = k.m.bin(loop_b, Bin::Or, lo_ok, sh);
+                let hi_ok = k.m.bin(loop_b, Bin::LShr, packed_ok, k16);
+                let tr_ok = k.m.cast(loop_b, Cast::Trunc, hi_ok, i16t);
+                let packed_bad = k.m.bin(loop_b, Bin::Or, phi, sh);
+                let hi_bad = k.m.bin(loop_b, Bin::LShr, packed_bad, k16);
+                let tr_bad = k.m.cast(loop_b, Cast::Trunc, hi_bad, i16t);
+                let cond = k.m.cmp(loop_b, pred::EQ, b, k0);
+                k.m.terminate(loop_b, Term::CondBr(cond, loop_b, exit_b));
+                k.m.terminate(exit_b, Term::Ret);
+
+                let V::Inst(ok_id) = tr_ok else { unreachable!() };
+                let V::Inst(bad_id) = tr_bad else { unreachable!() };
+                let mut ch = false;
+                assert_eq!(k.m.simplify(ok_id, &mut ch), None);
+                assert!(ch);
+                assert!(matches!(k.m.insts[ok_id as usize].op, Op::Cast(Cast::Trunc, v) if v == b));
+                ch = false;
+                assert_eq!(k.m.simplify(bad_id, &mut ch), None);
+                assert!(!ch, "unmasked cyclic PHI must not fold upper extraction");
+                assert!(matches!(k.m.insts[bad_id as usize].op, Op::Cast(Cast::Trunc, v) if v == hi_bad));
+            }
+
+            crate::emit::lower::TEST_HOST_AMD.set(prev_amd);
+            crate::emit::lower::TEST_HOST_INTEL_WINDOWS.set(prev_intel);
+            crate::emit::lower::TEST_HOST_WAVE32.set(prev_w32);
+        };
+        verify_valid_on_host(false, false, true); // NVIDIA Wave32
+        verify_valid_on_host(false, true, true); // Intel Wave32
+        verify_valid_on_host(true, false, false); // AMD Wave64
+
+        // 4. Counterexample `a = 65536, b = 0`: MUST NOT fold to `Trunc(0) = 0`; evaluates to 1.
+        {
+            let mut k = kit();
+            let (i16t, i32t) = (k.m.int(16), k.m.int(32));
+            let (k0, k16, k65536) = (k.m.i32(0), k.m.i32(16), k.m.i32(65536));
+            let sh = k.m.bin(k.b, Bin::Shl, k0, k16);
+            let packed = k.m.bin(k.b, Bin::Or, k65536, sh);
+            let hi = k.m.bin(k.b, Bin::LShr, packed, k16);
+            let tr = k.m.cast(k.b, Cast::Trunc, hi, i16t);
+            let out = k.m.cast(k.b, Cast::ZExt, tr, i32t);
+            let store = k.m.call(k.b, k.writes, vec![k0, out]);
+            k.m.terminate(k.b, Term::Ret);
+
+            // Direct simplify before inner constant folding must refuse to rewrite to Trunc(0).
+            let V::Inst(tr_id) = tr else { unreachable!() };
+            let mut ch = false;
+            assert_eq!(k.m.simplify(tr_id, &mut ch), None);
+            assert!(!ch, "a=65536 high-bit contamination must refuse upper fold");
+            assert!(matches!(k.m.insts[tr_id as usize].op, Op::Cast(Cast::Trunc, v) if v == hi));
+
+            // Full constant folding evaluates to 1 (never 0).
+            k.m.optimise(FOLD | DEAD);
+            let V::Inst(store_id) = store else { unreachable!() };
+            let Op::Call(_, ref args) = k.m.insts[store_id as usize].op else {
+                unreachable!()
+            };
+            assert_eq!(k.m.int_k(args[1]), Some((32, 1)), "a=65536, b=0 must evaluate to 1");
+        }
+
+        // 5. Negative cases: unknown a, a=Add(masked,1), overflowing add, SExt(i16),
+        //    bad/dynamic shifts (15/17/31/32/dyn), undef/poison operands, non-i32->i16 truncs.
+        {
+            let mut k = kit();
+            let (i8t, i16t, i32t, i64t) = (k.m.int(8), k.m.int(16), k.m.int(32), k.m.int(64));
+            let (k0, k1, k15, k16, k17, k31, k32) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(15),
+                k.m.i32(16),
+                k.m.i32(17),
+                k.m.i32(31),
+                k.m.i32(32),
+            );
+            let m16 = k.m.i32(0xFFFF);
+            let a = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let b = k.m.call(k.b, k.reads, vec![k1, k0]);
+            let undef32 = k.m.undef(i32t);
+            let poison_sh32 = k.m.bin(k.b, Bin::Shl, a, k32);
+            let masked_a = k.m.bin(k.b, Bin::And, a, m16);
+            let a_65536 = k.m.bin(k.b, Bin::Add, masked_a, k1);
+            let a_half = k.m.bin(k.b, Bin::LShr, a, k1);
+            let k_ovf = k.m.i32(0x8000_0001);
+            let a_ovf = k.m.bin(k.b, Bin::Add, a_half, k_ovf);
+            let a_i16 = k.m.cast(k.b, Cast::Trunc, a, i16t);
+            let a_sext = k.m.cast(k.b, Cast::SExt, a_i16, i32t);
+            let b_sh16 = k.m.bin(k.b, Bin::Shl, b, k16);
+
+            let mut refused: Vec<V> = Vec::new();
+            // Upper extraction with contaminated/unknown/overflowing/signed/undef/poison low half:
+            for bad_a in [a, a_65536, a_ovf, a_sext, undef32, poison_sh32] {
+                let p = k.m.bin(k.b, Bin::Or, bad_a, b_sh16);
+                let hi = k.m.bin(k.b, Bin::LShr, p, k16);
+                refused.push(k.m.cast(k.b, Cast::Trunc, hi, i16t));
+            }
+            // Non-16 and dynamic shifts on Shl or LShr:
+            for bad_sh in [k15, k17, k31, k32, a] {
+                let sh_bad = k.m.bin(k.b, Bin::Shl, b, bad_sh);
+                let p1 = k.m.bin(k.b, Bin::Or, masked_a, sh_bad);
+                refused.push(k.m.cast(k.b, Cast::Trunc, p1, i16t));
+                let hi1 = k.m.bin(k.b, Bin::LShr, p1, k16);
+                refused.push(k.m.cast(k.b, Cast::Trunc, hi1, i16t));
+
+                let p2 = k.m.bin(k.b, Bin::Or, masked_a, b_sh16);
+                let hi2 = k.m.bin(k.b, Bin::LShr, p2, bad_sh);
+                refused.push(k.m.cast(k.b, Cast::Trunc, hi2, i16t));
+            }
+            // Undef / poison in low extraction or b:
+            let p_undef_a = k.m.bin(k.b, Bin::Or, undef32, b_sh16);
+            refused.push(k.m.cast(k.b, Cast::Trunc, p_undef_a, i16t));
+            let undef_sh16 = k.m.bin(k.b, Bin::Shl, undef32, k16);
+            let p_undef_b = k.m.bin(k.b, Bin::Or, masked_a, undef_sh16);
+            refused.push(k.m.cast(k.b, Cast::Trunc, p_undef_b, i16t));
+            let hi_undef_b = k.m.bin(k.b, Bin::LShr, p_undef_b, k16);
+            refused.push(k.m.cast(k.b, Cast::Trunc, hi_undef_b, i16t));
+            let poison_sh16 = k.m.bin(k.b, Bin::Shl, poison_sh32, k16);
+            let p_poison_b = k.m.bin(k.b, Bin::Or, masked_a, poison_sh16);
+            refused.push(k.m.cast(k.b, Cast::Trunc, p_poison_b, i16t));
+            let and_undef = k.m.bin(k.b, Bin::And, undef32, m16);
+            refused.push(k.m.cast(k.b, Cast::Trunc, and_undef, i16t));
+            // Non-i32->i16 truncs:
+            let p_good = k.m.bin(k.b, Bin::Or, masked_a, b_sh16);
+            refused.push(k.m.cast(k.b, Cast::Trunc, p_good, i8t));
+            let a64 = k.m.cast(k.b, Cast::ZExt, a, i64t);
+            let b64 = k.m.cast(k.b, Cast::ZExt, b, i64t);
+            let k16_64 = k.m.int_const(i64t, 16);
+            let b64_sh16 = k.m.bin(k.b, Bin::Shl, b64, k16_64);
+            let p64 = k.m.bin(k.b, Bin::Or, a64, b64_sh16);
+            refused.push(k.m.cast(k.b, Cast::Trunc, p64, i16t));
+
+            for (idx, tr) in refused.into_iter().enumerate() {
+                let V::Inst(id) = tr else { unreachable!() };
+                let Op::Cast(Cast::Trunc, before_src) = k.m.insts[id as usize].op else {
+                    unreachable!()
+                };
+                let mut ch = false;
+                assert_eq!(k.m.simplify(id, &mut ch), None, "negative case {idx} returned Some");
+                assert!(!ch, "negative case {idx} mutated");
+                assert!(
+                    matches!(k.m.insts[id as usize].op, Op::Cast(Cast::Trunc, v) if v == before_src),
+                    "negative case {idx} op changed"
+                );
+            }
         }
     }
 }
