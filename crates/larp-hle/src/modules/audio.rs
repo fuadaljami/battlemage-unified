@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -739,14 +739,17 @@ struct Context(*mut u32);
 
 impl Context {
     fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
-        // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+        // SAFETY: `self.0` points to a 4-byte-aligned 16-word XMA context in
+        // shared memory (256-byte aligned from `heap_alloc`, or `[u32; 16]` in
+        // tests); atomic Acquire loads synchronize with concurrent title and
+        // worker updates.
+        unsafe { AtomicU32::from_ptr(self.0.add(word)).load(Ordering::Acquire) }
     }
 
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
+        // SAFETY: as above; atomic Release store publishes the word.
+        unsafe { AtomicU32::from_ptr(self.0.add(word)).store(value, Ordering::Release) }
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
@@ -755,7 +758,14 @@ impl Context {
 
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        let bits_val = (value << shift) & mask;
+        // SAFETY: as above; atomic CAS preserves concurrent title/producer bit
+        // writes to unrelated fields in the same shared word (words 0/2/4).
+        let _ = unsafe { AtomicU32::from_ptr(self.0.add(word)) }.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |cur| Some((cur & !mask) | bits_val),
+        );
     }
 
     /// The caller holds this slot's ring lock. Copying all words here
@@ -805,6 +815,12 @@ struct DecoderContext<'a> {
     ring: &'a Mutex<Taken>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FIELD_WRITES: std::cell::RefCell<Option<Vec<(usize, u32, u32, u32)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl<'a> DecoderContext<'a> {
     fn new(live: Context, ring: &'a Mutex<Taken>) -> Self {
         let words = live.snapshot(&lock(ring));
@@ -827,7 +843,22 @@ impl<'a> DecoderContext<'a> {
         self.words.rate()
     }
 
+    fn live_valid(&self) -> u32 {
+        let _ring = lock(self.ring);
+        self.live.field(0, 20, 2)
+    }
+
+    fn refresh(&mut self) {
+        self.words = self.live.snapshot(&lock(self.ring));
+    }
+
     fn set_field(&mut self, word: usize, shift: u32, bits: u32, value: u32) {
+        #[cfg(test)]
+        FIELD_WRITES.with(|log| {
+            if let Some(entries) = &mut *log.borrow_mut() {
+                entries.push((word, shift, bits, value));
+            }
+        });
         self.words.set_field(word, shift, bits, value);
         let _ring = lock(self.ring);
         // Word 0 is shared too: the mixer reads its ring-size field while
@@ -1059,6 +1090,26 @@ fn publish(context: Context, size: u32, write: u32, ring: &Mutex<Taken>) {
     }
 }
 
+/// Hands the current input slot back to the title on exhaustion or unreadable
+/// input, enforcing the exact ownership publication order:
+/// 1. Reset `voice.packet_cursor` (and bump buffer generation) first.
+/// 2. Clear read bit offset (word 2 bits 0..=25).
+/// 3. Select the other slot in word 4 bit 31 only if that slot is valid.
+/// 4. Clear current validity in word 0 bit `20 + current` last.
+///
+/// Never clears valid `voice.decoder` / `Carry` history on normal slot rotation.
+fn hand_back(context: &mut DecoderContext<'_>, voice: &mut Voice, current: u32) {
+    voice.reset_cursor();
+    context.set_field(2, 0, 26, 0);
+    let other = 1 - current;
+    let valid = context.live_valid();
+    if (valid & (1 << other)) != 0 {
+        context.set_field(4, 31, 1, other);
+    }
+    context.set_field(0, 20 + current, 1, 0);
+    context.refresh();
+}
+
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
@@ -1114,8 +1165,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     };
     let aligned_address = address & !0x7ff;
     let Some(data) = heap_bytes(aligned_address, packets as usize * xma::PACKET_BYTES) else {
-        voice.reset_cursor();
-        context.set_field(0, 20 + current, 1, 0);
+        hand_back(context, voice, current);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
@@ -1136,8 +1186,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         &mut voice.frame_buf,
     ) else {
         // This input is used up.
-        voice.reset_cursor();
-        context.set_field(0, 20 + current, 1, 0);
+        hand_back(context, voice, current);
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate));
@@ -1182,10 +1231,10 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
     }
     if next == 0 {
-        voice.reset_cursor();
-        context.set_field(0, 20 + current, 1, 0);
+        hand_back(context, voice, current);
+    } else {
+        context.set_field(2, 0, 26, next as u32);
     }
-    context.set_field(2, 0, 26, next as u32);
     true
 }
 
@@ -2706,6 +2755,203 @@ mod tests {
         assert!(voice.decoder.is_some());
 
         ApuFree(input);
+    }
+
+    fn record_field_writes<R>(f: impl FnOnce() -> R) -> (R, Vec<(usize, u32, u32, u32)>) {
+        FIELD_WRITES.with(|log| *log.borrow_mut() = Some(Vec::new()));
+        let res = f();
+        let writes = FIELD_WRITES.with(|log| log.borrow_mut().take().unwrap_or_default());
+        (res, writes)
+    }
+
+    #[test]
+    fn hand_back_publication_order_all_masks_paths_and_unrelated_bits() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut good_input, mut good_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut good_input, &mut good_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), good_input.cast(), stream.len()) };
+
+        // A single-packet buffer with invalid 0x7fff frame length (triggers short/exhausted frame).
+        let (mut short_input, mut short_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut short_input, &mut short_apu, 0x800, 0x800, 1), S_OK);
+        let mut short_pkt = vec![0xffu8; xma::PACKET_BYTES];
+        short_pkt[0..4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+        // SAFETY: one packet allocated.
+        unsafe { std::ptr::copy_nonoverlapping(short_pkt.as_ptr(), short_input.cast(), short_pkt.len()) };
+
+        let last_frame_bit = (xma::PACKET_BYTES * 8 + 32 + 2 * 31) as u32;
+        let w0_unrelated_mask = !(0x3u32 << 20);
+        let w2_unrelated_mask = !((1u32 << 26) - 1);
+        let w4_unrelated_mask = !(1u32 << 31);
+
+        // Model both current slots (0 and 1), all validity masks where current is valid,
+        // and all 3 hand_back paths (normal exhaustion, bad address, short frame).
+        for current in [0u32, 1] {
+            let other = 1 - current;
+            for other_valid in [false, true] {
+                let valid_mask = (1u32 << current) | (u32::from(other_valid) << other);
+                for mode in ["exhaust", "bad_addr", "short_frame"] {
+                    let mut words = [0u32; 16];
+                    let context = Context(words.as_mut_ptr());
+                    // Populate unrelated bits in words 0, 2, 4 to prove they remain untouched.
+                    let w0_init = 2 | (7 << 12) | (valid_mask << 20) | (5 << 22) | (3 << 27);
+                    let w2_init = (0x15 << 26) | match mode {
+                        "exhaust" => last_frame_bit,
+                        _ => 94,
+                    };
+                    let w4_init = (current << 31) | (0x1a << 26) | 0x0000_0015;
+                    context.set(0, w0_init);
+                    context.set(1, 2 | (1 << 31) | (3 << 27));
+                    context.set(2, w2_init);
+                    context.set(4, w4_init);
+                    let cur_addr = match mode {
+                        "exhaust" => good_apu,
+                        "bad_addr" => 0,
+                        "short_frame" => short_apu,
+                        _ => unreachable!(),
+                    };
+                    if current == 0 {
+                        context.set(5, cur_addr);
+                        context.set(6, good_apu);
+                    } else {
+                        context.set(5, good_apu);
+                        context.set(6, cur_addr);
+                    }
+
+                    let mut voice = queued_voice(0);
+                    voice.ended = false;
+                    // Seed a valid Decoder with non-trivial Carry to confirm hand_back preserves it.
+                    let mut seed_dec = xma::Decoder::new(1, 48_000);
+                    let seed_carry = xma::Carry {
+                        block_len: [256, 512],
+                        samples: vec![0.125; xma::FRAME_SAMPLES / 2],
+                    };
+                    assert!(seed_dec.resume(&seed_carry));
+                    voice.decoder = Some(seed_dec);
+                    let gen_before = voice.cursor_generation;
+
+                    let ring = Mutex::new(Taken::default());
+                    let mut decoding = DecoderContext::new(context, &ring);
+                    let (ok, writes) = record_field_writes(|| decode(&mut decoding, &mut voice));
+                    assert!(ok, "slot={current} other_valid={other_valid} mode={mode}");
+                    assert!(!voice.packet_cursor.is_positioned(), "cursor reset on {mode}");
+                    assert_ne!(voice.cursor_generation, gen_before, "cursor generation bumped");
+                    assert!(voice.decoder.is_some(), "valid decoder kept on {mode}");
+                    if mode != "exhaust" {
+                        assert_eq!(voice.decoder.as_ref().unwrap().carry(), seed_carry);
+                    }
+
+                    let expected_writes = if other_valid {
+                        vec![(2, 0, 26, 0), (4, 31, 1, other), (0, 20 + current, 1, 0)]
+                    } else {
+                        vec![(2, 0, 26, 0), (0, 20 + current, 1, 0)]
+                    };
+                    assert_eq!(
+                        writes, expected_writes,
+                        "publication order mismatch slot={current} other_valid={other_valid} mode={mode}"
+                    );
+
+                    // Verify final words and untouched unrelated bits.
+                    let live = context.snapshot(&lock(&ring));
+                    assert_eq!(live.field(2, 0, 26), 0, "offset cleared");
+                    assert_eq!(live.field(0, 20 + current, 1), 0, "current valid cleared");
+                    assert_eq!(live.field(0, 20 + other, 1), u32::from(other_valid));
+                    assert_eq!(
+                        live.field(4, 31, 1),
+                        if other_valid { other } else { current },
+                        "slot selection matches other_valid"
+                    );
+                    assert_eq!(live.get(0) & w0_unrelated_mask, w0_init & w0_unrelated_mask);
+                    assert_eq!(live.get(2) & w2_unrelated_mask, w2_init & w2_unrelated_mask);
+                    assert_eq!(live.get(4) & w4_unrelated_mask, w4_init & w4_unrelated_mask);
+                }
+            }
+        }
+
+        // Immediate title refill of the other slot after snapshot: hand_back sees live validity,
+        // selects the refilled slot before clearing current, and the next decode continues seamlessly.
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 2 | (1 << 20) | (4 << 22));
+        context.set(1, 2 | (1 << 31) | (3 << 27));
+        context.set(2, last_frame_bit);
+        context.set(5, good_apu);
+        let mut voice = queued_voice(0);
+        voice.ended = false;
+        let ring = Mutex::new(Taken::default());
+        let mut decoding = DecoderContext::new(context, &ring);
+        // Title refills slot 1 concurrently in live memory AFTER snapshot was taken.
+        context.set(6, good_apu);
+        context.set_field(0, 21, 1, 1);
+        let (ok, writes) = record_field_writes(|| decode(&mut decoding, &mut voice));
+        assert!(ok);
+        assert_eq!(writes, vec![(2, 0, 26, 0), (4, 31, 1, 1), (0, 20, 1, 0)]);
+        let frames_after_slot0 = voice.trace.frames;
+        assert!(decode(&mut decoding, &mut voice));
+        assert_eq!(voice.trace.frames, frames_after_slot0 + 1, "refilled slot 1 decoded immediately");
+        assert!(!voice.ended);
+
+        // Loop jump: updates word 2 offset without hand_back and leaves valid bit intact.
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set(0, 2 | (2 << 12) | (1 << 20) | (4 << 22));
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(2, 63);
+        context.set(3, 32);
+        context.set(4, 63);
+        context.set(5, good_apu);
+        let mut voice = queued_voice(0);
+        voice.ended = false;
+        let mut decoding = DecoderContext::new(context, &ring);
+        let (ok, writes) = record_field_writes(|| decode(&mut decoding, &mut voice));
+        assert!(ok);
+        assert_eq!(writes, vec![(0, 12, 8, 1), (2, 0, 26, 32)]);
+        assert_eq!(context.field(0, 20, 1), 1);
+        assert!(!voice.packet_cursor.is_positioned(), "loop jump resets cursor");
+
+        ApuFree(good_input);
+        ApuFree(short_input);
+    }
+
+    #[test]
+    fn context_set_field_preserves_concurrent_producer_bits() {
+        let mut words = [0u32; 16];
+        let addr = words.as_mut_ptr() as usize;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let producer_start = start.clone();
+        let producer = std::thread::spawn(move || {
+            let ctx = Context(addr as *mut u32);
+            producer_start.wait();
+            for i in 0..2000u32 {
+                // Concurrent title writes to unrelated bits in words 0, 2, 4.
+                ctx.set_field(0, 0, 12, (i & 0xfff) | 1);
+                ctx.set_field(2, 26, 5, i & 0x1f);
+                ctx.set_field(4, 0, 26, i & 0x03ff_ffff);
+            }
+            ctx.set_field(0, 0, 12, 0xabc);
+            ctx.set_field(2, 26, 5, 0x13);
+            ctx.set_field(4, 0, 26, 0x0123_4567);
+        });
+        let ctx = Context(addr as *mut u32);
+        start.wait();
+        for i in 0..2000u32 {
+            ctx.set_field(0, 20, 1, i & 1);
+            ctx.set_field(2, 0, 26, i);
+            ctx.set_field(4, 31, 1, i & 1);
+        }
+        ctx.set_field(0, 20, 1, 0);
+        ctx.set_field(2, 0, 26, 0);
+        ctx.set_field(4, 31, 1, 1);
+        producer.join().unwrap();
+
+        assert_eq!(ctx.field(0, 0, 12), 0xabc);
+        assert_eq!(ctx.field(0, 20, 1), 0);
+        assert_eq!(ctx.field(2, 26, 5), 0x13);
+        assert_eq!(ctx.field(2, 0, 26), 0);
+        assert_eq!(ctx.field(4, 0, 26), 0x0123_4567);
+        assert_eq!(ctx.field(4, 31, 1), 1);
     }
 }
 
