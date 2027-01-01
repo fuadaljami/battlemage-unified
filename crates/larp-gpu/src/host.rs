@@ -6186,6 +6186,21 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
     )
 }
 
+/// Whether [`say_card`] writes the GPU banner line to stderr instead of stdout
+/// (enabled by machine-readable port CLI modes so stdout stays pure JSON).
+static CARD_BANNER_STDERR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Routes the host GPU banner line printed by `say_card` to stderr when
+/// `stderr` is `true`, keeping stdout clean for machine-readable CLI output.
+pub fn set_card_banner_to_stderr(stderr: bool) {
+    CARD_BANNER_STDERR.store(stderr, Ordering::Release);
+}
+
+fn card_banner_to_stderr() -> bool {
+    CARD_BANNER_STDERR.load(Ordering::Acquire)
+}
+
 /// Says [`card_line`] for the host device's adapter in the log's summary
 /// lines, and keeps it for the summary a crashed run ends with.
 fn say_card(adapter: Option<&IDXGIAdapter3>) {
@@ -6211,7 +6226,28 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
     });
     let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
     larp_core::runinfo::set("gpu", line["gpu".len()..].trim_start());
-    println!("{line}");
+    if card_banner_to_stderr() {
+        larp_core::out::eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn card_banner_stderr_flag_defaults_false_and_toggles() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_card_banner_to_stderr(false);
+        }
+    }
+    let _reset = Reset;
+    assert!(!card_banner_to_stderr());
+    set_card_banner_to_stderr(true);
+    assert!(card_banner_to_stderr());
+    set_card_banner_to_stderr(false);
+    assert!(!card_banner_to_stderr());
 }
 
 #[cfg(test)]

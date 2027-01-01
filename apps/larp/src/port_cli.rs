@@ -238,6 +238,7 @@ pub(crate) fn resolve_console_name(
 
 /// Executes `--port-info` strictly read-only (`<5s`, zero writes, exit `0`).
 pub(crate) fn run_port_info(exe: Option<&Path>, cli_console: Option<Console>) -> ExitCode {
+    larp_gpu::set_card_banner_to_stderr(true);
     let cfg = match larp_core::Config::load() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -329,7 +330,7 @@ pub(crate) fn status_from_warm_summary(
         Some(0)
     };
     let pipelines_failed = Some(summary.pipelines_failed);
-    let pipelines_unsupported = Some(0);
+    let pipelines_unsupported = Some(summary.pipelines_unsupported);
 
     let mut state = compute_preparation_state(
         true,
@@ -445,6 +446,20 @@ where
         emit(&line);
     };
 
+    struct StopHeartbeat<'a> {
+        shared: &'a (Mutex<PrepareProgressTracker>, Condvar),
+    }
+
+    impl Drop for StopHeartbeat<'_> {
+        fn drop(&mut self) {
+            let (lock, cvar) = self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stopped = true;
+            cvar.notify_all();
+        }
+    }
+
+    let started_at = Instant::now();
     let result = std::thread::scope(|scope| {
         let hb_shared = Arc::clone(&shared);
         let hb_emit_lock = &emit_lock;
@@ -454,10 +469,8 @@ where
                 let (lock, cvar) = &*hb_shared;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !guard.stopped {
-                    let wait_for = match guard.last_emitted {
-                        Some(last) => heartbeat_interval.saturating_sub(last.elapsed()),
-                        None => heartbeat_interval,
-                    };
+                    let anchor = guard.last_emitted.unwrap_or(started_at);
+                    let wait_for = heartbeat_interval.saturating_sub(anchor.elapsed());
                     if wait_for.is_zero() {
                         let snap = guard.snapshot();
                         guard.last_emitted = Some(Instant::now());
@@ -474,6 +487,7 @@ where
                     guard = next_guard;
                 }
             });
+        let stop_hb = StopHeartbeat { shared: &*shared };
 
         let on_progress = |progress: WarmProgress| {
             let (lock, _) = &*shared;
@@ -498,12 +512,7 @@ where
 
         let run_res = work(&on_progress);
 
-        {
-            let (lock, cvar) = &*shared;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            guard.stopped = true;
-            cvar.notify_all();
-        }
+        drop(stop_hb);
         if let Ok(handle) = hb {
             let _ = handle.join();
         }
@@ -538,6 +547,7 @@ where
 /// Executes `--port-prepare`: full offline warm (`shaders_only: false, drawn_only: false`)
 /// with periodic JSON heartbeats on stdout and VIrage #181 exit codes.
 pub(crate) fn run_port_prepare(exe: Option<&Path>, explicit_jobs: Option<usize>) -> ExitCode {
+    larp_gpu::set_card_banner_to_stderr(true);
     crate::warm::CANCELLED.store(false, Ordering::SeqCst);
     crate::warm::install_ctrl_handler();
     larp_hle::modules::placement::opt_out_ecoqos();
@@ -775,6 +785,7 @@ mod tests {
                     pipelines_cached: 100,
                     pipelines_compiled: 100,
                     pipelines_failed: 0,
+                    pipelines_unsupported: 0,
                     pipelines_escaped: false,
                     manifest_flushed: true,
                     cancelled: false,
@@ -833,6 +844,7 @@ mod tests {
                     pipelines_cached: 199,
                     pipelines_compiled: 0,
                     pipelines_failed: 1,
+                    pipelines_unsupported: 0,
                     pipelines_escaped: false,
                     manifest_flushed: true,
                     cancelled: false,
@@ -921,5 +933,126 @@ mod tests {
         assert_eq!(default_prepare_jobs(Some(6), 32_768, 16), Some(6));
         assert_eq!(default_prepare_jobs(None, 32_680, 16), Some(16));
         assert_eq!(default_prepare_jobs(None, 16_384, 16), None);
+    }
+
+    #[test]
+    fn prepare_heartbeat_emits_without_any_progress_callbacks() {
+        let lines = Mutex::new(Vec::<String>::new());
+        let (res, code) = run_prepare_with_heartbeat(
+            Duration::from_millis(25),
+            &|line| {
+                lines.lock().unwrap().push(line.to_owned());
+            },
+            || true,
+            |_on_progress| -> Result<WarmSummary, &'static str> {
+                std::thread::sleep(Duration::from_millis(120));
+                Ok(WarmSummary {
+                    catalog_found: true,
+                    shaders_done: 10,
+                    shaders_total: 10,
+                    shaders_cached: 10,
+                    shaders_translated: 0,
+                    shaders_failed: 0,
+                    pipelines_done: 20,
+                    pipelines_total: 20,
+                    pipelines_cached: 20,
+                    pipelines_compiled: 0,
+                    pipelines_failed: 0,
+                    pipelines_unsupported: 0,
+                    pipelines_escaped: false,
+                    manifest_flushed: true,
+                    cancelled: false,
+                    elapsed_ms: 120,
+                })
+            },
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(res.unwrap().state, PreparationState::Ready);
+
+        let emitted = lines.into_inner().unwrap();
+        assert!(
+            emitted.len() >= 3,
+            "expected >=2 periodic heartbeats + 1 final line with zero progress callbacks, got {}: {emitted:?}",
+            emitted.len()
+        );
+        for line in &emitted {
+            assert_no_paths_or_secrets(line);
+            assert!(line.starts_with("{\"schema_version\":1,\"preparation\":{"));
+            assert!(line.ends_with("}}"));
+        }
+        for mid in &emitted[..emitted.len() - 1] {
+            assert!(
+                !mid.contains("\"state\":\"ready\""),
+                "pre-progress heartbeat must never emit ready: {mid}"
+            );
+        }
+        assert!(emitted.last().unwrap().contains("\"state\":\"ready\""));
+    }
+
+    #[test]
+    fn prepare_heartbeat_unwinds_without_deadlock_on_work_panic() {
+        let lines = Mutex::new(Vec::<String>::new());
+        let started = Instant::now();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_prepare_with_heartbeat(
+                Duration::from_secs(30),
+                &|line| {
+                    lines.lock().unwrap().push(line.to_owned());
+                },
+                || true,
+                |_on_progress| -> Result<WarmSummary, &'static str> {
+                    panic!("simulated warm panic");
+                },
+            )
+        }));
+        assert!(panic_res.is_err(), "work panic must propagate");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "panic unwind must stop heartbeat thread immediately instead of waiting on timeout"
+        );
+    }
+
+    #[test]
+    fn status_from_warm_summary_treats_unsupported_without_failures_as_ready() {
+        let ready_with_unsupported = WarmSummary {
+            catalog_found: true,
+            shaders_done: 100,
+            shaders_total: 100,
+            shaders_cached: 100,
+            shaders_translated: 0,
+            shaders_failed: 0,
+            pipelines_done: 200,
+            pipelines_total: 200,
+            pipelines_cached: 190,
+            pipelines_compiled: 8,
+            pipelines_failed: 0,
+            pipelines_unsupported: 2,
+            pipelines_escaped: false,
+            manifest_flushed: true,
+            cancelled: false,
+            elapsed_ms: 50,
+        };
+        let status = status_from_warm_summary(ready_with_unsupported, true);
+        assert_eq!(status.state, PreparationState::Ready);
+        assert_eq!(status.pipelines_failed, Some(0));
+        assert_eq!(status.pipelines_unsupported, Some(2));
+        assert_eq!(exit_code_for_preparation(status.state), ExitCode::SUCCESS);
+        let json = format_port_prepare_json(&status);
+        assert!(json.contains("\"state\":\"ready\""));
+        assert!(json.contains("\"pipelines_unsupported\":2"));
+
+        let partial_with_failure = WarmSummary {
+            pipelines_compiled: 7,
+            pipelines_failed: 1,
+            ..ready_with_unsupported
+        };
+        let failed_status = status_from_warm_summary(partial_with_failure, true);
+        assert_eq!(failed_status.state, PreparationState::Partial);
+        assert_eq!(failed_status.pipelines_failed, Some(1));
+        assert_eq!(failed_status.pipelines_unsupported, Some(2));
+        assert_eq!(
+            exit_code_for_preparation(failed_status.state),
+            ExitCode::FAILURE
+        );
     }
 }

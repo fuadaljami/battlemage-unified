@@ -482,6 +482,7 @@ pub struct WarmSummary {
     pub pipelines_cached: usize,
     pub pipelines_compiled: usize,
     pub pipelines_failed: usize,
+    pub pipelines_unsupported: usize,
     pub pipelines_escaped: bool,
     pub manifest_flushed: bool,
     pub cancelled: bool,
@@ -1124,6 +1125,7 @@ pub fn warm_offline(
         pipelines_cached: pipeline_stats.cached,
         pipelines_compiled: pipeline_stats.built,
         pipelines_failed: pipeline_stats.failed,
+        pipelines_unsupported: pipeline_stats.unsupported,
         pipelines_escaped: pipeline_stats.escaped,
         manifest_flushed: manifest_flushed && !cancelled,
         cancelled,
@@ -1146,6 +1148,7 @@ struct StageStats {
     cached: usize,
     built: usize,
     failed: usize,
+    unsupported: usize,
     escaped: bool,
 }
 
@@ -1388,6 +1391,7 @@ fn warm_shaders(
             cached: initial.cached,
             built: initial.built,
             failed: initial.failed,
+            unsupported: 0,
             escaped: false,
         };
     }
@@ -1471,6 +1475,7 @@ fn warm_shaders(
         cached: final_snap.cached,
         built: final_snap.built,
         failed: final_snap.failed,
+        unsupported: 0,
         escaped: false,
     }
 }
@@ -1479,6 +1484,7 @@ enum PipelineOutcome {
     Cached,
     Compiled,
     Failed,
+    Unsupported,
     Cancelled,
 }
 
@@ -1538,7 +1544,10 @@ fn finish_warm_pipeline<T>(
 }
 
 fn warm_one_pipeline(p: &Pending) -> PipelineOutcome {
-    if super::make::is_bad_key(p.key()) || super::make::left_out(p.shaders()).is_some() {
+    if super::make::left_out(p.shaders()).is_some() {
+        return PipelineOutcome::Unsupported;
+    }
+    if super::make::is_bad_key(p.key()) {
         return PipelineOutcome::Failed;
     }
 
@@ -1644,27 +1653,33 @@ where
     let cached = Arc::new(AtomicUsize::new(0));
     let compiled = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
+    let unsupported = Arc::new(AtomicUsize::new(0));
     let job_states: Arc<Vec<AtomicU8>> = Arc::new(
         (0..total).map(|_| AtomicU8::new(JOB_PENDING)).collect(),
     );
     let worker_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
 
-    let snapshot = || -> WarmProgress {
+    let snapshot = || -> (WarmProgress, usize) {
         let c = cached.load(Ordering::Relaxed);
         let m = compiled.load(Ordering::Relaxed);
         let f = failed.load(Ordering::Relaxed);
-        let d = (c + m + f).min(total);
-        WarmProgress {
-            stage: WarmStage::Pipelines,
-            done: d,
-            total,
-            cached: c,
-            built: m,
-            failed: f,
-        }
+        let u = unsupported.load(Ordering::Relaxed);
+        let d = (c + m + f + u).min(total);
+        (
+            WarmProgress {
+                stage: WarmStage::Pipelines,
+                done: d,
+                total,
+                cached: c,
+                built: m,
+                failed: f,
+            },
+            u,
+        )
     };
 
-    on_progress(snapshot());
+    let (initial_snap, _) = snapshot();
+    on_progress(initial_snap);
     if total == 0 {
         return StageStats::default();
     }
@@ -1686,6 +1701,7 @@ where
         let cached = Arc::clone(&cached);
         let compiled = Arc::clone(&compiled);
         let failed = Arc::clone(&failed);
+        let unsupported = Arc::clone(&unsupported);
         let job_states = Arc::clone(&job_states);
         let worker_cancel = Arc::clone(&worker_cancel);
         let in_flight = Arc::clone(&in_flight);
@@ -1722,6 +1738,9 @@ where
                         }
                         PipelineOutcome::Failed => {
                             failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        PipelineOutcome::Unsupported => {
+                            unsupported.fetch_add(1, Ordering::Relaxed);
                         }
                         PipelineOutcome::Cancelled => unreachable!(),
                     }
@@ -1788,7 +1807,7 @@ where
             );
         }
 
-        let snap = snapshot();
+        let (snap, _) = snapshot();
         report_watchdog("pipelines", &mut watchdog, snap.done, snap.total, &in_flight);
         if snap.done != last_done {
             last_done = snap.done;
@@ -1832,7 +1851,7 @@ where
         }
     }
 
-    let final_snap = snapshot();
+    let (final_snap, final_unsupported) = snapshot();
     on_progress(final_snap);
     StageStats {
         done: final_snap.done,
@@ -1840,6 +1859,7 @@ where
         cached: final_snap.cached,
         built: final_snap.built,
         failed: final_snap.failed,
+        unsupported: final_unsupported,
         escaped,
     }
 }
@@ -2900,5 +2920,34 @@ mod tests {
         let got_bytes = shader_cache_key(&build, wave32, container);
         let parsed = parse_shader_cache_key_parts(&expected_hex[..2], &expected_hex[2..]).unwrap();
         assert_eq!(got_bytes, parsed);
+    }
+
+    #[test]
+    fn warm_pipelines_counts_unsupported_in_done_not_failed() {
+        let cancel = AtomicBool::new(false);
+        let stats = warm_pipelines_with(
+            &["ok-cached", "ok-compiled", "left-out"],
+            |k| (*k).to_owned(),
+            |k| match *k {
+                "ok-cached" => PipelineOutcome::Cached,
+                "ok-compiled" => PipelineOutcome::Compiled,
+                _ => PipelineOutcome::Unsupported,
+            },
+            |_| false,
+            || 0,
+            || {},
+            2,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            &cancel,
+            &|_| {},
+        );
+        assert_eq!(stats.total, 3);
+        assert_eq!(stats.done, 3);
+        assert_eq!(stats.cached, 1);
+        assert_eq!(stats.built, 1);
+        assert_eq!(stats.unsupported, 1);
+        assert_eq!(stats.failed, 0);
+        assert!(!stats.escaped);
     }
 }
