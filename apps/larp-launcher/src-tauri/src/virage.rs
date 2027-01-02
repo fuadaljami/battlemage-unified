@@ -39,9 +39,10 @@ pub const REF_ROUTE: &str = "tracks/virage-reference.toml";
 
 const REQUIRED_FILES: &[&str] = &[
     "mods/VIrage.asi",
+    "mods/VIrage.ini",
     "VIrage-App.exe",
-    QUICK_ROUTE,
-    REF_ROUTE,
+    "mods/routes/city_60s.flight",
+    "mods/tracks/virage-reference.toml",
 ];
 
 static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1938,9 +1939,10 @@ mod tests {
             &z2,
             &[
                 ("mods/VIrage.asi", &[1u8; 600], None),
+                ("mods/VIrage.ini", &[5u8; 600], None),
                 ("VIrage-App.exe", &[2u8; 600], None),
-                (QUICK_ROUTE, &[3u8; 600], None),
-                (REF_ROUTE, &[4u8; 600], None),
+                ("mods/routes/city_60s.flight", &[3u8; 600], None),
+                ("mods/tracks/virage-reference.toml", &[4u8; 600], None),
             ],
         );
         assert!(unpack_zip_with_limits(
@@ -1973,8 +1975,9 @@ mod tests {
             &z_missing,
             &[
                 ("mods/VIrage.asi", asi, None),
-                (QUICK_ROUTE, b"route", None),
-                (REF_ROUTE, b"track", None),
+                ("mods/VIrage.ini", b"ini", None),
+                ("mods/routes/city_60s.flight", b"route", None),
+                ("mods/tracks/virage-reference.toml", b"track", None),
             ],
         );
         let missing_err = unpack_zip_with_limits(
@@ -1990,6 +1993,61 @@ mod tests {
         .unwrap_err();
         assert!(missing_err.contains("VIrage-App.exe"), "got: {missing_err}");
 
+        // Root-level route/track paths (missing mods/ prefix) rejected.
+        let z_root_routes = root.join("root-routes.zip");
+        write_zip(
+            &z_root_routes,
+            &[
+                ("mods/VIrage.asi", asi, None),
+                ("mods/VIrage.ini", b"ini", None),
+                ("VIrage-App.exe", b"app", None),
+                ("routes/city_60s.flight", b"route", None),
+                ("tracks/virage-reference.toml", b"track", None),
+            ],
+        );
+        let root_routes_err = unpack_zip_with_limits(
+            &z_root_routes,
+            &pkg_root,
+            PACKAGE_VERSION,
+            None,
+            None,
+            &asi_sha,
+            MAX_ENTRY_BYTES,
+            MAX_TOTAL_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            root_routes_err.contains("mods/routes/city_60s.flight"),
+            "got: {root_routes_err}"
+        );
+
+        // Missing mods/VIrage.ini rejected even when the other four required files exist.
+        let z_missing_ini = root.join("missing-ini.zip");
+        write_zip(
+            &z_missing_ini,
+            &[
+                ("mods/VIrage.asi", asi, None),
+                ("VIrage-App.exe", b"app", None),
+                ("mods/routes/city_60s.flight", b"route", None),
+                ("mods/tracks/virage-reference.toml", b"track", None),
+            ],
+        );
+        let missing_ini_err = unpack_zip_with_limits(
+            &z_missing_ini,
+            &pkg_root,
+            PACKAGE_VERSION,
+            None,
+            None,
+            &asi_sha,
+            MAX_ENTRY_BYTES,
+            MAX_TOTAL_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            missing_ini_err.contains("mods/VIrage.ini"),
+            "got: {missing_ini_err}"
+        );
+
         // Valid wrapped archive accepted when both archive and module SHA-256 match.
         let z_good = root.join("good.zip");
         let w = |rel: &str| format!("{PACKAGE_NAME}/{rel}");
@@ -1997,9 +2055,10 @@ mod tests {
             &z_good,
             &[
                 (&w("mods/VIrage.asi"), asi, None),
+                (&w("mods/VIrage.ini"), b"ini", None),
                 (&w("VIrage-App.exe"), b"app", None),
-                (&w(QUICK_ROUTE), b"flight", None),
-                (&w(REF_ROUTE), b"toml", None),
+                (&w("mods/routes/city_60s.flight"), b"flight", None),
+                (&w("mods/tracks/virage-reference.toml"), b"toml", None),
             ],
         );
         let z_bytes = fs::read(&z_good).unwrap();

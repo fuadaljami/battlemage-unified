@@ -834,7 +834,7 @@ function PortWatchViragePanel() {
           >
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold text-[13.5px]">Quick (~90s)</span>
-              <span className="mono-sm text-[11px]" style={{ color: "var(--text-muted)" }}>preset=quick · 1 pass · 0 warmup</span>
+              <span className="mono-sm text-[11px]" style={{ color: "var(--text-muted)" }}>preset=custom · 1 pass · 1 warmup</span>
             </div>
             <span className="mono-sm text-[11.5px]" style={{ color: "var(--text-faint)" }}>routes/city_60s.flight</span>
           </button>
