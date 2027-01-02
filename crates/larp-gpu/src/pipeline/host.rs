@@ -2297,24 +2297,21 @@ const EMPTY_PS: &[u8] = include_bytes!("empty_ps.dxil");
 /// Whether a mesh pipeline with no pixel stage and depth format `depth` is
 /// given [`EMPTY_PS`]: on native Windows Intel Arc Alchemist
 /// (`is_intel_alchemist()` — `is_intel() && barycentrics_supported(device) ==
-/// Some(false)`) and discrete Battlemage (`is_native_discrete_battlemage()`,
-/// `0xe2xx`: B580 `0xe20b`, B570 `0xe20c`, Pro B50/B60 `0xe211`/`0xe212`,
-/// `UMA == FALSE`), unless `LARP_DEPTH_ONLY_PS=0`/`off`. Off by default on
-/// Intel UMA (`0x7dxx`, `0x64a0`, `0xb080`, `uma=Some(true)` or `None`),
-/// NVIDIA, AMD, and Wine/Proton so their PSOs and blob keys remain unchanged.
+/// Some(false)`), unless `LARP_DEPTH_ONLY_PS=0`/`off`. Off by default on
+/// discrete Battlemage (`0xe2xx`), Intel UMA, NVIDIA, AMD, and Wine/Proton so
+/// their PSOs and blob keys remain unchanged; `LARP_DEPTH_ONLY_PS=1`/`on`
+/// remains an explicit opt-in (e.g. Gitea `#8` B570/B580 overpass shadows).
 ///
 /// (Arc A750, driver 32.0.101.9261) A captured world frame's sun shadow map
 /// held only the draws with a pixel program (foliage): its 1,360 depth-only
 /// mesh draws (buildings, walls, ground) left no depth in it, so the sun
-/// went through walls and nothing else cast a shadow. Extending default-on to
-/// discrete Battlemage (`0xe2xx`) fixes missing overpass shadows on B570/B580
-/// (Gitea `#8`).
+/// went through walls and nothing else cast a shadow.
 fn depth_only_pixel_stage(depth: DXGI_FORMAT) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| {
         let on = parse_depth_only_ps(
             std::env::var("LARP_DEPTH_ONLY_PS").ok().as_deref(),
-            crate::host::is_intel_alchemist() || crate::host::is_native_discrete_battlemage(),
+            crate::host::is_intel_alchemist(),
         );
         if on {
             tracing::info!(
@@ -2326,13 +2323,14 @@ fn depth_only_pixel_stage(depth: DXGI_FORMAT) -> bool {
     on && depth != DXGI_FORMAT_UNKNOWN
 }
 
-/// `LARP_DEPTH_ONLY_PS`: "0"/"off" off, "1"/"on" on, else `default_on`
-/// (native Windows Intel Arc Alchemist and discrete Battlemage `0xe2xx`).
-fn parse_depth_only_ps(value: Option<&str>, default_on: bool) -> bool {
+/// `LARP_DEPTH_ONLY_PS`: "0"/"off" off, "1"/"on" on (explicit opt-in, e.g.
+/// Gitea `#8` B570/B580 overpass shadows), else on for native Windows Intel
+/// Arc Alchemist only.
+fn parse_depth_only_ps(value: Option<&str>, is_alchemist: bool) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off") => false,
         Some("1" | "on") => true,
-        _ => default_on,
+        _ => is_alchemist,
     }
 }
 
@@ -2347,67 +2345,22 @@ mod depth_only_ps_tests {
     }
 
     #[test]
-    fn switch_defaults_to_alchemist_and_discrete_battlemage() {
-        // Explicit `default_on` handling (covers Alchemist `is_intel_alchemist()` path)
-        // and `LARP_DEPTH_ONLY_PS` overrides.
+    fn switch_defaults_to_alchemist_only() {
+        // Discrete Battlemage (`0xe2xx`), Intel UMA, NVIDIA, AMD, and Wine:
+        // `is_alchemist == false` -> off by default, opt-in via `1`/`on`/`ON`.
         assert!(!parse_depth_only_ps(None, false));
-        assert!(parse_depth_only_ps(None, true));
-        assert!(!parse_depth_only_ps(Some("0"), true));
-        assert!(!parse_depth_only_ps(Some("off"), true));
-        assert!(!parse_depth_only_ps(Some("OFF"), true));
+        assert!(!parse_depth_only_ps(Some("unknown"), false));
         assert!(parse_depth_only_ps(Some("1"), false));
         assert!(parse_depth_only_ps(Some("on"), false));
         assert!(parse_depth_only_ps(Some("ON"), false));
+
+        // Intel Arc Alchemist (Xe-HPG): `is_alchemist == true` -> on by default,
+        // opt-out via `0`/`off`/`OFF`.
+        assert!(parse_depth_only_ps(None, true));
         assert!(parse_depth_only_ps(Some("unknown"), true));
-        assert!(!parse_depth_only_ps(Some("unknown"), false));
-
-        // Discrete Battlemage (`0xe2xx`, native Windows, `uma=Some(false)`) -> default ON.
-        for dev in [0xe20b, 0xe20c, 0xe211, 0xe212] {
-            let default_on = crate::host::native_discrete_battlemage_for(
-                true,
-                crate::host::INTEL,
-                dev,
-                Some(false),
-            );
-            assert!(default_on, "expected default ON for discrete Battlemage {dev:#x}");
-            assert!(parse_depth_only_ps(None, default_on));
-            assert!(!parse_depth_only_ps(Some("0"), default_on));
-            assert!(!parse_depth_only_ps(Some("off"), default_on));
-            assert!(!parse_depth_only_ps(Some("OFF"), default_on));
-        }
-
-        // Intel UMA (`0x7d55`, `0x64a0`, `0xb080`, and `0xe20b` with `uma=Some(true)`/`None`),
-        // NVIDIA, AMD, and Wine (`is_intel_native=false`) -> default OFF.
-        let off_cases = [
-            (true, crate::host::INTEL, 0x7d55, Some(true)),
-            (true, crate::host::INTEL, 0x7d55, Some(false)),
-            (true, crate::host::INTEL, 0x64a0, Some(true)),
-            (true, crate::host::INTEL, 0x64a0, Some(false)),
-            (true, crate::host::INTEL, 0xb080, Some(true)),
-            (true, crate::host::INTEL, 0xb080, Some(false)),
-            (true, crate::host::INTEL, 0xe20b, Some(true)),
-            (true, crate::host::INTEL, 0xe20b, None),
-            (false, 0x10de, 0x2c05, Some(false)),
-            (false, crate::host::AMD, 0x744c, Some(false)),
-            (false, crate::host::INTEL, 0xe20b, Some(false)),
-            (false, crate::host::INTEL, 0xe20c, Some(false)),
-        ];
-        for (is_intel_native, vendor, dev, uma) in off_cases {
-            let default_on = crate::host::native_discrete_battlemage_for(
-                is_intel_native,
-                vendor,
-                dev,
-                uma,
-            );
-            assert!(
-                !default_on,
-                "expected default OFF for (native={is_intel_native}, vendor={vendor:#x}, dev={dev:#x}, uma={uma:?})"
-            );
-            assert!(!parse_depth_only_ps(None, default_on));
-            assert!(parse_depth_only_ps(Some("1"), default_on));
-            assert!(parse_depth_only_ps(Some("on"), default_on));
-            assert!(parse_depth_only_ps(Some("ON"), default_on));
-        }
+        assert!(!parse_depth_only_ps(Some("0"), true));
+        assert!(!parse_depth_only_ps(Some("off"), true));
+        assert!(!parse_depth_only_ps(Some("OFF"), true));
     }
 }
 
